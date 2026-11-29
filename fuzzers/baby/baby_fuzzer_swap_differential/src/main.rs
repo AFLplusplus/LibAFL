@@ -219,22 +219,22 @@ pub fn main() {
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
     // Create the executor for an in-process function with just one observer
-    let first_executor = InProcessExecutor::new(
-        &mut first_harness,
-        tuple_list!(first_map_observer),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .expect("Failed to create the first executor");
-    let second_executor = InProcessExecutor::new(
-        &mut second_harness,
-        tuple_list!(second_map_observer),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .expect("Failed to create the second executor");
+    let first_executor = InProcessExecutor::builder()
+        .harness(&mut first_harness)
+        .observers(tuple_list!(first_map_observer))
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .expect("Failed to create the first executor");
+    let second_executor = InProcessExecutor::builder()
+        .harness(&mut second_harness)
+        .observers(tuple_list!(second_map_observer))
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .expect("Failed to create the second executor");
 
     // create the differential executor, providing both the map swapper (which will ensure the
     // instrumentation picks the correct map to write to) and the map observer (which provides the
