@@ -154,13 +154,13 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
     };
 
     // Create the executor for an in-process function with observers for edge coverage, value-profile and allocations sizes
-    let mut executor = InProcessExecutor::new(
-        &mut harness,
-        tuple_list!(edges_observer, cmps_observer, allocs_observer),
-        &mut fuzzer,
-        &mut state,
-        &mut restarting_mgr,
-    )?;
+    let mut executor = InProcessExecutor::builder()
+        .harness(&mut harness)
+        .observers(tuple_list!(edges_observer, cmps_observer, allocs_observer))
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut restarting_mgr)
+        .build()?;
 
     // The actual target run starts here.
     // Call LLVMFUzzerInitialize() if present.
