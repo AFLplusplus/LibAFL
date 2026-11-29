@@ -518,6 +518,6 @@ unsafe fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
 
     #[cfg(not(all(unix, feature = "std")))]
     {
-        return builder.build().launch();
+        builder.build().launch()
     }
 }
