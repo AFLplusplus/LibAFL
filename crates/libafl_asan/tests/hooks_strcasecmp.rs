@@ -6,6 +6,22 @@ mod tests {
     use libafl_asan::{expect_panic, hooks::strcasecmp::strcasecmp};
 
     #[test]
+    fn test_strcasecmp_bounds() {
+        use libafl_asan::{asan_alloc, asan_dealloc};
+
+        unsafe {
+            assert!(strcasecmp(c"_".as_ptr(), c"A".as_ptr()) < 0);
+            let hi = [0x80u8, 0];
+            let lo = [0x7fu8, 0];
+            assert!(strcasecmp(hi.as_ptr().cast(), lo.as_ptr().cast()) > 0);
+            let short = asan_alloc(1, 8) as *mut u8;
+            *short = b'z';
+            assert!(strcasecmp(c"abcdef".as_ptr(), short.cast()) < 0);
+            asan_dealloc(short.cast());
+        }
+    }
+
+    #[test]
     fn test_strcasecmp_null_s1() {
         expect_panic();
         let data = [0u8; 10];
@@ -23,7 +39,8 @@ mod tests {
 
     #[test]
     fn test_strcasecmp_eq() {
-        let data = [1u8; 10];
+        let mut data = [1u8; 10];
+        data[9] = 0;
         let ret = unsafe {
             strcasecmp(
                 data.as_ptr() as *const c_char,

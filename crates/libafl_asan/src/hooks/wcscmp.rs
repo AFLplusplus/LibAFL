@@ -1,12 +1,8 @@
-use core::{
-    cmp::Ordering,
-    ffi::{c_char, c_int, c_void},
-    slice::from_raw_parts,
-};
+use core::ffi::{c_char, c_int};
 
 use log::trace;
 
-use crate::{asan_load, asan_panic, hooks::wcslen::wide_string_len, wchar_t};
+use crate::{asan_panic, hooks::wcsncmp::wcsncmp, wchar_t};
 
 /// # Safety
 /// See man pages
@@ -23,31 +19,10 @@ pub unsafe extern "C" fn wcscmp(cs: *const wchar_t, ct: *const wchar_t) -> c_int
             asan_panic(c"wcscmp - ct is null".as_ptr() as *const c_char);
         }
 
-        let cs_len = wide_string_len(cs, usize::MAX);
-        let ct_len = wide_string_len(ct, usize::MAX);
-
-        asan_load(cs as *const c_void, size_of::<wchar_t>() * (cs_len + 1));
-        asan_load(ct as *const c_void, size_of::<wchar_t>() * (ct_len + 1));
-
-        let slice1 = from_raw_parts(cs, cs_len);
-        let slice2 = from_raw_parts(ct, ct_len);
-
-        for i in 0..cs_len.max(ct_len) {
-            if i >= cs_len {
-                return -1;
-            }
-
-            if i >= ct_len {
-                return 1;
-            }
-
-            match slice1[i].cmp(&slice2[i]) {
-                Ordering::Equal => (),
-                Ordering::Less => return -1,
-                Ordering::Greater => return 1,
-            }
+        if !cs.is_aligned() || !ct.is_aligned() {
+            asan_panic(c"wcscmp - unaligned pointer".as_ptr() as *const c_char);
         }
 
-        0
+        wcsncmp(cs, ct, usize::MAX)
     }
 }
