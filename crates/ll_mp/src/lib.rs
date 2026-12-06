@@ -1100,6 +1100,17 @@ struct LlmpPayloadSharedMapInfo {
     pub shm_str: [u8; 20],
 }
 
+/// Message payload when a client got added
+/// This is an internal message!
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+struct LlmpNewClientInfo {
+    /// The client's initial shared map info
+    pub map_info: LlmpPayloadSharedMapInfo,
+    /// The [`ClientId`] atomically reserved for this client
+    pub client_id: u32,
+}
+
 /// Message payload when a client got removed
 /// This is an internal message!
 #[derive(Debug, Copy, Clone)]
@@ -2432,9 +2443,12 @@ pub struct LlmpBrokerInner<SHM, SP> {
     listeners: Vec<ClientId>,
     /// The total amount of clients we had, historically, including those that disconnected, and our listeners.
     num_clients_seen: usize,
-    /// Shared atomic view of `num_clients_seen` so background TCP listener threads do not hand out duplicate [`ClientId`]s.
+    /// Monotonic counter used to atomically reserve unique [`ClientId`]s across the broker and background listener threads.
     #[cfg(feature = "std")]
-    num_clients_seen_atomic: Arc<AtomicUsize>,
+    next_client_id: Arc<AtomicUsize>,
+    /// Monotonic counter used to assign unique [`ClientId`]s in `no_std` builds.
+    #[cfg(not(feature = "std"))]
+    next_client_id: usize,
     /// The amount of total clients that should have connected and (and disconnected)
     /// after which the broker loop should quit gracefully.
     pub exit_cleanly_after: Option<NonZeroUsize>,
@@ -2981,7 +2995,19 @@ where
                 }
                 Err(err) => return Err(err),
             }
-            i += 1;
+            if self
+                .inner
+                .llmp_clients
+                .get(i)
+                .is_some_and(|c| c.id == client_id)
+            {
+                i += 1;
+            } else {
+                i = self
+                    .inner
+                    .llmp_clients
+                    .partition_point(|c| c.id <= client_id);
+            }
         }
 
         let possible_remove = self.inner.clients_to_remove.len();
@@ -3082,41 +3108,72 @@ where
                     LLMP_TAG_NEW_SHM_CLIENT => {
                         /* This client informs us about yet another new client
                         add it to the list! Also, no need to forward this msg. */
-                        if checked_len < size_of::<LlmpPayloadSharedMapInfo>() {
+                        #[cfg(feature = "std")]
+                        if !self.inner.listeners.contains(&client_id) {
+                            log::info!("Ignoring CLIENT_ADDED msg from non-listener {client_id:?}");
+                            continue;
+                        }
+                        if checked_len < size_of::<LlmpNewClientInfo>() {
                             log::info!(
                                 "Ignoring broken CLIENT_ADDED msg due to incorrect size. Expected {} but got {checked_len}",
-                                size_of::<LlmpPayloadSharedMapInfo>(),
+                                size_of::<LlmpNewClientInfo>(),
                             );
                             #[cfg(not(feature = "std"))]
                             return Err(Error::unknown(format!(
                                 "Broken CLIENT_ADDED msg with incorrect size received. Expected {} but got {checked_len}",
-                                size_of::<LlmpPayloadSharedMapInfo>(),
+                                size_of::<LlmpNewClientInfo>(),
                             )));
                             #[cfg(feature = "std")]
                             continue;
                         }
-                        let pageinfo = llmp_msg_buf_mut_ptr(msg)
-                            .cast::<LlmpPayloadSharedMapInfo>()
-                            .read_unaligned();
-                        match self.inner.shmem_provider.shmem_from_id_and_size(
-                            ShMemId::from_array(&pageinfo.shm_str),
-                            pageinfo.map_size,
-                        ) {
+                        let buf = llmp_msg_buf_mut_ptr(msg);
+                        let map_ptr = buf.add(offset_of!(LlmpNewClientInfo, map_info));
+                        let map_size = usize::from_ne_bytes(
+                            map_ptr
+                                .add(offset_of!(LlmpPayloadSharedMapInfo, map_size))
+                                .cast::<[u8; size_of::<usize>()]>()
+                                .read_volatile(),
+                        );
+                        let shm_str = map_ptr
+                            .add(offset_of!(LlmpPayloadSharedMapInfo, shm_str))
+                            .cast::<[u8; 20]>()
+                            .read_volatile();
+                        let reserved_id = ClientId(u32::from_ne_bytes(
+                            buf.add(offset_of!(LlmpNewClientInfo, client_id))
+                                .cast::<[u8; size_of::<u32>()]>()
+                                .read_volatile(),
+                        ));
+                        let duplicate = self
+                            .inner
+                            .llmp_clients
+                            .binary_search_by_key(&reserved_id, |c| c.id)
+                            .is_ok();
+                        #[cfg(feature = "std")]
+                        let unreserved = (reserved_id.0 as usize)
+                            >= self.inner.next_client_id.load(Ordering::Acquire);
+                        #[cfg(not(feature = "std"))]
+                        let unreserved = false;
+                        if duplicate || unreserved {
+                            log::info!(
+                                "Ignoring invalid CLIENT_ADDED msg for {reserved_id:?} (duplicate={duplicate}, unreserved={unreserved})"
+                            );
+                            #[cfg(not(feature = "std"))]
+                            return Err(Error::unknown(format!(
+                                "Duplicate CLIENT_ADDED msg for {reserved_id:?}"
+                            )));
+                            #[cfg(feature = "std")]
+                            continue;
+                        }
+                        match self
+                            .inner
+                            .shmem_provider
+                            .shmem_from_id_and_size(ShMemId::from_array(&shm_str), map_size)
+                        {
                             Ok(new_shmem) => {
-                                let mut new_page = LlmpSharedMap::existing(new_shmem);
-                                new_page.mark_safe_to_unmap();
-
-                                let _new_client = self.inner.add_client(LlmpReceiver {
-                                    id: ClientId(0), // will be auto-filled
-                                    current_recv_shmem: new_page,
-                                    last_msg_recvd: ptr::null_mut(),
-                                    shmem_provider: self.inner.shmem_provider.clone(),
-                                    highest_msg_id: MessageId(0),
-                                    recv_scratch: Vec::new(),
-                                    // We don't know the last received time, just assume the current time.
-                                    #[cfg(feature = "std")]
-                                    last_msg_time: current_time(),
-                                });
+                                self.inner.register_client_with_id(
+                                    reserved_id,
+                                    LlmpSharedMap::existing(new_shmem),
+                                );
                             }
                             Err(e) => {
                                 log::info!("Error adding client! Ignoring: {e:?}");
@@ -3204,23 +3261,62 @@ where
             exit_cleanly_after: None,
             num_clients_seen: 0,
             #[cfg(feature = "std")]
-            num_clients_seen_atomic: Arc::new(AtomicUsize::new(0)),
+            next_client_id: Arc::new(AtomicUsize::new(0)),
+            #[cfg(not(feature = "std"))]
+            next_client_id: 0,
             shmem_provider,
         })
     }
 
-    /// Gets the [`ClientId`] the next client attaching to this broker will get.
-    /// In its current implementation, the inner value of the next [`ClientId`]
-    /// is equal to `self.num_clients_seen`.
-    /// Calling `peek_next_client_id` multiple times (without adding a client) will yield the same value.
+    #[cfg(feature = "std")]
+    #[inline]
+    fn reserve_client_id(next_client_id: &AtomicUsize) -> ClientId {
+        let mut cur = next_client_id.load(Ordering::Acquire);
+        loop {
+            let id = u32::try_from(cur).expect("More than u32::MAX clients!");
+            let next = cur.checked_add(1).expect("More than u32::MAX clients!");
+            match next_client_id.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return ClientId(id),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn reserve_next_client_id(&mut self) -> ClientId {
+        #[cfg(feature = "std")]
+        {
+            Self::reserve_client_id(&self.next_client_id)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let id = u32::try_from(self.next_client_id).expect("More than u32::MAX clients!");
+            self.next_client_id = self
+                .next_client_id
+                .checked_add(1)
+                .expect("More than u32::MAX clients!");
+            ClientId(id)
+        }
+    }
+
+    /// Gets the [`ClientId`] the next client attaching to this broker will get if no concurrent
+    /// listener thread reserves it first.
+    /// Calling `peek_next_client_id` multiple times (without adding or reserving a client) will yield the same value.
     #[must_use]
     #[inline]
     pub fn peek_next_client_id(&self) -> ClientId {
-        ClientId(
-            self.num_clients_seen
-                .try_into()
-                .expect("More than u32::MAX clients!"),
-        )
+        #[cfg(feature = "std")]
+        let next = self.next_client_id.load(Ordering::Acquire);
+        #[cfg(not(feature = "std"))]
+        let next = self.next_client_id;
+        let id = u32::try_from(next).expect("More than u32::MAX clients!");
+        next.checked_add(1).expect("More than u32::MAX clients!");
+        ClientId(id)
     }
 
     /// Create a new [`LlmpBrokerInner`] attaching to a TCP port
@@ -3256,20 +3352,34 @@ where
         self.exit_cleanly_after = Some(n_clients);
     }
 
+    fn add_client_with_id(
+        &mut self,
+        id: ClientId,
+        mut client_receiver: LlmpReceiver<SHM, SP>,
+    ) -> ClientId {
+        client_receiver.id = id;
+        let pos = self.llmp_clients.partition_point(|c| c.id < id);
+        debug_assert!(
+            self.llmp_clients.get(pos).is_none_or(|c| c.id != id),
+            "Duplicate ClientId {id:?} inserted into llmp_clients"
+        );
+        self.llmp_clients.insert(pos, client_receiver);
+        self.num_clients_seen += 1;
+        #[cfg(not(feature = "std"))]
+        if let Some(after) = (id.0 as usize).checked_add(1) {
+            self.next_client_id = max(self.next_client_id, after);
+        }
+        id
+    }
+
     /// Add a client to this broker.
-    /// Will set an appropriate [`ClientId`] before pushing the client to the internal vec.
+    /// Will set an appropriate [`ClientId`] before inserting the client into the internal vec.
     /// Will increase `num_clients_seen`.
     /// The backing values of `llmp_clients` [`ClientId`]s will always be sorted (but not gapless)
     /// returns the [`ClientId`] of the new client.
-    pub fn add_client(&mut self, mut client_receiver: LlmpReceiver<SHM, SP>) -> ClientId {
-        let id = self.peek_next_client_id();
-        client_receiver.id = id;
-        self.llmp_clients.push(client_receiver);
-        self.num_clients_seen += 1;
-        #[cfg(feature = "std")]
-        self.num_clients_seen_atomic
-            .store(self.num_clients_seen, Ordering::Release);
-        id
+    pub fn add_client(&mut self, client_receiver: LlmpReceiver<SHM, SP>) -> ClientId {
+        let id = self.reserve_next_client_id();
+        self.add_client_with_id(id, client_receiver)
     }
 
     /// Allocate the next message on the outgoing map
@@ -3277,24 +3387,34 @@ where
         self.llmp_out.alloc_next(buf_len)
     }
 
-    /// Registers a new client for the given sharedmap str and size.
-    /// Returns the [`ClientId`] of the newly registered client.
-    pub fn register_client(&mut self, mut client_page: LlmpSharedMap<SHM>) -> ClientId {
+    fn register_client_with_id(&mut self, id: ClientId, mut client_page: LlmpSharedMap<SHM>) {
         // Tell the client it may unmap its initial allocated shmem page now.
         // Since we now have a handle to it, it won't be umapped too early (only after we also unmap it)
         client_page.mark_safe_to_unmap();
 
-        self.add_client(LlmpReceiver {
-            id: ClientId(0), // Will be auto-filled
-            current_recv_shmem: client_page,
-            last_msg_recvd: ptr::null_mut(),
-            shmem_provider: self.shmem_provider.clone(),
-            highest_msg_id: MessageId(0),
-            recv_scratch: Vec::new(),
-            // We don't know the last received time, just assume the current time.
-            #[cfg(feature = "std")]
-            last_msg_time: current_time(),
-        })
+        let registered = self.add_client_with_id(
+            id,
+            LlmpReceiver {
+                id,
+                current_recv_shmem: client_page,
+                last_msg_recvd: ptr::null_mut(),
+                shmem_provider: self.shmem_provider.clone(),
+                highest_msg_id: MessageId(0),
+                recv_scratch: Vec::new(),
+                // We don't know the last received time, just assume the current time.
+                #[cfg(feature = "std")]
+                last_msg_time: current_time(),
+            },
+        );
+        debug_assert_eq!(registered, id);
+    }
+
+    /// Registers a new client for the given sharedmap str and size.
+    /// Returns the [`ClientId`] of the newly registered client.
+    pub fn register_client(&mut self, client_page: LlmpSharedMap<SHM>) -> ClientId {
+        let id = self.reserve_next_client_id();
+        self.register_client_with_id(id, client_page);
+        id
     }
 
     /// Connects to a broker running on another machine.
@@ -3343,9 +3463,10 @@ where
         log::info!("B2B: We are broker {broker_id:?}");
 
         // TODO: handle broker_ids properly/at all.
+        let b2b_client_id = self.reserve_next_client_id();
         let map_description = Self::b2b_thread_on(
             stream,
-            self.peek_next_client_id(),
+            b2b_client_id,
             &self.llmp_out.out_shmems.first().unwrap().description(),
         )?;
 
@@ -3354,9 +3475,7 @@ where
                 .shmem_from_description(map_description)?,
         );
 
-        {
-            self.register_client(new_shmem);
-        }
+        self.register_client_with_id(b2b_client_id, new_shmem);
 
         Ok(())
     }
@@ -3436,18 +3555,23 @@ where
     #[cfg(feature = "std")]
     fn announce_new_client(
         sender: &mut LlmpSender<SHM, SP>,
+        client_id: ClientId,
         shmem_description: &ShMemDescription,
     ) -> Result<(), Error> {
         unsafe {
             let msg = sender
-                .alloc_next(size_of::<LlmpPayloadSharedMapInfo>())
+                .alloc_next(size_of::<LlmpNewClientInfo>())
                 .expect("Could not allocate a new message in shared map.");
             ptr::write_volatile(&raw mut (*msg).tag, LLMP_TAG_NEW_SHM_CLIENT);
+            let buf = llmp_msg_buf_mut_ptr(msg);
             write_shared_map_info(
-                llmp_msg_buf_mut_ptr(msg),
+                buf.add(offset_of!(LlmpNewClientInfo, map_info)),
                 shmem_description.size,
                 *shmem_description.id.as_array(),
             );
+            buf.add(offset_of!(LlmpNewClientInfo, client_id))
+                .cast::<[u8; size_of::<u32>()]>()
+                .write(client_id.0.to_ne_bytes());
             sender.send(msg, true)
         }
     }
@@ -3622,14 +3746,10 @@ where
     fn handle_tcp_request(
         mut stream: TcpStream,
         request: &TcpRequest,
-        current_client_id: &mut ClientId,
-        num_clients_seen_atomic: &AtomicUsize,
+        next_client_id: &AtomicUsize,
         sender: &mut LlmpSender<SHM, SP>,
         broker_shmem_description: &ShMemDescription,
     ) {
-        let seen = u32::try_from(num_clients_seen_atomic.load(Ordering::Acquire))
-            .expect("More than u32::MAX clients!");
-        current_client_id.0 = max(current_client_id.0, seen);
         match request {
             TcpRequest::ClientQuit { client_id } => {
                 // todo search the ancestor_id and remove it.
@@ -3639,29 +3759,30 @@ where
                 }
             }
             TcpRequest::LocalClientHello { shmem_description } => {
-                match Self::announce_new_client(sender, shmem_description) {
-                    Ok(()) => (),
-                    Err(e) => log::info!("Error forwarding client on map: {e:?}"),
+                let assigned_id = Self::reserve_client_id(next_client_id);
+                if let Err(e) = Self::announce_new_client(sender, assigned_id, shmem_description) {
+                    log::info!("Error forwarding client on map: {e:?}");
+                    return;
                 }
 
                 if let Err(e) = send_tcp_msg(
                     &mut stream,
                     &TcpResponse::LocalClientAccepted {
-                        client_id: *current_client_id,
+                        client_id: assigned_id,
                     },
                 ) {
                     log::info!("An error occurred sending via tcp {e}");
                 }
-                current_client_id.0 += 1;
             }
             TcpRequest::RemoteBrokerHello { hostname } => {
                 log::info!("B2B new client: {hostname}");
+                let assigned_id = Self::reserve_client_id(next_client_id);
 
                 // TODO: Clean up broker ids.
                 if send_tcp_msg(
                     &mut stream,
                     &TcpResponse::RemoteBrokerAccepted {
-                        broker_id: BrokerId(current_client_id.0),
+                        broker_id: BrokerId(assigned_id.0),
                     },
                 )
                 .is_err()
@@ -3671,12 +3792,10 @@ where
                 }
 
                 if let Ok(shmem_description) =
-                    Self::b2b_thread_on(stream, *current_client_id, broker_shmem_description)
+                    Self::b2b_thread_on(stream, assigned_id, broker_shmem_description)
+                    && Self::announce_new_client(sender, assigned_id, &shmem_description).is_err()
                 {
-                    if Self::announce_new_client(sender, &shmem_description).is_err() {
-                        log::info!("B2B: Error announcing client {shmem_description:?}");
-                    }
-                    current_client_id.0 += 1;
+                    log::info!("B2B: Error announcing client {shmem_description:?}");
                 }
             }
         }
@@ -3700,22 +3819,18 @@ where
             hostname,
         };
 
-        let llmp_tcp_id = self.peek_next_client_id();
-
         // Tcp out map sends messages from background thread tcp server to foreground client
-        let tcp_out_shmem = LlmpSharedMap::new(
-            llmp_tcp_id,
-            self.shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?,
-        );
+        let raw_shmem = self.shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?;
+        let llmp_tcp_id = self.reserve_next_client_id();
+        let tcp_out_shmem = LlmpSharedMap::new(llmp_tcp_id, raw_shmem);
         let tcp_out_shmem_description = tcp_out_shmem.description();
-        let listener_id = self.register_client(tcp_out_shmem);
-        let num_clients_seen_atomic = Arc::clone(&self.num_clients_seen_atomic);
+        self.register_client_with_id(llmp_tcp_id, tcp_out_shmem);
+        let listener_id = llmp_tcp_id;
+        let next_client_id = Arc::clone(&self.next_client_id);
 
         let ret = thread::spawn(move || {
             // Create a new ShMemProvider for this background thread.
             let mut shmem_provider_bg = SP::new().unwrap();
-
-            let mut current_client_id = ClientId(llmp_tcp_id.0 + 1);
 
             let mut tcp_incoming_sender = LlmpSender {
                 id: llmp_tcp_id,
@@ -3771,8 +3886,7 @@ where
                         Self::handle_tcp_request(
                             stream,
                             &req,
-                            &mut current_client_id,
-                            &num_clients_seen_atomic,
+                            &next_client_id,
                             &mut tcp_incoming_sender,
                             &broker_shmem_description,
                         );
@@ -5105,15 +5219,36 @@ mod tests {
             .unwrap();
         assert!(!broker.inner().llmp_out.keep_pages_forever);
 
-        let b2b_map = LlmpSharedMap::new(ClientId(1), sp.new_shmem(4096).unwrap());
-        assert_eq!(broker.inner_mut().register_client(b2b_map), ClientId(1));
+        let mut tcp_before = LlmpClient::create_attach_to_tcp(sp.clone(), port).unwrap();
+        assert_eq!(tcp_before.sender().id(), ClientId(1));
 
-        let tcp_client = LlmpClient::create_attach_to_tcp(sp, port).unwrap();
-        while broker.inner().llmp_clients.len() < 3 {
+        // Direct registration before `broker_once()` drains `LLMP_TAG_NEW_SHM_CLIENT` must not collide.
+        let b2b_map = LlmpSharedMap::new(ClientId(2), sp.new_shmem(4096).unwrap());
+        assert_eq!(broker.inner_mut().register_client(b2b_map), ClientId(2));
+
+        // Second concurrent TCP listener and client before draining.
+        let listener2 = tcp_bind(0).unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        broker
+            .inner_mut()
+            .launch_listener(Listener::Tcp(listener2))
+            .unwrap();
+        let tcp_second = LlmpClient::create_attach_to_tcp(sp, port2).unwrap();
+        assert_eq!(tcp_second.sender().id(), ClientId(4));
+
+        tcp_before.send_buf(Tag(0xBEEF), b"hi").unwrap();
+        while broker.inner().llmp_clients.len() < 5 {
             broker.broker_once().unwrap();
             std::thread::yield_now();
         }
-        assert_eq!(tcp_client.sender().id(), ClientId(2));
-        assert_eq!(broker.inner().llmp_clients.last().unwrap().id, ClientId(2));
+        assert!(broker.inner().llmp_clients.iter().map(|c| c.id.0).eq(0..5));
+        assert_eq!(broker.inner().num_clients_seen, 5);
+        // Drain one more tick if `tcp_before`'s message arrived on the same tick it joined.
+        broker.broker_once().unwrap();
+        let (sender_id, tag, payload) = tcp_before.recv_buf().unwrap().unwrap();
+        assert_eq!(
+            (sender_id, tag, payload),
+            (ClientId(1), Tag(0xBEEF), b"hi".as_slice())
+        );
     }
 }
