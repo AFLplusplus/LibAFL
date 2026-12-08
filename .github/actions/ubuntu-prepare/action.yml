@@ -66,7 +66,8 @@ runs:
         NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
         NODE_OPTIONS: --use-system-ca
       with:
-        version: latest
+        # Pin to the last release built against glibc 2.39 (5.4.2+ requires glibc 2.43 on x64).
+        version: 5.4.1
         add_to_library_path: true
 
     - name: Install Z3 to system
