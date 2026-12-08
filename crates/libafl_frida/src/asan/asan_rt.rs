@@ -376,10 +376,9 @@ unsafe extern "C" fn raw_replacement_RtlAllocateHeap(
     };
     let this = unsafe { &mut *(detour.runtime as *mut AsanRuntime) };
 
-    let enabled = ASAN_HOOKS_ENABLED.load(Ordering::SeqCst);
-    let tls = has_tls();
-    let in_hook = ASAN_IN_HOOK.get();
-    if enabled && tls && in_hook == 0 {
+    // ASAN_IN_HOOK is thread-local, so it is only read once the thread is known to have TLS:
+    // loader worker threads allocate without it, and touching a thread-local there faults.
+    if ASAN_HOOKS_ENABLED.load(Ordering::SeqCst) && has_tls() && ASAN_IN_HOOK.get() == 0 {
         let _guard = AsanInHookGuard::new();
         return this.hook_RtlAllocateHeap(detour.original, handle, flags, bytes);
     }
@@ -402,10 +401,9 @@ unsafe extern "C" fn raw_replacement_RtlFreeHeap(
     };
     let this = unsafe { &mut *(detour.runtime as *mut AsanRuntime) };
 
-    let enabled = ASAN_HOOKS_ENABLED.load(Ordering::SeqCst);
-    let tls = has_tls();
-    let in_hook = ASAN_IN_HOOK.get();
-    if enabled && tls && in_hook == 0 {
+    // ASAN_IN_HOOK is thread-local, so it is only read once the thread is known to have TLS:
+    // loader worker threads allocate without it, and touching a thread-local there faults.
+    if ASAN_HOOKS_ENABLED.load(Ordering::SeqCst) && has_tls() && ASAN_IN_HOOK.get() == 0 {
         let _guard = AsanInHookGuard::new();
         return this.hook_RtlFreeHeap(detour.original, handle, flags, ptr);
     }
