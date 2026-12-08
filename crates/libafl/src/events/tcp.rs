@@ -26,7 +26,13 @@ use tokio::{
 use super::{AwaitRestartSafe, SendExiting, std_maybe_report_progress, std_report_progress};
 
 /// The env var that tells the client that it is the initial client
-pub const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT_INITIAL";
+pub const ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT_INITIAL";
+/// Deprecated alias for [`ENV_FUZZER_BROKER_CLIENT_INITIAL`].
+#[deprecated(
+    since = "0.16.2",
+    note = "Use ENV_FUZZER_BROKER_CLIENT_INITIAL instead"
+)]
+pub const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = ENV_FUZZER_BROKER_CLIENT_INITIAL;
 /// The env var that tells the client that it is a sender
 pub const ENV_FUZZER_SENDER: &str = super::restarting::ENV_FUZZER_SENDER;
 /// Deprecated alias for [`ENV_FUZZER_SENDER`].
@@ -1036,7 +1042,7 @@ where
         // # Safety
         // There should only ever be one thread doing launcher things.
         unsafe {
-            _mgr.to_env(_ENV_FUZZER_BROKER_CLIENT_INITIAL);
+            _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
         }
 
         (_mgr, _core_id)
@@ -1048,7 +1054,7 @@ where
             .hooks(hooks)
             .build_existing_from_env(
                 &("127.0.0.1", broker_port),
-                _ENV_FUZZER_BROKER_CLIENT_INITIAL,
+                ENV_FUZZER_BROKER_CLIENT_INITIAL,
                 configuration,
             )?;
 
@@ -1146,7 +1152,7 @@ where
                 // # Safety
                 // There should only ever be one thread doing launcher things.
                 unsafe {
-                    _mgr.to_env(_ENV_FUZZER_BROKER_CLIENT_INITIAL);
+                    _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
                 }
 
                 (_mgr, _core_id)
@@ -1159,7 +1165,7 @@ where
                     .save_state(serialize_state)
                     .build_existing_from_env(
                         &("127.0.0.1", broker_port),
-                        _ENV_FUZZER_BROKER_CLIENT_INITIAL,
+                        ENV_FUZZER_BROKER_CLIENT_INITIAL,
                         configuration,
                     )?;
 

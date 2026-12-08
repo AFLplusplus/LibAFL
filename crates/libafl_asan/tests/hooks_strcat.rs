@@ -9,6 +9,40 @@ mod tests {
     use libafl_asan::{expect_panic, hooks::strcat::strcat};
 
     #[test]
+    fn test_strcat_bounds() {
+        use libafl_asan::{asan_alloc, asan_dealloc};
+
+        unsafe {
+            let s = asan_alloc(6, 8) as *mut u8;
+            core::slice::from_raw_parts_mut(s, 6).copy_from_slice(b"ab\0zzz");
+            let ct = asan_alloc(4, 8) as *mut u8;
+            core::slice::from_raw_parts_mut(ct, 4).copy_from_slice(b"cde\0");
+            assert_eq!(
+                strcat(s as *mut c_char, ct as *const c_char),
+                s as *mut c_char
+            );
+            assert_eq!(core::slice::from_raw_parts(s, 6), b"abcde\0");
+            asan_dealloc(ct.cast());
+            asan_dealloc(s.cast());
+        }
+    }
+
+    #[test]
+    fn test_strcat_poisoned_dest() {
+        use libafl_asan::{asan_alloc, asan_dealloc, asan_unpoison};
+
+        expect_panic();
+        unsafe {
+            let s = asan_alloc(16, 8) as *mut u8;
+            core::slice::from_raw_parts_mut(s, 16).copy_from_slice(b"aaaaaaaa\0zzzzzzz");
+            asan_dealloc(s.cast());
+            asan_unpoison(s.add(8).cast(), 8);
+            strcat(s as *mut c_char, c"bc".as_ptr());
+        }
+        unreachable!();
+    }
+
+    #[test]
     fn test_strcat_null_s() {
         expect_panic();
         let data = [0u8; 10];
@@ -26,9 +60,14 @@ mod tests {
 
     #[test]
     fn test_strcat_zero_length_both() {
-        let data = [0u8; 10];
-        let ret = unsafe { strcat(data.as_ptr() as *mut c_char, data.as_ptr() as *const c_char) };
-        assert_eq!(ret, data.as_ptr() as *mut c_char);
+        let mut data = [0u8; 10];
+        let ret = unsafe {
+            strcat(
+                data.as_mut_ptr() as *mut c_char,
+                data.as_ptr() as *const c_char,
+            )
+        };
+        assert_eq!(ret, data.as_mut_ptr() as *mut c_char);
     }
 
     #[test]

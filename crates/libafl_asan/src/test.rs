@@ -94,6 +94,9 @@ pub unsafe extern "C" fn asan_load(addr: *const c_void, size: usize) {
         .is_poison(addr as GuestAddr, size)
         .unwrap()
     {
+        if EXPECT_PANIC.load(Ordering::SeqCst) {
+            exit(0);
+        }
         panic!("Poisoned - addr: {addr:#x}, size: {size:#x}");
     }
 }
