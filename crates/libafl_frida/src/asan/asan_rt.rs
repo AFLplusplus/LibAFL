@@ -362,6 +362,16 @@ pub(crate) fn raw_replacement_free_addr() -> usize {
     raw_replacement_RtlFreeHeap as usize
 }
 
+/// Whether a raw allocator replacement should run the `ASan` hook on this thread, rather than
+/// pass the call straight to the original.
+///
+/// `ASAN_IN_HOOK` is thread-local, so it is only read once the thread is known to have TLS:
+/// loader worker threads allocate without it, and touching a thread-local there faults.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[inline]
+fn raw_hook_should_run() -> bool {
+    ASAN_HOOKS_ENABLED.load(Ordering::SeqCst) && has_tls() && ASAN_IN_HOOK.get() == 0
+}
 /// Replacement for `ntdll!RtlAllocateHeap` (installed via `Interceptor::replace`; see
 /// `install_rtl_allocate_heap_detour`).
 #[cfg(all(target_arch = "x86_64", windows))]
@@ -376,9 +386,7 @@ unsafe extern "C" fn raw_replacement_RtlAllocateHeap(
     };
     let this = unsafe { &mut *(detour.runtime as *mut AsanRuntime) };
 
-    // ASAN_IN_HOOK is thread-local, so it is only read once the thread is known to have TLS:
-    // loader worker threads allocate without it, and touching a thread-local there faults.
-    if ASAN_HOOKS_ENABLED.load(Ordering::SeqCst) && has_tls() && ASAN_IN_HOOK.get() == 0 {
+    if raw_hook_should_run() {
         let _guard = AsanInHookGuard::new();
         return this.hook_RtlAllocateHeap(detour.original, handle, flags, bytes);
     }
@@ -401,9 +409,7 @@ unsafe extern "C" fn raw_replacement_RtlFreeHeap(
     };
     let this = unsafe { &mut *(detour.runtime as *mut AsanRuntime) };
 
-    // ASAN_IN_HOOK is thread-local, so it is only read once the thread is known to have TLS:
-    // loader worker threads allocate without it, and touching a thread-local there faults.
-    if ASAN_HOOKS_ENABLED.load(Ordering::SeqCst) && has_tls() && ASAN_IN_HOOK.get() == 0 {
+    if raw_hook_should_run() {
         let _guard = AsanInHookGuard::new();
         return this.hook_RtlFreeHeap(detour.original, handle, flags, ptr);
     }
@@ -3888,5 +3894,41 @@ impl Default for AsanRuntime {
             hooks: Vec::new(),
             // thread_in_hook: ThreadLocal::new(|| Cell::new(false)),
         }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", windows))]
+mod tests {
+    use core::{arch::asm, sync::atomic::Ordering};
+
+    use super::{ASAN_HOOKS_ENABLED, raw_hook_should_run};
+
+    /// The raw replacements are reached from threads that have no TLS vector, where reading a
+    /// thread-local faults. They must pass such a call through without reading one.
+    #[test]
+    fn raw_hook_passes_through_on_a_thread_without_tls() {
+        let (with_tls, without_tls) = std::thread::spawn(|| {
+            let was_enabled = ASAN_HOOKS_ENABLED.swap(true, Ordering::SeqCst);
+            let with_tls = raw_hook_should_run();
+
+            // Hide this thread's TLS vector (`TEB.ThreadLocalStoragePointer`), as on a loader
+            // worker thread. Nothing between here and the restore may touch a thread-local.
+            let tls_vector: usize;
+            let without_tls;
+            unsafe {
+                asm!("mov {}, gs:[0x58]", out(reg) tls_vector);
+                asm!("mov qword ptr gs:[0x58], 0");
+                without_tls = raw_hook_should_run();
+                asm!("mov gs:[0x58], {}", in(reg) tls_vector);
+            }
+
+            ASAN_HOOKS_ENABLED.store(was_enabled, Ordering::SeqCst);
+            (with_tls, without_tls)
+        })
+        .join()
+        .unwrap();
+
+        assert!(with_tls, "a thread with TLS runs the hook");
+        assert!(!without_tls, "a thread without TLS passes the call through");
     }
 }
