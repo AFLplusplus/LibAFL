@@ -769,6 +769,16 @@ where
 pub struct RefIndexable<RM, M>(RM, PhantomData<M>);
 
 #[cfg(feature = "alloc")]
+impl<RM, M> RefIndexable<RM, M> {
+    /// Unwraps the inner reference or smart pointer, preserving its original lifetime.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> RM {
+        self.0
+    }
+}
+
+#[cfg(feature = "alloc")]
 impl<RM, M> From<RM> for RefIndexable<RM, M>
 where
     RM: Deref<Target = M>,
