@@ -595,7 +595,7 @@ fn msg_offset_from_env(env_name: &str) -> Result<Option<u64>, Error> {
     })
 }
 
-/// Bind to a tcp port on the [`LLMP_BIND_ADDR`] (local, or global)
+/// Bind to a tcp port on the [`_LLMP_BIND_ADDR`] (local, or global)
 /// on a given `port`.
 /// Will set `SO_REUSEADDR` on unix.
 #[cfg(feature = "std")]
