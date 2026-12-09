@@ -67,6 +67,9 @@ pub fn last_os_error() -> i32 {
 #[must_use]
 #[cfg(unix)]
 pub fn waitpid_with_signals(pid: i32) -> i32 {
+    // # Safety
+    // `&raw mut status` is a valid aligned `c_int` pointer for `libc::waitpid`, and the `W*`
+    // status macros are only evaluated after `waitpid` returns `>= 0` having initialized `status`.
     unsafe {
         let mut status = 0;
         #[cfg(feature = "std")]

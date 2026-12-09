@@ -273,6 +273,9 @@ pub static LIBAFL_STDOUT_LOGGER: SimpleStdoutLogger = SimpleStdoutLogger::new();
 
 /// A logger we can use log to raw fds.
 #[cfg(all(unix, feature = "std"))]
+// # Safety
+// `LIBAFL_RAWFD_LOGGER` is private and only registered via `SimpleFdLogger::set_logger`, which
+// replaces the placeholder stdout fd `1` with a caller-validated open fd before any log write.
 static LIBAFL_RAWFD_LOGGER: SimpleFdLogger = unsafe { SimpleFdLogger::new(1) };
 
 /// A simple logger struct that logs to stdout when used with [`log::set_logger`].
@@ -309,6 +312,9 @@ impl SimpleStdoutLogger {
 /// Return thread ID without using TLS
 pub fn get_thread_id() -> u64 {
     #[cfg(target_arch = "x86_64")]
+    // # Safety
+    // On 64-bit Windows, `gs:[0x30]` holds the aligned self-pointer to the current thread's TEB,
+    // and offset `0x48` (`ClientId.UniqueThread`) is a valid aligned `u32` for the thread's life.
     unsafe {
         let teb: *const u8;
         core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb);
@@ -317,6 +323,9 @@ pub fn get_thread_id() -> u64 {
     }
 
     #[cfg(target_arch = "x86")]
+    // # Safety
+    // On 32-bit Windows, `fs:[0x18]` holds the aligned self-pointer to the current thread's TEB,
+    // and offset `0x24` (`ClientId.UniqueThread`) is a valid aligned `u32` for the thread's life.
     unsafe {
         let teb: *const u8;
         core::arch::asm!("mov {}, fs:[0x18]", out(reg) teb);
@@ -325,6 +334,8 @@ pub fn get_thread_id() -> u64 {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    // # Safety
+    // `GetCurrentThreadId` takes no arguments or pointers and is safe to call on any OS thread.
     unsafe {
         u64::from(winapi::um::processthreadsapi::GetCurrentThreadId())
     }
@@ -337,6 +348,8 @@ pub fn get_thread_id() -> u64 {
 pub fn get_thread_id() -> u64 {
     use libc::{SYS_gettid, syscall};
 
+    // # Safety
+    // `SYS_gettid` takes no extra arguments or pointers and always returns the caller's TID.
     unsafe { syscall(SYS_gettid) as u64 }
 }
 
@@ -345,7 +358,9 @@ pub fn get_thread_id() -> u64 {
 /// Return thread ID without using TLS
 pub fn get_thread_id() -> u64 {
     let mut tid = 0u64;
-    // SAFETY: Passing thread = 0 queries the calling thread's kernel ID into `tid` without TLS.
+    // # Safety
+    // Passing `thread = 0` queries the calling thread's kernel ID into valid stack storage `tid`
+    // without accessing TLS.
     unsafe {
         libc::pthread_threadid_np(0, &raw mut tid);
     }
@@ -573,6 +588,9 @@ impl log::Log for SimpleFdLogger {
         if fd < 0 {
             return;
         }
+        // # Safety
+        // Callers of `new`/`set_fd`/`set_logger` guarantee `fd >= 0` remains an open writable fd,
+        // and `ManuallyDrop` prevents `File::drop` from taking ownership and closing `fd`.
         let mut f = core::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
         writeln!(
             f,
@@ -598,6 +616,9 @@ pub unsafe fn set_error_print_panic_hook(new_stderr: RawFd) {
         return;
     }
     panic::set_hook(Box::new(move |panic_info| {
+        // # Safety
+        // `set_error_print_panic_hook`'s contract guarantees `new_stderr` stays open and writable,
+        // and `ManuallyDrop` prevents `File::drop` from closing the borrowed fd after writing.
         let mut f = core::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(new_stderr) });
         writeln!(f, "{panic_info}")
             .unwrap_or_else(|err| println!("Failed to log to fd {new_stderr}: {err}"));
@@ -635,6 +656,9 @@ fn nt_current_teb() -> *mut TEB {
 #[must_use]
 pub fn has_tls() -> bool {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    // # Safety
+    // On x86_64 Windows, `nt_current_teb()` reads `gs:0x30`; once verified non-null, `teb` points
+    // to the current thread's valid aligned `TEB`, making `(*teb).tls_pointer` at `0x58` valid.
     unsafe {
         let teb = nt_current_teb();
         if teb.is_null() {
@@ -648,6 +672,9 @@ pub fn has_tls() -> bool {
         return true;
     }
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    // # Safety
+    // On Apple aarch64, `TPIDRRO_EL0 & !7` yields the 8-byte-aligned base of the calling thread's
+    // `pthread` TSD array (or null); when non-null, slot `0x102` lies within that mapped TSD array.
     unsafe {
         let mut tid: u64;
         core::arch::asm!(
@@ -796,8 +823,14 @@ mod tests {
         use crate::SimpleFdLogger;
 
         let out_fd = stdout().as_raw_fd();
+        // # Safety
+        // `set_logger` rejects negative fds upfront without storing `-1` or registering the logger.
         assert!(unsafe { SimpleFdLogger::set_logger(-1) }.is_err());
+        // # Safety
+        // `out_fd` is the process stdout fd, which stays open and writable for the test process.
         unsafe { SimpleFdLogger::set_logger(out_fd) }.unwrap();
+        // # Safety
+        // `stderr().as_raw_fd()` is the process stderr fd, open and writable for the test process.
         assert!(unsafe { SimpleFdLogger::set_logger(stderr().as_raw_fd()) }.is_err());
         assert_eq!(LIBAFL_RAWFD_LOGGER.fd.load(Ordering::Relaxed), out_fd);
         log::set_max_level(log::LevelFilter::Debug);
