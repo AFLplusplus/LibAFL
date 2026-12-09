@@ -111,6 +111,9 @@ where
     fn pre_exec(&mut self, _state: &mut S, _input: &I) -> Result<(), Error> {
         self.cmp_map.as_mut().reset()?;
         #[cfg(feature = "cmplog_extended_instrumentation")]
+        // # Safety
+        // `CMPLOG_ENABLED` is a `'static` `u8` whose size and 1-byte alignment match `AtomicU8`,
+        // and `AtomicU8::from_ptr` stores atomically without creating an aliasing Rust reference.
         unsafe {
             // if the target is compiled with aflpp and you are running forkserver then this is not needed
             // because with forkserver, you have two executors (processes), one is dedicated for edge-cov
@@ -126,6 +129,9 @@ where
 
     fn post_exec(&mut self, state: &mut S, _input: &I, _exit_kind: &ExitKind) -> Result<(), Error> {
         #[cfg(feature = "cmplog_extended_instrumentation")]
+        // # Safety
+        // `CMPLOG_ENABLED` is a `'static` `u8` whose size and 1-byte alignment match `AtomicU8`,
+        // and `AtomicU8::from_ptr` stores atomically without creating an aliasing Rust reference.
         unsafe {
             core::sync::atomic::AtomicU8::from_ptr(&raw mut CMPLOG_ENABLED)
                 .store(0, core::sync::atomic::Ordering::Relaxed);

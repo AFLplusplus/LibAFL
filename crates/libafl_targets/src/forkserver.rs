@@ -43,8 +43,14 @@ fn fs_opt_set_error(error: i32) -> i32 {
     (error & 0xFFFF) << 8
 }
 
+/// # Safety
+/// `fd` must either be closed (yielding `EBADF`) or refer to a file descriptor exclusively
+/// dedicated to raw forkserver I/O and not concurrently closed or owned by a Rust handle.
 unsafe fn write_raw_fd(fd: libc::c_int, buf: &[u8]) -> Result<usize, Error> {
     loop {
+        // # Safety
+        // `buf` is a valid shared byte slice for `buf.len()` bytes, and `write_raw_fd`'s caller
+        // guarantees `fd` does not alias an unrelated open file descriptor.
         let ret = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
         if ret >= 0 {
             #[expect(clippy::cast_sign_loss)]
@@ -58,8 +64,14 @@ unsafe fn write_raw_fd(fd: libc::c_int, buf: &[u8]) -> Result<usize, Error> {
     }
 }
 
+/// # Safety
+/// `fd` must either be closed (yielding `EBADF`) or refer to a file descriptor exclusively
+/// dedicated to raw forkserver I/O and not concurrently closed or owned by a Rust handle.
 unsafe fn read_raw_fd(fd: libc::c_int, buf: &mut [u8]) -> Result<usize, Error> {
     loop {
+        // # Safety
+        // `buf` is a valid mutable byte slice for `buf.len()` bytes, and `read_raw_fd`'s caller
+        // guarantees `fd` does not alias an unrelated open file descriptor.
         let ret = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
         if ret >= 0 {
             #[expect(clippy::cast_sign_loss)]
@@ -73,8 +85,12 @@ unsafe fn read_raw_fd(fd: libc::c_int, buf: &mut [u8]) -> Result<usize, Error> {
     }
 }
 
+/// # Safety
+/// `fd` must satisfy [`write_raw_fd`]'s safety requirements for the duration of the write loop.
 unsafe fn write_all_to_fd(fd: libc::c_int, mut message: &[u8]) -> Result<(), Error> {
     while !message.is_empty() {
+        // # Safety
+        // `write_all_to_fd`'s caller guarantees `fd` is dedicated to raw forkserver writes.
         let bytes_written = unsafe { write_raw_fd(fd, message)? };
         if bytes_written == 0 {
             return Err(Error::illegal_state(
@@ -86,33 +102,55 @@ unsafe fn write_all_to_fd(fd: libc::c_int, mut message: &[u8]) -> Result<(), Err
     Ok(())
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must either be closed or dedicated exclusively to the
+/// AFL forkserver status pipe without aliasing any unrelated open file descriptor.
 unsafe fn write_u32_to_forkserver(message: u32) -> Result<(), Error> {
+    // # Safety
+    // `write_u32_to_forkserver`'s caller upholds the `FORKSRV_W_RAW_FD` exclusivity invariant.
     unsafe { write_all_to_fd(FORKSRV_W_RAW_FD, &message.to_ne_bytes()) }
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must either be closed or dedicated exclusively to the
+/// AFL forkserver status pipe without aliasing any unrelated open file descriptor.
 unsafe fn write_error_to_forkserver(error: i32) -> Result<(), Error> {
     if error <= 0 || error > 0xFFFF {
         return Err(Error::illegal_argument("illegal error sent to forkserver"));
     }
+    // # Safety
+    // `write_error_to_forkserver`'s caller upholds the `FORKSRV_W_RAW_FD` exclusivity invariant.
     #[expect(clippy::cast_sign_loss)]
     unsafe {
         write_u32_to_forkserver((fs_opt_set_error(error) | FS_OPT_ERROR) as u32)
     }
 }
 
+/// # Safety
+/// `FORKSRV_R_RAW_FD` (`FORKSRV_FD`) must either be closed or dedicated exclusively to the AFL
+/// forkserver control pipe without aliasing any unrelated open file descriptor.
 unsafe fn read_from_forkserver(mut message: &mut [u8]) -> Result<(), Error> {
     while !message.is_empty() {
+        // # Safety
+        // `read_from_forkserver`'s caller upholds the `FORKSRV_R_RAW_FD` exclusivity invariant.
         let bytes_read = unsafe { read_raw_fd(FORKSRV_R_RAW_FD, message)? };
         if bytes_read == 0 {
-            return Err(Error::illegal_state("Unexpected EOF reading from forkserver"));
+            return Err(Error::illegal_state(
+                "Unexpected EOF reading from forkserver",
+            ));
         }
         message = &mut message[bytes_read..];
     }
     Ok(())
 }
 
+/// # Safety
+/// `FORKSRV_R_RAW_FD` (`FORKSRV_FD`) must either be closed or dedicated exclusively to the AFL
+/// forkserver control pipe without aliasing any unrelated open file descriptor.
 unsafe fn read_u32_from_forkserver() -> Result<u32, Error> {
     let mut buf = [0u8; 4];
+    // # Safety
+    // `read_u32_from_forkserver`'s caller upholds the `FORKSRV_R_RAW_FD` exclusivity invariant.
     unsafe { read_from_forkserver(&mut buf)? };
     Ok(u32::from_ne_bytes(buf))
 }
@@ -121,6 +159,9 @@ fn leak_shmem<T: Sized>(shmem: impl ShMem) -> *mut T {
     core::mem::ManuallyDrop::new(shmem).as_mut_ptr().cast()
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must not alias an unrelated open file descriptor in
+/// case `FS_ERROR_SHM_OPEN` is written when `map_env_var` is unset.
 unsafe fn map_shared_memory_common<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
     map_env_var: &str,
@@ -128,6 +169,9 @@ unsafe fn map_shared_memory_common<SHM: ShMemProvider>(
     map_size_default_fallback: usize,
 ) -> Result<SHM::ShMem, Error> {
     let Ok(id_str) = std::env::var(map_env_var) else {
+        // # Safety
+        // `map_shared_memory_common`'s caller guarantees `FORKSRV_W_RAW_FD` does not alias an
+        // unrelated fd.
         unsafe { write_error_to_forkserver(FS_ERROR_SHM_OPEN)? };
         return Err(Error::illegal_argument(format!(
             "Error: shared memory variable {map_env_var} is not set"
@@ -165,12 +209,20 @@ pub unsafe fn map_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) ->
     if SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
+    // # Safety
+    // `SHM_MAP_GUARD` ensures single invocation, and `map_shared_memory`'s caller guarantees
+    // `FORKSRV_W_RAW_FD` exclusivity and no concurrent non-atomic access to `EDGES_MAP_PTR`.
     unsafe { map_shared_memory_internal(shmem_provider) }
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must not alias an unrelated open file descriptor, and
+/// no thread may concurrently perform non-atomic accesses to [`EDGES_MAP_PTR`].
 unsafe fn map_shared_memory_internal<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
 ) -> Result<(), Error> {
+    // # Safety
+    // `MAX_EDGES_FOUND` is a `'static`, naturally aligned `usize` read via an atomic load.
     let raw_edges = unsafe {
         core::sync::atomic::AtomicUsize::from_ptr(&raw mut crate::coverage::MAX_EDGES_FOUND)
             .load(Ordering::Relaxed)
@@ -185,6 +237,9 @@ unsafe fn map_shared_memory_internal<SHM: ShMemProvider>(
     } else {
         clamped_edges
     };
+    // # Safety
+    // `map_shared_memory_internal`'s caller guarantees `FORKSRV_W_RAW_FD` does not alias an
+    // unrelated fd.
     let shmem = unsafe {
         map_shared_memory_common(
             shmem_provider,
@@ -199,6 +254,10 @@ unsafe fn map_shared_memory_internal<SHM: ShMemProvider>(
             "Mapped coverage region ({mapped_len} bytes) is smaller than required guard count ({required_edges})"
         )));
     }
+    // # Safety
+    // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global updated with a leaked
+    // `'static` shared-memory mapping of at least `required_edges` bytes via an atomic `Release`
+    // store.
     unsafe {
         core::sync::atomic::AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR)
             .store(leak_shmem(shmem), Ordering::Release);
@@ -224,12 +283,21 @@ pub unsafe fn map_input_shared_memory<SHM: ShMemProvider>(
     if INPUT_SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
+    // # Safety
+    // `INPUT_SHM_MAP_GUARD` ensures single invocation, and `map_input_shared_memory`'s caller
+    // upholds `FORKSRV_W_RAW_FD` exclusivity and exclusive initialization of `INPUT_*` globals.
     unsafe { map_input_shared_memory_internal(shmem_provider) }
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must not alias an unrelated open file descriptor, and
+/// no thread may concurrently access [`INPUT_LENGTH_PTR`] or [`INPUT_PTR`] non-atomically.
 unsafe fn map_input_shared_memory_internal<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
 ) -> Result<(), Error> {
+    // # Safety
+    // `map_input_shared_memory_internal`'s caller guarantees `FORKSRV_W_RAW_FD` does not alias an
+    // unrelated fd.
     let shmem = unsafe {
         map_shared_memory_common(
             shmem_provider,
@@ -250,6 +318,10 @@ unsafe fn map_input_shared_memory_internal<SHM: ShMemProvider>(
         ));
     }
     let map: *mut u32 = leak_shmem(shmem);
+    // # Safety
+    // `map` points to a leaked shared-memory region verified to be `u32`-aligned and at least
+    // `SHMEM_FUZZ_HDR_SIZE` (4) bytes long, so `map.add(1)` stays in bounds; `INPUT_LENGTH_PTR`
+    // and `INPUT_PTR` are `'static`, naturally aligned pointer globals updated via atomic stores.
     unsafe {
         core::sync::atomic::AtomicPtr::from_ptr(&raw mut INPUT_LENGTH_PTR)
             .store(map, Ordering::Release);
@@ -279,14 +351,23 @@ pub unsafe fn map_cmplog_shared_memory<SHM: ShMemProvider>(
     if CMPLOG_SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
+    // # Safety
+    // `CMPLOG_SHM_MAP_GUARD` ensures single invocation, and `map_cmplog_shared_memory`'s caller
+    // upholds `FORKSRV_W_RAW_FD` exclusivity and exclusive initialization of cmplog map pointers.
     unsafe { map_cmplog_shared_memory_internal(shmem_provider) }
 }
 
+/// # Safety
+/// `FORKSRV_W_RAW_FD` (`FORKSRV_FD + 1`) must not alias an unrelated open file descriptor, and no
+/// thread may concurrently access [`CMPLOG_MAP_PTR`] (or `EXTENDED_CMPLOG_MAP_PTR`) non-atomically.
 #[cfg(feature = "cmplog")]
 unsafe fn map_cmplog_shared_memory_internal<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
 ) -> Result<(), Error> {
     let Ok(id_str) = std::env::var(SHM_CMPLOG_ENV_VAR) else {
+        // # Safety
+        // `map_cmplog_shared_memory_internal`'s caller guarantees `FORKSRV_W_RAW_FD` does not alias
+        // an unrelated fd.
         unsafe { write_error_to_forkserver(FS_ERROR_SHM_OPEN)? };
         return Err(Error::illegal_argument(format!(
             "Error: shared memory variable {SHM_CMPLOG_ENV_VAR} is not set"
@@ -304,10 +385,17 @@ unsafe fn map_cmplog_shared_memory_internal<SHM: ShMemProvider>(
         ));
     }
     let target_ptr: *mut crate::cmps::CmpLogMap = leak_shmem(shmem);
+    // # Safety
+    // `target_ptr` points to a leaked shared-memory mapping verified to be aligned for `CmpLogMap`
+    // and at least `size_of::<AflppCmpLogMap>()` bytes, stored atomically into `'static`
+    // `CMPLOG_MAP_PTR`.
     unsafe {
         core::sync::atomic::AtomicPtr::from_ptr(&raw mut CMPLOG_MAP_PTR)
             .store(target_ptr, Ordering::Release);
     }
+    // # Safety
+    // `target_ptr` comes from an OS shared-memory mapping of at least `size_of::<AflppCmpLogMap>()`
+    // bytes, stored atomically into `'static`, naturally aligned `EXTENDED_CMPLOG_MAP_PTR`.
     #[cfg(feature = "cmplog_extended_instrumentation")]
     unsafe {
         core::sync::atomic::AtomicPtr::from_ptr(&raw mut EXTENDED_CMPLOG_MAP_PTR)
@@ -381,8 +469,14 @@ impl MaybePersistentForkserverParent {
 }
 
 impl ForkserverParent for MaybePersistentForkserverParent {
+    /// # Safety
+    /// Must only be called when replacing process-wide `SIGCHLD` and `SIGTERM` dispositions
+    /// does not violate invariants of other active signal handlers in the process.
     unsafe fn pre_fuzzing(&mut self) -> Result<(), Error> {
         self.is_persistent = std::env::var("__AFL_PERSISTENT").is_ok_and(|v| v == "1");
+        // # Safety
+        // Resetting `SIGCHLD` to `SigDfl` is async-signal-safe, and `pre_fuzzing`'s caller permits
+        // installing process-wide signal handlers before the forkserver loop starts.
         let old_sigchld_handler =
             (unsafe { nix::sys::signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) })
                 .inspect_err(|_| {
@@ -400,6 +494,9 @@ impl ForkserverParent for MaybePersistentForkserverParent {
         Ok(())
     }
 
+    /// # Safety
+    /// The process must be single-threaded whenever a new child is forked, and `pre_fuzzing` must
+    /// have initialized the saved signal handlers prior to forking.
     unsafe fn spawn_child(&mut self, was_killed: bool) -> Result<ForkResult, Error> {
         if STOP_SOON.load(Ordering::Relaxed) {
             if let Some(child_pid) = self.last_child_pid.take() {
@@ -523,15 +620,25 @@ pub unsafe fn start_forkserver<P: ForkserverParent>(
     if FORKSERVER_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("forkserver has been started before"));
     }
+    // # Safety
+    // `FORKSERVER_GUARD` ensures `start_forkserver_internal` runs at most once, and
+    // `start_forkserver`'s caller upholds single-threadedness, forkserver fd exclusivity, and map
+    // init.
     unsafe { start_forkserver_internal(forkserver_parent) }
 }
 
 const VERSION: u32 = 0x41464c00 + FS_NEW_VERSION_MAX;
+/// # Safety
+/// Caller must uphold all preconditions of [`start_forkserver`]: single-threaded state before
+/// `fork()`, exclusive ownership of `FORKSRV_FD` and `FORKSRV_FD + 1`, and initialized map globals.
 unsafe fn start_forkserver_internal<P: ForkserverParent>(
     forkserver_parent: &mut P,
 ) -> Result<ForkserverState, Error> {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     let autotokens_on = has_autotokens();
+    // # Safety
+    // `SHM_FUZZING` (`__afl_sharedmem_fuzzing`) is a `'static`, naturally aligned 32-bit `c_uint`
+    // read via an atomic `Acquire` load.
     let sharedmem_fuzzing = unsafe {
         core::sync::atomic::AtomicU32::from_ptr((&raw mut SHM_FUZZING).cast::<u32>())
             .load(Ordering::Acquire)
@@ -541,10 +648,16 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
     // Parent supports testcases via shared map - and the user wants to use it. Tell AFL.
     // Phone home and tell the parent that we're OK. If parent isn't there, assume we're
     // not running in forkserver mode and just execute program.
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is either closed
+    // (returning `EBADF` so we report `NoAfl`) or dedicated exclusively to the status pipe.
     if unsafe { write_u32_to_forkserver(VERSION) }.is_err() {
         return Ok(ForkserverState::NoAfl);
     }
 
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees `FORKSRV_R_RAW_FD` is dedicated exclusively
+    // to the AFL forkserver control pipe.
     let reply = unsafe { read_u32_from_forkserver()? };
     if reply != VERSION ^ 0xFFFFFFFF {
         return Err(Error::illegal_state(
@@ -560,6 +673,9 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
     if autotokens_on {
         status |= FS_NEW_OPT_AUTODTCT;
     }
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated to the status
+    // pipe.
     #[expect(clippy::cast_sign_loss)]
     unsafe {
         write_u32_to_forkserver(status as u32)?;
@@ -568,21 +684,37 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
     // Now send the parameters for the set options, increasing by option number
 
     // FS_NEW_OPT_MAPSIZE - we always send the map size
+    // # Safety
+    // `__afl_map_size` is a `'static`, naturally aligned `usize` global read via an atomic load.
     let map_size = u32::try_from(unsafe {
         core::sync::atomic::AtomicUsize::from_ptr(&raw mut __afl_map_size).load(Ordering::Acquire)
     })
     .map_err(|_| Error::illegal_state("__afl_map_size exceeds u32::MAX"))?;
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated to the status
+    // pipe.
     unsafe { write_u32_to_forkserver(map_size)? };
 
     // FS_NEW_OPT_AUTODICT - send autotokens
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     if autotokens_on {
+        // # Safety
+        // `__token_start` and `__token_stop` are read-only extern C linker-section pointers, and
+        // `autotokens_on` (`has_autotokens()`) verified both are non-null with `__token_stop >
+        // __token_start`.
         let tokens_len_usize = unsafe { (__token_stop as usize) - (__token_start as usize) };
         let tokens_len = u32::try_from(tokens_len_usize)
             .map_err(|_| Error::illegal_state("autotokens section exceeds u32::MAX"))?;
+        // # Safety
+        // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated to the
+        // status pipe.
         unsafe { write_u32_to_forkserver(tokens_len) }.inspect_err(|_| {
             log::error!("Error: could not send autotokens len");
         })?;
+        // # Safety
+        // `has_autotokens()` verified `__token_start..__token_stop` is a non-null contiguous
+        // read-only linker section of `tokens_len` bytes, and `FORKSRV_W_RAW_FD` is dedicated to
+        // the status pipe.
         unsafe {
             write_all_to_fd(
                 FORKSRV_W_RAW_FD,
@@ -595,20 +727,35 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
     }
 
     // send welcome message as final message
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated to the status
+    // pipe.
     unsafe { write_u32_to_forkserver(VERSION)? };
 
+    // # Safety
+    // `start_forkserver_internal`'s caller guarantees the process is ready to install forkserver
+    // signal handlers prior to entering the fork loop.
     unsafe { forkserver_parent.pre_fuzzing()? };
 
     loop {
         // Wait for parent by reading from the pipe. Abort if read fails.
 
+        // # Safety
+        // `start_forkserver_internal`'s caller guarantees `FORKSRV_R_RAW_FD` is dedicated to the
+        // control pipe.
         let was_killed = unsafe { read_u32_from_forkserver()? };
 
+        // # Safety
+        // `pre_fuzzing` ran above and `start_forkserver_internal`'s caller guarantees the parent
+        // process remains single-threaded across `spawn_child` (`fork()`).
         let fork_result = unsafe { forkserver_parent.spawn_child(was_killed != 0)? };
 
         match fork_result {
             ForkResult::Child => {
                 // FORKSRV_FD is for communication with AFL, we don't need it in the child
+                // # Safety
+                // In the freshly forked child process, `FORKSRV_R_RAW_FD` and `FORKSRV_W_RAW_FD`
+                // are inherited raw forkserver pipe fds not owned by any Rust `OwnedFd` or `File`.
                 unsafe {
                     if libc::close(FORKSRV_R_RAW_FD) < 0 {
                         log::debug!("Failed to close FORKSRV_R_RAW_FD in child");
@@ -620,6 +767,9 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
                 return Ok(ForkserverState::Child);
             }
             ForkResult::Parent(child_pid) => {
+                // # Safety
+                // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated
+                // to the status pipe.
                 #[expect(clippy::cast_sign_loss)]
                 unsafe { write_u32_to_forkserver(child_pid.pid as u32) }.inspect_err(|_| {
                     log::error!("write to afl-fuzz");
@@ -630,6 +780,9 @@ unsafe fn start_forkserver_internal<P: ForkserverParent>(
         let status = forkserver_parent.handle_child_requests()?;
 
         // Relay wait status to AFL pipe, then loop back.
+        // # Safety
+        // `start_forkserver_internal`'s caller guarantees `FORKSRV_W_RAW_FD` is dedicated to the
+        // status pipe.
         #[expect(clippy::cast_sign_loss)]
         unsafe { write_u32_to_forkserver(status as u32) }.inspect_err(|_| {
             log::error!("writing to afl-fuzz");
@@ -647,6 +800,8 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_write_all_to_fd_advances_slice_completely() {
         let mut fds: [libc::c_int; 2] = [0; 2];
+        // # Safety
+        // `fds` is a valid writable `[libc::c_int; 2]` stack array as required by `pipe(2)`.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let payload: Vec<u8> = (0u8..=255).cycle().take(131_072).collect();
         let read_fd = fds[0];
@@ -657,16 +812,25 @@ mod tests {
             let mut out = Vec::with_capacity(131_072);
             let mut chunk = [0u8; 4096];
             loop {
+                // # Safety
+                // `read_fd` is the read end of the freshly created `pipe` owned exclusively by this
+                // thread.
                 let n = unsafe { read_raw_fd(read_fd, &mut chunk).unwrap() };
                 if n == 0 {
                     break;
                 }
                 out.extend_from_slice(&chunk[..n]);
             }
+            // # Safety
+            // `read_fd` is an open raw pipe descriptor owned exclusively by this thread and closed
+            // once here.
             assert_eq!(unsafe { libc::close(read_fd) }, 0);
             out
         });
 
+        // # Safety
+        // `write_fd` is the write end of the `pipe` owned exclusively by this thread and closed
+        // once here.
         unsafe {
             write_all_to_fd(write_fd, &payload).unwrap();
             assert_eq!(libc::close(write_fd), 0);
@@ -678,11 +842,24 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_maybe_persistent_forkserver_parent_persistent_mode() {
+        // # Safety
+        // `__AFL_PERSISTENT` is only read by `pre_fuzzing` on this thread and removed immediately
+        // after.
         unsafe { std::env::set_var("__AFL_PERSISTENT", "1") };
         let mut parent = MaybePersistentForkserverParent::new();
+        // # Safety
+        // Installing `SIGCHLD` and `SIGTERM` dispositions via `pre_fuzzing` is valid in this test
+        // process.
         unsafe { parent.pre_fuzzing().unwrap() };
+        // # Safety
+        // Clears the temporary `__AFL_PERSISTENT` environment variable set above before spawning a
+        // child.
         unsafe { std::env::remove_var("__AFL_PERSISTENT") };
 
+        // # Safety
+        // `parent.pre_fuzzing()` initialized signal handlers above, and the forked child only
+        // invokes async-signal-safe `libc::raise(SIGSTOP)` and `libc::_exit(0)` without touching
+        // shared locks.
         let result = unsafe { parent.spawn_child(false).unwrap() };
 
         let first_pid = match result {
@@ -699,6 +876,9 @@ mod tests {
             "handle_child_requests should detect stopped child in persistent mode"
         );
 
+        // # Safety
+        // The child is stopped (`child_stopped == true`), so persistent-mode `spawn_child` resumes
+        // it via `SIGCONT` without calling `fork()`.
         let result2 = unsafe { parent.spawn_child(false).unwrap() };
         match result2 {
             ForkResult::Parent(handle2) => {

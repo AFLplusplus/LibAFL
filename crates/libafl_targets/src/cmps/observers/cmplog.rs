@@ -49,6 +49,9 @@ where
 {
     fn pre_exec(&mut self, _state: &mut S, _input: &I) -> Result<(), Error> {
         self.map.as_mut().reset()?;
+        // # Safety
+        // `CMPLOG_ENABLED` is a `'static` `u8` whose size and 1-byte alignment match `AtomicU8`,
+        // and `AtomicU8::from_ptr` stores atomically without creating an aliasing Rust reference.
         unsafe {
             core::sync::atomic::AtomicU8::from_ptr(&raw mut CMPLOG_ENABLED)
                 .store(1, core::sync::atomic::Ordering::Relaxed);
@@ -57,6 +60,9 @@ where
     }
 
     fn post_exec(&mut self, state: &mut S, _input: &I, _exit_kind: &ExitKind) -> Result<(), Error> {
+        // # Safety
+        // `CMPLOG_ENABLED` is a `'static` `u8` whose size and 1-byte alignment match `AtomicU8`,
+        // and `AtomicU8::from_ptr` stores atomically without creating an aliasing Rust reference.
         unsafe {
             core::sync::atomic::AtomicU8::from_ptr(&raw mut CMPLOG_ENABLED)
                 .store(0, core::sync::atomic::Ordering::Relaxed);
@@ -87,7 +93,10 @@ impl CmpLogObserver {
     /// Will keep a ptr to the map. The map may not move in memory!
     #[must_use]
     pub unsafe fn with_map_ptr(name: &'static str, map: *mut CmpLogMap, add_meta: bool) -> Self {
-        assert!(!map.is_null(), "CmpLogObserver map pointer must not be null");
+        assert!(
+            !map.is_null(),
+            "CmpLogObserver map pointer must not be null"
+        );
         Self {
             name: Cow::from(name),
             size: None,
@@ -103,10 +112,16 @@ impl CmpLogObserver {
     /// [`libafl_cmplog_map_ptr`] must point to a valid, unaliased [`CmpLogMap`].
     #[must_use]
     pub unsafe fn new(name: &'static str, add_meta: bool) -> Self {
+        // # Safety
+        // `libafl_cmplog_map_ptr` is a `'static` naturally aligned `*mut CmpLogMap` matching
+        // `AtomicPtr<CmpLogMap>` layout, loaded atomically without creating a Rust reference.
         let ptr = unsafe {
             core::sync::atomic::AtomicPtr::from_ptr(&raw mut libafl_cmplog_map_ptr)
                 .load(core::sync::atomic::Ordering::Acquire)
         };
+        // # Safety
+        // Upheld by the caller of `CmpLogObserver::new`: `ptr` points to a valid, unaliased
+        // `CmpLogMap` that does not move in memory for the observer's lifetime.
         unsafe { Self::with_map_ptr(name, ptr, add_meta) }
     }
 

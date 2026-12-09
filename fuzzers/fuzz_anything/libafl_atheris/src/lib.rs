@@ -142,6 +142,9 @@ pub extern "C" fn LLVMFuzzerRunDriver(
         let time_observer = TimeObserver::new("time");
 
         // Create the Cmp observer
+        // # Safety
+        // `libafl_cmplog_map_ptr` points to the `'static` `libafl_cmplog_map` initialized by
+        // `libafl_targets`, and this is the sole `CmpLogObserver` in this client process.
         let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
         // Feedback to rate the interestingness of an input
