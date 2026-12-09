@@ -405,8 +405,10 @@ mod tests {
 
     #[test]
     fn test_fork_global_data_take_current_input_is_single_claim() {
-        use core::ptr::{from_ref, null_mut};
-        use core::sync::atomic::Ordering;
+        use core::{
+            ptr::{from_ref, null_mut},
+            sync::atomic::Ordering,
+        };
 
         use crate::executors::hooks::inprocess_fork::FORK_EXECUTOR_GLOBAL_DATA;
 
