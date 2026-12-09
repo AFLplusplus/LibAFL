@@ -129,15 +129,25 @@ mod arrays {
 /// }
 /// ```
 pub struct RawRef<'a, T: ?Sized> {
-    ptr: *const T,
+    ptr: NonNull<T>,
     _marker: PhantomData<&'a T>,
+}
+
+impl<T: ?Sized> Copy for RawRef<'_, T> {}
+
+impl<T: ?Sized> Clone for RawRef<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T: ?Sized> RawRef<'_, T> {
     /// Returns the underlying raw pointer.
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
-        self.ptr
+        self.ptr.as_ptr().cast_const()
     }
 }
 
@@ -162,21 +172,23 @@ impl<T: ?Sized> Debug for RawRef<'_, T> {
 /// }
 /// ```
 pub struct RawRefMut<'a, T: ?Sized> {
-    ptr: *mut T,
+    ptr: NonNull<T>,
     _marker: PhantomData<&'a mut T>,
 }
 
 impl<T: ?Sized> RawRefMut<'_, T> {
     /// Returns the underlying raw const pointer.
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
-        self.ptr.cast_const()
+        self.ptr.as_ptr().cast_const()
     }
 
     /// Returns the underlying raw mutable pointer.
+    #[inline]
     #[must_use]
     pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr
+        self.ptr.as_ptr()
     }
 }
 
@@ -197,8 +209,18 @@ impl<T: ?Sized> Debug for RawRefMut<'_, T> {
 /// ```
 pub struct RawPtr<T: ?Sized>(*const T);
 
+impl<T: ?Sized> Copy for RawPtr<T> {}
+
+impl<T: ?Sized> Clone for RawPtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<T: ?Sized> RawPtr<T> {
     /// Returns the underlying raw pointer.
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
         self.0
@@ -235,12 +257,14 @@ pub struct RawMutPtr<T: ?Sized>(*mut T);
 
 impl<T: ?Sized> RawMutPtr<T> {
     /// Returns the underlying raw const pointer.
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
         self.0.cast_const()
     }
 
     /// Returns the underlying raw mutable pointer.
+    #[inline]
     #[must_use]
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.0
@@ -304,10 +328,7 @@ where
     /// The pointer needs to point to a valid object of type `T`.
     /// Any use of this [`OwnedRef`] will dereference the pointer accordingly.
     pub unsafe fn from_ptr(ptr: *const T) -> Self {
-        assert!(
-            !ptr.is_null(),
-            "Null pointer passed to OwnedRef::ref_raw constructor!"
-        );
+        let ptr = NonNull::new(ptr.cast_mut()).expect("Null pointer passed to OwnedRef::from_ptr!");
         Self::RefRaw(RawRef {
             ptr,
             _marker: PhantomData,
@@ -352,7 +373,7 @@ where
             // # Safety
             // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
             // requires `r.ptr` to point to a valid, aligned `T` for `'a`.
-            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() }.serialize(se),
+            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref() }.serialize(se),
             OwnedRef::Ref(r) => r.serialize(se),
             OwnedRef::Owned(b) => b.serialize(se),
         }
@@ -379,7 +400,7 @@ impl AsRef<[u8]> for OwnedRef<'_, [u8]> {
             // # Safety
             // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
             // requires `r.ptr` to point to a valid `[u8]` slice for `'a`.
-            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
+            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref() },
             OwnedRef::Ref(r) => r,
             OwnedRef::Owned(v) => v.as_ref(),
         }
@@ -396,7 +417,7 @@ where
             // # Safety
             // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
             // requires `r.ptr` to point to a valid, aligned `T` for `'a`.
-            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
+            OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref() },
             OwnedRef::Ref(r) => r,
             OwnedRef::Owned(v) => v.as_ref(),
         }
@@ -420,7 +441,7 @@ where
                 // # Safety
                 // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null
                 // and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
-                OwnedRef::Owned(Box::new(unsafe { r.ptr.as_ref().unwrap().clone() }))
+                OwnedRef::Owned(Box::new(unsafe { r.ptr.as_ref().clone() }))
             }
             OwnedRef::Ref(r) => OwnedRef::Owned(Box::new(r.clone())),
             OwnedRef::Owned(v) => OwnedRef::Owned(v),
@@ -455,10 +476,8 @@ where
     /// The pointer needs to point to a valid object of type `T`.
     /// Any use of this [`OwnedRefMut`] will dereference the pointer accordingly.
     pub unsafe fn from_mut_ptr(ptr: *mut T) -> Self {
-        assert!(
-            !ptr.is_null(),
-            "Null pointer passed to OwnedRefMut::from_mut_ptr constructor!"
-        );
+        let ptr = NonNull::new(ptr)
+            .expect("Null pointer passed to OwnedRefMut::from_mut_ptr constructor!");
         Self::RefRaw(RawRefMut {
             ptr,
             _marker: PhantomData,
@@ -486,7 +505,7 @@ impl<'a, T: 'a + ?Sized + Serialize> Serialize for OwnedRefMut<'a, T> {
             // # Safety
             // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
             // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
-            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap().serialize(se) },
+            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref().serialize(se) },
             OwnedRefMut::Owned(b) => b.serialize(se),
         }
     }
@@ -511,7 +530,7 @@ impl<T: ?Sized> AsRef<T> for OwnedRefMut<'_, T> {
             // # Safety
             // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
             // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
-            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
+            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref() },
             OwnedRefMut::Ref(r) => r,
             OwnedRefMut::Owned(v) => v.as_ref(),
         }
@@ -525,7 +544,7 @@ impl<T: ?Sized> AsMut<T> for OwnedRefMut<'_, T> {
             // # Safety
             // `RawRefMut` is non-`Clone` and constructed only via `OwnedRefMut::from_mut_ptr`, so
             // `&mut self` guarantees exclusive access to a valid, non-null, aligned `T` for `'a`.
-            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_mut().unwrap() },
+            OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_mut() },
             OwnedRefMut::Ref(r) => r,
             OwnedRefMut::Owned(v) => v.as_mut(),
         }
@@ -549,7 +568,7 @@ where
             // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
             // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRefMut::RefRaw(r) => unsafe {
-                OwnedRefMut::Owned(Box::new(r.ptr.as_ref().unwrap().clone()))
+                OwnedRefMut::Owned(Box::new(r.ptr.as_ref().clone()))
             },
             OwnedRefMut::Ref(r) => OwnedRefMut::Owned(Box::new(r.clone())),
             OwnedRefMut::Owned(v) => OwnedRefMut::Owned(v),
@@ -1281,8 +1300,9 @@ impl<T: Sized> OwnedPtr<T> {
     /// Creates a new [`OwnedPtr`] from a raw pointer
     ///
     /// # Safety
-    /// Whenever this [`OwnedPtr`] is dereferenced (via [`AsRef`], [`Clone`], [`Serialize`], or
-    /// [`IntoOwned`]), `ptr` must be non-null, aligned, and point to a valid `T`.
+    /// Whenever this [`OwnedPtr`] is dereferenced (via [`AsRef`], [`Serialize`], or [`IntoOwned`]),
+    /// `ptr` must be non-null, aligned, and point to a valid `T`. ([`Clone`] only copies the raw
+    /// pointer without dereferencing.)
     pub unsafe fn from_raw(ptr: *const T) -> Self {
         Self::Ptr(RawPtr(ptr))
     }
@@ -1368,6 +1388,7 @@ impl<T: Sized> OwnedMutPtr<T> {
     }
 
     /// Get a pointer to the inner object
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
         match self {
@@ -1377,6 +1398,7 @@ impl<T: Sized> OwnedMutPtr<T> {
     }
 
     /// Get a mutable pointer to the inner object
+    #[inline]
     #[must_use]
     pub fn as_mut_ptr(&mut self) -> *mut T {
         match self {

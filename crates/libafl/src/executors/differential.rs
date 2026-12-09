@@ -10,7 +10,7 @@ use core::{
 };
 
 use libafl_bolts::tuples::{MatchName, RefIndexable};
-use serde::{self, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::HasTimeout;
 use crate::{
@@ -277,18 +277,23 @@ where
     #[inline]
     #[expect(deprecated)]
     fn match_name<T>(&self, name: &str) -> Option<&T> {
-        let (primary, secondary) = match &self.inner {
-            ProxyObserversInner::Live { primary, secondary } => (
-                primary.observers().into_inner(),
-                secondary.observers().into_inner(),
-            ),
-            ProxyObserversInner::Owned { primary, secondary } => (&**primary, &**secondary),
-        };
-        if let Some(t) = primary.match_name::<T>(name) {
-            return Some(t);
-        }
-        if let Some(t) = secondary.match_name::<T>(name) {
-            return Some(t);
+        match &self.inner {
+            ProxyObserversInner::Live { primary, secondary } => {
+                if let Some(t) = primary.observers().into_inner().match_name::<T>(name) {
+                    return Some(t);
+                }
+                if let Some(t) = secondary.observers().into_inner().match_name::<T>(name) {
+                    return Some(t);
+                }
+            }
+            ProxyObserversInner::Owned { primary, secondary } => {
+                if let Some(t) = primary.match_name::<T>(name) {
+                    return Some(t);
+                }
+                if let Some(t) = secondary.match_name::<T>(name) {
+                    return Some(t);
+                }
+            }
         }
         self.differential.match_name::<T>(name)
     }
@@ -296,18 +301,31 @@ where
     #[inline]
     #[expect(deprecated)]
     fn match_name_mut<T>(&mut self, name: &str) -> Option<&mut T> {
-        let (primary, secondary) = match &mut self.inner {
-            ProxyObserversInner::Live { primary, secondary } => (
-                primary.observers_mut().into_inner(),
-                secondary.observers_mut().into_inner(),
-            ),
-            ProxyObserversInner::Owned { primary, secondary } => (&mut **primary, &mut **secondary),
-        };
-        if let Some(t) = primary.match_name_mut::<T>(name) {
-            return Some(t);
-        }
-        if let Some(t) = secondary.match_name_mut::<T>(name) {
-            return Some(t);
+        match &mut self.inner {
+            ProxyObserversInner::Live { primary, secondary } => {
+                if let Some(t) = primary
+                    .observers_mut()
+                    .into_inner()
+                    .match_name_mut::<T>(name)
+                {
+                    return Some(t);
+                }
+                if let Some(t) = secondary
+                    .observers_mut()
+                    .into_inner()
+                    .match_name_mut::<T>(name)
+                {
+                    return Some(t);
+                }
+            }
+            ProxyObserversInner::Owned { primary, secondary } => {
+                if let Some(t) = primary.match_name_mut::<T>(name) {
+                    return Some(t);
+                }
+                if let Some(t) = secondary.match_name_mut::<T>(name) {
+                    return Some(t);
+                }
+            }
         }
         self.differential.match_name_mut::<T>(name)
     }
@@ -475,8 +493,8 @@ mod tests {
             99
         );
 
-        // Nested DiffExecutor + DeserializeOwned bound check (as required by StdFuzzer).
-        let nested: DiffExecutor<_, _, _, (), _, _, ()> = DiffExecutor::new(
+        // Nested DiffExecutor + live run_target + DeserializeOwned bound check (as required by StdFuzzer).
+        let mut nested: DiffExecutor<_, _, _, (), _, _, ()> = DiffExecutor::new(
             DiffExecutor::<_, _, _, (), _, _, ()>::new(
                 DummyExec {
                     observers: tuple_list!(ValueObserver::new("np1", OwnedRef::owned(1u32))),
@@ -490,6 +508,10 @@ mod tests {
                 observers: tuple_list!(ValueObserver::new("ns", OwnedRef::owned(3u32))),
             },
             (),
+        );
+        assert_eq!(
+            nested.run_target(&mut (), &mut (), &mut (), &()).unwrap(),
+            ExitKind::Ok
         );
         let nobs = nested.observers();
         assert_serde_owned(&*nobs);
