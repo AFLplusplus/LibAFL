@@ -522,70 +522,25 @@ unsafe fn write_shared_map_info(dst: *mut u8, map_size: usize, shm_str: [u8; 20]
 
 const _: () = assert!(size_of::<LlmpMsg>().is_multiple_of(align_of::<usize>()));
 
-/// Volatile-copies `len` payload bytes from `src_msg` into `dst` to avoid shared-memory aliasing UB.
+/// Copies `len` payload bytes from `src_msg` into `dst` after the caller's `Acquire` fence on
+/// `current_msg_id` has synchronized with the sender's `Release` publish.
 ///
 /// # Safety
-/// `src_msg` must be aligned to `usize` and valid for volatile reads across
-/// `size_of::<LlmpMsg>() + len` bytes that do not overlap `dst`'s heap allocation.
+/// `src_msg` must be valid for reads across `size_of::<LlmpMsg>() + len` bytes that do not overlap
+/// `dst`'s heap allocation and must not be concurrently mutated.
 #[inline]
-unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, len: usize) {
-    const WORD: usize = size_of::<usize>();
-    const CHUNK: usize = WORD * 4;
-
+unsafe fn copy_msg_payload(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, len: usize) {
     dst.clear();
     if len == 0 {
         return;
     }
     dst.reserve(len);
-    let dst_ptr = dst.as_mut_ptr();
     // # Safety
-    // `src_msg` is `usize`-aligned, `size_of::<LlmpMsg>()` is a multiple of `align_of::<usize>()`,
-    // and the caller guarantees `src_msg` is valid past its header.
-    let src_words = unsafe { src_msg.cast::<usize>().byte_add(size_of::<LlmpMsg>()) };
-    let mut offset = 0;
-    let mut chunk = [0usize; 4];
-    while offset + CHUNK <= len {
-        // # Safety
-        // `offset` is `WORD`-aligned with `offset + CHUNK <= len`, so 4 `usize` words are readable
-        // from `src_words`, and `dst_ptr` has `len` reserved non-overlapping bytes.
-        unsafe {
-            let s = src_words.byte_add(offset);
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = ptr::read_volatile(s.add(i));
-            }
-            ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), dst_ptr.add(offset), CHUNK);
-        }
-        offset += CHUNK;
-    }
-    while offset + WORD <= len {
-        // # Safety
-        // `offset` is `WORD`-aligned with `offset + WORD <= len`, keeping the volatile word read
-        // and `[u8; WORD]` destination write aligned and within bounds.
-        unsafe {
-            let w = ptr::read_volatile(src_words.byte_add(offset));
-            dst_ptr
-                .add(offset)
-                .cast::<[u8; WORD]>()
-                .write(w.to_ne_bytes());
-        }
-        offset += WORD;
-    }
-    let src_bytes = src_words.cast::<u8>();
-    while offset < len {
-        // # Safety
-        // `offset < len` guarantees both `src_bytes.add(offset)` and `dst_ptr.add(offset)` are
-        // in-bounds of the message payload and `dst`'s reserved capacity respectively.
-        unsafe {
-            dst_ptr
-                .add(offset)
-                .write(ptr::read_volatile(src_bytes.add(offset)));
-        }
-        offset += 1;
-    }
-    // # Safety
-    // `dst.reserve(len)` after `dst.clear()` allocated at least `len` bytes, and the loops above
-    // initialized every byte in `0..len`.
+    // The caller guarantees `src_msg` has `size_of::<LlmpMsg>() + len` readable bytes disjoint from
+    // `dst`, and `dst.reserve(len)` after `dst.clear()` guarantees at least `len` writable bytes.
     unsafe {
+        let src = src_msg.cast::<u8>().add(size_of::<LlmpMsg>());
+        ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), len);
         dst.set_len(len);
     }
 }
@@ -1160,10 +1115,9 @@ impl LlmpPage {
         // `receivers_joined_count` is an `AtomicU16` field never mutably aliased.
         let count = unsafe { &(*this).receivers_joined_count };
         #[cfg(target_has_atomic = "16")]
-        if count
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {}
+        if let Err(existing) = count.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            debug_assert!(existing >= 1);
+        }
         #[cfg(not(target_has_atomic = "16"))]
         if count.load(Ordering::Acquire) == 0 {
             count.store(1, Ordering::Release);
@@ -1407,6 +1361,7 @@ where
                     "LLMP: Tried to free uninitialized shared map at addr {:#}!",
                     page as usize
                 );
+                ptr::write_volatile(&raw mut (*page).magic, PAGE_DEINITIALIZED_MAGIC);
 
                 #[cfg(feature = "llmp_debug")]
                 log::debug!("Moving unused map to cache: {map:?} {:x?}", map.page());
@@ -2091,8 +2046,20 @@ pub struct LlmpReceiver<SHM, SP> {
     current_recv_shmem: LlmpSharedMap<SHM>,
     /// Caches the highest msg id we've seen so far
     highest_msg_id: MessageId,
-    /// Receiver-owned buffer holding volatile-copied payload bytes for safe `recv_buf*` slices
-    recv_scratch: Vec<u8>,
+}
+
+impl<SHM, SP> Drop for LlmpReceiver<SHM, SP> {
+    fn drop(&mut self) {
+        let page = self.current_recv_shmem.page;
+        if !page.is_null() {
+            // # Safety
+            // `self.current_recv_shmem` owns the backing mapping and stays alive until after
+            // `Drop::drop` returns, and every live `LlmpReceiver` joined its current page once.
+            unsafe {
+                LlmpPage::receiver_left(page);
+            }
+        }
+    }
 }
 
 /// Receiving end of an llmp channel
@@ -2157,7 +2124,6 @@ where
             last_msg_recvd,
             shmem_provider,
             highest_msg_id: MessageId(0),
-            recv_scratch: Vec::new(),
             #[cfg(feature = "std")]
             last_msg_time: current_time(),
         })
@@ -2247,12 +2213,18 @@ where
                             .cast::<LlmpPayloadSharedMapInfo>()
                             .read_unaligned();
 
+                        let next_id = ShMemId::from_array(&pageinfo_cpy.shm_str);
+                        if next_id == self.current_recv_shmem.shmem.id() {
+                            return Err(Error::illegal_state(
+                                "Illegal self-referencing EOP message in LLMP map",
+                            ));
+                        }
+
                         // Join the next page before leaving the old page (hand-over-hand refcount).
-                        let mut next_recv_shmem =
-                            LlmpSharedMap::existing(self.shmem_provider.shmem_from_id_and_size(
-                                ShMemId::from_array(&pageinfo_cpy.shm_str),
-                                pageinfo_cpy.map_size,
-                            )?);
+                        let mut next_recv_shmem = LlmpSharedMap::existing(
+                            self.shmem_provider
+                                .shmem_from_id_and_size(next_id, pageinfo_cpy.map_size)?,
+                        );
                         LlmpPage::receiver_joined(next_recv_shmem.page_mut());
                         LlmpPage::receiver_left(page);
 
@@ -2319,29 +2291,6 @@ where
         unsafe { Ok(self.recv_blocking_checked()?.0) }
     }
 
-    /// Volatile-copies a validated incoming message's metadata and payload into `recv_scratch`.
-    ///
-    /// # Safety
-    /// `msg` must be aligned to [`LlmpMsg`] and valid for volatile reads across
-    /// `size_of::<LlmpMsg>() + checked_len` shared-memory bytes disjoint from `self.recv_scratch`.
-    #[inline]
-    unsafe fn copy_msg_to_scratch(
-        &mut self,
-        msg: *mut LlmpMsg,
-        tag: Tag,
-        checked_len: usize,
-    ) -> (ClientId, Tag, Flags, &[u8]) {
-        // # Safety
-        // The caller guarantees `msg` is aligned and valid across `size_of::<LlmpMsg>() +
-        // checked_len` bytes on a shared page that does not overlap `self.recv_scratch`.
-        unsafe {
-            let sender = ptr::read_volatile(&raw const (*msg).sender);
-            let flags = ptr::read_volatile(&raw const (*msg).flags);
-            copy_msg_payload_volatile(msg, &mut self.recv_scratch, checked_len);
-            (sender, tag, flags, &self.recv_scratch)
-        }
-    }
-
     /// Returns the next message, tag, buf, if available, else None
     #[expect(clippy::type_complexity)]
     #[inline]
@@ -2358,12 +2307,16 @@ where
     #[inline]
     pub fn recv_buf_with_flags(&mut self) -> Result<Option<(ClientId, Tag, Flags, &[u8])>, Error> {
         // # Safety
-        // `self` maintains an initialized `current_recv_shmem` and valid/null `last_msg_recvd`;
-        // `recv_checked` validates `msg` alignment and `checked_len` for `copy_msg_to_scratch`.
+        // `recv_checked` synchronizes with the sender's `Release` publish via an `Acquire` fence
+        // and validates `msg` alignment and `checked_len` within `self.current_recv_shmem`.
+        // Published LLMP message payloads are immutable and stay mapped for the lifetime of `&mut self`.
         unsafe {
             match self.recv_checked()? {
                 Some((msg, tag, checked_len)) => {
-                    Ok(Some(self.copy_msg_to_scratch(msg, tag, checked_len)))
+                    let sender = (*msg).sender;
+                    let flags = (*msg).flags;
+                    let buf = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
+                    Ok(Some((sender, tag, flags, buf)))
                 }
                 None => Ok(None),
             }
@@ -2374,11 +2327,15 @@ where
     #[inline]
     pub fn recv_buf_blocking_with_flags(&mut self) -> Result<(ClientId, Tag, Flags, &[u8]), Error> {
         // # Safety
-        // `self` maintains an initialized `current_recv_shmem` and valid/null `last_msg_recvd`;
-        // `recv_blocking_checked` validates `msg` alignment and `checked_len` bounds.
+        // `recv_blocking_checked` synchronizes via an `Acquire` fence and validates `msg`
+        // alignment and `checked_len` within `self.current_recv_shmem`, which stays mapped for the
+        // returned slice's borrow of `&mut self`.
         unsafe {
             let (msg, tag, checked_len) = self.recv_blocking_checked()?;
-            Ok(self.copy_msg_to_scratch(msg, tag, checked_len))
+            let sender = (*msg).sender;
+            let flags = (*msg).flags;
+            let buf = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
+            Ok((sender, tag, flags, buf))
         }
     }
 
@@ -2854,7 +2811,10 @@ pub trait LlmpHook<SHM, SP> {
 
 /// A tuple of Llmp hooks. They are evaluated sequentially, and returns if one decides to filter out the evaluated message.
 pub trait LlmpHookTuple<SHM, SP> {
-    /// Call all hook callbacks on new message.
+    /// Whether this hook tuple contains any active hooks.
+    const HAS_HOOKS: bool = true;
+
+    /// Call all hook callbacks on a new message.
     fn on_new_message_all(
         &mut self,
         inner: &mut LlmpBrokerInner<SHM, SP>,
@@ -2870,6 +2830,8 @@ pub trait LlmpHookTuple<SHM, SP> {
 }
 
 impl<SHM, SP> LlmpHookTuple<SHM, SP> for () {
+    const HAS_HOOKS: bool = false;
+
     fn on_new_message_all(
         &mut self,
         _inner: &mut LlmpBrokerInner<SHM, SP>,
@@ -3446,36 +3408,51 @@ where
                     }
                     // handle all other messages
                     _ => {
-                        let orig_sender = ptr::read_volatile(&raw const (*msg).sender);
-                        let orig_broker = ptr::read_volatile(&raw const (*msg).broker);
+                        let orig_sender = (*msg).sender;
+                        let orig_broker = (*msg).broker;
                         let mut local_tag = tag;
-                        let mut local_flags = ptr::read_volatile(&raw const (*msg).flags);
-                        copy_msg_payload_volatile(msg, &mut self.staging_buf, checked_len);
+                        let mut local_flags = (*msg).flags;
 
-                        let mut new_msgs: Vec<(Tag, Flags, Vec<u8>)> = Vec::new();
-                        if let LlmpMsgHookResult::ForwardToClients = self.hooks.on_new_message_all(
-                            &mut self.inner,
-                            client_id,
-                            &mut local_tag,
-                            &mut local_flags,
-                            &mut self.staging_buf,
-                            &mut new_msgs,
-                        )? {
+                        if HT::HAS_HOOKS {
+                            copy_msg_payload(msg, &mut self.staging_buf, checked_len);
+
+                            let mut new_msgs: Vec<(Tag, Flags, Vec<u8>)> = Vec::new();
+                            if let LlmpMsgHookResult::ForwardToClients =
+                                self.hooks.on_new_message_all(
+                                    &mut self.inner,
+                                    client_id,
+                                    &mut local_tag,
+                                    &mut local_flags,
+                                    &mut self.staging_buf,
+                                    &mut new_msgs,
+                                )?
+                            {
+                                self.inner.forward_msg(
+                                    orig_sender,
+                                    orig_broker,
+                                    local_tag,
+                                    local_flags,
+                                    &self.staging_buf,
+                                )?;
+                            }
+
+                            log::debug!("New msg vector: {}", new_msgs.len());
+                            for (new_msg_tag, new_msg_flag, new_msg) in new_msgs {
+                                self.inner.llmp_out.send_buf_with_flags(
+                                    new_msg_tag,
+                                    new_msg_flag,
+                                    new_msg.as_ref(),
+                                )?;
+                            }
+                        } else {
+                            let payload =
+                                slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
                             self.inner.forward_msg(
                                 orig_sender,
                                 orig_broker,
                                 local_tag,
                                 local_flags,
-                                &self.staging_buf,
-                            )?;
-                        }
-
-                        log::debug!("New msg vector: {}", new_msgs.len());
-                        for (new_msg_tag, new_msg_flag, new_msg) in new_msgs {
-                            self.inner.llmp_out.send_buf_with_flags(
-                                new_msg_tag,
-                                new_msg_flag,
-                                new_msg.as_ref(),
+                                payload,
                             )?;
                         }
                     }
@@ -3664,7 +3641,6 @@ where
                 last_msg_recvd: ptr::null_mut(),
                 shmem_provider: self.shmem_provider.clone(),
                 highest_msg_id: MessageId(0),
-                recv_scratch: Vec::new(),
                 // We don't know the last received time, just assume the current time.
                 #[cfg(feature = "std")]
                 last_msg_time: current_time(),
@@ -3759,10 +3735,10 @@ where
         // `self.llmp_out.send(out, false)` publishes with `Release` ordering.
         unsafe {
             let out: *mut LlmpMsg = self.alloc_next(payload.len())?;
-            ptr::write_volatile(&raw mut (*out).sender, sender);
-            ptr::write_volatile(&raw mut (*out).broker, broker);
-            ptr::write_volatile(&raw mut (*out).tag, tag);
-            ptr::write_volatile(&raw mut (*out).flags, flags);
+            (*out).sender = sender;
+            (*out).broker = broker;
+            (*out).tag = tag;
+            (*out).flags = flags;
             payload
                 .as_ptr()
                 .copy_to_nonoverlapping(llmp_msg_buf_mut_ptr(out), payload.len());
@@ -4238,7 +4214,6 @@ where
                 last_msg_recvd: ptr::null_mut(),
                 shmem_provider,
                 highest_msg_id: MessageId(0),
-                recv_scratch: Vec::new(),
                 // We don't know the last received time, just assume the current time.
                 #[cfg(feature = "std")]
                 last_msg_time: current_time(),
@@ -5030,9 +5005,9 @@ mod tests {
         use shmem_providers::NopShMemProvider;
 
         use crate::{
-            LLMP_PAGE_HEADER_LEN, LlmpMsg, LlmpSender, LlmpShutdownSignalHandler,
-            copy_msg_payload_volatile, llmp_msg_buf_mut_ptr, llmp_msg_in_map,
-            llmp_next_msg_ptr_checked, llmp_page_messages_mut_ptr,
+            LLMP_PAGE_HEADER_LEN, LlmpMsg, LlmpSender, LlmpShutdownSignalHandler, copy_msg_payload,
+            llmp_msg_buf_mut_ptr, llmp_msg_in_map, llmp_next_msg_ptr_checked,
+            llmp_page_messages_mut_ptr,
         };
 
         assert_eq!(size_of::<LlmpShutdownSignalHandler>(), 0);
@@ -5112,7 +5087,7 @@ mod tests {
                 pattern.len(),
             );
             for &len in &[0usize, 1, 7, 8, 15, 63, 64, 65, 141] {
-                copy_msg_payload_volatile(first, &mut dst, len);
+                copy_msg_payload(first, &mut dst, len);
                 assert_eq!(&dst[..], &pattern[..len]);
             }
         }
