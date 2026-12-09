@@ -5,6 +5,8 @@ use alloc::ffi::CString;
 use alloc::{boxed::Box, vec::Vec};
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 use core::mem::size_of;
+#[cfg(all(unix, target_vendor = "apple", not(feature = "alloc")))]
+use core::ptr;
 use core::{
     fmt::{self, Display, Formatter},
     mem,
@@ -617,7 +619,7 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
         // `getcontext` to populate `mcontext_data` directly after `uc`.
         let mut full = unsafe { mem::zeroed::<FullUcontext>() };
         if unsafe { getcontext((&raw mut full).cast::<ucontext_t>()) } == 0 {
-            full.uc.uc_mcontext = core::ptr::null_mut();
+            full.uc.uc_mcontext = ptr::null_mut();
             Ok(full.uc)
         } else {
             ucontext_err()
@@ -636,7 +638,7 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
             if unsafe { getcontext(&raw mut ucontext) } == 0 {
                 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
                 {
-                    ucontext.uc_mcontext = core::ptr::null_mut();
+                    ucontext.uc_mcontext = ptr::null_mut();
                 }
                 Ok(ucontext)
             } else {
