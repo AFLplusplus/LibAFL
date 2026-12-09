@@ -342,7 +342,7 @@ impl<I, S> InProcessHooks<I, S> {
                     S,
                     Z,
                 > as *const c_void;
-            let panic_handler = Some(
+            let panic_handler: Option<PanicHandlerFuncPtr> = Some(
                 crate::executors::hooks::windows::windows_exception_handler::inproc_panic_handler::<
                     E,
                     EM,
