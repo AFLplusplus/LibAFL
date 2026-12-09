@@ -11,7 +11,7 @@ use core::{
 };
 #[cfg(feature = "alloc")]
 use core::{
-    ptr,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicPtr, Ordering},
 };
 
@@ -411,16 +411,7 @@ pub trait SignalHandler {
 }
 
 #[cfg(feature = "alloc")]
-struct HandlerHolder(*mut dyn SignalHandler);
-
-#[cfg(feature = "alloc")]
-// # Safety
-// `setup_signal_handler` requires the `'static` handler pointer to remain valid across threads.
-unsafe impl Send for HandlerHolder {}
-#[cfg(feature = "alloc")]
-// # Safety
-// `SIGNAL_HANDLERS` readers uphold `setup_signal_handler`'s no-concurrent-entry invariant on `T`.
-unsafe impl Sync for HandlerHolder {}
+struct HandlerHolder(NonNull<dyn SignalHandler>);
 
 /// Let's get 8 mb for now.
 #[cfg(feature = "alloc")]
@@ -433,6 +424,9 @@ const MAX_SIGNALS: usize = 128;
 #[cfg(feature = "alloc")]
 static SIGNAL_HANDLERS: [AtomicPtr<HandlerHolder>; MAX_SIGNALS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SIGNALS];
+
+#[cfg(feature = "std")]
+static SETUP_SIGNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(feature = "alloc")]
 struct ExitOnUnwind;
@@ -470,8 +464,9 @@ unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut 
             && let Some(holder) = SIGNAL_HANDLERS[signal as usize]
                 .load(Ordering::Acquire)
                 .as_ref()
-            && let Some(handler) = holder.0.as_mut()
         {
+            let mut handler_ptr = holder.0;
+            let handler = handler_ptr.as_mut();
             let mut fallback_info: siginfo_t;
             let info_ref = if info.is_null() {
                 fallback_info = mem::zeroed();
@@ -509,11 +504,20 @@ unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut 
 pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
     handler: *mut T,
 ) -> Result<(), Error> {
-    if handler.is_null() || !handler.is_aligned() {
+    let Some(handler_nn) = NonNull::new(handler) else {
+        return Err(Error::illegal_argument(
+            "Signal handler pointer must be non-null and properly aligned",
+        ));
+    };
+    if !handler.is_aligned() {
         return Err(Error::illegal_argument(
             "Signal handler pointer must be non-null and properly aligned",
         ));
     }
+    #[cfg(feature = "std")]
+    let _setup_guard = SETUP_SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // # Safety
     // `handler` is verified non-null and aligned above, and the caller guarantees it points to a
     // valid, unaliased `T`. `stack_t` and `sigaction` are C structs valid when zero-initialized,
@@ -521,6 +525,9 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
     // `sigaddset`, `sigaction`, and `perror` receive valid initialized pointers.
     unsafe {
         let signals = (*handler).signals();
+        if signals.is_empty() {
+            return Ok(());
+        }
         for &sig in &signals {
             let sig_idx = sig as usize;
             if sig_idx >= MAX_SIGNALS {
@@ -550,35 +557,34 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
             }
         }
 
-        if !signals.is_empty() {
-            let mut sa: sigaction = mem::zeroed();
-            sigemptyset(&raw mut sa.sa_mask);
-            sigaddset(&raw mut sa.sa_mask, SIGALRM);
-            sa.sa_flags = SA_NODEFER | SA_SIGINFO | SA_ONSTACK;
-            sa.sa_sigaction = handle_signal as *const () as usize;
+        let mut sa: sigaction = mem::zeroed();
+        sigemptyset(&raw mut sa.sa_mask);
+        sigaddset(&raw mut sa.sa_mask, SIGALRM);
+        sa.sa_flags = SA_NODEFER | SA_SIGINFO | SA_ONSTACK;
+        sa.sa_sigaction = handle_signal as *const () as usize;
 
-            let shared_holder =
-                Box::into_raw(Box::new(HandlerHolder(handler as *mut dyn SignalHandler)));
-            let mut installed: Vec<(Signal, *mut HandlerHolder, sigaction)> =
-                Vec::with_capacity(signals.len());
-            for sig in signals {
-                let sig_idx = sig as usize;
-                let prev = SIGNAL_HANDLERS[sig_idx].swap(shared_holder, Ordering::AcqRel);
-                let mut old_sa: sigaction = mem::zeroed();
-                if sigaction(sig as i32, &raw const sa, &raw mut old_sa) < 0 {
-                    #[cfg(feature = "std")]
-                    if let Ok(err_str) = CString::new(format!("Failed to setup {sig} handler")) {
-                        libc::perror(err_str.as_ptr());
-                    }
-                    SIGNAL_HANDLERS[sig_idx].store(prev, Ordering::Release);
-                    for (s, old_ptr, prev_sa) in installed.into_iter().rev() {
-                        sigaction(s as i32, &raw const prev_sa, ptr::null_mut());
-                        SIGNAL_HANDLERS[s as usize].store(old_ptr, Ordering::Release);
-                    }
-                    return Err(Error::unknown(format!("Could not set up {sig} handler")));
+        let shared_holder = Box::into_raw(Box::new(HandlerHolder(
+            handler_nn as NonNull<dyn SignalHandler>,
+        )));
+        let mut installed: Vec<(Signal, *mut HandlerHolder, sigaction)> =
+            Vec::with_capacity(signals.len());
+        for sig in signals {
+            let sig_idx = sig as usize;
+            let prev = SIGNAL_HANDLERS[sig_idx].swap(shared_holder, Ordering::AcqRel);
+            let mut old_sa: sigaction = mem::zeroed();
+            if sigaction(sig as i32, &raw const sa, &raw mut old_sa) < 0 {
+                #[cfg(feature = "std")]
+                if let Ok(err_str) = CString::new(format!("Failed to setup {sig} handler")) {
+                    libc::perror(err_str.as_ptr());
                 }
-                installed.push((sig, prev, old_sa));
+                SIGNAL_HANDLERS[sig_idx].store(prev, Ordering::Release);
+                for (s, old_ptr, prev_sa) in installed.into_iter().rev() {
+                    sigaction(s as i32, &raw const prev_sa, ptr::null_mut());
+                    SIGNAL_HANDLERS[s as usize].store(old_ptr, Ordering::Release);
+                }
+                return Err(Error::unknown(format!("Could not set up {sig} handler")));
             }
+            installed.push((sig, prev, old_sa));
         }
 
         Ok(())
@@ -606,20 +612,16 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
             mcontext_data: libc::__darwin_mcontext64,
         }
         // # Safety
-        // `__darwin_mcontext64` is a plain C register-state struct valid when zero-initialized.
-        static ZERO_MCTX: libc::__darwin_mcontext64 = unsafe { mem::zeroed() };
-        // # Safety
-        // `FullUcontext` consists of C `ucontext_t` and `__darwin_mcontext64`, valid when zeroed.
+        // `FullUcontext` is `#[repr(C)]` of plain C structs valid when zeroed, and casting
+        // `&raw mut full` preserves provenance over the entire `FullUcontext` allocation for
+        // `getcontext` to populate `mcontext_data` directly after `uc`.
         let mut full = unsafe { mem::zeroed::<FullUcontext>() };
-        // # Safety
-        // `FullUcontext` is `#[repr(C)]` and appends `mcontext_data` right after `uc`, providing
-        // the full writable layout macOS `getcontext` populates through `&raw mut full.uc`.
-        return if unsafe { getcontext(&raw mut full.uc) } == 0 {
-            full.uc.uc_mcontext = (&raw const ZERO_MCTX).cast_mut();
+        if unsafe { getcontext((&raw mut full).cast::<ucontext_t>()) } == 0 {
+            full.uc.uc_mcontext = core::ptr::null_mut();
             Ok(full.uc)
         } else {
             ucontext_err()
-        };
+        }
     }
 
     #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
@@ -634,11 +636,7 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
             if unsafe { getcontext(&raw mut ucontext) } == 0 {
                 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
                 {
-                    // # Safety
-                    // `mcontext64` is a `#[repr(C)]` struct of integer and byte-array fields, so
-                    // zero-initialization is valid.
-                    static ZERO_MCTX: mcontext64 = unsafe { mem::zeroed() };
-                    ucontext.uc_mcontext = (&raw const ZERO_MCTX).cast_mut();
+                    ucontext.uc_mcontext = core::ptr::null_mut();
                 }
                 Ok(ucontext)
             } else {
@@ -711,6 +709,9 @@ mod tests {
 
     #[test]
     fn test_signal_trampoline() {
+        #[repr(C)]
+        struct AlignedSiginfo(siginfo_t, u8);
+
         TEST_CALLS.store(0, Ordering::SeqCst);
         // # Safety
         // `setup_signal_handler` checks for null pointers upfront before dereferencing `handler`.
@@ -726,22 +727,22 @@ mod tests {
             handle_signal(9999, ptr::null_mut(), ptr::null_mut());
             handle_signal(Signal::SigUser2 as i32, ptr::null_mut(), ptr::null_mut());
 
-            let handler_ptr = NonNull::<ZstSignalHandler>::dangling().as_ptr();
+            let handler_nn = NonNull::<ZstSignalHandler>::dangling();
             #[cfg(not(miri))]
-            setup_signal_handler(handler_ptr).unwrap();
+            setup_signal_handler(handler_nn.as_ptr()).unwrap();
             #[cfg(miri)]
             {
                 let holder = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
-                    super::HandlerHolder(handler_ptr as *mut dyn SignalHandler),
+                    super::HandlerHolder(handler_nn as NonNull<dyn SignalHandler>),
                 ));
                 for sig in [Signal::SigUser2, Signal::SigAlarm] {
                     super::SIGNAL_HANDLERS[sig as usize].store(holder, Ordering::Release);
                 }
             }
-            let mut unaligned = [0u8; size_of::<siginfo_t>() + 1];
+            let mut unaligned: AlignedSiginfo = core::mem::zeroed();
             handle_signal(
                 Signal::SigUser2 as i32,
-                unaligned.as_mut_ptr().add(1).cast::<siginfo_t>(),
+                (&raw mut unaligned).cast::<u8>().add(1).cast::<siginfo_t>(),
                 ptr::null_mut(),
             );
             #[cfg(miri)]
