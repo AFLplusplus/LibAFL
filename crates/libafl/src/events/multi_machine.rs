@@ -58,12 +58,13 @@ pub enum MultiMachineMsg<'a, I> {
 }
 
 // # Safety
-// `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`, and any `OwnedRef`
-// variant upholds shared `&'a T` or owned `Box<T>` aliasing guarantees for `'a`.
+// `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`. `MultiMachineMsg::event`
+// is `unsafe` and requires callers never to pass `OwnedRef::Raw`, and `llmp_msg` must likewise hold
+// shared `&'a [u8]` or owned `Box<[u8]>` data (never an aliasing raw pointer).
 unsafe impl<I: Input + Send + Sync> Send for MultiMachineMsg<'_, I> {}
 // # Safety
 // `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`, and `MultiMachineMsg`
-// exposes only shared `&T` access to its inner `OwnedRef` payloads.
+// exposes only shared `&T` access to its inner non-raw `OwnedRef` payloads.
 unsafe impl<I: Input + Send + Sync> Sync for MultiMachineMsg<'_, I> {}
 
 impl<'a, I> MultiMachineMsg<'a, I> {
@@ -551,18 +552,12 @@ where
                         break;
                     }
 
-                    Err(Error::OsError(_, _, _)) => {
-                        // most likely the parent disconnected. drop the connection
-                        log::debug!(
-                            "The parent disconnected. We won't try to communicate with it again."
-                        );
+                    Err(e) => {
+                        // Drop the offending parent connection on IO or framing/protocol errors so
+                        // a corrupted stream cannot poison subsequent polls or abort the broker.
+                        log::debug!("Dropping parent connection after read error: {e:?}");
                         self.parent.take();
                         break;
-                    }
-
-                    Err(e) => {
-                        log::debug!("An error occurred and was not expected.");
-                        return Err(e);
                     }
                 }
             }
@@ -597,20 +592,12 @@ where
                         break;
                     }
 
-                    Err(Error::OsError(e, _, _)) => {
-                        // most likely the parent disconnected. drop the connection
-                        log::error!(
-                            "The child disconnected. We won't try to communicate with it again."
-                        );
-                        log::error!("Error: {e:?}");
+                    Err(e) => {
+                        // Drop the offending child connection on IO or framing/protocol errors so
+                        // a single misbehaving peer cannot stall or abort the broker.
+                        log::error!("Dropping child {child_id:?} after read error: {e:?}");
                         ids_to_remove.push(*child_id);
                         break;
-                    }
-
-                    Err(e) => {
-                        // Other error
-                        log::debug!("An error occurred and was not expected.");
-                        return Err(e);
                     }
                 }
             }

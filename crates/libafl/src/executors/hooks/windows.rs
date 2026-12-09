@@ -140,7 +140,9 @@ pub mod windows_exception_handler {
         events::{EventFirer, EventRestarter},
         executors::{
             Executor, ExitKind, HasObservers,
-            hooks::inprocess::{GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData},
+            hooks::inprocess::{
+                CURRENT_PANIC_HANDLER, GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData,
+            },
             inprocess::{HasInProcessHooks, run_observers_and_save_state},
         },
         feedbacks::Feedback,
@@ -159,11 +161,6 @@ pub mod windows_exception_handler {
         _data: &mut InProcessExecutorHandlerData,
     ) {
     }*/
-
-    /// # Safety
-    /// `data` must point to a valid, exclusively accessed `InProcessExecutorHandlerData` whose
-    /// non-null pointers match the concrete types expected by the monomorphized panic handler.
-    pub(crate) type PanicHandlerFuncPtr = unsafe fn(*mut InProcessExecutorHandlerData);
 
     fn inproc_exceptions() -> Vec<ExceptionCode> {
         let crash_list = CRASH_EXCEPTIONS.to_vec();
@@ -293,15 +290,12 @@ pub mod windows_exception_handler {
         ONCE.call_once(|| {
             let old_hook = panic::take_hook();
             panic::set_hook(Box::new(move |panic_info| {
-                // # Safety
-                // `GLOBAL_STATE` is accessed on the panicking fuzzing thread, and `panic_handler`
-                // is either null or a `PanicHandlerFuncPtr` set by `InProcessHooks::pre_exec`.
-                unsafe {
-                    let data = &raw mut GLOBAL_STATE;
-                    if !(*data).panic_handler.is_null() {
-                        let func: PanicHandlerFuncPtr = transmute((*data).panic_handler);
-                        func(data);
-                    }
+                if let Some(func) = CURRENT_PANIC_HANDLER.get() {
+                    // # Safety
+                    // `CURRENT_PANIC_HANDLER` is thread-local and only populated during
+                    // `InProcessHooks::pre_exec`..`post_exec` on the fuzzing thread with a
+                    // `PanicHandlerFuncPtr` matching `GLOBAL_STATE`'s concrete types.
+                    unsafe { func(&raw mut GLOBAL_STATE) };
                 }
                 old_hook(panic_info);
             }));

@@ -15,7 +15,9 @@ pub mod unix_signal_handler {
         events::{EventFirer, EventRestarter},
         executors::{
             Executor, ExitKind, HasObservers, common_signals,
-            hooks::inprocess::{GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData},
+            hooks::inprocess::{
+                CURRENT_PANIC_HANDLER, GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData,
+            },
             inprocess::{HasInProcessHooks, run_observers_and_save_state},
         },
         feedbacks::Feedback,
@@ -40,11 +42,6 @@ pub mod unix_signal_handler {
         _data: &mut InProcessExecutorHandlerData,
     ) {
     }*/
-
-    /// # Safety
-    /// `data` must point to a valid, exclusively accessed `InProcessExecutorHandlerData` whose
-    /// non-null pointers match the concrete types expected by the monomorphized panic handler.
-    pub(crate) type PanicHandlerFuncPtr = unsafe fn(*mut InProcessExecutorHandlerData);
 
     impl SignalHandler for crate::executors::hooks::inprocess::InProcessSignalHandler {
         /// # Safety
@@ -152,9 +149,9 @@ pub mod unix_signal_handler {
                 libc::exit(SIGNAL_RECURSION_EXIT);
             }
             if (*data).is_valid() {
+                let input = (*data).take_current_input::<I>();
                 let executor = (*data).executor_mut::<E>();
                 let state = (*data).state_mut::<S>();
-                let input = (*data).take_current_input::<I>();
                 let fuzzer = (*data).fuzzer_mut::<Z>();
                 let event_mgr = (*data).event_mgr_mut::<EM>();
                 run_observers_and_save_state::<E, EM, I, OF, S, Z>(
@@ -177,15 +174,12 @@ pub mod unix_signal_handler {
             let old_hook = panic::take_hook();
             panic::set_hook(Box::new(move |panic_info| {
                 old_hook(panic_info);
-                // # Safety
-                // `GLOBAL_STATE` is accessed on the panicking fuzzing thread, and `panic_handler`
-                // is either null or a `PanicHandlerFuncPtr` set by `InProcessHooks::pre_exec`.
-                unsafe {
-                    let data = &raw mut GLOBAL_STATE;
-                    if !(*data).panic_handler.is_null() {
-                        let func: PanicHandlerFuncPtr = transmute((*data).panic_handler);
-                        func(data);
-                    }
+                if let Some(func) = CURRENT_PANIC_HANDLER.get() {
+                    // # Safety
+                    // `CURRENT_PANIC_HANDLER` is thread-local and only populated during
+                    // `InProcessHooks::pre_exec`..`post_exec` on the fuzzing thread with a
+                    // `PanicHandlerFuncPtr` matching `GLOBAL_STATE`'s concrete types.
+                    unsafe { func(&raw mut GLOBAL_STATE) };
                 }
             }));
         });
@@ -237,8 +231,9 @@ pub mod unix_signal_handler {
         I: Input + Clone,
     {
         unsafe {
-            // this stuff is for batch timeout
-            if !data.executor_ptr.is_null()
+            // this stuff is for batch timeout; avoid forming `&mut E` on nested signal entry
+            if data.signal_handler_depth == 1
+                && !data.executor_ptr.is_null()
                 && data
                     .executor_mut::<E>()
                     .inprocess_hooks_mut()
@@ -252,11 +247,11 @@ pub mod unix_signal_handler {
                 return;
             }
 
+            let input = data.take_current_input::<I>();
             let executor = data.executor_mut::<E>();
             let state = data.state_mut::<S>();
             let event_mgr = data.event_mgr_mut::<EM>();
             let fuzzer = data.fuzzer_mut::<Z>();
-            let input = data.take_current_input::<I>();
 
             log::error!("Timeout in fuzz run.");
 
@@ -305,12 +300,12 @@ pub mod unix_signal_handler {
 
             log::error!("Crashed with {signal}");
             if data.is_valid() {
+                let input = data.take_current_input::<I>();
                 let executor = data.executor_mut::<E>();
                 // disarms timeout in case of timeout
                 let state = data.state_mut::<S>();
                 let event_mgr = data.event_mgr_mut::<EM>();
                 let fuzzer = data.fuzzer_mut::<Z>();
-                let input = data.take_current_input::<I>();
 
                 log::error!("Child crashed!");
 

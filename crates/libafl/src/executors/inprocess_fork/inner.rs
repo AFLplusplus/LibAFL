@@ -161,16 +161,15 @@ where
 
     pub(super) unsafe fn post_run_target_child(
         &mut self,
-        fuzzer: &mut Z,
+        _fuzzer: &mut Z,
         state: &mut S,
-        mgr: &mut EM,
+        _mgr: &mut EM,
         input: &I,
     ) {
         // # Safety
-        // Runs in the forked child after `leave_target` and observer teardown; `libc::_exit(0)`
+        // Runs in the forked child after `leave_or_wait()` and observer teardown; `libc::_exit(0)`
         // terminates the child process immediately without unwinding or duplicating parent state.
         unsafe {
-            self.leave_target(fuzzer, state, mgr, input);
             self.hooks.post_exec_all(state, input);
 
             self.observers
