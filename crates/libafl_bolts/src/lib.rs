@@ -274,9 +274,9 @@ pub static LIBAFL_STDOUT_LOGGER: SimpleStdoutLogger = SimpleStdoutLogger::new();
 /// A logger we can use log to raw fds.
 #[cfg(all(unix, feature = "std"))]
 // # Safety
-// `LIBAFL_RAWFD_LOGGER` is private and only registered via `SimpleFdLogger::set_logger`, which
-// replaces the placeholder stdout fd `1` with a caller-validated open fd before any log write.
-static LIBAFL_RAWFD_LOGGER: SimpleFdLogger = unsafe { SimpleFdLogger::new(1) };
+// `LIBAFL_RAWFD_LOGGER` is private and initialized to `-1` (inactive, skipped by `log()`).
+// `SimpleFdLogger::set_logger` atomically claims `-1 -> log_fd` with a caller-validated open fd.
+static LIBAFL_RAWFD_LOGGER: SimpleFdLogger = unsafe { SimpleFdLogger::new(-1) };
 
 /// A simple logger struct that logs to stdout when used with [`log::set_logger`].
 #[derive(Debug)]
@@ -355,16 +355,13 @@ pub fn get_thread_id() -> u64 {
 
 #[cfg(target_vendor = "apple")]
 #[must_use]
-/// Return thread ID without using TLS
+/// Return thread ID via Darwin `pthread_threadid_np`
 pub fn get_thread_id() -> u64 {
     let mut tid = 0u64;
     // # Safety
-    // Passing `thread = 0` queries the calling thread's kernel ID into valid stack storage `tid`
-    // without accessing TLS.
-    unsafe {
-        libc::pthread_threadid_np(0, &raw mut tid);
-    }
-    tid
+    // Passing `thread = 0` queries the calling thread's kernel ID into valid stack storage `tid`.
+    let rc = unsafe { libc::pthread_threadid_np(0, &raw mut tid) };
+    if rc == 0 { tid } else { 0 }
 }
 
 #[cfg(feature = "std")]
@@ -552,7 +549,7 @@ impl SimpleFdLogger {
     ///
     /// # Safety
     /// `fd` must remain a valid open file descriptor writable for as long as this logger is used.
-    pub unsafe fn set_fd(&self, fd: RawFd) {
+    pub unsafe fn set_fd(&mut self, fd: RawFd) {
         self.fd.store(fd, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -561,16 +558,27 @@ impl SimpleFdLogger {
     /// # Safety
     /// `log_fd` must remain a valid open file descriptor writable for the remainder of the process.
     pub unsafe fn set_logger(log_fd: RawFd) -> Result<(), Error> {
+        use core::sync::atomic::Ordering;
+
         if log_fd < 0 {
             return Err(Error::illegal_argument("log_fd must be non-negative"));
         }
-        let prev = LIBAFL_RAWFD_LOGGER
+        if LIBAFL_RAWFD_LOGGER
             .fd
-            .swap(log_fd, core::sync::atomic::Ordering::Relaxed);
+            .compare_exchange(-1, log_fd, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::illegal_state(
+                "Logger fd has already been initialized",
+            ));
+        }
         log::set_logger(&LIBAFL_RAWFD_LOGGER).map_err(|err| {
-            LIBAFL_RAWFD_LOGGER
-                .fd
-                .store(prev, core::sync::atomic::Ordering::Relaxed);
+            let _reset = LIBAFL_RAWFD_LOGGER.fd.compare_exchange(
+                log_fd,
+                -1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             Error::illegal_state(format!("Could not set logger: {err:?}"))
         })
     }

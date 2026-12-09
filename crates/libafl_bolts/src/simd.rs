@@ -251,12 +251,15 @@ impl VectorType for wide::u8x16 {
         Self::new(arr[0..Self::N].try_into().unwrap())
     }
 
+    #[inline]
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-        let (hist, map) = (&hist[base..][..Self::N], &map[base..][..Self::N]);
-        for offset in 0..Self::N {
-            if map[offset] > hist[offset] {
-                novelties.push(base + offset);
-            }
+        let hist_v = Self::from_slice(&hist[base..]);
+        let map_v = Self::from_slice(&map[base..]);
+        let mut mask = (!map_v.max(hist_v).simd_eq(hist_v)).to_bitmask();
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            novelties.push(base + offset);
+            mask &= mask - 1;
         }
     }
 
@@ -289,15 +292,15 @@ impl VectorType for wide::u8x32 {
         Self::new(arr[0..Self::N].try_into().unwrap())
     }
 
+    #[inline]
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-        let (hist, map) = (&hist[base..][..Self::N], &map[base..][..Self::N]);
-        // Split into two 16-byte loops so LLVM vectorizes both.
-        for range in [0..Self::N / 2, Self::N / 2..Self::N] {
-            for offset in range {
-                if map[offset] > hist[offset] {
-                    novelties.push(base + offset);
-                }
-            }
+        let hist_v = Self::from_slice(&hist[base..]);
+        let map_v = Self::from_slice(&map[base..]);
+        let mut mask = (!map_v.max(hist_v).simd_eq(hist_v)).to_bitmask();
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            novelties.push(base + offset);
+            mask &= mask - 1;
         }
     }
 
@@ -505,7 +508,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wide")]
     #[should_panic(expected = "out of range")]
     fn test_novelties_bounds_checked() {
         let mut out = Vec::new();
@@ -513,7 +515,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wide")]
     #[should_panic(expected = "out of range")]
     fn test_novelties_u8x32_overflow_checked() {
         let mut out = Vec::new();
@@ -521,7 +522,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wide")]
     fn test_novelties_u8x32_both_halves() {
         let hist = [1u8; 32];
         let mut map = [1u8; 32];

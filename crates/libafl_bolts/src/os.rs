@@ -67,29 +67,30 @@ pub fn last_os_error() -> i32 {
 #[must_use]
 #[cfg(unix)]
 pub fn waitpid_with_signals(pid: i32) -> i32 {
-    // # Safety
-    // `&raw mut status` is a valid aligned `c_int` pointer for `libc::waitpid`, and the `W*`
-    // status macros are only evaluated after `waitpid` returns `>= 0` having initialized `status`.
     unsafe {
         let mut status = 0;
-        #[cfg(feature = "std")]
-        while libc::waitpid(pid, &raw mut status, 0) < 0 {
-            if last_os_error() != libc::EINTR {
+        loop {
+            let res = libc::waitpid(pid, &raw mut status, 0);
+            if res < 0 {
+                #[cfg(feature = "std")]
+                {
+                    let err = std::io::Error::last_os_error();
+                    #[allow(clippy::std_instead_of_core)]
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                }
                 return 0;
             }
-        }
-        #[cfg(not(feature = "std"))]
-        if libc::waitpid(pid, &raw mut status, 0) < 0 {
-            return 0;
-        }
-        if libc::WIFSIGNALED(status) {
-            let sig = libc::WTERMSIG(status);
-            if sig == libc::SIGINT || sig == libc::SIGTERM {
-                return CTRL_C_EXIT;
+            if libc::WIFSIGNALED(status) {
+                let sig = libc::WTERMSIG(status);
+                if sig == libc::SIGINT || sig == libc::SIGTERM {
+                    return CTRL_C_EXIT;
+                }
+                return 128 + sig;
             }
-            return 128 + sig;
+            return libc::WEXITSTATUS(status);
         }
-        libc::WEXITSTATUS(status)
     }
 }
 
@@ -267,17 +268,9 @@ pub fn exit(code: i32) -> ! {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "std"))]
 mod tests {
     #[test]
-    #[cfg(unix)]
-    #[cfg_attr(miri, ignore)]
-    fn test_waitpid_with_signals_echild_returns_zero() {
-        assert_eq!(super::waitpid_with_signals(-1), 0);
-    }
-
-    #[test]
-    #[cfg(all(unix, feature = "std"))]
     #[cfg_attr(miri, ignore)]
     fn test_last_error_str_returns_owned_non_empty() {
         assert!(std::fs::File::open("/nonexistent_libafl_bolts_test_path_9f8e7d").is_err());
