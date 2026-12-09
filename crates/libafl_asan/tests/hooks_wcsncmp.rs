@@ -8,6 +8,8 @@ mod tests {
 
     #[test]
     fn test_wcsncmp_zero_length() {
+        // # Safety
+        // `wcsncmp` returns 0 immediately without dereferencing either pointer when `n == 0`.
         let ret = unsafe { wcsncmp(null(), null(), 0) };
         assert_eq!(ret, 0);
     }
@@ -184,6 +186,11 @@ mod tests {
     fn test_wcsncmp_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // All buffers (`p1`, `p2`, `short`, `nul_buf`) are allocated via `asan_alloc` with
+        // `wchar_t` alignment and initialized before comparison: `p1`/`p2` have 4 elements for
+        // `n = 4`, `short` mismatches `widecstr!("a")` at index 0, `nul_buf` is NUL-terminated at
+        // index 2, `min_w`/`pos_w` are valid arrays, and every `asan_alloc` buffer is freed once.
         unsafe {
             let elem_sz = size_of::<wchar_t>();
             let align = align_of::<wchar_t>().max(8);

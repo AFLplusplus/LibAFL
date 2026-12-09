@@ -260,12 +260,18 @@ fn fuzz(
 
     // Create an observation channel using the coverage map
     // We don't use the hitcounts (see the Cargo.toml, we use pcguard_edges)
+    // # Safety
+    // `EDGES_MAP` is a valid `'static` coverage buffer initialized by `libafl_targets`, and this
+    // is the sole observer referencing it in the single-threaded fuzzer client process.
     let edges_observer =
         HitcountsMapObserver::new(unsafe { std_edges_map_observer("edges") }).track_indices();
 
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
+    // # Safety
+    // `libafl_cmplog_map_ptr` points to the `'static` `libafl_cmplog_map` initialized by
+    // `libafl_targets`, and this is the sole `CmpLogObserver` in this client process.
     let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
     let map_feedback = MaxMapFeedback::new(&edges_observer);

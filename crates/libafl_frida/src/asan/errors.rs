@@ -654,6 +654,9 @@ impl AsanErrorsObserver {
     /// The pointer *must* outlive this [`AsanErrorsObserver`]'s lifetime.
     #[must_use]
     pub unsafe fn from_ptr(errors: *const AsanErrors) -> Self {
+        // # Safety
+        // The caller of `from_ptr` guarantees `errors` is non-null, aligned, and points to a
+        // valid `AsanErrors` that outlives this `AsanErrorsObserver`.
         Self::Ptr(unsafe { OwnedPtr::from_raw(errors) })
     }
 

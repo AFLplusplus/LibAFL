@@ -234,10 +234,12 @@ where
     OTB: MatchName,
     DOT: DifferentialObserversTuple<OTA, OTB, I, S> + MatchName,
 {
+    #[inline]
     fn pre_exec_all(&mut self, state: &mut S, input: &I) -> Result<(), Error> {
         self.differential.pre_exec_all(state, input)
     }
 
+    #[inline]
     fn post_exec_all(
         &mut self,
         state: &mut S,
@@ -251,12 +253,14 @@ where
 impl<A, B, DOT, OTA, OTB> Deref for ProxyObserversTuple<A, B, DOT, OTA, OTB> {
     type Target = DOT;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.differential
     }
 }
 
 impl<A, B, DOT, OTA, OTB> DerefMut for ProxyObserversTuple<A, B, DOT, OTA, OTB> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.differential
     }
@@ -270,47 +274,42 @@ where
     OTB: MatchName,
     DOT: MatchName,
 {
+    #[inline]
     #[expect(deprecated)]
     fn match_name<T>(&self, name: &str) -> Option<&T> {
-        let found = match &self.inner {
-            ProxyObserversInner::Live { primary, secondary } => primary
-                .observers()
-                .into_inner()
-                .match_name::<T>(name)
-                .or_else(|| secondary.observers().into_inner().match_name::<T>(name)),
-            ProxyObserversInner::Owned { primary, secondary } => primary
-                .match_name::<T>(name)
-                .or_else(|| secondary.match_name::<T>(name)),
+        let (primary, secondary) = match &self.inner {
+            ProxyObserversInner::Live { primary, secondary } => (
+                primary.observers().into_inner(),
+                secondary.observers().into_inner(),
+            ),
+            ProxyObserversInner::Owned { primary, secondary } => (&**primary, &**secondary),
         };
-        found.or_else(|| self.differential.match_name::<T>(name))
+        if let Some(t) = primary.match_name::<T>(name) {
+            return Some(t);
+        }
+        if let Some(t) = secondary.match_name::<T>(name) {
+            return Some(t);
+        }
+        self.differential.match_name::<T>(name)
     }
 
+    #[inline]
     #[expect(deprecated)]
     fn match_name_mut<T>(&mut self, name: &str) -> Option<&mut T> {
-        let found = match &mut self.inner {
-            ProxyObserversInner::Live { primary, secondary } => {
-                if let Some(t) = primary
-                    .observers_mut()
-                    .into_inner()
-                    .match_name_mut::<T>(name)
-                {
-                    Some(t)
-                } else {
-                    secondary
-                        .observers_mut()
-                        .into_inner()
-                        .match_name_mut::<T>(name)
-                }
-            }
-            ProxyObserversInner::Owned { primary, secondary } => {
-                if let Some(t) = primary.match_name_mut::<T>(name) {
-                    Some(t)
-                } else {
-                    secondary.match_name_mut::<T>(name)
-                }
-            }
+        let (primary, secondary) = match &mut self.inner {
+            ProxyObserversInner::Live { primary, secondary } => (
+                primary.observers_mut().into_inner(),
+                secondary.observers_mut().into_inner(),
+            ),
+            ProxyObserversInner::Owned { primary, secondary } => (&mut **primary, &mut **secondary),
         };
-        found.or_else(|| self.differential.match_name_mut::<T>(name))
+        if let Some(t) = primary.match_name_mut::<T>(name) {
+            return Some(t);
+        }
+        if let Some(t) = secondary.match_name_mut::<T>(name) {
+            return Some(t);
+        }
+        self.differential.match_name_mut::<T>(name)
     }
 }
 

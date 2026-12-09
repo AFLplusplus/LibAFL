@@ -10,6 +10,10 @@ mod tests {
 
         let (mut reader, writer) = std::io::pipe().unwrap();
         let mut out = [0u8; 4];
+        // # Safety
+        // `asan_alloc(4, 8)` provides a 4-byte buffer initialized to `"pong"` for `write` to the
+        // live `writer` fd; `src.add(4)` is a valid one-past-the-end pointer for a 0-byte write,
+        // and `asan_dealloc` releases `src` after all writes complete.
         unsafe {
             let src = asan_alloc(4, 8) as *mut u8;
             core::slice::from_raw_parts_mut(src, 4).copy_from_slice(b"pong");

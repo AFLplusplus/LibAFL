@@ -19,10 +19,16 @@ impl Function for FunctionFgets {
 static FGETS_ADDR: AtomicGuestAddr = AtomicGuestAddr::new();
 
 /// # Safety
-/// See man pages
+/// If `stream` is non-null, it must point to a valid open `FILE` object. If `n > 0` and `buf`
+/// is non-null, `buf` must be valid for writes of at least `n` bytes, and the ASan runtime and
+/// underlying libc `fgets` symbol must be initialized.
 #[cfg_attr(not(feature = "test"), unsafe(no_mangle))]
 #[cfg_attr(feature = "test", unsafe(export_name = "patch_fgets"))]
 pub unsafe extern "C" fn fgets(buf: *mut c_char, n: c_int, stream: *mut FILE) -> *mut c_char {
+    // # Safety
+    // Null `stream` or `buf` (when `n > 0`) triggers `asan_panic` with static NUL-terminated
+    // messages; `asan_store` and `asan_load` validate the `n`-byte buffer and `FILE` struct, and
+    // `FunctionFgets::as_ptr` reconstructs the resolved libc `fgets` symbol for the FFI call.
     unsafe {
         trace!("fgets - buf: {buf:p}, n: {n:#x}, stream: {stream:p}");
 

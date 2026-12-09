@@ -61,6 +61,8 @@ pub use __afl_sharedmem_fuzzing as SHM_FUZZING;
 /// Check if we have enabled autotokens
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) fn has_autotokens() -> bool {
+    // # Safety
+    // `__token_start` and `__token_stop` are extern C statics initialized at link/startup time.
     unsafe {
         !__token_start.is_null()
             && !__token_stop.is_null()
@@ -182,6 +184,9 @@ where
 /// if built with the `pointer_maps` feature.
 #[must_use]
 pub fn edges_map_mut_ptr() -> *mut u8 {
+    // # Safety
+    // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global loaded atomically, and
+    // `&raw mut EDGES_MAP` forms a raw pointer to the static array without creating a reference.
     unsafe {
         if cfg!(feature = "pointer_maps") {
             let ptr = core::sync::atomic::AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR)
@@ -204,6 +209,8 @@ pub fn edges_map_mut_ptr() -> *mut u8 {
 ))]
 #[must_use]
 pub fn edges_max_num() -> usize {
+    // # Safety
+    // `MAX_EDGES_FOUND` is a `'static`, naturally aligned `usize` accessed via atomic operations.
     let max_edges = unsafe {
         core::sync::atomic::AtomicUsize::from_ptr(&raw mut MAX_EDGES_FOUND)
             .load(core::sync::atomic::Ordering::Relaxed)
@@ -271,6 +278,9 @@ mod swap {
             let first_name = first.name().clone();
             let second_name = second.name().clone();
             let name = Cow::from(format!("differential_{first_name}_{second_name}"));
+            // # Safety
+            // `first.map_mut()` yields a non-null aligned slice pointer valid for `len` bytes; the
+            // caller guarantees the backing map outlives `'a` without concurrent mutable aliasing.
             let (first_map, first_ptr) = unsafe {
                 let slice = first.map_mut();
                 let ptr = slice.as_mut_ptr();
@@ -280,6 +290,9 @@ mod swap {
                     (!slice.is_empty()).then(|| NonNull::new(ptr)).flatten(),
                 )
             };
+            // # Safety
+            // `second.map_mut()` yields a non-null aligned slice pointer valid for `len` bytes; the
+            // caller guarantees the backing map outlives `'b` without concurrent mutable aliasing.
             let (second_map, second_ptr) = unsafe {
                 let slice = second.map_mut();
                 let ptr = slice.as_mut_ptr();
@@ -342,6 +355,10 @@ mod swap {
                     "Deserialized DifferentialAFLMapSwapObserver cannot update EDGES_MAP_PTR",
                 ));
             };
+            // # Safety
+            // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global updated atomically
+            // to `ptr`, which `DifferentialAFLMapSwapObserver::new`'s caller guarantees stays
+            // valid.
             unsafe {
                 core::sync::atomic::AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR)
                     .store(ptr.as_ptr(), core::sync::atomic::Ordering::Relaxed);
@@ -355,6 +372,10 @@ mod swap {
                     "Deserialized DifferentialAFLMapSwapObserver cannot update EDGES_MAP_PTR",
                 ));
             };
+            // # Safety
+            // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global updated atomically
+            // to `ptr`, which `DifferentialAFLMapSwapObserver::new`'s caller guarantees stays
+            // valid.
             unsafe {
                 core::sync::atomic::AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR)
                     .store(ptr.as_ptr(), core::sync::atomic::Ordering::Relaxed);
@@ -373,6 +394,9 @@ mod swap {
 
         impl Drop for RestoreEdgesPtr {
             fn drop(&mut self) {
+                // # Safety
+                // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global restored
+                // atomically.
                 unsafe {
                     AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR).store(self.0, Ordering::Relaxed);
                 }
@@ -382,6 +406,9 @@ mod swap {
         #[test]
         #[cfg_attr(miri, ignore)]
         fn test_differential_afl_map_swap_observer_swaps_and_rejects_deserialized() {
+            // # Safety
+            // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global read via atomic
+            // load.
             let _restore = RestoreEdgesPtr(unsafe {
                 AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR).load(Ordering::Relaxed)
             });
@@ -390,8 +417,15 @@ mod swap {
             let ptr1 = buf1.as_mut_ptr();
             let ptr2 = buf2.as_mut_ptr();
 
+            // # Safety
+            // `ptr1` points to `buf1`, a live 64-byte stack array that outlives `obs1` and `diff`.
             let mut obs1 = unsafe { StdMapObserver::from_mut_ptr("m1", ptr1, buf1.len()) };
+            // # Safety
+            // `ptr2` points to `buf2`, a live 64-byte stack array that outlives `obs2` and `diff`.
             let mut obs2 = unsafe { StdMapObserver::from_mut_ptr("m2", ptr2, buf2.len()) };
+            // # Safety
+            // `obs1` and `obs2` wrap disjoint stack buffers `buf1` and `buf2` that outlive `diff`,
+            // and no instrumented target executes concurrently during this unit test.
             let mut diff = unsafe { DifferentialAFLMapSwapObserver::new(&mut obs1, &mut obs2) };
 
             <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_first(
@@ -400,6 +434,8 @@ mod swap {
             )
             .unwrap();
             assert_eq!(
+                // # Safety
+                // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global read atomically.
                 unsafe { AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR).load(Ordering::Relaxed) },
                 ptr1
             );
@@ -410,6 +446,8 @@ mod swap {
             )
             .unwrap();
             assert_eq!(
+                // # Safety
+                // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global read atomically.
                 unsafe { AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR).load(Ordering::Relaxed) },
                 ptr2
             );

@@ -465,24 +465,51 @@ impl Listener {
 }
 
 /// Get sharedmem from a page
+///
+/// # Safety
+/// `afl_shmem` must back a live mapping of at least `size_of::<LlmpPage>()` bytes aligned to
+/// `LlmpPage`.
 #[inline]
 #[expect(clippy::cast_ptr_alignment)]
 unsafe fn shmem2page_mut<SHM: ShMem>(afl_shmem: &mut SHM) -> *mut LlmpPage {
     afl_shmem.as_mut_ptr() as *mut LlmpPage
 }
 
+/// Returns a mutable pointer to the first [`LlmpMsg`] slot right after the [`LlmpPage`] header.
+///
+/// # Safety
+/// `page` must point to a live shared-memory allocation of at least `LLMP_PAGE_HEADER_LEN` bytes
+/// aligned to `LlmpMsg`.
 #[inline]
 const unsafe fn llmp_page_messages_mut_ptr(page: *mut LlmpPage) -> *mut LlmpMsg {
+    // # Safety
+    // The caller guarantees `page` is valid for at least `LLMP_PAGE_HEADER_LEN` bytes, keeping
+    // `byte_add` within the same allocation and aligned for `LlmpMsg`.
     unsafe { page.byte_add(LLMP_PAGE_HEADER_LEN).cast::<LlmpMsg>() }
 }
 
+/// Returns a mutable pointer to the payload buffer immediately following an [`LlmpMsg`] header.
+///
+/// # Safety
+/// `msg` must point to a full [`LlmpMsg`] header inside a live allocation so advancing past the
+/// header remains in-bounds (or one-past-the-end for zero-length payloads).
 #[inline]
 const unsafe fn llmp_msg_buf_mut_ptr(msg: *mut LlmpMsg) -> *mut u8 {
+    // # Safety
+    // The caller guarantees `msg` points to a complete `LlmpMsg` header within the mapped page, so
+    // adding `size_of::<LlmpMsg>()` stays within the allocation bounds.
     unsafe { (msg as *mut u8).add(size_of::<LlmpMsg>()) }
 }
 
+/// Writes [`LlmpPayloadSharedMapInfo`] fields into `dst` without alignment or padding assumptions.
+///
+/// # Safety
+/// `dst` must be valid for writes of `size_of::<LlmpPayloadSharedMapInfo>()` bytes.
 #[inline]
 unsafe fn write_shared_map_info(dst: *mut u8, map_size: usize, shm_str: [u8; 20]) {
+    // # Safety
+    // The caller guarantees `dst` has space for `LlmpPayloadSharedMapInfo`, and `[u8; N]` casts
+    // have alignment 1 so both field writes are aligned and in-bounds.
     unsafe {
         dst.add(offset_of!(LlmpPayloadSharedMapInfo, map_size))
             .cast::<[u8; size_of::<usize>()]>()
@@ -496,6 +523,10 @@ unsafe fn write_shared_map_info(dst: *mut u8, map_size: usize, shm_str: [u8; 20]
 const _: () = assert!(size_of::<LlmpMsg>().is_multiple_of(align_of::<usize>()));
 
 /// Volatile-copies `len` payload bytes from `src_msg` into `dst` to avoid shared-memory aliasing UB.
+///
+/// # Safety
+/// `src_msg` must be aligned to `usize` and valid for volatile reads across
+/// `size_of::<LlmpMsg>() + len` bytes that do not overlap `dst`'s heap allocation.
 #[inline]
 unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, len: usize) {
     const WORD: usize = size_of::<usize>();
@@ -507,10 +538,16 @@ unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, 
     }
     dst.reserve(len);
     let dst_ptr = dst.as_mut_ptr();
+    // # Safety
+    // `src_msg` is `usize`-aligned, `size_of::<LlmpMsg>()` is a multiple of `align_of::<usize>()`,
+    // and the caller guarantees `src_msg` is valid past its header.
     let src_words = unsafe { src_msg.cast::<usize>().byte_add(size_of::<LlmpMsg>()) };
     let mut offset = 0;
     let mut chunk = [0usize; 4];
     while offset + CHUNK <= len {
+        // # Safety
+        // `offset` is `WORD`-aligned with `offset + CHUNK <= len`, so 4 `usize` words are readable
+        // from `src_words`, and `dst_ptr` has `len` reserved non-overlapping bytes.
         unsafe {
             let s = src_words.byte_add(offset);
             for (i, slot) in chunk.iter_mut().enumerate() {
@@ -521,6 +558,9 @@ unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, 
         offset += CHUNK;
     }
     while offset + WORD <= len {
+        // # Safety
+        // `offset` is `WORD`-aligned with `offset + WORD <= len`, keeping the volatile word read
+        // and `[u8; WORD]` destination write aligned and within bounds.
         unsafe {
             let w = ptr::read_volatile(src_words.byte_add(offset));
             dst_ptr
@@ -532,6 +572,9 @@ unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, 
     }
     let src_bytes = src_words.cast::<u8>();
     while offset < len {
+        // # Safety
+        // `offset < len` guarantees both `src_bytes.add(offset)` and `dst_ptr.add(offset)` are
+        // in-bounds of the message payload and `dst`'s reserved capacity respectively.
         unsafe {
             dst_ptr
                 .add(offset)
@@ -539,6 +582,9 @@ unsafe fn copy_msg_payload_volatile(src_msg: *const LlmpMsg, dst: &mut Vec<u8>, 
         }
         offset += 1;
     }
+    // # Safety
+    // `dst.reserve(len)` after `dst.clear()` allocated at least `len` bytes, and the loops above
+    // initialized every byte in `0..len`.
     unsafe {
         dst.set_len(len);
     }
@@ -549,6 +595,9 @@ fn checked_msg_page_offset<SHM: ShMem>(
     map: &LlmpSharedMap<SHM>,
     msg: *const LlmpMsg,
 ) -> Option<usize> {
+    // # Safety
+    // `map.page()` only returns the stored base pointer of `map`'s live shared-memory mapping for
+    // integer address comparison without dereferencing it.
     let offset = (msg as usize).checked_sub(unsafe { map.page() } as usize)?;
     (msg.is_aligned()
         && offset >= LLMP_PAGE_HEADER_LEN
@@ -701,6 +750,10 @@ unsafe fn llmp_page_init<SHM: ShMem>(
     sender_id: ClientId,
     allow_reinit: bool,
 ) -> *mut LlmpPage {
+    // # Safety
+    // The assertion below verifies `shmem` is aligned to `LlmpPage` and large enough for both
+    // `LlmpPage` and an `EOP` message (including the initial `LlmpMsg` sentinel), and the caller
+    // provides exclusive initialization access to the backing shared mapping.
     unsafe {
         #[cfg(feature = "llmp_debug")]
         log::trace!("llmp_page_init: shmem {shmem:?}");
@@ -737,7 +790,8 @@ unsafe fn llmp_page_init<SHM: ShMem>(
 /// Get the next pointer and make sure it's in the current page, and has enough space.
 ///
 /// # Safety
-/// Will dereference `last_msg`
+/// If `last_msg` is aligned and lies inside `map`'s message region, its [`LlmpMsg`] header must
+/// be initialized and valid for volatile reads of `buf_len_padded`.
 #[inline]
 unsafe fn llmp_next_msg_ptr_checked<SHM: ShMem>(
     map: &mut LlmpSharedMap<SHM>,
@@ -749,6 +803,9 @@ unsafe fn llmp_next_msg_ptr_checked<SHM: ShMem>(
             "last_msg is misaligned or outside sharedmap bounds",
         ));
     };
+    // # Safety
+    // `checked_msg_page_offset` verified `last_msg` is aligned and its full header fits inside
+    // `map`, and `off + alloc_size <= map.map_size` is checked before `page.byte_add(off)`.
     unsafe {
         let padded = ptr::read_volatile(&raw const (*last_msg).buf_len_padded);
         let next_off = usize::try_from(padded)
@@ -822,6 +879,9 @@ impl LlmpMsg {
     /// `this` and its `buf_len` payload bytes must be valid, initialized, and not concurrently mutated.
     #[must_use]
     pub unsafe fn as_slice_raw<'a>(this: *const Self) -> &'a [u8] {
+        // # Safety
+        // The caller guarantees `this` points to an initialized `LlmpMsg` followed by `buf_len`
+        // initialized, immutable payload bytes within the same allocation.
         unsafe {
             let ptr = (this as *const u8).add(size_of::<Self>());
             let len = usize::try_from(ptr::read_volatile(&raw const (*this).buf_len))
@@ -836,6 +896,9 @@ impl LlmpMsg {
     /// `this` and its `buf_len` payload bytes must be valid, initialized, and exclusively accessed.
     #[must_use]
     pub unsafe fn as_slice_mut_raw<'a>(this: *mut Self) -> &'a mut [u8] {
+        // # Safety
+        // The caller guarantees `this` points to an initialized `LlmpMsg` followed by `buf_len`
+        // initialized, exclusively borrowed payload bytes within the same allocation.
         unsafe {
             let ptr = (this as *mut u8).add(size_of::<Self>());
             let len = usize::try_from(ptr::read_volatile(&raw const (*this).buf_len))
@@ -848,6 +911,9 @@ impl LlmpMsg {
     fn checked_buf_len<SHM: ShMem>(this: *const Self, map: &LlmpSharedMap<SHM>) -> Option<usize> {
         let offset = checked_msg_page_offset(map, this)?;
         let max_buf_len = (map.map_size - offset - size_of::<LlmpMsg>()) as u64;
+        // # Safety
+        // `checked_msg_page_offset` verified `this` is aligned to `LlmpMsg` and its full header
+        // lies inside `map`'s live shared-memory mapping.
         let (buf_len, buf_len_padded) = unsafe {
             (
                 ptr::read_volatile(&raw const (*this).buf_len),
@@ -869,8 +935,13 @@ impl LlmpMsg {
         map: &'a LlmpSharedMap<SHM>,
     ) -> Result<&'a [u8], Error> {
         if let Some(len) = Self::checked_buf_len(ptr::from_ref(self), map) {
+            // # Safety
+            // `map.page()` returns `map`'s live base pointer with full page provenance.
             let page_ptr = unsafe { map.page().cast::<u8>() };
             let buf_addr = (ptr::from_ref(self) as usize) + size_of::<Self>();
+            // # Safety
+            // `checked_buf_len` verified the `len`-byte payload fits inside `map`, `with_addr`
+            // keeps page provenance, and the caller guarantees initialization and immutability.
             Ok(unsafe { slice::from_raw_parts(page_ptr.with_addr(buf_addr), len) })
         } else {
             Err(Error::illegal_state(
@@ -889,8 +960,13 @@ impl LlmpMsg {
         map: &'a mut LlmpSharedMap<SHM>,
     ) -> Result<&'a mut [u8], Error> {
         if let Some(len) = Self::checked_buf_len(ptr::from_ref(self), map) {
+            // # Safety
+            // `map.page_mut()` returns `map`'s live base pointer with mutable page provenance.
             let page_ptr = unsafe { map.page_mut().cast::<u8>() };
             let buf_addr = (ptr::from_ref(self) as usize) + size_of::<Self>();
+            // # Safety
+            // `checked_buf_len` verified the `len`-byte payload fits inside `map`, `with_addr`
+            // keeps mutable page provenance, and the caller guarantees exclusive access for `'a`.
             Ok(unsafe { slice::from_raw_parts_mut(page_ptr.with_addr(buf_addr), len) })
         } else {
             Err(Error::illegal_state(
@@ -1052,8 +1128,16 @@ pub struct LlmpPage {
 }
 
 impl LlmpPage {
+    /// Atomically records that a new receiver has attached to `this` page.
+    ///
+    /// # Safety
+    /// `this` must be non-null, aligned to `LlmpPage`, and point to a live, initialized
+    /// [`LlmpPage`] whose `receivers_joined_count` is only accessed atomically.
     #[inline]
     unsafe fn receiver_joined(this: *const Self) {
+        // # Safety
+        // The caller guarantees `this` points to an initialized `LlmpPage`, and
+        // `receivers_joined_count` is an `AtomicU16` field never mutably aliased.
         let count = unsafe { &(*this).receivers_joined_count };
         #[cfg(target_has_atomic = "16")]
         count.fetch_add(1, Ordering::AcqRel);
@@ -1064,8 +1148,16 @@ impl LlmpPage {
         );
     }
 
+    /// Ensures `receivers_joined_count` is at least `1` when reattaching to `this` page.
+    ///
+    /// # Safety
+    /// `this` must be non-null, aligned to `LlmpPage`, and point to a live, initialized
+    /// [`LlmpPage`] whose `receivers_joined_count` is only accessed atomically.
     #[inline]
     unsafe fn receiver_join_if_unjoined(this: *const Self) {
+        // # Safety
+        // The caller guarantees `this` points to an initialized `LlmpPage`, and
+        // `receivers_joined_count` is an `AtomicU16` field never mutably aliased.
         let count = unsafe { &(*this).receivers_joined_count };
         #[cfg(target_has_atomic = "16")]
         if count
@@ -1078,8 +1170,16 @@ impl LlmpPage {
         }
     }
 
+    /// Atomically records that a receiver has finished reading `this` page and transitioned away.
+    ///
+    /// # Safety
+    /// `this` must be non-null, aligned to `LlmpPage`, and point to a live, initialized
+    /// [`LlmpPage`] whose `receivers_left_count` is only accessed atomically.
     #[inline]
     unsafe fn receiver_left(this: *const Self) {
+        // # Safety
+        // The caller guarantees `this` points to an initialized `LlmpPage`, and
+        // `receivers_left_count` is an `AtomicU16` field never mutably aliased.
         let count = unsafe { &(*this).receivers_left_count };
         #[cfg(target_has_atomic = "16")]
         count.fetch_add(1, Ordering::AcqRel);
@@ -1213,6 +1313,9 @@ where
     ) -> Result<Self, Error> {
         let mut out_shmem = LlmpSharedMap::existing(current_out_shmem);
         let expected_size_total = out_shmem.map_size - LLMP_PAGE_HEADER_LEN;
+        // # Safety
+        // `LlmpSharedMap::existing` validated `out_shmem`'s alignment, header size, and magic, so
+        // `out_shmem.page()` points to a live, aligned `LlmpPage` for volatile header reads.
         let (size_used, client_id) = unsafe {
             let page = out_shmem.page();
             (
@@ -1251,7 +1354,16 @@ where
     /// For non zero-copy, we want to get rid of old pages with duplicate messages in the client
     /// eventually. This function sees if we can deallocate older pages.
     /// The broker would have informed us by setting the safe_to_unmap-flag.
+    ///
+    /// # Safety
+    /// `self.out_shmems` must be non-empty and hold live, initialized [`LlmpPage`] mappings
+    /// exclusively written by this sender.
     unsafe fn prune_old_pages(&mut self) {
+        // # Safety
+        // Every entry in `self.out_shmems` is an initialized `LlmpSharedMap` owned by this sender;
+        // `Acquire` loads of `receivers_left_count` before `receivers_joined_count` verify all
+        // receivers have left pruned pages, and any panic message allocated on the current page is
+        // aligned and in-bounds before `self.send`.
         unsafe {
             // Exclude the current page; load `left` before `joined` (both Acquire) to avoid ABA.
             let mut unmap_until_excl = 0;
@@ -1311,6 +1423,10 @@ where
         sender_id: ClientId,
         next_min_shmem_size: usize,
     ) -> Result<LlmpSharedMap<SHM>, Error> {
+        // # Safety
+        // Cached maps hold live, aligned `LlmpPage` allocations; loading `receivers_left_count` and
+        // `receivers_joined_count` with `Ordering::Acquire` ensures all previous receivers have
+        // exited before clearing `magic` and reinitializing exclusively via `llmp_page_init`.
         unsafe {
             // Find a cached shared map that all receivers have left (`left` loaded before `joined`).
             let cached_shmem = self
@@ -1421,6 +1537,9 @@ where
                 "Requested LLMP message size {buf_len} exceeds maximum {LLMP_MAX_ALLOC_BUF_LEN}"
             )));
         }
+        // # Safety
+        // `self.out_shmems` holds an initialized current page owned by this sender, and
+        // `alloc_next_if_space` enforces `!self.has_unsent_message` and bounds before writing.
         if let Some(msg) = unsafe { self.alloc_next_if_space(buf_len) } {
             return Ok(msg);
         }
@@ -1445,6 +1564,9 @@ where
     /// # Safety
     /// They msg pointer may no longer be used after `cancel_send`
     pub unsafe fn cancel_send(&mut self, msg: *mut LlmpMsg) {
+        // # Safety
+        // Asserting `self.has_unsent_message` and `llmp_msg_in_map(map, msg)` guarantees `msg` is
+        // an aligned, in-bounds, unpublished `LlmpMsg` header on the active sender page.
         unsafe {
             assert!(
                 self.has_unsent_message,
@@ -1568,6 +1690,9 @@ where
             )));
         }
 
+        // # Safety
+        // `self.alloc_next(buf.len())?` returns an aligned, unpublished `LlmpMsg` on the active
+        // page with `buf.len()` writable payload bytes disjoint from `buf`, committed by `send`.
         unsafe {
             let msg = self.alloc_next(buf.len())?;
             ptr::write_volatile(&raw mut (*msg).tag, tag);
@@ -1622,6 +1747,9 @@ where
     /// Only safe if you really really restart the page on everything connected
     /// No receiver should read from this page at a different location.
     pub unsafe fn reset(&mut self) {
+        // # Safety
+        // `current_out_shmem` backs a valid, aligned `LlmpPage`, and the caller guarantees no
+        // receiver concurrently reads from this page during reinitialization.
         unsafe {
             let current_out_shmem = self.out_shmems.last_mut().unwrap();
             current_out_shmem.page = llmp_page_init(&mut current_out_shmem.shmem, self.id, true);
@@ -1657,6 +1785,9 @@ where
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
     pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
+        // # Safety
+        // The caller guarantees single-threaded environment access, and `self.last_msg_sent` is
+        // either null or points to the last message committed on `current_out_shmem`.
         unsafe {
             let current_out_shmem = self.out_shmems.last().unwrap();
             current_out_shmem.write_to_env(env_name)?;
@@ -1689,6 +1820,9 @@ where
     /// If we are allowed to unmap this client
     pub fn safe_to_unmap(&self) -> bool {
         let current_out_shmem = self.out_shmems.last().unwrap();
+        // # Safety
+        // `current_out_shmem` holds a live, initialized `LlmpPage`, so reading its atomic
+        // `receivers_joined_count` field via `page()` is aligned and race-free.
         unsafe {
             (*current_out_shmem.page())
                 .receivers_joined_count
@@ -1701,6 +1835,9 @@ where
     /// # Safety
     /// If this method is called, the page may be unmapped before it is read by any receiver.
     pub unsafe fn mark_safe_to_unmap(&mut self) {
+        // # Safety
+        // `self.out_shmems` holds a live, initialized `LlmpPage`, and the caller accepts premature
+        // page-prune semantics when incrementing the atomic receiver join/leave counters.
         unsafe {
             let page = self.out_shmems.last_mut().unwrap().page_mut();
             LlmpPage::receiver_joined(page);
@@ -1712,7 +1849,16 @@ where
     /// The normal alloc will fail if there is not enough space for `buf_len_padded + EOP`
     /// So if [`Self::alloc_next`] fails, create new page if necessary, use this function,
     /// place `EOP`, commit `EOP`, reset, alloc again on the new space.
+    ///
+    /// # Safety
+    /// `self.out_shmems` must hold a live, initialized current page owned by this sender with no
+    /// unsent message pending and at least `EOP_MSG_SIZE` bytes reserved, and `self.last_msg_sent`
+    /// must be null or valid on that page.
     unsafe fn alloc_eop(&mut self) -> Result<*mut LlmpMsg, Error> {
+        // # Safety
+        // Asserting `size_used` alignment and `size_used + EOP_MSG_SIZE <= size_total` (plus
+        // `llmp_next_msg_ptr_checked` when `last_msg` is non-null) guarantees `ret` is an aligned,
+        // in-bounds, unpublished `LlmpMsg` slot on the active page.
         unsafe {
             let map = self.out_shmems.last_mut().unwrap();
             let size_total = map.map_size - LLMP_PAGE_HEADER_LEN;
@@ -1759,10 +1905,19 @@ where
     /// Intern: Will return a ptr to the next msg buf, or None if map is full.
     /// Never call [`Self::alloc_next`] without either sending or cancelling the last allocated message for this page!
     /// There can only ever be up to one message allocated per page at each given time.
+    ///
+    /// # Safety
+    /// `self.out_shmems` must hold a live, initialized current page exclusively written by this
+    /// sender with `!self.has_unsent_message`, and `self.last_msg_sent` must be null or valid on
+    /// that page.
     unsafe fn alloc_next_if_space(&mut self, buf_len: usize) -> Option<*mut LlmpMsg> {
         if buf_len > LLMP_MAX_ALLOC_BUF_LEN {
             return None;
         }
+        // # Safety
+        // `buf_len <= LLMP_MAX_ALLOC_BUF_LEN`, `size_used` alignment/bounds, and
+        // `alloc_padded + EOP_MSG_SIZE <= size_total - size_used` ensure both `ret` and
+        // `next_sentinel` are aligned, in-bounds, unpublished `LlmpMsg` headers on `page`.
         unsafe {
             let map = self.out_shmems.last_mut().unwrap();
             let size_total = map.map_size - LLMP_PAGE_HEADER_LEN;
@@ -1850,8 +2005,16 @@ where
     /// After commiting, the msg shall no longer be altered!
     /// It will be read by the consuming threads (`broker->clients` or `client->broker`)
     /// If `overwrite_client_id` is `false`, the message's `sender` won't be touched (for broker forwarding)
+    ///
+    /// # Safety
+    /// `msg` must be the currently allocated, unsent [`LlmpMsg`] on `self.out_shmems.last_mut()`
+    /// with initialized header and `buf_len` payload bytes, and must not be mutated after `send`.
     #[inline(never)] // Not inlined to make cpu-level reodering (hopefully?) improbable
     unsafe fn send(&mut self, msg: *mut LlmpMsg, overwrite_client_id: bool) -> Result<(), Error> {
+        // # Safety
+        // `!msg.is_null()` and `llmp_msg_in_map(map, msg)` verify `msg` is an aligned `LlmpMsg`
+        // inside the active page, and storing `current_msg_id` with `Ordering::Release` publishes
+        // all preceding volatile writes to receivers.
         unsafe {
             assert!(
                 !ptr::addr_eq(self.last_msg_sent, msg),
@@ -1900,6 +2063,9 @@ where
         let last_message_offset = if self.last_msg_sent.is_null() {
             None
         } else {
+            // # Safety
+            // `self.last_msg_sent` is non-null and points to the last message committed on `map`,
+            // and `msg_to_offset` validates bounds and alignment without dereferencing it.
             Some(unsafe { map.msg_to_offset(self.last_msg_sent) }?)
         };
         Ok(LlmpDescription {
@@ -1974,6 +2140,9 @@ where
             Some(offset) => current_recv_shmem.msg_from_offset(offset)?,
             None => ptr::null_mut(),
         };
+        // # Safety
+        // `LlmpSharedMap::existing` verified `current_recv_shmem` backs a live, aligned,
+        // magic-checked `LlmpPage`, so updating its atomic receiver join counter is sound.
         unsafe {
             if join_new {
                 LlmpPage::receiver_joined(current_recv_shmem.page_mut());
@@ -1995,8 +2164,18 @@ where
     }
 
     /// Read next message with its single-fetched [`Tag`] and validated length (without updating `last_msg_time`).
+    ///
+    /// # Safety
+    /// `self.current_recv_shmem` must hold a live, initialized [`LlmpSharedMap`],
+    /// `self.last_msg_recvd` must be null or point to a valid [`LlmpMsg`] header on that map, and
+    /// callers may only access the returned `*mut LlmpMsg` while `current_recv_shmem` is mapped.
     #[inline(never)]
     unsafe fn recv_checked(&mut self) -> Result<Option<(*mut LlmpMsg, Tag, usize)>, Error> {
+        // # Safety
+        // `self.current_recv_shmem` is initialized; `fence(Ordering::Acquire)` synchronizes with
+        // `send`'s `Release` store on `current_msg_id`; `llmp_next_msg_ptr_checked` and
+        // `checked_buf_len` validate `msg` alignment and payload bounds before volatile/unaligned
+        // reads; and EOP maps and joins `next_recv_shmem` before leaving `page`.
         unsafe {
             loop {
                 let page = self.current_recv_shmem.page_mut();
@@ -2101,13 +2280,27 @@ where
     /// Returns a pointer to the [`LlmpMsg`], `None` of no message exists, or an [`Error`].
     ///
     /// Will *not* update `self.last_msg_time`.
+    ///
+    /// # Safety
+    /// `self.current_recv_shmem` must be a live, initialized map with `self.last_msg_recvd` null or
+    /// valid on that map, and the returned pointer is valid only while that map remains active.
     #[inline]
     unsafe fn recv(&mut self) -> Result<Option<*mut LlmpMsg>, Error> {
+        // # Safety
+        // The caller upholds `recv_checked`'s receiver map and `last_msg_recvd` invariants.
         unsafe { Ok(self.recv_checked()?.map(|(msg, _, _)| msg)) }
     }
 
+    /// Spins until a new message arrives and returns its pointer, tag, and checked payload length.
+    ///
+    /// # Safety
+    /// `self.current_recv_shmem` must be a live, initialized map with `self.last_msg_recvd` null or
+    /// valid on that map, and the returned pointer is valid only while that map remains active.
     unsafe fn recv_blocking_checked(&mut self) -> Result<(*mut LlmpMsg, Tag, usize), Error> {
         loop {
+            // # Safety
+            // The caller guarantees `self.current_recv_shmem` and `self.last_msg_recvd` satisfy
+            // `recv_checked`'s invariants across spin iterations.
             if let Some(res) = unsafe { self.recv_checked()? } {
                 return Ok(res);
             }
@@ -2120,9 +2313,17 @@ where
     /// # Safety
     /// Returns a raw ptr, on the recv map. Should be safe in general
     pub unsafe fn recv_blocking(&mut self) -> Result<*mut LlmpMsg, Error> {
+        // # Safety
+        // `self` maintains a live, initialized `current_recv_shmem` and null or in-map
+        // `last_msg_recvd`, satisfying `recv_blocking_checked`.
         unsafe { Ok(self.recv_blocking_checked()?.0) }
     }
 
+    /// Volatile-copies a validated incoming message's metadata and payload into `recv_scratch`.
+    ///
+    /// # Safety
+    /// `msg` must be aligned to [`LlmpMsg`] and valid for volatile reads across
+    /// `size_of::<LlmpMsg>() + checked_len` shared-memory bytes disjoint from `self.recv_scratch`.
     #[inline]
     unsafe fn copy_msg_to_scratch(
         &mut self,
@@ -2130,6 +2331,9 @@ where
         tag: Tag,
         checked_len: usize,
     ) -> (ClientId, Tag, Flags, &[u8]) {
+        // # Safety
+        // The caller guarantees `msg` is aligned and valid across `size_of::<LlmpMsg>() +
+        // checked_len` bytes on a shared page that does not overlap `self.recv_scratch`.
         unsafe {
             let sender = ptr::read_volatile(&raw const (*msg).sender);
             let flags = ptr::read_volatile(&raw const (*msg).flags);
@@ -2153,6 +2357,9 @@ where
     #[expect(clippy::type_complexity)]
     #[inline]
     pub fn recv_buf_with_flags(&mut self) -> Result<Option<(ClientId, Tag, Flags, &[u8])>, Error> {
+        // # Safety
+        // `self` maintains an initialized `current_recv_shmem` and valid/null `last_msg_recvd`;
+        // `recv_checked` validates `msg` alignment and `checked_len` for `copy_msg_to_scratch`.
         unsafe {
             match self.recv_checked()? {
                 Some((msg, tag, checked_len)) => {
@@ -2166,6 +2373,9 @@ where
     /// Receive the buffer, also reading the LLMP internal message flags
     #[inline]
     pub fn recv_buf_blocking_with_flags(&mut self) -> Result<(ClientId, Tag, Flags, &[u8]), Error> {
+        // # Safety
+        // `self` maintains an initialized `current_recv_shmem` and valid/null `last_msg_recvd`;
+        // `recv_blocking_checked` validates `msg` alignment and `checked_len` bounds.
         unsafe {
             let (msg, tag, checked_len) = self.recv_blocking_checked()?;
             Ok(self.copy_msg_to_scratch(msg, tag, checked_len))
@@ -2206,9 +2416,14 @@ where
     #[cfg(feature = "std")]
     pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
         let current_out_shmem = &self.current_recv_shmem;
+        // # Safety
+        // The caller upholds `to_env`'s single-threaded environment mutation precondition.
         unsafe {
             current_out_shmem.write_to_env(env_name)?;
         }
+        // # Safety
+        // The caller guarantees single-threaded environment access, and `self.last_msg_recvd` is
+        // either null or a valid message pointer on `current_out_shmem`.
         unsafe { current_out_shmem.msg_to_env(self.last_msg_recvd, env_name) }
     }
 
@@ -2218,6 +2433,9 @@ where
         let last_message_offset = if self.last_msg_recvd.is_null() {
             None
         } else {
+            // # Safety
+            // `self.last_msg_recvd` is non-null and points to the last message received on `map`,
+            // and `msg_to_offset` validates bounds and alignment without dereferencing it.
             Some(unsafe { map.msg_to_offset(self.last_msg_recvd) }?)
         };
         Ok(LlmpDescription {
@@ -2245,8 +2463,13 @@ impl<SHM> Debug for LlmpSharedMap<SHM> {
     }
 }
 
-// SAFETY: `self.page` aliases the address-stable mapping owned by `self.shmem`, and raw accesses remain `unsafe`.
+// # Safety
+// `self.page` aliases the address-stable mapping owned by `self.shmem`, so transferring ownership
+// across threads is sound whenever `SHM: Send`, and dereferencing `self.page` stays `unsafe`.
 unsafe impl<SHM: Send> Send for LlmpSharedMap<SHM> {}
+// # Safety
+// Shared references to `LlmpSharedMap` only expose immutable metadata or raw pointers whose
+// dereference remains `unsafe`, so sharing across threads is sound whenever `SHM: Sync`.
 unsafe impl<SHM: Sync> Sync for LlmpSharedMap<SHM> {}
 
 // TODO: May be obsolete
@@ -2266,6 +2489,9 @@ where
         );
 
         let map_size = new_shmem.len();
+        // # Safety
+        // `new_shmem` is an exclusively owned `ShMem`, and `llmp_page_init` asserts its size and
+        // `LlmpPage` alignment before initializing the page header.
         let page = unsafe { llmp_page_init(&mut new_shmem, sender, false) };
         Self {
             shmem: new_shmem,
@@ -2290,12 +2516,18 @@ where
             "Invalid existing LLMP ShMem size ({map_size}) or alignment ({:p})",
             existing_shmem.as_ptr()
         );
+        // # Safety
+        // The assertion above verified `existing_shmem` has at least `LLMP_PAGE_HEADER_LEN` bytes
+        // and is aligned to `LlmpPage`.
         let page = unsafe { shmem2page_mut(&mut existing_shmem) };
         let ret = Self {
             shmem: existing_shmem,
             page,
             map_size,
         };
+        // # Safety
+        // `ret.page()` points to an aligned `LlmpPage` within `ret.shmem`'s validated mapping, so
+        // volatile reads of `magic` and `size_total` are aligned and in-bounds.
         unsafe {
             let page = ret.page();
             assert!(
@@ -2328,6 +2560,8 @@ where
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
     pub unsafe fn write_to_env(&self, env_name: &str) -> Result<(), Error> {
+        // # Safety
+        // The caller upholds the single-threaded environment access requirement of `env::set_var`.
         unsafe {
             env::set_var(env_name, self.shmem.id().to_string());
             env::set_var(format!("{env_name}_SIZE"), format!("{}", self.map_size));
@@ -2371,6 +2605,8 @@ where
         if let Some(page_offset) = checked_msg_page_offset(self, msg) {
             Ok((page_offset - LLMP_PAGE_HEADER_LEN) as u64)
         } else {
+            // # Safety
+            // `self.page()` only reads the stored base address for formatting without dereferencing.
             let page = unsafe { self.page() };
             Err(Error::illegal_argument(format!(
                 "Message ({msg:p}) not in page ({page:p})"
@@ -2413,6 +2649,8 @@ where
     /// Gets this message from this page, at the indicated offset.
     /// Will return [`crate::Error::illegal_argument`] error if the offset is out of bounds or unaligned.
     pub fn msg_from_offset(&mut self, offset: u64) -> Result<*mut LlmpMsg, Error> {
+        // # Safety
+        // `self.page_mut()` reads the base pointer of `self`'s live mapping without dereferencing.
         let page = unsafe { self.page_mut() };
         let page_size = self.map_size.saturating_sub(size_of::<LlmpPage>());
         let Some(offset) = usize::try_from(offset).ok().filter(|offset| {
@@ -2425,6 +2663,9 @@ where
                 "Msg offset out of bounds or unaligned (size: {page_size}, requested offset: {offset})"
             )));
         };
+        // # Safety
+        // `self` guarantees `map_size >= LLMP_PAGE_HEADER_LEN` and `page` alignment, and `offset`
+        // was checked to be `LlmpMsg`-aligned with `offset + size_of::<LlmpMsg>() <= page_size`.
         unsafe { Ok(llmp_page_messages_mut_ptr(page).byte_add(offset)) }
     }
 }
@@ -2700,6 +2941,9 @@ impl<SHM, SP> LlmpBroker<(), SHM, SP> {
 #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
 fn setup_shutdown_handlers() {
     let handler_ptr = ptr::NonNull::<LlmpShutdownSignalHandler>::dangling().as_ptr();
+    // # Safety
+    // `LlmpShutdownSignalHandler` is a stateless zero-sized type, so `NonNull::dangling()` is
+    // non-null, aligned, and valid for `'static`, and `handle` only performs an atomic store.
     #[cfg(all(unix, not(miri)))]
     if let Err(e) = unsafe { setup_signal_handler(handler_ptr) } {
         // We can live without a proper ctrl+c signal handler - Ignore.
@@ -2708,6 +2952,9 @@ fn setup_shutdown_handlers() {
         log::info!("Successfully setup signal handlers");
     }
 
+    // # Safety
+    // `LlmpShutdownSignalHandler` is a stateless zero-sized type, so `NonNull::dangling()` is
+    // non-null, aligned, and valid for `'static` across Windows console control callbacks.
     #[cfg(all(windows, feature = "std"))]
     if let Err(e) = unsafe { setup_ctrl_handler(handler_ptr) } {
         // We can live without a proper ctrl+c signal handler - Ignore.
@@ -2988,6 +3235,9 @@ where
         let mut i = 0;
         while i < self.inner.llmp_clients.len() {
             let client_id = self.inner.llmp_clients[i].id;
+            // # Safety
+            // Every client receiver in `self.inner.llmp_clients` and `self.inner.llmp_out` holds
+            // live, initialized `LlmpSharedMap` pages managed exclusively by this broker.
             match unsafe { self.handle_new_msgs(client_id) } {
                 Ok(has_messages) => {
                     new_messages |= has_messages;
@@ -3036,9 +3286,17 @@ where
     /// Broker broadcast to its own page for all others to read
     /// Returns `true` if new messages were broker-ed
     /// It is supposed that the message is never unmapped.
+    ///
+    /// # Safety
+    /// Every receiver in `self.inner.llmp_clients` and `self.inner.llmp_out` must hold live,
+    /// initialized [`LlmpSharedMap`] pages with valid or null message tracking pointers.
     #[inline]
     #[expect(clippy::too_many_lines)]
     unsafe fn handle_new_msgs(&mut self, client_id: ClientId) -> Result<bool, Error> {
+        // # Safety
+        // `client.recv_checked()` validates `msg` alignment and `checked_len` bounds on the active
+        // client map; control tags check `checked_len >= size_of::<...>()` before volatile/unaligned
+        // reads; and regular messages volatile-copy metadata and payload into `self.staging_buf`.
         unsafe {
             let mut new_messages = false;
 
@@ -3385,6 +3643,10 @@ where
     }
 
     /// Allocate the next message on the outgoing map
+    ///
+    /// # Safety
+    /// The caller must commit via `self.llmp_out.send` or cancel via `cancel_send` before the next
+    /// allocation and only access the returned pointer while it stays on the active outgoing page.
     unsafe fn alloc_next(&mut self, buf_len: usize) -> Result<*mut LlmpMsg, Error> {
         self.llmp_out.alloc_next(buf_len)
     }
@@ -3491,6 +3753,10 @@ where
         flags: Flags,
         payload: &[u8],
     ) -> Result<(), Error> {
+        // # Safety
+        // `self.alloc_next(payload.len())?` returns an aligned, unpublished `LlmpMsg` on
+        // `self.llmp_out` with `payload.len()` writable bytes disjoint from `payload`, which
+        // `self.llmp_out.send(out, false)` publishes with `Release` ordering.
         unsafe {
             let out: *mut LlmpMsg = self.alloc_next(payload.len())?;
             ptr::write_volatile(&raw mut (*out).sender, sender);
@@ -3560,6 +3826,10 @@ where
         client_id: ClientId,
         shmem_description: &ShMemDescription,
     ) -> Result<(), Error> {
+        // # Safety
+        // `sender.alloc_next(size_of::<LlmpNewClientInfo>())` reserves an aligned `LlmpMsg` with
+        // enough payload space for `write_shared_map_info` and the 4-byte `client_id` write before
+        // `sender.send` commits it.
         unsafe {
             let msg = sender
                 .alloc_next(size_of::<LlmpNewClientInfo>())
@@ -3581,6 +3851,9 @@ where
     /// Tell the broker to disconnect this client from it.
     #[cfg(feature = "std")]
     fn announce_client_exit(sender: &mut LlmpSender<SHM, SP>, client_id: u32) -> Result<(), Error> {
+        // # Safety
+        // `sender.alloc_next(size_of::<LlmpClientExitInfo>())` reserves an aligned `LlmpMsg` with
+        // room for `LlmpClientExitInfo`, keeping `write_unaligned` of `client_id` in-bounds.
         unsafe {
             let msg = sender
                 .alloc_next(size_of::<LlmpClientExitInfo>())
@@ -4103,6 +4376,9 @@ where
     /// Creates a new [`LlmpClient`], reading the map id and len from env
     pub fn create_using_env(mut shmem_provider: SP, env_var: &str) -> Result<Self, Error> {
         let map = LlmpSharedMap::existing(shmem_provider.existing_from_env(env_var)?);
+        // # Safety
+        // `LlmpSharedMap::existing` verified `map` backs an aligned, magic-checked `LlmpPage`, so
+        // volatile-reading `sender_id` from `map.page()` is aligned and in-bounds.
         let client_id = unsafe { ptr::read_volatile(&raw const (*map.page()).sender_id) };
         Self::new(shmem_provider, map, client_id)
     }
@@ -4171,6 +4447,9 @@ where
         // This is mainly so we can filter out our own msgs later.
         ret.sender.id = client_sender_id;
         // Also set the sender on our initial llmp map correctly.
+        // # Safety
+        // `Self::new` just initialized `ret.sender.out_shmems[0]` with an aligned `LlmpPage`, so
+        // writing `client_sender_id` to `sender_id` via `write_volatile` is aligned and in-bounds.
         unsafe {
             ptr::write_volatile(
                 &raw mut (*ret.sender.out_shmems.first_mut().unwrap().page_mut()).sender_id,
@@ -4579,15 +4858,24 @@ mod tests {
 
         #[derive(Copy, Clone)]
         struct SendPagePtr(*mut LlmpPage);
+        // # Safety
+        // `shmem` outlives all spawned threads (`h.join()` runs before `shmem` drops), and worker
+        // threads only perform atomic operations on the initialized `LlmpPage` header.
         unsafe impl Send for SendPagePtr {}
+        // # Safety
+        // Shared access across worker threads touches only `AtomicU16` refcount fields on `shmem`.
         unsafe impl Sync for SendPagePtr {}
 
         let mut shmem_provider = NopShMemProvider::new().unwrap();
         let mut shmem = shmem_provider.new_shmem(1024).unwrap();
+        // # Safety
+        // `shmem` is a freshly allocated, aligned 1024-byte `NopShMem` buffer owned here.
         unsafe {
             llmp_page_init(&mut shmem, ClientId(0), false);
         }
 
+        // # Safety
+        // `shmem` is an aligned 1024-byte allocation initialized as an `LlmpPage` above.
         let page_ptr = SendPagePtr(unsafe { shmem2page_mut(&mut shmem) });
         let mut handles = vec![];
 
@@ -4596,6 +4884,8 @@ mod tests {
                 let page_ptr = page_ptr;
                 let page = page_ptr.0.cast_const();
                 for _ in 0..100 {
+                    // # Safety
+                    // `page` points to the live, initialized `LlmpPage` in `shmem` until `join()`.
                     unsafe {
                         LlmpPage::receiver_joined(page);
                         LlmpPage::receiver_left(page);
@@ -4608,6 +4898,8 @@ mod tests {
             h.join().unwrap();
         }
 
+        // # Safety
+        // All worker threads have joined, so no concurrent writers remain and `page_ptr.0` is live.
         let page = unsafe { &*page_ptr.0 };
         assert_eq!(page.receivers_joined_count.load(Ordering::Relaxed), 1000);
         assert_eq!(page.receivers_left_count.load(Ordering::Relaxed), 1000);
@@ -4715,11 +5007,17 @@ mod tests {
         }
 
         for i in 0..5 {
+            // # Safety
+            // `receiver` reads from `sender`'s initialized `StdShMem` chain with valid state.
             let msg = unsafe { receiver.recv() }
                 .unwrap()
                 .expect("Should receive message");
+            // # Safety
+            // `msg` points to a committed, non-mutated `LlmpMsg` on `receiver.current_recv_shmem`.
             let slice = unsafe { crate::LlmpMsg::as_slice_raw(msg) };
             assert_eq!(slice[0], i);
+            // # Safety
+            // `msg` is an aligned, initialized `LlmpMsg` header on `receiver.current_recv_shmem`.
             assert_eq!(unsafe { (*msg).tag }, msg_tag);
         }
     }
@@ -4744,16 +5042,22 @@ mod tests {
         assert!(!sender.safe_to_unmap());
         sender.send_buf(Tag(0x1337), &[1, 2, 3, 4]).unwrap();
         let last = sender.last_msg_sent;
+        // # Safety
+        // `last` was just committed onto `sender.out_shmems[0]` by `send_buf`.
         let off = unsafe { sender.out_shmems[0].msg_to_offset(last).unwrap() };
         let rt = sender.out_shmems[0].msg_from_offset(off).unwrap();
         assert_eq!(rt.cast_const(), last);
         assert_eq!(
+            // # Safety
+            // `rt` equals `last`, an aligned, initialized 4-byte message on `sender.out_shmems[0]`.
             unsafe { (*rt).try_as_slice(&sender.out_shmems[0]).unwrap() },
             &[1, 2, 3, 4]
         );
         assert!(sender.alloc_next(usize::MAX / 2).is_err());
 
         for _ in 0..6 {
+            // # Safety
+            // No receiver is attached to `sender`, so pruning pages early in this test is sound.
             unsafe { sender.mark_safe_to_unmap() };
             assert!(sender.safe_to_unmap());
             for _ in 0..8 {
@@ -4777,6 +5081,10 @@ mod tests {
 
         let pattern: Vec<u8> = (0u8..=160).collect();
         let mut dst = Vec::new();
+        // # Safety
+        // `map` is an exclusively owned 1024-byte `NopShMem` page; `tail` and `first` are 8-byte
+        // aligned `LlmpMsg` slots inside `[LLMP_PAGE_HEADER_LEN, map_size]`, and `pattern` (161 B)
+        // fits inside `first`'s payload region without overlapping `dst`.
         unsafe {
             let page = map.page_mut();
             assert!(!llmp_msg_in_map(&map, page.byte_add(16).cast::<LlmpMsg>()));
@@ -4828,6 +5136,9 @@ mod tests {
         let mut sender = LlmpSender::new(sp, ClientId(7), true).unwrap();
 
         let m = sender.alloc_next(128).unwrap();
+        // # Safety
+        // `m` is the currently allocated, unsent message on `sender`'s exclusively owned page;
+        // `size_used` is restored right after testing overflow rejection before `cancel_send(m)`.
         unsafe {
             sender.shrink_alloced(m, 16).unwrap();
             assert!(sender.shrink_alloced(m, 256).is_err());
@@ -4839,9 +5150,13 @@ mod tests {
             sender.cancel_send(m);
         }
         assert_eq!(sender.alloc_next(32).unwrap(), m);
+        // # Safety
+        // No receiver is attached to `sender`, so reinitializing its current page is race-free.
         unsafe { sender.reset() };
         let m2 = sender.alloc_next(32).unwrap();
         assert_eq!(m2, m);
+        // # Safety
+        // `m2` is the active unsent message on `sender` and is not used after `cancel_send`.
         unsafe { sender.cancel_send(m2) };
 
         sender.send_buf(Tag(0x1111), &[1, 2, 3, 4]).unwrap();
@@ -4851,6 +5166,8 @@ mod tests {
         sender
             .send_buf(Tag(0x2222), &vec![0xAB; LLMP_CFG_INITIAL_MAP_SIZE])
             .unwrap();
+        // # Safety
+        // `sender` has an initialized page with no unsent message pending and reserved EOP space.
         #[cfg(miri)]
         unsafe {
             sender.handle_out_eop().unwrap();
@@ -4859,6 +5176,8 @@ mod tests {
 
         // Recycled page with dirty `broker`/`flags` bytes must reset both on `alloc_next`.
         let mut dirty_map = LlmpSharedMap::new(ClientId(7), sp.new_shmem(4096).unwrap());
+        // # Safety
+        // `dirty_map` is a newly initialized, exclusively owned 4096-byte `LlmpSharedMap`.
         unsafe {
             let first = llmp_page_messages_mut_ptr(dirty_map.page_mut());
             ptr::write_volatile(&raw mut (*first).broker, BrokerId(0xDEAD));
@@ -4875,6 +5194,9 @@ mod tests {
             has_unsent_message: false,
             shmem_provider: sp,
         };
+        // # Safety
+        // `recycle_sender` exclusively owns `dirty_map` (already joined and left), so recycling,
+        // `alloc_next(8)` volatile reads, and `cancel_send(fresh)` are valid.
         unsafe {
             let reused = recycle_sender
                 .new_or_unused_shmem(ClientId(7), 1024)
@@ -4895,6 +5217,9 @@ mod tests {
         s1.send_buf(Tag(0x1111), &[0x42; 8]).unwrap();
         let mut s2 =
             LlmpSender::on_existing_shmem(sp, s1.out_shmems.pop().unwrap().shmem, None).unwrap();
+        // # Safety
+        // `s2` exclusively owns the 1024-byte page with one 8-byte message and reserved EOP room,
+        // so both `msg1` and `eop` point to initialized, aligned `LlmpMsg` headers on that page.
         unsafe {
             let eop = s2.alloc_eop().unwrap();
             let msg1 = llmp_page_messages_mut_ptr(s2.out_shmems[0].page_mut());
@@ -4927,6 +5252,8 @@ mod tests {
                 .out_shmems
                 .push(LlmpSharedMap::new(ClientId(0), sp.new_shmem(1024).unwrap()));
         }
+        // # Safety
+        // `sender.out_shmems` holds freshly initialized, exclusively owned 1024-byte `LlmpPage`s.
         unsafe {
             let last = sender.out_shmems.last_mut().unwrap().page_mut();
             (*last).size_used = (*last).size_total - EOP_MSG_SIZE;
@@ -4945,18 +5272,30 @@ mod tests {
 
         #[derive(Copy, Clone)]
         struct SendPagePtr(*mut LlmpPage);
+        // # Safety
+        // `SendPagePtr` only crosses into `thread::scope` below while `sender`'s backing `NopShMem`
+        // allocations remain live, and thread handoff is synchronized via atomic refcounts.
         unsafe impl Send for SendPagePtr {}
+        // # Safety
+        // Scoped threads coordinate via `AcqRel`/`Acquire` on `receivers_left_count` before reuse.
         unsafe impl Sync for SendPagePtr {}
 
         let mut sp = NopShMemProvider::new().unwrap();
         let mut sender = LlmpSender::new(sp, ClientId(0), false).unwrap();
+        // # Safety
+        // `sender.out_shmems[0]` is a live map; `page_mut()` only reads its base pointer.
         let active = SendPagePtr(unsafe { sender.out_shmems[0].page_mut() });
         let mut cached = LlmpSharedMap::new(ClientId(0), sp.new_shmem(1024).unwrap());
         cached.mark_safe_to_unmap();
+        // # Safety
+        // `cached` is a live, address-stable `NopShMem` page pushed into `unused_shmem_cache`.
         let cached_ptr = SendPagePtr(unsafe { cached.page_mut() });
         sender.unused_shmem_cache.push(cached);
 
         thread::scope(|s| {
+            // # Safety
+            // `active` and `cached_ptr` stay live across `thread::scope`, and `cached_ptr` is read
+            // strictly before `LlmpPage::receiver_left` releases it for reuse.
             s.spawn(move || unsafe {
                 let (active, cached_ptr) = (active, cached_ptr);
                 LlmpPage::receiver_joined(active.0.cast_const());
@@ -4965,6 +5304,9 @@ mod tests {
                 assert!((*cached_ptr.0).size_total > 0);
                 LlmpPage::receiver_left(cached_ptr.0.cast_const());
             });
+            // # Safety
+            // `active.0`'s `size_used`/`max_alloc_size` are disjoint from `receivers_joined_count`,
+            // and `new_or_unused_shmem` acquires `receivers_left_count` before reuse.
             unsafe {
                 (*active.0).size_used = 64;
                 (*active.0).max_alloc_size = 64;
@@ -5035,6 +5377,9 @@ mod tests {
         s0.send_buf(LLMP_TAG_CLIENT_EXIT, &[]).unwrap();
         s0.send_buf(Tag(0x1), &[0xAA]).unwrap();
         s0.send_buf(Tag(0x10), &[0xAA]).unwrap();
+        // # Safety
+        // `s0.last_msg_sent` sits near the start of `s0`'s exclusively owned initial `NopShMem`
+        // page (`>= 1 MiB`), so writing 16 bytes immediately past its padded slot stays in-bounds.
         unsafe {
             let last = s0.last_msg_sent;
             let padded = usize::try_from((*last).buf_len_padded).unwrap();
@@ -5053,6 +5398,9 @@ mod tests {
                 .unwrap(),
         );
         assert!(broker.broker_once().unwrap());
+        // # Safety
+        // `fwd` was just committed onto `broker`'s zeroed `NopShMem` broadcast page with a 1-byte
+        // payload (`fwd_pad >= 1`) and no concurrent writer, so the padding slice is valid.
         unsafe {
             let fwd = broker.inner().llmp_out.last_msg_sent;
             let fwd_pad = usize::try_from((*fwd).buf_len_padded).unwrap();
@@ -5081,6 +5429,8 @@ mod tests {
         let id = broker2
             .inner_mut()
             .register_client(LlmpSharedMap::existing(s1.out_shmems.pop().unwrap().shmem));
+        // # Safety
+        // `broker2`'s broadcast map and client `id` hold live, initialized `NopShMem` pages.
         unsafe { broker2.handle_new_msgs(id).unwrap() };
         let mut out_rx2 = LlmpReceiver::on_existing_shmem(
             sp,
@@ -5118,13 +5468,20 @@ mod tests {
         // 1. `recv_blocking` transitions across EOP onto a new page cleanly.
         let mut s_block = LlmpSender::new(sp.clone(), ClientId(0), true).unwrap();
         let desc0 = s_block.out_shmems[0].description();
+        // # Safety
+        // `s_block` holds a freshly initialized page with no unsent message and full EOP capacity.
         unsafe { s_block.handle_out_eop().unwrap() };
+        // # Safety
+        // `s_block` (`keep_pages_forever = true`) outlives `waiter.join()`, keeping pages 0 and 1
+        // mapped and initialized while `recv_blocking()` transitions across EOP and reads `tag`.
         let waiter = thread::spawn(move || unsafe {
             let mut bg = StdShMemProvider::new().unwrap();
             let shm = bg.shmem_from_description(desc0).unwrap();
             let mut rx = LlmpReceiver::on_existing_shmem(bg, shm, None).unwrap();
             assert_eq!((*rx.recv_blocking().unwrap()).tag, Tag(0x7777));
         });
+        // # Safety
+        // `s_block.out_shmems[1]` was allocated by `handle_out_eop()` and backs a live `LlmpPage`.
         while unsafe {
             (*s_block.out_shmems[1].page())
                 .receivers_joined_count
@@ -5152,6 +5509,8 @@ mod tests {
             let cdesc = client.describe().unwrap();
             drop(client);
             client = LlmpClient::existing_client_from_description(sp.clone(), &cdesc).unwrap();
+            // # Safety
+            // `current_recv_shmem` was validated by `LlmpSharedMap::existing`, so `page()` is live.
             unsafe {
                 assert_eq!(
                     (*client.receiver().current_recv_shmem.page())

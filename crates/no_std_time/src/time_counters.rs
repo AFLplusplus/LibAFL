@@ -74,6 +74,8 @@ pub fn read_time_counter() -> u64 {
 #[must_use]
 pub fn read_time_counter() -> u64 {
     let v: u64;
+    // # Safety
+    // Reading the architectural cycle/time CSR into an output register neither accesses memory nor touches the stack.
     unsafe {
         #[cfg(target_os = "none")]
         asm!("rdcycle {v}", v = out(reg) v, options(nomem, nostack));
@@ -93,6 +95,8 @@ pub fn read_time_counter() -> u64 {
 pub fn read_time_counter() -> u64 {
     let hg: u32;
     let lw: u32;
+    // # Safety
+    // Reading the high/low architectural cycle/time CSRs into output registers neither accesses memory nor touches the stack.
     unsafe {
         #[cfg(target_os = "none")]
         asm!(

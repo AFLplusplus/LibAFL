@@ -57,8 +57,13 @@ pub enum MultiMachineMsg<'a, I> {
     Event(OwnedRef<'a, EventWithStats<I>>),
 }
 
-// SAFETY: `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`; `RefRaw` requires a valid `&'a T`.
+// # Safety
+// `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`, and any `OwnedRef`
+// variant upholds shared `&'a T` or owned `Box<T>` aliasing guarantees for `'a`.
 unsafe impl<I: Input + Send + Sync> Send for MultiMachineMsg<'_, I> {}
+// # Safety
+// `[u8]` and `EventWithStats<I>` are `Send + Sync` when `I: Send + Sync`, and `MultiMachineMsg`
+// exposes only shared `&T` access to its inner `OwnedRef` payloads.
 unsafe impl<I: Input + Send + Sync> Sync for MultiMachineMsg<'_, I> {}
 
 impl<'a, I> MultiMachineMsg<'a, I> {

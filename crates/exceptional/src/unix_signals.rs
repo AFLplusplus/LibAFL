@@ -414,8 +414,12 @@ pub trait SignalHandler {
 struct HandlerHolder(*mut dyn SignalHandler);
 
 #[cfg(feature = "alloc")]
+// # Safety
+// `setup_signal_handler` requires the `'static` handler pointer to remain valid across threads.
 unsafe impl Send for HandlerHolder {}
 #[cfg(feature = "alloc")]
+// # Safety
+// `SIGNAL_HANDLERS` readers uphold `setup_signal_handler`'s no-concurrent-entry invariant on `T`.
 unsafe impl Sync for HandlerHolder {}
 
 /// Let's get 8 mb for now.
@@ -437,8 +441,9 @@ struct ExitOnUnwind;
 impl Drop for ExitOnUnwind {
     fn drop(&mut self) {
         const MSG: &[u8] = b"Signal handler panicked\n";
-        // SAFETY: `write(2)` and `_exit(2)` are async-signal-safe; avoids allocator `free()`
-        // and prevents `sigreturn` loops on synchronous hardware faults.
+        // # Safety
+        // `MSG` is a valid static byte slice, and `libc::write` / `libc::_exit` are
+        // async-signal-safe syscalls that avoid allocator `free()` and `sigreturn` fault loops.
         unsafe {
             let _n = libc::write(libc::STDERR_FILENO, MSG.as_ptr().cast(), MSG.len());
             libc::_exit(101);
@@ -454,6 +459,11 @@ impl Drop for ExitOnUnwind {
 #[cfg(feature = "alloc")]
 unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut c_void) {
     let unwind_guard = ExitOnUnwind;
+    // # Safety
+    // `SIGNAL_HANDLERS` stores `Box`-allocated `HandlerHolder` pointers with `Release` ordering
+    // whose inner handler satisfies `setup_signal_handler`'s validity and non-aliasing contract.
+    // `info` and `void` are checked for null and alignment before dereferencing (falling back to
+    // zeroed `siginfo_t`, `read_unaligned`, or `None`), and non-null OS/caller pointers are valid.
     unsafe {
         if let Ok(signal) = Signal::try_from(sig)
             && (signal as usize) < MAX_SIGNALS
@@ -504,6 +514,11 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
             "Signal handler pointer must be non-null and properly aligned",
         ));
     }
+    // # Safety
+    // `handler` is verified non-null and aligned above, and the caller guarantees it points to a
+    // valid, unaliased `T`. `stack_t` and `sigaction` are C structs valid when zero-initialized,
+    // `malloc`/`free` pair on `SIGNAL_STACK_SIZE` when `sigaltstack` fails, and `sigemptyset`,
+    // `sigaddset`, `sigaction`, and `perror` receive valid initialized pointers.
     unsafe {
         let signals = (*handler).signals();
         for &sig in &signals {
@@ -590,8 +605,15 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
             uc: ucontext_t,
             mcontext_data: libc::__darwin_mcontext64,
         }
+        // # Safety
+        // `__darwin_mcontext64` is a plain C register-state struct valid when zero-initialized.
         static ZERO_MCTX: libc::__darwin_mcontext64 = unsafe { mem::zeroed() };
+        // # Safety
+        // `FullUcontext` consists of C `ucontext_t` and `__darwin_mcontext64`, valid when zeroed.
         let mut full = unsafe { mem::zeroed::<FullUcontext>() };
+        // # Safety
+        // `FullUcontext` is `#[repr(C)]` and appends `mcontext_data` right after `uc`, providing
+        // the full writable layout macOS `getcontext` populates through `&raw mut full.uc`.
         return if unsafe { getcontext(&raw mut full.uc) } == 0 {
             full.uc.uc_mcontext = (&raw const ZERO_MCTX).cast_mut();
             Ok(full.uc)
@@ -602,11 +624,19 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
 
     #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
     {
+        // # Safety
+        // `ucontext_t` is a plain `#[repr(C)]` struct of integers, arrays, and raw pointers, so
+        // an all-zero bit pattern is valid.
         let mut ucontext = unsafe { mem::zeroed::<ucontext_t>() };
         if cfg!(not(any(target_os = "openbsd", target_os = "haiku"))) {
+            // # Safety
+            // `&raw mut ucontext` points to a valid, writable `ucontext_t` stack allocation.
             if unsafe { getcontext(&raw mut ucontext) } == 0 {
                 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
                 {
+                    // # Safety
+                    // `mcontext64` is a `#[repr(C)]` struct of integer and byte-array fields, so
+                    // zero-initialization is valid.
                     static ZERO_MCTX: mcontext64 = unsafe { mem::zeroed() };
                     ucontext.uc_mcontext = (&raw const ZERO_MCTX).cast_mut();
                 }
@@ -625,6 +655,8 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
 fn ucontext_err() -> Result<ucontext_t, Error> {
     #[cfg(not(feature = "std"))]
     {
+        // # Safety
+        // `c"..."` is a static, NUL-terminated C string literal valid for `libc::perror`.
         unsafe { libc::perror(c"Failed to get ucontext".as_ptr()) };
         Err(Error::unknown("Failed to get ucontext"))
     }
@@ -651,6 +683,9 @@ mod tests {
     struct ZstSignalHandler;
 
     impl SignalHandler for ZstSignalHandler {
+        /// # Safety
+        /// Must only be called in signal-trampoline tests; `ZstSignalHandler` is a ZST using only
+        /// atomics and a single non-recursive `SigAlarm` dispatch.
         unsafe fn handle(
             &mut self,
             signal: Signal,
@@ -658,6 +693,9 @@ mod tests {
             _context: Option<&mut ucontext_t>,
         ) {
             if signal == Signal::SigUser2 && TEST_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                // # Safety
+                // `handle_signal` handles null `siginfo_t` and `ucontext_t` pointers gracefully,
+                // and `ZstSignalHandler` is a ZST safe under reentrant test invocation.
                 unsafe {
                     handle_signal(Signal::SigAlarm as i32, ptr::null_mut(), ptr::null_mut());
                 }
@@ -674,8 +712,16 @@ mod tests {
     #[test]
     fn test_signal_trampoline() {
         TEST_CALLS.store(0, Ordering::SeqCst);
+        // # Safety
+        // `setup_signal_handler` checks for null pointers upfront before dereferencing `handler`.
         assert!(unsafe { setup_signal_handler(ptr::null_mut::<ZstSignalHandler>()) }.is_err());
 
+        // # Safety
+        // `handle_signal` safely ignores unknown/unregistered signals and null context pointers.
+        // `ZstSignalHandler` is a `'static` ZST so `NonNull::dangling()` is non-null, aligned, and
+        // valid without aliasing; `unaligned.as_mut_ptr().add(1)` stays in-bounds of `unaligned`
+        // (`size_of::<siginfo_t>() + 1` initialized bytes); and under Miri `holder` is cleared
+        // from `SIGNAL_HANDLERS` before dropping via `Box::from_raw` once.
         unsafe {
             handle_signal(9999, ptr::null_mut(), ptr::null_mut());
             handle_signal(Signal::SigUser2 as i32, ptr::null_mut(), ptr::null_mut());

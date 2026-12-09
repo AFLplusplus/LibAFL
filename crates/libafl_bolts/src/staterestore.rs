@@ -63,6 +63,9 @@ where
             return false;
         }
         let hdr = self.header_ptr();
+        // # Safety
+        // `shmem` is verified above to hold `StateShMemContent`, `hdr` is aligned and valid for
+        // reads, and `is_disk` is a `u8` so any byte read from shared memory is a valid value.
         unsafe { ptr::read_volatile(&raw const (*hdr).is_disk) != 0 }
     }
 
@@ -82,6 +85,9 @@ where
             return Err(Error::illegal_state("ShMem too small"));
         }
         let hdr = self.header_ptr();
+        // # Safety
+        // `shmem_size >= size_of::<StateShMemContent>()` is checked above, `hdr` is aligned to
+        // `StateShMemContent`, and `buf_len` is a `usize` valid for any bit pattern.
         let buf_len = unsafe { ptr::read_volatile(&raw const (*hdr).buf_len) };
         fence(Ordering::Acquire);
         if size_of::<StateShMemContent>().saturating_add(buf_len) > shmem_size {
@@ -100,6 +106,9 @@ where
         if len == 0 || !self.is_disk_unordered() {
             return Ok(None);
         }
+        // # Safety
+        // `buf_len_checked` verified `size_of::<StateShMemContent>() + len <= self.shmem.len()`
+        // with an `Acquire` fence, so the payload range is in-bounds and initialized for `u8`.
         let bytes = unsafe {
             slice::from_raw_parts(self.shmem.as_ptr().add(size_of::<StateShMemContent>()), len)
         };
@@ -174,7 +183,13 @@ where
             .ok_or(Error::illegal_state("ShMem too small"))?;
 
         let content_ptr = self.header_mut_ptr();
+        // # Safety
+        // `checked_sub` verified `shmem_len >= size_of::<StateShMemContent>()`, so offsetting
+        // `content_ptr` by the header size stays within (or at the end of) the `shmem` allocation.
         let payload_ptr = unsafe { content_ptr.cast::<u8>().add(size_of::<StateShMemContent>()) };
+        // # Safety
+        // `payload_ptr` is non-null, `u8`-aligned, and points to `available` initialized bytes in
+        // `self.shmem` uniquely borrowed via `&mut self` for the duration of `postcard::to_slice`.
         let buf_slice = unsafe { slice::from_raw_parts_mut(payload_ptr, available) };
 
         // Try to serialize directly to shmem
@@ -182,6 +197,9 @@ where
             Ok(bytes) => {
                 // Success!
                 let len = bytes.len();
+                // # Safety
+                // `shmem` holds an aligned `StateShMemContent` at `content_ptr`, and `buf_slice`
+                // is dead so volatile header writes do not alias any active slice borrow.
                 unsafe {
                     ptr::write_volatile(&raw mut (*content_ptr).is_disk, 0);
                     fence(Ordering::Release);
@@ -215,6 +233,9 @@ where
                     )));
                 }
 
+                // # Safety
+                // `len <= available` holds above, heap `filename_buf` is disjoint from `shmem`,
+                // and `content_ptr` is aligned and valid for volatile `StateShMemContent` writes.
                 unsafe {
                     ptr::copy_nonoverlapping(filename_buf.as_ptr(), payload_ptr, len);
                     ptr::write_volatile(&raw mut (*content_ptr).is_disk, 1);
@@ -235,6 +256,9 @@ where
         }
         if self.shmem.len() >= size_of::<StateShMemContent>() {
             let content_ptr = self.header_mut_ptr();
+            // # Safety
+            // `self.shmem.len() >= size_of::<StateShMemContent>()` is verified above, and
+            // `content_ptr` is aligned and valid for mutable volatile writes to the header fields.
             unsafe {
                 ptr::write_volatile(&raw mut (*content_ptr).buf_len, 0);
                 ptr::write_volatile(&raw mut (*content_ptr).is_disk, 0);
@@ -272,11 +296,17 @@ where
             return false;
         }
         let hdr = self.header_ptr();
+        // # Safety
+        // `self.shmem` is verified above to hold `StateShMemContent`, `hdr` is aligned, and
+        // `buf_len` is a `usize` valid for every bit pattern read from shared memory.
         let buf_len = unsafe { ptr::read_volatile(&raw const (*hdr).buf_len) };
         fence(Ordering::Acquire);
         if buf_len != len || self.is_disk_unordered() {
             return false;
         }
+        // # Safety
+        // `self.shmem` was checked above to hold at least `size_of::<StateShMemContent>() + 16`
+        // bytes, and `[u8; 16]` has alignment 1 with every byte pattern valid.
         let magic = unsafe {
             ptr::read_volatile(
                 self.shmem
@@ -294,6 +324,9 @@ where
             return false;
         }
         let hdr = self.header_ptr();
+        // # Safety
+        // `self.shmem` is verified above to hold `StateShMemContent`, `hdr` is aligned, and
+        // `buf_len` is a `usize` valid for every bit pattern read from shared memory.
         let buf_len = unsafe { ptr::read_volatile(&raw const (*hdr).buf_len) };
         fence(Ordering::Acquire);
         buf_len > 0
@@ -313,6 +346,9 @@ where
             return Ok(None);
         }
         let is_disk = self.is_disk_unordered();
+        // # Safety
+        // `buf_len_checked` verified `size_of::<StateShMemContent>() + buf_len <= self.shmem.len()`
+        // with an `Acquire` fence, so the payload range is in-bounds and initialized for `u8`.
         let bytes = unsafe {
             slice::from_raw_parts(
                 self.shmem.as_ptr().add(size_of::<StateShMemContent>()),

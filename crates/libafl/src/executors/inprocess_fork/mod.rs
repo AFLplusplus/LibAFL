@@ -24,6 +24,10 @@ use crate::{
 };
 
 /// The signature of the crash handler function
+///
+/// # Safety
+/// Must only be called from a child signal handler while `data` holds pointers matching the
+/// concrete executor, input, and state types for which the handler was monomorphized.
 #[cfg_attr(miri, allow(dead_code))]
 pub(crate) type ForkHandlerFuncPtr = unsafe fn(
     Signal,
@@ -231,6 +235,10 @@ pub mod child_signal_handlers {
         E::Observers: ObserversTuple<I, S>,
     {
         let old_hook = panic::take_hook();
+        // # Safety
+        // `setup_child_panic_hook`'s caller guarantees `E`, `I`, and `S` match the pointers in
+        // `FORK_EXECUTOR_GLOBAL_DATA`; `take_current_input` atomically ensures single-winner
+        // access to `executor_mut` and `state_mut`, and `_exit_guard` terminates via `_exit`.
         panic::set_hook(Box::new(move |panic_info| unsafe {
             old_hook(panic_info);
             let data = &FORK_EXECUTOR_GLOBAL_DATA;
@@ -250,12 +258,18 @@ pub mod child_signal_handlers {
 
     impl Drop for ExitOnDrop {
         fn drop(&mut self) {
+            // # Safety
+            // `libc::_exit` is async-signal-safe, takes only an integer status code, and
+            // immediately terminates the forked child process.
             unsafe {
                 libc::_exit(self.0);
             }
         }
     }
 
+    /// # Safety
+    /// Must only be called from a child signal handler while `data`'s non-null pointers point to
+    /// valid `E`, `I`, and `S` instances that remain alive until the child exits via `_exit`.
     #[cfg(unix)]
     unsafe fn handle_child_signal<E, I, S>(
         signal: Signal,
@@ -266,6 +280,10 @@ pub mod child_signal_handlers {
         E::Observers: ObserversTuple<I, S>,
     {
         let _exit_guard = ExitOnDrop(128 + (signal as i32));
+        // # Safety
+        // The caller guarantees `data` holds valid `E`, `I`, and `S` pointers; atomic claiming in
+        // `take_current_input` ensures single exclusive access to `executor_mut` and `state_mut`,
+        // and `_exit_guard` guarantees `_exit` runs before returning.
         unsafe {
             if let Some(input) = data.take_current_input::<I>() {
                 let executor = data.executor_mut::<E>();
@@ -294,9 +312,17 @@ pub mod child_signal_handlers {
         E: HasObservers,
         E::Observers: ObserversTuple<I, S>,
     {
+        // # Safety
+        // The caller guarantees this runs in a child crash signal handler with valid `data`
+        // pointers matching `E`, `I`, and `S`.
         unsafe { handle_child_signal::<E, I, S>(signal, data, ExitKind::Crash) };
     }
 
+    /// Invokes the `post_exec` hook on all observers in case the child process times out.
+    ///
+    /// # Safety
+    /// Must only be called from a child timeout signal handler while `data`'s non-null pointers
+    /// match `E`, `I`, and `S` and remain valid until `_exit`.
     #[cfg(unix)]
     #[allow(clippy::needless_pass_by_value)] // nightly no longer requires this
     pub(crate) unsafe fn child_timeout_handler<E, I, S>(
@@ -308,6 +334,9 @@ pub mod child_signal_handlers {
         E: HasObservers,
         E::Observers: ObserversTuple<I, S>,
     {
+        // # Safety
+        // The caller guarantees this runs in a child timeout signal handler with valid `data`
+        // pointers matching `E`, `I`, and `S`.
         unsafe { handle_child_signal::<E, I, S>(signal, data, ExitKind::Timeout) };
     }
 }
@@ -423,7 +452,13 @@ mod tests {
         FORK_EXECUTOR_GLOBAL_DATA
             .current_input_ptr
             .store(from_ref(&input).cast_mut().cast(), Ordering::Release);
+        // # Safety
+        // `current_input_ptr` points to the live stack `NopInput` `input`, the returned borrow is
+        // dropped immediately by `.is_some()`, and `current_input_ptr` is cleared before exit.
         assert!(unsafe { FORK_EXECUTOR_GLOBAL_DATA.take_current_input::<NopInput>() }.is_some());
+        // # Safety
+        // `current_input_ptr` now holds the `HANDLER_CLAIMED` sentinel from the first call, so
+        // `take_current_input` returns `None` without dereferencing any pointer.
         assert!(unsafe { FORK_EXECUTOR_GLOBAL_DATA.take_current_input::<NopInput>() }.is_none());
         FORK_EXECUTOR_GLOBAL_DATA
             .current_input_ptr

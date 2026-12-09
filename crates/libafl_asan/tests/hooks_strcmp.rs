@@ -9,6 +9,10 @@ mod tests {
     fn test_strcmp_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // `hi` and `lo` are NUL-terminated 2-byte arrays, and `short` is a 1-byte `asan_alloc`
+        // buffer set to `b'z'` where `strcmp(c"abcdef", short)` stops on the index-0 mismatch
+        // before `asan_dealloc` frees `short`.
         unsafe {
             let hi = [0x80u8, 0];
             let lo = [0x7fu8, 0];
@@ -40,6 +44,9 @@ mod tests {
     fn test_strcmp_eq() {
         let mut data = [1u8; 10];
         data[9] = 0;
+        // # Safety
+        // `data` is a 10-byte stack array NUL-terminated at index 9, so both pointers reference a
+        // valid C string.
         let ret = unsafe {
             strcmp(
                 data.as_ptr() as *const c_char,

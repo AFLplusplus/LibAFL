@@ -12,6 +12,10 @@ mod tests {
     fn test_strcat_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // `asan_alloc` allocates disjoint 6-byte `s` (`"ab\0zzz"`) and 4-byte `ct` (`"cde\0"`)
+        // buffers, so `strcat` writes within `s`'s 6-byte capacity before `asan_dealloc` frees
+        // both buffers.
         unsafe {
             let s = asan_alloc(6, 8) as *mut u8;
             core::slice::from_raw_parts_mut(s, 6).copy_from_slice(b"ab\0zzz");
@@ -32,6 +36,10 @@ mod tests {
         use libafl_asan::{asan_alloc, asan_dealloc, asan_unpoison};
 
         expect_panic();
+        // # Safety
+        // `asan_alloc(16, 8)` maps 16 bytes kept mapped in quarantine by `asan_dealloc`;
+        // unpoisoning `[s + 8, s + 16)` leaves `[s, s + 8)` poisoned in ASan shadow memory so
+        // `strcat` triggers the expected ASan panic caught by `expect_panic()`.
         unsafe {
             let s = asan_alloc(16, 8) as *mut u8;
             core::slice::from_raw_parts_mut(s, 16).copy_from_slice(b"aaaaaaaa\0zzzzzzz");
@@ -61,6 +69,9 @@ mod tests {
     #[test]
     fn test_strcat_zero_length_both() {
         let mut data = [0u8; 10];
+        // # Safety
+        // `data` is a NUL-filled 10-byte stack buffer (`strlen == 0`), so `strcat` reads only the
+        // leading NUL byte and writes the single terminating NUL byte in-bounds at `data[0]`.
         let ret = unsafe {
             strcat(
                 data.as_mut_ptr() as *mut c_char,

@@ -17,6 +17,9 @@ mod observers;
 #[cfg(feature = "libfuzzer_oom")]
 pub use observers::*;
 
+// # Safety
+// `LLVMFuzzerTestOneInput` is linked from the user's libFuzzer target harness, and
+// `libafl_targets_libfuzzer_init` is compiled from this crate's C shim with matching C ABI.
 unsafe extern "C" {
     // int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
     fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> c_int;
@@ -45,6 +48,9 @@ pub unsafe fn libfuzzer_initialize(args: &[String]) -> i32 {
     }
     argv.push(ptr::null_mut());
     let mut argv_ptr = Box::leak(argv.into_boxed_slice()).as_mut_ptr();
+    // # Safety
+    // `argc` and `argv_ptr` point to a valid argument count and leaked NUL-terminated `argv` array,
+    // and `libfuzzer_initialize`'s caller upholds the target's `LLVMFuzzerInitialize` contract.
     unsafe { libafl_targets_libfuzzer_init(&raw mut argc, &raw mut argv_ptr) }
 }
 

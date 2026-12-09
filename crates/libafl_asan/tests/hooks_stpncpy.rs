@@ -9,6 +9,10 @@ mod tests {
     fn test_stpncpy_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // `asan_alloc` allocates disjoint 4-byte `src` (initialized to `"abcd"`) and 6-byte `dst`
+        // buffers; `stpncpy` copies at most 4 and 6 bytes respectively into `dst` (with `c"xy"`
+        // valid and NUL-terminated), and both allocations are freed once via `asan_dealloc`.
         unsafe {
             let src = asan_alloc(4, 8) as *mut u8;
             let dst = asan_alloc(6, 8) as *mut u8;
@@ -29,6 +33,9 @@ mod tests {
 
     #[test]
     fn test_stpncpy_zero_length() {
+        // # Safety
+        // `stpncpy` returns `dst` immediately without dereferencing `dst` or `src` when `dsize` is
+        // zero.
         let ret = unsafe { stpncpy(null_mut(), null_mut(), 0) };
         assert_eq!(ret, null_mut());
     }
@@ -53,6 +60,9 @@ mod tests {
     fn test_stpncpy_full() {
         let src = [0xffu8; 10];
         let mut dst = [0u8; 10];
+        // # Safety
+        // `src` and `dst` are disjoint 10-byte stack arrays, so `src` is readable and `dst` is
+        // writable for `dst.len()` (10) bytes.
         let ret = unsafe {
             stpncpy(
                 dst.as_mut_ptr() as *mut c_char,
@@ -60,6 +70,9 @@ mod tests {
                 dst.len(),
             )
         };
+        // # Safety
+        // `dst.len()` is the exact length of `dst`, so `.add(dst.len())` yields the valid
+        // one-past-the-end pointer of the `dst` allocation.
         assert_eq!(ret, unsafe {
             dst.as_mut_ptr().add(dst.len()) as *mut c_char
         });
@@ -70,7 +83,12 @@ mod tests {
         let mut vec = c"abcdefghijklmnopqrstuvwxyz".to_bytes().to_vec();
         let dst = vec.as_mut_slice();
         let src = c"uvwxyz";
+        // # Safety
+        // `src` (`c"uvwxyz"`) is a valid NUL-terminated C string literal disjoint from the 26-byte
+        // mutable `dst` slice, which is valid for writes of `dst.len()` bytes.
         let ret = unsafe { stpncpy(dst.as_mut_ptr() as *mut c_char, src.as_ptr(), dst.len()) };
+        // # Safety
+        // `src.count_bytes()` is 6, which lies within the 26-byte `dst` slice allocation.
         assert_eq!(ret, unsafe {
             dst.as_mut_ptr().add(src.count_bytes()) as *mut c_char
         });

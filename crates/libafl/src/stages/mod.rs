@@ -335,7 +335,9 @@ pub(crate) struct StageIdCounter {
     inner: core::cell::UnsafeCell<usize>,
 }
 
-// SAFETY: Targets without pointer-sized atomics (such as `thumbv6m-none-eabi`) are single-core.
+// # Safety
+// Compiled only on `not(target_has_atomic = "ptr")` single-core `no_std` targets where
+// `ClosureStage::new` is not called concurrently across threads or re-entrant ISRs.
 #[cfg(not(target_has_atomic = "ptr"))]
 unsafe impl Sync for StageIdCounter {}
 
@@ -356,6 +358,9 @@ impl StageIdCounter {
             self.inner
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
         }
+        // # Safety
+        // `self.inner.get()` is non-null, aligned, and initialized; on single-core targets without
+        // pointer atomics, `read`/`write` creates no overlapping references during `next`.
         #[cfg(not(target_has_atomic = "ptr"))]
         unsafe {
             let ptr = self.inner.get();

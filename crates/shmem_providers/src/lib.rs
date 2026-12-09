@@ -379,7 +379,9 @@ pub trait ShMemProvider: Clone + Default + Debug {
                 "Shared memory mapping is too small or insufficiently aligned for T",
             )
         })?;
-        // SAFETY: `as_mut_ptr_of::<T>` verified `shmem.len() >= size_of::<T>()` and `ptr.is_aligned()`.
+        // # Safety
+        // `as_mut_ptr_of::<T>` verified `shmem.len() >= size_of::<T>()` and `ptr.is_aligned()`,
+        // and `shmem` uniquely owns this newly allocated mapping.
         unsafe { ptr.write_volatile(value) };
         Ok(shmem)
     }
@@ -494,6 +496,9 @@ unsafe impl ShMem for NopShMem {
 #[cfg(feature = "alloc")]
 impl DerefMut for NopShMem {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // # Safety
+        // `self.buf` holds `self.map_size.div_ceil(8)` initialized `u64`s (or 0 when
+        // `map_size == 0`), so the byte pointer is non-null, aligned, and valid for `map_size`.
         unsafe {
             core::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), self.map_size)
         }
@@ -505,6 +510,9 @@ impl Deref for NopShMem {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
+        // # Safety
+        // `self.buf` holds `self.map_size.div_ceil(8)` initialized `u64`s (or 0 when
+        // `map_size == 0`), so the byte pointer is non-null, aligned, and valid for `map_size`.
         unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.map_size) }
     }
 }
@@ -835,6 +843,9 @@ pub mod unix_shmem {
                 );
 
                 let trunc_len: libc::off_t = map_size.try_into()?;
+                // # Safety
+                // `filename_path` is NUL-terminated (`max_copy <= MAX_MMAP_FILENAME_LEN - 2` in a
+                // zeroed buffer), and `shm_fd`, `ftruncate`, and `mmap` results are checked.
                 unsafe {
                     /* create the shared memory segment as if it was a file */
                     let shm_fd = shm_open(
@@ -1128,6 +1139,9 @@ pub mod unix_shmem {
 
             fn release_shmem(&mut self, shmem: &mut Self::ShMem) {
                 if shmem.shm_fd != -1 {
+                    // # Safety
+                    // `shmem.shm_fd != -1` is an owned descriptor opened by `MmapShMem`, and
+                    // resetting it to `-1` immediately prevents a double-close.
                     unsafe { close(shmem.shm_fd) };
                     shmem.shm_fd = -1;
                 }
@@ -1206,6 +1220,9 @@ pub mod unix_shmem {
 
             /// Get a [`CommonUnixShMem`] of the existing shared memory mapping identified by id
             pub fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
+                // # Safety
+                // `shmctl(IPC_STAT)` initializes `ds` so `assume_init_ref()` can verify
+                // `shm_segsz >= map_size`, and `shmat`'s pointer is checked against null and `-1`.
                 unsafe {
                     let id_int = parse_shmem_id_i32(id)?;
                     let mut ds = core::mem::MaybeUninit::<libc::shmid_ds>::zeroed();
@@ -1430,6 +1447,9 @@ pub mod unix_shmem {
             /// Get a [`crate::unix_shmem::UnixShMem`] of the existing [`ShMem`] mapping identified by id.
             pub fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
                 let fd = crate::parse_shmem_id_i32(id)?;
+                // # Safety
+                // `ASHMEM_GET_SIZE` takes no pointer arg and verifies the region holds at least
+                // `map_size` bytes before `mmap` maps `fd` and checks against null/`MAP_FAILED`.
                 unsafe {
                     #[allow(trivial_numeric_casts)]
                     let actual_size = ioctl(fd, ASHMEM_GET_SIZE as _);
@@ -1490,6 +1510,9 @@ pub mod unix_shmem {
             #[allow(trivial_numeric_casts)]
             fn drop(&mut self) {
                 if let Ok(fd) = crate::parse_shmem_id_i32(self.id) {
+                    // # Safety
+                    // `ASHMEM_GET_SIZE` takes no pointer arg, `ap` is a valid `#[repr(C)]`
+                    // `ashmem_pin` for `ASHMEM_UNPIN`, and `Drop` closes `fd` once.
                     unsafe {
                         let length = ioctl(fd, ASHMEM_GET_SIZE as _);
                         if length >= 0 {
@@ -1569,12 +1592,18 @@ pub mod unix_shmem {
             map_size: usize,
         }
 
+        // # Safety
+        // `MemfdShMem` owns a process-wide `MAP_SHARED` `mmap` pointer and memfd descriptor with no
+        // thread-local state, so transferring ownership across threads is sound.
         unsafe impl Send for MemfdShMem {}
 
         impl MemfdShMem {
             /// Create a new shared memory mapping, using shmget/shmat
             pub fn new(map_size: usize) -> Result<Self, Error> {
                 let trunc_len: libc::off_t = map_size.try_into()?;
+                // # Safety
+                // `fd` is a newly created `memfd` resized to `trunc_len` (`map_size`) via
+                // `ftruncate`, and `mmap` is checked against null/`MAP_FAILED` (closing `fd` on err).
                 unsafe {
                     let c_str = CString::new("LibAFL").unwrap();
                     let Ok(fd) = memfd_create(c_str.as_c_str(), MFdFlags::empty()) else {
@@ -1613,6 +1642,9 @@ pub mod unix_shmem {
 
             fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
                 let fd = crate::parse_shmem_id_i32(id)?;
+                // # Safety
+                // `libc::stat` is valid when zeroed, `fstat` populates `&raw mut stat` to verify
+                // `st_size >= map_size`, and `mmap`'s pointer is checked against `MAP_FAILED`.
                 unsafe {
                     let mut stat = core::mem::zeroed();
                     if fstat(fd, &raw mut stat) == -1 {
@@ -1784,6 +1816,9 @@ pub mod win32_shmem {
 
     impl Win32ShMem {
         fn new_shmem(map_size: usize) -> Result<Self, Error> {
+            // # Safety
+            // `map_str_bytes` is ASCII `"libafl_<uuid>"` (39 bytes) with index 19 set to NUL
+            // (valid UTF-8 and NUL-terminated for `PCSTR`), and Win32 mapping handles are checked.
             unsafe {
                 let uuid = Uuid::new_v4();
                 let mut map_str = format!("libafl_{}", uuid.simple());
@@ -1821,6 +1856,9 @@ pub mod win32_shmem {
         }
 
         fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
+            // # Safety
+            // `c_name` is validated NUL-terminated via `CStr::from_bytes_until_nul` for `PCSTR`,
+            // and `OpenFileMappingA`/`MapViewOfFile` are checked (closing `handle` on null view).
             unsafe {
                 let c_name = core::ffi::CStr::from_bytes_until_nul(&id.id)
                     .map_err(|_| Error::illegal_argument("ShMemId name is not NUL-terminated"))?;

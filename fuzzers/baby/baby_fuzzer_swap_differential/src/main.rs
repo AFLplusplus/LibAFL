@@ -107,12 +107,21 @@ pub fn main() {
 
         // create the base maps used to observe the different executors from two independent maps
         // TODO: Replace with ConstMapObserver
+        // # Safety
+        // `first_edges.0` points to a zero-initialized heap allocation of `first_edges.1` bytes
+        // that outlives the fuzzing loop and is accessed sequentially without concurrent aliasing.
         let mut first_map_observer =
             unsafe { StdMapObserver::from_mut_ptr("first-edges", first_edges.0, first_edges.1) };
+        // # Safety
+        // `second_edges.0` points to a zero-initialized heap allocation of `second_edges.1` bytes
+        // that outlives the fuzzing loop and is accessed sequentially without concurrent aliasing.
         let mut second_map_observer =
             unsafe { StdMapObserver::from_mut_ptr("second-edges", second_edges.0, second_edges.1) };
 
         // create a map swapper so that we can replace the coverage map pointer (requires feature pointer_maps!)
+        // # Safety
+        // Both observers wrap heap buffers of `num_edges` (`edges_max_num()`) bytes at fixed
+        // addresses that outlive `map_swapper` and `differential_executor`.
         let map_swapper = unsafe {
             DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer)
         };
@@ -149,11 +158,18 @@ pub fn main() {
         // TODO: Replace with ConstMapObserver
         let mut first_map_observer =
             unsafe { StdMapObserver::from_mut_ptr("first-edges", edges_ptr, num_edges) };
+        // # Safety
+        // Assumes `edges_ptr` points to the base of a `num_edges * 2`-byte zeroed allocation so
+        // `edges_ptr.add(num_edges)` addresses the disjoint second `num_edges`-byte half accessed
+        // sequentially within `DiffExecutor`.
         let mut second_map_observer = unsafe {
             StdMapObserver::from_mut_ptr("second-edges", edges_ptr.add(num_edges), num_edges)
         };
 
         // create a map swapper so that we can replace the coverage map pointer (requires feature pointer_maps!)
+        // # Safety
+        // `first_map_observer` and `second_map_observer` reference the two disjoint
+        // `num_edges`-byte halves of the coverage buffer at fixed addresses.
         let map_swapper = unsafe {
             DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer)
         };

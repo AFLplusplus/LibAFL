@@ -226,6 +226,9 @@ impl<I, S> ExecutorHook<I, S> for InProcessHooks<I, S> {
         // We're calling this only once per execution, in a single thread.
         #[cfg(all(feature = "std", not(all(miri, target_vendor = "apple"))))]
         self.timer_mut().unset_timer();
+        // # Safety
+        // `GLOBAL_STATE` is a valid static accessed on the single fuzzing thread after the timer
+        // is disarmed and target execution has completed, with no concurrent borrows.
         #[cfg(feature = "std")]
         unsafe {
             let data = &raw mut GLOBAL_STATE;
@@ -259,6 +262,9 @@ impl<I, S> InProcessHooks<I, S> {
     {
         #[cfg(feature = "std")]
         unix_signal_handler::ensure_panic_hook_installed();
+        // # Safety
+        // `InProcessSignalHandler` is a ZST, so `NonNull::dangling()` is non-null, aligned, and
+        // valid for `'static`, and signal dispatch checks `GLOBAL_STATE` handler pointers.
         #[cfg(all(not(miri), unix, feature = "std"))]
         unsafe {
             setup_signal_handler(
@@ -297,6 +303,9 @@ impl<I, S> InProcessHooks<I, S> {
         Z: HasObjective<Objective = OF>,
     {
         let ret;
+        // # Safety
+        // `InProcessSignalHandler` is a ZST so `NonNull::dangling()` is valid for `'static`, and
+        // the handler pointers match `GLOBAL_STATE` types and are null-checked before dispatch.
         #[cfg(feature = "std")]
         unsafe {
             crate::executors::hooks::windows::windows_exception_handler::ensure_panic_hook_installed();

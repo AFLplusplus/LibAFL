@@ -160,6 +160,9 @@ pub mod windows_exception_handler {
     ) {
     }*/
 
+    /// # Safety
+    /// `data` must point to a valid, exclusively accessed `InProcessExecutorHandlerData` whose
+    /// non-null pointers match the concrete types expected by the monomorphized panic handler.
     pub(crate) type PanicHandlerFuncPtr = unsafe fn(*mut InProcessExecutorHandlerData);
 
     fn inproc_exceptions() -> Vec<ExceptionCode> {
@@ -169,11 +172,17 @@ pub mod windows_exception_handler {
     }
 
     impl ExceptionHandler for crate::executors::hooks::inprocess::InProcessSignalHandler {
+        /// # Safety
+        /// Must be called from a Windows exception handler with a valid `exception_pointers`
+        /// pointer while `GLOBAL_STATE` is not concurrently borrowed and handler types match.
         unsafe fn handle(
             &mut self,
             _code: ExceptionCode,
             exception_pointers: *mut EXCEPTION_POINTERS,
         ) {
+            // # Safety
+            // The caller upholds the exception-handler context, `exception_pointers`, and
+            // `GLOBAL_STATE` invariants required by `handle_inprocess_exception`.
             unsafe { handle_inprocess_exception(exception_pointers) };
         }
 
@@ -190,6 +199,9 @@ pub mod windows_exception_handler {
             _code: ExceptionCode,
             exception_pointers: *mut EXCEPTION_POINTERS,
         ) {
+            // # Safety
+            // The caller upholds the exception-handler context, `exception_pointers`, and
+            // `GLOBAL_STATE` invariants required by `handle_inprocess_exception`.
             unsafe { handle_inprocess_exception(exception_pointers) };
         }
 
@@ -198,7 +210,13 @@ pub mod windows_exception_handler {
         }
     }
 
+    /// # Safety
+    /// Must be called from a Windows exception handler on the faulting thread with a valid
+    /// `exception_pointers` pointer, exclusive `GLOBAL_STATE` access, and matching handler types.
     unsafe fn handle_inprocess_exception(exception_pointers: *mut EXCEPTION_POINTERS) {
+        // # Safety
+        // `GLOBAL_STATE` is accessed exclusively on the faulting thread, and `crash_handler` is
+        // either null or a valid `HandlerFuncPtr` set by `InProcessHooks::pre_exec`.
         unsafe {
             let data = &raw mut GLOBAL_STATE;
             let (max_depth_reached, _signal_depth) = (*data).signal_handler_enter();
@@ -216,6 +234,9 @@ pub mod windows_exception_handler {
         }
     }
 
+    /// # Safety
+    /// `data` must point to a valid, unaliased `InProcessExecutorHandlerData` (with an initialized
+    /// `critical` section if `ptp_timer` is set) whose pointers match `E, EM, I, OF, S, Z`.
     #[cfg(feature = "std")]
     pub(crate) unsafe fn inproc_panic_handler<E, EM, I, OF, S, Z>(
         data: *mut InProcessExecutorHandlerData,
@@ -228,6 +249,9 @@ pub mod windows_exception_handler {
         S: HasExecutions + HasSolutions<I> + HasCurrentTestcase<I>,
         Z: HasObjective<Objective = OF>,
     {
+        // # Safety
+        // The caller guarantees `data` (and its `CRITICAL_SECTION` when `ptp_timer` is active) is
+        // valid and that all stored pointers match `E, EM, I, OF, S, Z` when `is_valid()` holds.
         unsafe {
             let (max_depth_reached, _signal_depth) = (*data).signal_handler_enter();
             if max_depth_reached {
@@ -269,6 +293,9 @@ pub mod windows_exception_handler {
         ONCE.call_once(|| {
             let old_hook = panic::take_hook();
             panic::set_hook(Box::new(move |panic_info| {
+                // # Safety
+                // `GLOBAL_STATE` is accessed on the panicking fuzzing thread, and `panic_handler`
+                // is either null or a `PanicHandlerFuncPtr` set by `InProcessHooks::pre_exec`.
                 unsafe {
                     let data = &raw mut GLOBAL_STATE;
                     if !(*data).panic_handler.is_null() {
@@ -298,6 +325,9 @@ pub mod windows_exception_handler {
     {
         let old_hook = panic::take_hook();
         panic::set_hook(Box::new(move |panic_info| {
+            // # Safety
+            // `&raw mut GLOBAL_STATE` is valid and the caller of `setup_panic_hook` guarantees the
+            // type parameters `E, EM, I, OF, S, Z` match `GLOBAL_STATE` whenever `is_valid()` holds.
             unsafe { inproc_panic_handler::<E, EM, I, OF, S, Z>(&raw mut GLOBAL_STATE) };
             old_hook(panic_info);
         }));
@@ -507,11 +537,17 @@ pub mod windows_exception_handler {
                     event_mgr,
                     ExitKind::Crash,
                 );
+                // # Safety
+                // `GLOBAL_STATE.crashdump` is initialized before fuzzing starts and only read here
+                // after disarming `ptp_timer` and `in_target`, with no concurrent mutation.
                 if unsafe { GLOBAL_STATE.crashdump } {
                     let mut bsod = Vec::new();
                     {
                         let mut writer = std::io::BufWriter::new(&mut bsod);
                         writeln!(writer, "input: {:?}", input.generate_name(None)).unwrap();
+                        // # Safety
+                        // `exception_pointers` is either null or the OS-supplied
+                        // `EXCEPTION_POINTERS` record passed to `inproc_crash_handler`.
                         unsafe {
                             libafl_bolts::minibsod::generate_minibsod(
                                 &mut writer,

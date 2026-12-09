@@ -25,9 +25,14 @@ impl Function for FunctionSyscall {
 static SYSCALL_ADDR: AtomicGuestAddr = AtomicGuestAddr::new();
 
 /// # Safety
-/// See man pages
+/// If `count > 0` and `buf` is non-null, `buf` must point to initialized readable memory of at
+/// least `count` bytes, and the ASan runtime and libc `syscall` symbol must be initialized.
 #[unsafe(export_name = "patch_write")]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t {
+    // # Safety
+    // When `count != 0`, null `buf` aborts via `asan_panic` and `asan_load` validates the
+    // `count`-byte source range; `FunctionSyscall::as_ptr` reconstructs the resolved libc
+    // `syscall` entry point to invoke `SYS_write` with the validated arguments.
     unsafe {
         trace!("write - fd: {fd:#x}, buf: {buf:p}, count: {count:#x}");
 

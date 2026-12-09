@@ -349,6 +349,9 @@ where
         S: Serializer,
     {
         match self {
+            // # Safety
+            // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
+            // requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() }.serialize(se),
             OwnedRef::Ref(r) => r.serialize(se),
             OwnedRef::Owned(b) => b.serialize(se),
@@ -370,8 +373,12 @@ where
 }
 
 impl AsRef<[u8]> for OwnedRef<'_, [u8]> {
+    #[inline]
     fn as_ref(&self) -> &[u8] {
         match self {
+            // # Safety
+            // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
+            // requires `r.ptr` to point to a valid `[u8]` slice for `'a`.
             OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
             OwnedRef::Ref(r) => r,
             OwnedRef::Owned(v) => v.as_ref(),
@@ -383,8 +390,12 @@ impl<T> AsRef<T> for OwnedRef<'_, T>
 where
     T: Sized,
 {
+    #[inline]
     fn as_ref(&self) -> &T {
         match self {
+            // # Safety
+            // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null and
+            // requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRef::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
             OwnedRef::Ref(r) => r,
             OwnedRef::Owned(v) => v.as_ref(),
@@ -406,6 +417,9 @@ where
     fn into_owned(self) -> Self {
         match self {
             OwnedRef::RefRaw(r) => {
+                // # Safety
+                // `RawRef` is only constructed via `OwnedRef::from_ptr`, which asserts non-null
+                // and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
                 OwnedRef::Owned(Box::new(unsafe { r.ptr.as_ref().unwrap().clone() }))
             }
             OwnedRef::Ref(r) => OwnedRef::Owned(Box::new(r.clone())),
@@ -469,6 +483,9 @@ impl<'a, T: 'a + ?Sized + Serialize> Serialize for OwnedRefMut<'a, T> {
     {
         match self {
             OwnedRefMut::Ref(r) => r.serialize(se),
+            // # Safety
+            // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
+            // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap().serialize(se) },
             OwnedRefMut::Owned(b) => b.serialize(se),
         }
@@ -488,8 +505,12 @@ where
 }
 
 impl<T: ?Sized> AsRef<T> for OwnedRefMut<'_, T> {
+    #[inline]
     fn as_ref(&self) -> &T {
         match self {
+            // # Safety
+            // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
+            // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_ref().unwrap() },
             OwnedRefMut::Ref(r) => r,
             OwnedRefMut::Owned(v) => v.as_ref(),
@@ -498,8 +519,12 @@ impl<T: ?Sized> AsRef<T> for OwnedRefMut<'_, T> {
 }
 
 impl<T: ?Sized> AsMut<T> for OwnedRefMut<'_, T> {
+    #[inline]
     fn as_mut(&mut self) -> &mut T {
         match self {
+            // # Safety
+            // `RawRefMut` is non-`Clone` and constructed only via `OwnedRefMut::from_mut_ptr`, so
+            // `&mut self` guarantees exclusive access to a valid, non-null, aligned `T` for `'a`.
             OwnedRefMut::RefRaw(r) => unsafe { r.ptr.as_mut().unwrap() },
             OwnedRefMut::Ref(r) => r,
             OwnedRefMut::Owned(v) => v.as_mut(),
@@ -520,6 +545,9 @@ where
 
     fn into_owned(self) -> Self {
         match self {
+            // # Safety
+            // `RawRefMut` is only constructed via `OwnedRefMut::from_mut_ptr`, which asserts
+            // non-null and requires `r.ptr` to point to a valid, aligned `T` for `'a`.
             OwnedRefMut::RefRaw(r) => unsafe {
                 OwnedRefMut::Owned(Box::new(r.ptr.as_ref().unwrap().clone()))
             },
@@ -546,6 +574,9 @@ impl<'a, T: 'a + Sized + Serialize> Serialize for OwnedSliceInner<'a, T> {
         S: Serializer,
     {
         match self {
+            // # Safety
+            // `RefRaw` is only constructed from a non-null pointer and valid length via
+            // `from_raw_parts` (or `From<OwnedMutSlice>`), and `truncate` never grows `len`.
             OwnedSliceInner::RefRaw(rr, len) => unsafe {
                 slice::from_raw_parts(*rr, *len).serialize(se)
             },
@@ -705,9 +736,13 @@ impl<'a, T> From<OwnedMutSlice<'a, T>> for OwnedSlice<'a, T> {
 impl<T: Sized> Deref for OwnedSlice<'_, T> {
     type Target = [T];
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         match &self.inner {
             OwnedSliceInner::Ref(r) => r,
+            // # Safety
+            // `RefRaw` holds a non-null, aligned pointer valid for `*len` initialized elements of
+            // `T` for `'a`, upheld by `from_raw_parts` and `From<OwnedMutSlice>`.
             OwnedSliceInner::RefRaw(rr, len) => unsafe { slice::from_raw_parts(*rr, *len) },
             OwnedSliceInner::Owned(v) => v.as_slice(),
         }
@@ -728,6 +763,9 @@ where
     fn into_owned(self) -> Self {
         match self.inner {
             OwnedSliceInner::RefRaw(rr, len) => Self {
+                // # Safety
+                // `RefRaw` holds a non-null, aligned pointer valid for `len` initialized elements
+                // of `T` for `'a`, upheld by `from_raw_parts` and `From<OwnedMutSlice>`.
                 inner: OwnedSliceInner::Owned(unsafe { slice::from_raw_parts(rr, len).to_vec() }),
             },
             OwnedSliceInner::Ref(r) => Self {
@@ -774,6 +812,9 @@ impl<'a, T: 'a + Sized + Serialize> Serialize for OwnedMutSliceInner<'a, T> {
     {
         match self {
             OwnedMutSliceInner::RefRaw(rr, len) => {
+                // # Safety
+                // `RefRaw` is only created by `OwnedMutSlice::from_raw_parts_mut` with a non-null,
+                // aligned pointer valid for `*len` elements of `T` (and `truncate` only shrinks).
                 unsafe { slice::from_raw_parts(*rr, *len) }.serialize(se)
             }
             OwnedMutSliceInner::Ref(r) => r.serialize(se),
@@ -883,8 +924,12 @@ impl<'a, T: 'a + Sized> OwnedMutSlice<'a, T> {
 impl<T: Sized> Deref for OwnedMutSlice<'_, T> {
     type Target = [T];
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         match &self.inner {
+            // # Safety
+            // `RefRaw` is only created by `from_raw_parts_mut` with a non-null, aligned pointer
+            // valid for `*len` initialized elements of `T` for `'a`.
             OwnedMutSliceInner::RefRaw(rr, len) => unsafe { slice::from_raw_parts(*rr, *len) },
             OwnedMutSliceInner::Ref(r) => r,
             OwnedMutSliceInner::Owned(v) => v.as_slice(),
@@ -893,8 +938,12 @@ impl<T: Sized> Deref for OwnedMutSlice<'_, T> {
 }
 
 impl<T: Sized> DerefMut for OwnedMutSlice<'_, T> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         match &mut self.inner {
+            // # Safety
+            // `RefRaw` is non-`Clone` and created only by `from_raw_parts_mut`, so `&mut self`
+            // guarantees exclusive access to `*len` valid, aligned elements of `T` at `*rr`.
             OwnedMutSliceInner::RefRaw(rr, len) => unsafe { slice::from_raw_parts_mut(*rr, *len) },
             OwnedMutSliceInner::Ref(r) => r,
             OwnedMutSliceInner::Owned(v) => v.as_mut_slice(),
@@ -915,6 +964,9 @@ where
 
     fn into_owned(self) -> Self {
         let vec = match self.inner {
+            // # Safety
+            // `RefRaw` is only created by `from_raw_parts_mut` with a non-null, aligned pointer
+            // valid for `len` initialized elements of `T` for `'a`.
             OwnedMutSliceInner::RefRaw(rr, len) => unsafe {
                 slice::from_raw_parts(rr, len).to_vec()
             },
@@ -1009,6 +1061,9 @@ impl<'a, T: 'a + Sized + Serialize, const N: usize> Serialize
         S: Serializer,
     {
         match self {
+            // # Safety
+            // `RefRaw` is only created by `OwnedMutSizedSlice::from_raw_mut` from a `NonNull`
+            // pointer that the caller guarantees is aligned and valid for `[T; N]` over `'a`.
             OwnedMutSizedSliceInner::RefRaw(rr) => unsafe { &**rr }.serialize(se),
             OwnedMutSizedSliceInner::Ref(r) => (*r).serialize(se),
             OwnedMutSizedSliceInner::Owned(b) => (*b).serialize(se),
@@ -1081,8 +1136,12 @@ impl<'a, T: 'a + Sized, const N: usize> OwnedMutSizedSlice<'a, T, N> {
 impl<T: Sized, const N: usize> Deref for OwnedMutSizedSlice<'_, T, N> {
     type Target = [T; N];
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         match &self.inner {
+            // # Safety
+            // `RefRaw` is only created by `from_raw_mut` from a `NonNull<[T; N]>` that the caller
+            // guarantees is aligned and points to a valid `[T; N]` for `'a`.
             OwnedMutSizedSliceInner::RefRaw(rr) => unsafe { &**rr },
             OwnedMutSizedSliceInner::Ref(r) => r,
             OwnedMutSizedSliceInner::Owned(v) => v,
@@ -1091,8 +1150,12 @@ impl<T: Sized, const N: usize> Deref for OwnedMutSizedSlice<'_, T, N> {
 }
 
 impl<T: Sized, const N: usize> DerefMut for OwnedMutSizedSlice<'_, T, N> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [T; N] {
         match &mut self.inner {
+            // # Safety
+            // `RefRaw` is non-`Clone` and created only by `from_raw_mut` from a `NonNull<[T; N]>`,
+            // so `&mut self` guarantees exclusive access to a valid, aligned `[T; N]` for `'a`.
             OwnedMutSizedSliceInner::RefRaw(rr) => unsafe { &mut **rr },
             OwnedMutSizedSliceInner::Ref(r) => r,
             OwnedMutSizedSliceInner::Owned(v) => v,
@@ -1113,6 +1176,9 @@ where
 
     fn into_owned(self) -> Self {
         let slice: Box<[T; N]> = match self.inner {
+            // # Safety
+            // `RefRaw` is only created by `from_raw_mut` from a `NonNull<[T; N]>` that the caller
+            // guarantees is aligned and points to a valid `[T; N]` for `'a`.
             OwnedMutSizedSliceInner::RefRaw(rr) => unsafe { Box::from((*rr).clone()) },
             OwnedMutSizedSliceInner::Ref(r) => Box::from(r.clone()),
             OwnedMutSizedSliceInner::Owned(v) => v,
@@ -1126,6 +1192,9 @@ where
 impl<'a, T: 'a + Clone, const N: usize> Clone for OwnedMutSizedSlice<'a, T, N> {
     fn clone(&self) -> Self {
         let slice: Box<[T; N]> = match &self.inner {
+            // # Safety
+            // `RefRaw` is only created by `from_raw_mut` from a `NonNull<[T; N]>` that the caller
+            // guarantees is aligned and points to a valid `[T; N]` for `'a`.
             OwnedMutSizedSliceInner::RefRaw(rr) => unsafe { Box::from((**rr).clone()) },
             OwnedMutSizedSliceInner::Ref(r) => Box::from((*r).clone()),
             OwnedMutSizedSliceInner::Owned(v) => v.clone(),
@@ -1199,8 +1268,12 @@ pub enum OwnedPtr<T: Sized> {
 }
 
 impl<T: Sized + Clone> Clone for OwnedPtr<T> {
+    #[inline]
     fn clone(&self) -> Self {
-        Self::Owned(Box::new(self.as_ref().clone()))
+        match self {
+            Self::Ptr(raw) => Self::Ptr(RawPtr(raw.0)),
+            Self::Owned(boxed) => Self::Owned(boxed.clone()),
+        }
     }
 }
 
@@ -1237,8 +1310,12 @@ where
 }
 
 impl<T: Sized> AsRef<T> for OwnedPtr<T> {
+    #[inline]
     fn as_ref(&self) -> &T {
         match self {
+            // # Safety
+            // `RawPtr` is only constructed via `OwnedPtr::from_raw`, whose caller guarantees `p.0`
+            // is non-null, aligned, and points to a valid `T` whenever dereferenced.
             OwnedPtr::Ptr(p) => unsafe { p.0.as_ref().unwrap() },
             OwnedPtr::Owned(v) => v.as_ref(),
         }
@@ -1331,8 +1408,12 @@ where
 }
 
 impl<T: Sized> AsRef<T> for OwnedMutPtr<T> {
+    #[inline]
     fn as_ref(&self) -> &T {
         match self {
+            // # Safety
+            // `RawMutPtr` is only constructed via `OwnedMutPtr::from_raw_mut`, whose caller
+            // guarantees `p.0` is non-null, aligned, and points to a valid `T` when dereferenced.
             OwnedMutPtr::Ptr(p) => unsafe { p.0.as_ref().unwrap() },
             OwnedMutPtr::Owned(b) => b.as_ref(),
         }
@@ -1340,8 +1421,12 @@ impl<T: Sized> AsRef<T> for OwnedMutPtr<T> {
 }
 
 impl<T: Sized> AsMut<T> for OwnedMutPtr<T> {
+    #[inline]
     fn as_mut(&mut self) -> &mut T {
         match self {
+            // # Safety
+            // `RawMutPtr` is non-`Clone` and constructed only via `OwnedMutPtr::from_raw_mut`, so
+            // `&mut self` and the caller's contract ensure exclusive access to a valid `T`.
             OwnedMutPtr::Ptr(p) => unsafe { p.0.as_mut().unwrap() },
             OwnedMutPtr::Owned(b) => b.as_mut(),
         }
@@ -1398,27 +1483,45 @@ mod test {
         use crate::{OwnedMutPtr, OwnedMutSlice, OwnedPtr, OwnedRef, OwnedSlice};
 
         for s in [
+            // # Safety
+            // `OwnedSlice::from_raw_parts` checks `ptr.is_null() || len == 0` and substitutes an
+            // empty slice `&[]` without storing or dereferencing the null pointer.
             unsafe { OwnedSlice::<u8>::from_raw_parts(ptr::null(), 0) },
+            // # Safety
+            // `OwnedSlice::from_raw_parts` checks `ptr.is_null()` before constructing `RefRaw` and
+            // safely substitutes an empty slice `&[]` without dereferencing `ptr`.
             unsafe { OwnedSlice::<u8>::from_raw_parts(ptr::null(), 4) },
         ] {
             assert!(s.is_empty() && !s.is_owned());
         }
+        // # Safety
+        // `OwnedMutSlice::from_raw_parts_mut` checks `ptr.is_null()` and substitutes `&mut []`
+        // without storing or dereferencing the null pointer.
         let mut sm = unsafe { OwnedMutSlice::<u8>::from_raw_parts_mut(ptr::null_mut(), 4) };
         sm.reverse();
         assert!(sm.is_empty() && !sm.is_owned());
 
         let val = 42u32;
+        // # Safety
+        // `&raw const val` points to an initialized stack `u32`, and `len == 0` yields `&[]`.
         assert!(unsafe { OwnedSlice::from_raw_parts(&raw const val, 0) }.is_empty());
         assert!(!OwnedRef::Ref(&val).is_raw());
         assert!(!OwnedRef::owned(42u32).is_raw());
+        // # Safety
+        // `&raw const val` is non-null, aligned, and points to the live stack local `val`.
         assert!(unsafe { OwnedRef::from_ptr(&raw const val) }.is_raw());
+        // # Safety
+        // `&raw const val` is non-null, aligned, and `val` outlives `p` within this test scope.
         let p = unsafe { OwnedPtr::from_raw(&raw const val) };
         let p_cloned = p.clone();
-        assert!(!p.is_owned() && p_cloned.is_owned() && *p_cloned.as_ref() == 42);
+        assert!(!p.is_owned() && !p_cloned.is_owned() && *p_cloned.as_ref() == 42);
         let p_owned = p.into_owned();
         assert!(p_owned.is_owned() && *p_owned.as_ref() == 42);
 
         let mut slot = 10u64;
+        // # Safety
+        // `&raw mut slot` is non-null, aligned, and `raw_mp` holds the sole active mutable access
+        // to `slot` until `slot` is read in the final assertion.
         let mut raw_mp = unsafe { OwnedMutPtr::from_raw_mut(&raw mut slot) };
         let mut cloned_mp = raw_mp.clone();
         assert!(!raw_mp.is_owned() && cloned_mp.is_owned());
@@ -1428,6 +1531,9 @@ mod test {
         assert_eq!((*raw_mp.as_ref(), *cloned_mp.as_ref(), slot), (20, 30, 20));
 
         let mut backing = [1u8, 2, 3, 4];
+        // # Safety
+        // `backing.as_mut_ptr()` is non-null, aligned, and uniquely valid for `backing.len()`
+        // initialized `u8` elements while `raw_slice` is live.
         let raw_slice =
             unsafe { OwnedMutSlice::from_raw_parts_mut(backing.as_mut_ptr(), backing.len()) };
         let shared_view: &[u8] = &raw_slice;
@@ -1436,6 +1542,9 @@ mod test {
             "{\"inner\":[1,2,3,4]}"
         );
         assert_eq!(shared_view, &[1, 2, 3, 4]);
+        // # Safety
+        // `raw_slice.as_ptr()` points to `backing[0]`, which remains initialized and unmutated
+        // while `raw_slice.into_owned()` clones the slice and `elem_ref` is read.
         let elem_ref: &u8 = unsafe { &*raw_slice.as_ptr() };
         let owned_slice = raw_slice.into_owned();
         assert_eq!(*elem_ref, 1);
