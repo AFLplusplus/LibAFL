@@ -53,7 +53,9 @@ static COUNT_CLASS_LOOKUP_16: [u16; 256 * 256] = {
 /// AFL-style classify counts
 #[inline]
 pub(crate) fn classify_counts(map: &mut [u8]) {
-    // SAFETY: `u16` is valid for any bit pattern.
+    // # Safety
+    // `u16` has no padding or invalid bit patterns, so reinterpreting the aligned middle sub-slice
+    // of `map` as `&mut [u16]` and writing back classified `u16` values is sound for `&mut [u8]`.
     let (prefix, aligned, suffix) = unsafe { map.align_to_mut::<u16>() };
     for item in prefix {
         *item = COUNT_CLASS_LOOKUP[*item as usize];

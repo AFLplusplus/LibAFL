@@ -72,6 +72,9 @@ impl<I, S> InChildProcessHooks<I, S> {
         E: HasObservers,
         E::Observers: ObserversTuple<I, S>,
     {
+        // # Safety
+        // `ForkSignalHandler` is a ZST, so `NonNull::dangling()` is non-null, aligned, and valid
+        // for `'static`, and signal dispatch atomically loads and null-checks handler pointers.
         #[cfg(not(miri))]
         unsafe {
             setup_signal_handler(core::ptr::NonNull::<ForkSignalHandler>::dangling().as_ptr())?;
@@ -115,6 +118,9 @@ impl InProcessForkExecutorGlobalData {
     /// Only safe if not called twice and if the executor is not used from another borrow after this.
     pub(crate) unsafe fn executor_mut<'a, E>(&self) -> &'a mut E {
         let ptr = self.executor_ptr.load(Ordering::Acquire).cast::<E>();
+        // # Safety
+        // `enter_target` stored a valid, aligned `E` pointer with Release ordering, and the caller
+        // guarantees single exclusive access for `'a` with no aliasing borrows.
         unsafe { ptr.as_mut().unwrap() }
     }
 
@@ -122,6 +128,9 @@ impl InProcessForkExecutorGlobalData {
     /// Only safe if not called twice and if the state is not used from another borrow after this.
     pub(crate) unsafe fn state_mut<'a, S>(&self) -> &'a mut S {
         let ptr = self.state_ptr.load(Ordering::Acquire).cast::<S>();
+        // # Safety
+        // `enter_target` stored a valid, aligned `S` pointer with Release ordering, and the caller
+        // guarantees single exclusive access for `'a` with no aliasing borrows.
         unsafe { ptr.as_mut().unwrap() }
     }
 
@@ -143,6 +152,9 @@ impl InProcessForkExecutorGlobalData {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
+                // # Safety
+                // `cur` is non-null and non-sentinel, and the caller guarantees it points to a
+                // valid `I` that remains alive and unmutated for `'a` until child `_exit`.
                 Ok(_) => return unsafe { Some(&*cur.cast::<I>()) },
                 Err(actual) => cur = actual,
             }
@@ -153,6 +165,9 @@ impl InProcessForkExecutorGlobalData {
     pub(crate) fn leave_or_wait(&self) {
         if self.current_input_ptr.swap(null_mut(), Ordering::AcqRel) == claimed_ptr() {
             loop {
+                // # Safety
+                // `libc::pause` takes no pointers and suspends the calling thread until a signal
+                // arrives or the claiming handler terminates the child process.
                 unsafe {
                     libc::pause();
                 }
@@ -177,6 +192,9 @@ pub(crate) static FORK_EXECUTOR_GLOBAL_DATA: InProcessForkExecutorGlobalData =
 struct ForkSignalHandler;
 
 impl SignalHandler for ForkSignalHandler {
+    /// # Safety
+    /// Must be called from a Unix signal handler context with valid `info` and `context` pointers
+    /// while any non-null `FORK_EXECUTOR_GLOBAL_DATA` handlers match the active executor types.
     unsafe fn handle(
         &mut self,
         signal: Signal,
@@ -184,6 +202,9 @@ impl SignalHandler for ForkSignalHandler {
         context: Option<&mut ucontext_t>,
     ) {
         match signal {
+            // # Safety
+            // `timeout_handler` is either null or a `ForkHandlerFuncPtr` stored with Release
+            // ordering by `InChildProcessHooks::pre_exec` for the active child execution.
             Signal::SigUser2 | Signal::SigAlarm => unsafe {
                 let handler = FORK_EXECUTOR_GLOBAL_DATA
                     .timeout_handler
@@ -193,6 +214,9 @@ impl SignalHandler for ForkSignalHandler {
                     (func)(signal, info, context, &FORK_EXECUTOR_GLOBAL_DATA);
                 }
             },
+            // # Safety
+            // `crash_handler` is either null or a `ForkHandlerFuncPtr` stored with Release
+            // ordering by `InChildProcessHooks::pre_exec` for the active child execution.
             _ => unsafe {
                 let handler = FORK_EXECUTOR_GLOBAL_DATA
                     .crash_handler

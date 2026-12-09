@@ -41,15 +41,24 @@ pub mod unix_signal_handler {
     ) {
     }*/
 
+    /// # Safety
+    /// `data` must point to a valid, exclusively accessed `InProcessExecutorHandlerData` whose
+    /// non-null pointers match the concrete types expected by the monomorphized panic handler.
     pub(crate) type PanicHandlerFuncPtr = unsafe fn(*mut InProcessExecutorHandlerData);
 
     impl SignalHandler for crate::executors::hooks::inprocess::InProcessSignalHandler {
+        /// # Safety
+        /// Must be called from a Unix signal handler on the fuzzing thread with valid `info` and
+        /// `context` while `GLOBAL_STATE` is not concurrently borrowed and handler types match.
         unsafe fn handle(
             &mut self,
             signal: Signal,
             info: &mut siginfo_t,
             context: Option<&mut ucontext_t>,
         ) {
+            // # Safety
+            // The caller upholds the signal-handler context and `GLOBAL_STATE` invariants required
+            // by `handle_inprocess_signal`.
             unsafe { handle_inprocess_signal(signal, info, context) };
         }
 
@@ -67,6 +76,9 @@ pub mod unix_signal_handler {
             info: &mut siginfo_t,
             context: Option<&mut ucontext_t>,
         ) {
+            // # Safety
+            // The caller upholds the signal-handler context and `GLOBAL_STATE` invariants required
+            // by `handle_inprocess_signal`.
             unsafe { handle_inprocess_signal(signal, info, context) };
         }
 
@@ -75,6 +87,9 @@ pub mod unix_signal_handler {
         }
     }
 
+    /// # Safety
+    /// Must be invoked from a signal handler on the fuzzing thread with valid `info` and
+    /// `context`, with no concurrent access to `GLOBAL_STATE` and matching handler function types.
     unsafe fn handle_inprocess_signal(
         signal: Signal,
         info: &mut siginfo_t,
@@ -111,6 +126,9 @@ pub mod unix_signal_handler {
         }
     }
 
+    /// # Safety
+    /// `data` must be a valid, non-null pointer to `InProcessExecutorHandlerData` accessed without
+    /// concurrent borrows, and when `is_valid()` holds its pointers must match `E, EM, I, OF, S, Z`.
     pub(crate) unsafe fn inproc_panic_handler<E, EM, I, OF, S, Z>(
         data: *mut InProcessExecutorHandlerData,
     ) where
@@ -122,6 +140,9 @@ pub mod unix_signal_handler {
         Z: HasObjective<Objective = OF>,
         I: Input + Clone,
     {
+        // # Safety
+        // The caller guarantees `data` is valid and unaliased and that all stored pointers in
+        // `*data` match the concrete type parameters `E, EM, I, OF, S, Z` when `is_valid()` is true.
         unsafe {
             let (max_depth_reached, signal_depth) = (*data).signal_handler_enter();
             if max_depth_reached {
@@ -156,6 +177,9 @@ pub mod unix_signal_handler {
             let old_hook = panic::take_hook();
             panic::set_hook(Box::new(move |panic_info| {
                 old_hook(panic_info);
+                // # Safety
+                // `GLOBAL_STATE` is accessed on the panicking fuzzing thread, and `panic_handler`
+                // is either null or a `PanicHandlerFuncPtr` set by `InProcessHooks::pre_exec`.
                 unsafe {
                     let data = &raw mut GLOBAL_STATE;
                     if !(*data).panic_handler.is_null() {
@@ -184,6 +208,9 @@ pub mod unix_signal_handler {
         let old_hook = panic::take_hook();
         panic::set_hook(Box::new(move |panic_info| {
             old_hook(panic_info);
+            // # Safety
+            // `&raw mut GLOBAL_STATE` is valid and the caller of `setup_panic_hook` guarantees the
+            // type parameters `E, EM, I, OF, S, Z` match `GLOBAL_STATE` whenever `is_valid()` holds.
             unsafe { inproc_panic_handler::<E, EM, I, OF, S, Z>(&raw mut GLOBAL_STATE) };
         }));
     }

@@ -117,6 +117,10 @@ where
         mgr: &mut EM,
         input: &I,
     ) -> Result<(), Error> {
+        // # Safety
+        // Runs in the newly forked child: `Self`, `S`, and `I` match `InChildProcessHooks::new`,
+        // `self`, `state`, and `input` outlive the harness run without aliasing after
+        // `enter_target`, and the OS timer calls pass valid stack pointers and null optionals.
         unsafe {
             self.shmem_provider.post_fork(true)?;
 
@@ -162,6 +166,9 @@ where
         mgr: &mut EM,
         input: &I,
     ) {
+        // # Safety
+        // Runs in the forked child after `leave_target` and observer teardown; `libc::_exit(0)`
+        // terminates the child process immediately without unwinding or duplicating parent state.
         unsafe {
             self.leave_target(fuzzer, state, mgr, input);
             self.hooks.post_exec_all(state, input);
