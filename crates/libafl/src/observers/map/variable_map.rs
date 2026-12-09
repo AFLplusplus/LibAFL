@@ -196,6 +196,9 @@ where
         VariableMapObserver {
             name: name.into(),
             map: map_slice,
+            // # Safety
+            // The caller of `from_mut_slice` guarantees `size` is non-null, aligned, and
+            // uniquely points to a valid `usize` for the lifetime of this observer.
             size: unsafe { OwnedMutPtr::from_raw_mut(size) },
             initial: T::default(),
         }
