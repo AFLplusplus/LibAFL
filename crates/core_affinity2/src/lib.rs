@@ -179,11 +179,7 @@ impl Cores {
 
         // ./fuzzer --cores all -> one client runs in each available core
         if args == "all" {
-            // TODO: is this really correct? Core ID != core number?
-            let num_cores = get_core_ids()?.len();
-            for x in 0..num_cores {
-                cores.push(x.into());
-            }
+            cores = get_core_ids()?;
         } else {
             let core_args: Vec<&str> = args.split(',').collect();
 
@@ -249,10 +245,19 @@ impl From<Vec<usize>> for Cores {
     }
 }
 
+impl core::str::FromStr for Cores {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_cmdline(s)
+    }
+}
+
 impl TryFrom<&str> for Cores {
     type Error = Error;
+
     fn try_from(cores: &str) -> Result<Self, Self::Error> {
-        Self::from_cmdline(cores)
+        cores.parse()
     }
 }
 
@@ -280,12 +285,6 @@ fn set_for_current_helper(core_id: CoreId) -> Result<(), Error> {
     unix::set_for_current(core_id)
 }
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd"
-))]
 #[cfg(any(
     target_os = "android",
     target_os = "linux",
@@ -1148,32 +1147,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_cores_from_str() {
+        let parsed: Cores = "0,2-4".parse().unwrap();
+        let via_try_from = Cores::try_from("0,2-4").unwrap();
+        assert_eq!(parsed.ids, via_try_from.ids);
+        assert_eq!(parsed.ids.len(), 4);
+        assert!("not-a-core-list".parse::<Cores>().is_err());
+    }
+
+    #[test]
     #[cfg_attr(any(miri, target_os = "freebsd"), ignore)]
     fn test_get_core_ids() {
         let set = get_core_ids().unwrap();
-        assert_eq!(set.len(), usize::from(available_parallelism().unwrap()));
+        // `available_parallelism()` may be further capped below the affinity mask by cgroup
+        // `cpu.max` bandwidth quotas in containerized environments.
+        assert!(set.len() >= usize::from(available_parallelism().unwrap()));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_set_affinity() {
-        let ids = get_core_ids().unwrap();
-
-        assert_ne!(ids.len(), 0);
-
-        ids[0].set_affinity().unwrap();
+        std::thread::spawn(|| {
+            let ids = get_core_ids().unwrap();
+            assert_ne!(ids.len(), 0);
+            ids[0].set_affinity().unwrap();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_set_get_affinity() {
-        let ids = get_core_ids().unwrap();
-        assert_ne!(ids.len(), 0);
+        std::thread::spawn(|| {
+            let ids = get_core_ids().unwrap();
+            assert_ne!(ids.len(), 0);
 
-        ids[0].set_affinity().expect("Failed to set affinity");
-        let affinity = get_affinity()
-            .expect("Failed to get affinity")
-            .expect("Affinity should be set");
-        assert_eq!(affinity, ids[0]);
+            ids[0].set_affinity().expect("Failed to set affinity");
+            let affinity = get_affinity()
+                .expect("Failed to get affinity")
+                .expect("Affinity should be set");
+            assert_eq!(affinity, ids[0]);
+        })
+        .join()
+        .unwrap();
     }
 }
