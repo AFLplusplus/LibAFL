@@ -27,7 +27,36 @@ void *__asan_region_is_poisoned(void *beg, size_t size) {
         "/alternatename:__asan_region_is_poisoned=__libafl_asan_region_is_poisoned")
   #endif
 
-#elif defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+#elif defined(__APPLE__) && defined(__MACH__)
+
+  #include <mach/mach.h>
+
+__attribute__((weak)) void *__asan_region_is_poisoned(const void *beg,
+                                                      size_t      size) {
+  (void)beg;
+  (void)size;
+  return NULL;
+}
+
+static inline int apple_vm_range_readable(uintptr_t addr, size_t len) {
+  uint8_t scratch[64];
+  while (len > 0) {
+    size_t chunk = MIN(len, sizeof(scratch));
+    if (UINTPTR_MAX - addr < chunk) { return 0; }
+    vm_size_t out_size = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
+                          (vm_size_t)chunk, (vm_address_t)scratch,
+                          &out_size) != KERN_SUCCESS ||
+        out_size != (vm_size_t)chunk) {
+      return 0;
+    }
+    addr += chunk;
+    len -= chunk;
+  }
+  return 1;
+}
+
+#elif defined(__unix__)
 
   #include <unistd.h>
   #include <sys/syscall.h>
@@ -65,7 +94,19 @@ static inline long area_is_valid(const void *ptr, size_t len) {
 
 #if defined(_WIN32)
   return (long)len;
-#elif defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+#elif defined(__APPLE__) && defined(__MACH__)
+  size_t    ps = vm_page_size ? (size_t)vm_page_size : 4096;
+  uintptr_t addr = (uintptr_t)ptr;
+  size_t    page_rem = ps - (addr & (ps - 1));
+  size_t    first = MIN(len, page_rem);
+  if (!apple_vm_range_readable(addr, first)) { return 0; }
+  size_t valid = first;
+  if (len > first && UINTPTR_MAX - addr >= first) {
+    size_t rest = len - first;
+    if (apple_vm_range_readable(addr + first, rest)) { valid += rest; }
+  }
+  return (long)valid;
+#elif defined(__unix__)
   static size_t page_size = 0;
   if (unlikely(!page_size)) {
     long ps = sysconf(_SC_PAGE_SIZE);

@@ -31,7 +31,15 @@ use crate::EDGES_MAP_ALLOCATED_SIZE;
 ))]
 #[allow(unused_imports)] // only used in an unused function
 use crate::EDGES_MAP_DEFAULT_SIZE;
-#[cfg(feature = "coverage")]
+#[cfg(all(
+    feature = "coverage",
+    any(
+        doc,
+        feature = "pointer_maps",
+        feature = "sancov_pcguard_edges",
+        feature = "sancov_pcguard_hitcounts"
+    )
+))]
 use crate::coverage::EDGES_MAP;
 #[cfg(all(feature = "coverage", feature = "pointer_maps"))]
 use crate::coverage::EDGES_MAP_PTR;
