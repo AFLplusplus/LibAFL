@@ -6,7 +6,7 @@ use rustix::{
     mm::{MapFlags, ProtFlags, mmap as rmmap, mmap_anonymous},
 };
 
-use crate::{GuestAddr, asan_track, asan_unpoison, off_t, size_t};
+use crate::{GuestAddr, asan_page_size, asan_track, asan_unpoison, off_t, size_t};
 
 #[cfg(any(
     target_arch = "mips",
@@ -25,7 +25,6 @@ const MAP_ANONYMOUS: u32 = 0x0800;
 )))]
 const MAP_ANONYMOUS: u32 = 0x0020;
 const MAP_FAILED: *mut c_void = GuestAddr::MAX as *mut c_void;
-const MMAP2_PAGE_MASK: u64 = 0xfff;
 
 /// # Safety
 /// Callers must uphold the OS `mmap` contract (in particular, `MAP_FIXED` or hint addresses
@@ -48,7 +47,8 @@ pub unsafe extern "C" fn mmap(
         trace!(
             "mmap - addr: {addr:p}, len: {len:#x}, prot: {prot:#x}, flags: {flags:#x}, fd: {fd:#x}, offset: {offset:#x}"
         );
-        if (offset as u64) & MMAP2_PAGE_MASK != 0 {
+        let page_mask = (asan_page_size() as u64).saturating_sub(1);
+        if (offset as u64) & page_mask != 0 {
             return MAP_FAILED;
         }
         let mmap_prot = ProtFlags::from_bits_retain(prot as u32);

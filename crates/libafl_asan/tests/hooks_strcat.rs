@@ -61,24 +61,26 @@ mod tests {
     #[test]
     fn test_strcat_null_s2() {
         expect_panic();
-        let data = [0u8; 10];
-        unsafe { strcat(data.as_ptr() as *mut c_char, null()) };
+        let mut data = [0u8; 10];
+        unsafe { strcat(data.as_mut_ptr() as *mut c_char, null()) };
         unreachable!();
     }
 
     #[test]
     fn test_strcat_zero_length_both() {
-        let mut data = [0u8; 10];
+        let mut dst = [0u8; 10];
+        let src = [0u8; 10];
         // # Safety
-        // `data` is a NUL-filled 10-byte stack buffer (`strlen == 0`), so `strcat` reads only the
-        // leading NUL byte and writes the single terminating NUL byte in-bounds at `data[0]`.
+        // `dst` and `src` are disjoint NUL-filled 10-byte stack buffers (`strlen == 0`), so
+        // `strcat` reads only the leading NUL bytes and writes the single terminating NUL byte
+        // in-bounds at `dst[0]`.
         let ret = unsafe {
             strcat(
-                data.as_mut_ptr() as *mut c_char,
-                data.as_ptr() as *const c_char,
+                dst.as_mut_ptr() as *mut c_char,
+                src.as_ptr() as *const c_char,
             )
         };
-        assert_eq!(ret, data.as_mut_ptr() as *mut c_char);
+        assert_eq!(ret, dst.as_mut_ptr() as *mut c_char);
     }
 
     #[test]

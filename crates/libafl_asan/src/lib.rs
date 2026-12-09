@@ -99,7 +99,27 @@ pub type ssize_t = isize;
 #[allow(non_camel_case_types)]
 pub type ssize_t = libc::ssize_t;
 
-#[cfg(not(feature = "libc"))]
+#[cfg(all(
+    not(feature = "libc"),
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+    )
+))]
+#[allow(non_camel_case_types)]
+pub type wchar_t = u32;
+
+#[cfg(all(
+    not(feature = "libc"),
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+    ))
+))]
 #[allow(non_camel_case_types)]
 pub type wchar_t = i32;
 

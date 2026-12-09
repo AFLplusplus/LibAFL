@@ -45,7 +45,9 @@ pub unsafe extern "C" fn fgets(buf: *mut c_char, n: c_int, stream: *mut FILE) ->
         }
 
         asan_store(buf as *const c_void, n as usize);
-        asan_load(stream as *const c_void, size_of::<FILE>());
+        // `libc::FILE` is an opaque ZST on some platforms (`size_of::<FILE>() == 0`), so probe at
+        // least 1 byte to catch null/poisoned/freed stream pointers.
+        asan_load(stream as *const c_void, size_of::<FILE>().max(1));
         let addr = FGETS_ADDR.get_or_insert_with(|| {
             asan_sym(FunctionFgets::NAME.as_ptr() as *const c_char) as GuestAddr
         });

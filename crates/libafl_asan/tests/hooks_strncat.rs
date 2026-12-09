@@ -33,10 +33,13 @@ mod tests {
 
     #[test]
     fn test_strncat_zero_length() {
+        let mut dst = *b"ab\0";
+        let src = c"cd";
         // # Safety
-        // `strncat` returns `s` immediately without dereferencing `s` or `ct` when `n == 0`.
-        let ret = unsafe { strncat(null_mut(), null_mut(), 0) };
-        assert_eq!(ret, null_mut());
+        // `dst` is a valid mutable NUL-terminated buffer and `src` is a disjoint valid C string.
+        let ret = unsafe { strncat(dst.as_mut_ptr().cast::<c_char>(), src.as_ptr(), 0) };
+        assert_eq!(ret, dst.as_mut_ptr().cast::<c_char>());
+        assert_eq!(&dst, b"ab\0");
     }
 
     #[test]
@@ -50,22 +53,23 @@ mod tests {
     #[test]
     fn test_strncat_null_s2() {
         expect_panic();
-        let data = [0u8; 10];
-        unsafe { strncat(data.as_ptr() as *mut c_char, null(), 10) };
+        let mut data = [0u8; 10];
+        unsafe { strncat(data.as_mut_ptr() as *mut c_char, null(), 10) };
         unreachable!();
     }
 
     #[test]
     fn test_strncat_zero_length_both() {
-        let data = [0u8; 10];
+        let mut dst = [0u8; 10];
+        let src = [0u8; 10];
         let ret = unsafe {
             strncat(
-                data.as_ptr() as *mut c_char,
-                data.as_ptr() as *const c_char,
-                data.len(),
+                dst.as_mut_ptr() as *mut c_char,
+                src.as_ptr() as *const c_char,
+                src.len(),
             )
         };
-        assert_eq!(ret, data.as_ptr() as *mut c_char);
+        assert_eq!(ret, dst.as_mut_ptr() as *mut c_char);
     }
 
     #[test]

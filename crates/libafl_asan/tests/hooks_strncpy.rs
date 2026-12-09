@@ -56,8 +56,8 @@ mod tests {
     #[test]
     fn test_strncpy_null_src() {
         expect_panic();
-        let data = [0u8; 10];
-        unsafe { strncpy(data.as_ptr() as *mut c_char, null(), data.len()) };
+        let mut data = [0u8; 10];
+        unsafe { strncpy(data.as_mut_ptr() as *mut c_char, null(), data.len()) };
         unreachable!();
     }
 
