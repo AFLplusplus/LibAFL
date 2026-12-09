@@ -11,7 +11,14 @@ runs:
           gcc-arm-linux-gnueabi g++-arm-linux-gnueabi cmake
     - name: Remove old rust
       shell: bash
-      run: sudo apt purge -y 'rust*' 'cargo*' 'rustup*'
+      run: |
+        mapfile -t rust_pkgs < <(
+          dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\n' 'cargo*' 'rust*' 'rustup*' 2>/dev/null \
+            | awk '$1 != "not-installed" { print $2 }'
+        )
+        if (( ${#rust_pkgs[@]} > 0 )); then
+          sudo apt-get purge -y "${rust_pkgs[@]}"
+        fi
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ env.CI_RUST_VERSION }}
