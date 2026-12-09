@@ -12,6 +12,9 @@ mod tests {
     fn test_rawmemchr_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // `asan_alloc(4, 8)` returns a 4-byte writable buffer initialized with `b"abcx"`, ensuring
+        // `rawmemchr` finds `b'x'` in-bounds at `buf.add(3)` before `asan_dealloc` frees `buf`.
         unsafe {
             let buf = asan_alloc(4, 8) as *mut u8;
             core::slice::from_raw_parts_mut(buf, 4).copy_from_slice(b"abcx");
@@ -28,6 +31,10 @@ mod tests {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
         expect_panic();
+        // # Safety
+        // `asan_alloc(1, 8)` maps a 1-byte buffer set to `b'x'`; `asan_dealloc` poisons its shadow
+        // memory in quarantine while keeping the byte mapped so `rawmemchr` stops at offset 0 and
+        // triggers the expected ASan use-after-free panic caught by `expect_panic()`.
         unsafe {
             let buf = asan_alloc(1, 8) as *mut u8;
             *buf = b'x';

@@ -28,7 +28,9 @@ const MAP_FAILED: *mut c_void = GuestAddr::MAX as *mut c_void;
 const MMAP2_PAGE_MASK: u64 = 0xfff;
 
 /// # Safety
-/// See man pages
+/// Callers must uphold the OS `mmap` contract (in particular, `MAP_FIXED` or hint addresses
+/// must not clobber live Rust/ASan mappings), any non-anonymous `fd >= 0` must remain valid
+/// for the duration of the call, and the ASan runtime must be initialized.
 #[cfg_attr(not(feature = "libc"), unsafe(export_name = "patch_mmap"))]
 pub unsafe extern "C" fn mmap(
     addr: *mut c_void,
@@ -38,6 +40,10 @@ pub unsafe extern "C" fn mmap(
     fd: c_int,
     offset: off_t,
 ) -> *mut c_void {
+    // # Safety
+    // Under `mmap`'s caller contract, `mmap_anonymous` or `rmmap` (with `BorrowedFd::borrow_raw`
+    // scoped to this call for `fd >= 0`) performs the kernel mapping, and on `Ok(map)` the newly
+    // mapped `[map, map + len)` region is valid to unpoison and track in ASan.
     unsafe {
         trace!(
             "mmap - addr: {addr:p}, len: {len:#x}, prot: {prot:#x}, flags: {flags:#x}, fd: {fd:#x}, offset: {offset:#x}"

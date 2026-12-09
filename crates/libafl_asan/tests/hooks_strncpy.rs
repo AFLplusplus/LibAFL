@@ -13,6 +13,10 @@ mod tests {
     fn test_strncpy_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
+        // # Safety
+        // `asan_alloc` allocates disjoint 3-byte `src` (`"abc"`) and 5-byte `dst` (`"zzzzz"`)
+        // buffers; `strncpy` writes at most 3 and 5 bytes respectively into `dst` (with valid
+        // NUL-terminated `c"xy"`), and both allocations are freed once via `asan_dealloc`.
         unsafe {
             let src = asan_alloc(3, 8) as *mut u8;
             let dst = asan_alloc(5, 8) as *mut u8;
@@ -35,6 +39,8 @@ mod tests {
 
     #[test]
     fn test_strncpy_zero_length() {
+        // # Safety
+        // `strncpy` returns `dst` immediately without dereferencing `dst` or `src` when `n == 0`.
         let ret = unsafe { strncpy(null_mut(), null(), 0) };
         assert_eq!(ret, null_mut());
     }

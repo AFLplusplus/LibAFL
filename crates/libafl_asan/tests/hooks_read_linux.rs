@@ -10,6 +10,10 @@ mod tests {
 
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(b"ping").unwrap();
+        // # Safety
+        // `asan_alloc(4, 8)` provides a valid 4-byte writable buffer for `read` from the live
+        // `reader` fd; `dst.add(4)` is a valid one-past-the-end pointer for a 0-byte read, and
+        // `asan_dealloc` releases `dst` after all reads complete.
         unsafe {
             let dst = asan_alloc(4, 8) as *mut u8;
             assert_eq!(read(reader.as_raw_fd(), dst.cast(), 4), 4);

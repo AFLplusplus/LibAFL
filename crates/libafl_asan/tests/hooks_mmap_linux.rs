@@ -11,6 +11,10 @@ mod tests {
 
     #[test]
     fn test_linux_mmap_and_munmap() {
+        // # Safety
+        // Maps fresh kernel-chosen (`null_mut()`) anonymous and `memfd_create`-backed pages of
+        // size `asan_page_size()`, accesses `anon`/`file_map` only while `!= MAP_FAILED` and
+        // before `munmap`, and closes the owned `memfd` descriptor once unmapped.
         unsafe {
             let page = asan_page_size();
             let prot = libc::PROT_READ | libc::PROT_WRITE;
