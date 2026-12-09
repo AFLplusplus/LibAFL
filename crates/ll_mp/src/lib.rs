@@ -122,6 +122,7 @@ use core::sync::atomic::AtomicU64;
 #[cfg(feature = "std")]
 use core::sync::atomic::AtomicUsize;
 use core::{
+    cell::Cell,
     cmp::max,
     fmt::Debug,
     hint,
@@ -2046,15 +2047,23 @@ pub struct LlmpReceiver<SHM, SP> {
     current_recv_shmem: LlmpSharedMap<SHM>,
     /// Caches the highest msg id we've seen so far
     highest_msg_id: MessageId,
+    /// Whether dropping this receiver should call `receiver_left` on `current_recv_shmem`.
+    /// Cleared when handing off the receiver's join slot via [`Self::to_env`] or [`Self::describe`],
+    /// and re-armed after transitioning across EOP onto a new page.
+    leave_on_drop: Cell<bool>,
 }
 
 impl<SHM, SP> Drop for LlmpReceiver<SHM, SP> {
     fn drop(&mut self) {
+        if !self.leave_on_drop.get() {
+            return;
+        }
         let page = self.current_recv_shmem.page;
         if !page.is_null() {
             // # Safety
             // `self.current_recv_shmem` owns the backing mapping and stays alive until after
-            // `Drop::drop` returns, and every live `LlmpReceiver` joined its current page once.
+            // `Drop::drop` returns, and `leave_on_drop` is true only while this receiver still
+            // owns an un-transferred join slot on `page`.
             unsafe {
                 LlmpPage::receiver_left(page);
             }
@@ -2087,12 +2096,11 @@ where
         current_sender_shmem: SHM,
         last_msg_recvd_offset: Option<u64>,
     ) -> Result<Self, Error> {
-        let join_new = last_msg_recvd_offset.is_none();
         Self::on_existing_shmem_inner(
             shmem_provider,
             current_sender_shmem,
             last_msg_recvd_offset,
-            join_new,
+            true,
         )
     }
 
@@ -2124,6 +2132,7 @@ where
             last_msg_recvd,
             shmem_provider,
             highest_msg_id: MessageId(0),
+            leave_on_drop: Cell::new(true),
             #[cfg(feature = "std")]
             last_msg_time: current_time(),
         })
@@ -2227,6 +2236,7 @@ where
                         );
                         LlmpPage::receiver_joined(next_recv_shmem.page_mut());
                         LlmpPage::receiver_left(page);
+                        self.leave_on_drop.set(true);
 
                         self.last_msg_recvd = ptr::null();
                         self.highest_msg_id = MessageId(0);
@@ -2381,7 +2391,9 @@ where
         // # Safety
         // The caller guarantees single-threaded environment access, and `self.last_msg_recvd` is
         // either null or a valid message pointer on `current_out_shmem`.
-        unsafe { current_out_shmem.msg_to_env(self.last_msg_recvd, env_name) }
+        unsafe { current_out_shmem.msg_to_env(self.last_msg_recvd, env_name)? };
+        self.leave_on_drop.set(false);
+        Ok(())
     }
 
     /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`]
@@ -2395,6 +2407,7 @@ where
             // and `msg_to_offset` validates bounds and alignment without dereferencing it.
             Some(unsafe { map.msg_to_offset(self.last_msg_recvd) }?)
         };
+        self.leave_on_drop.set(false);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
@@ -3641,6 +3654,7 @@ where
                 last_msg_recvd: ptr::null_mut(),
                 shmem_provider: self.shmem_provider.clone(),
                 highest_msg_id: MessageId(0),
+                leave_on_drop: Cell::new(true),
                 // We don't know the last received time, just assume the current time.
                 #[cfg(feature = "std")]
                 last_msg_time: current_time(),
@@ -4214,6 +4228,7 @@ where
                 last_msg_recvd: ptr::null_mut(),
                 shmem_provider,
                 highest_msg_id: MessageId(0),
+                leave_on_drop: Cell::new(true),
                 // We don't know the last received time, just assume the current time.
                 #[cfg(feature = "std")]
                 last_msg_time: current_time(),
@@ -4224,7 +4239,7 @@ where
     /// Create a point-to-point channel instead of using a broker-client channel
     pub fn new_p2p(mut shmem_provider: SP, sender_id: ClientId) -> Result<Self, Error> {
         let sender = LlmpSender::new(shmem_provider.clone(), sender_id, false)?;
-        let shmem = shmem_provider.shmem_from_description(sender.out_shmems[0].description())?;
+        let shmem = shmem_provider.clone_ref(&sender.out_shmems[0].shmem)?;
         let receiver = LlmpReceiver::on_existing_shmem(shmem_provider, shmem, None)?;
         Ok(Self { sender, receiver })
     }
@@ -5483,22 +5498,28 @@ mod tests {
             // Reattach both before and after receiving a message on the current page.
             let cdesc = client.describe().unwrap();
             drop(client);
+            // Roll over the broadcast page during the handoff gap while no `LlmpReceiver` is live;
+            // the transferred slot must keep the page pinned and un-pruned.
+            broker.inner_mut().send_buf(Tag(0x500), &[round]).unwrap();
             client = LlmpClient::existing_client_from_description(sp.clone(), &cdesc).unwrap();
             // # Safety
             // `current_recv_shmem` was validated by `LlmpSharedMap::existing`, so `page()` is live.
             unsafe {
-                assert_eq!(
-                    (*client.receiver().current_recv_shmem.page())
-                        .receivers_joined_count
-                        .load(Ordering::Acquire),
-                    1
-                );
+                let page = client.receiver().current_recv_shmem.page();
+                assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 1);
+                assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 0);
             }
-            broker.inner_mut().send_buf(Tag(0x500), &[round]).unwrap();
             assert_eq!(client.recv_buf().unwrap().unwrap().2, &[round]);
             let cdesc2 = client.describe().unwrap();
             drop(client);
             client = LlmpClient::existing_client_from_description(sp.clone(), &cdesc2).unwrap();
+            // # Safety
+            // `current_recv_shmem` was validated by `LlmpSharedMap::existing`, so `page()` is live.
+            unsafe {
+                let page = client.receiver().current_recv_shmem.page();
+                assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 1);
+                assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 0);
+            }
             broker.inner_mut().send_buf(Tag(0x501), &half_plus).unwrap();
             assert_eq!(client.recv_buf().unwrap().unwrap().2.len(), half_plus.len());
         }
@@ -5529,12 +5550,35 @@ mod tests {
         }
         drop((fast, slow, bcast));
 
-        // 4. `new_p2p` works across EOP rollover.
-        let mut p2p = LlmpClient::new_p2p(sp, ClientId(8)).unwrap();
-        p2p.send_buf(Tag(0x4444), &half_plus).unwrap();
-        p2p.send_buf(Tag(0x5555), &half_plus).unwrap();
-        assert_eq!(p2p.recv_buf().unwrap().unwrap().1, Tag(0x4444));
+        // 4. `new_p2p` recycles pages cleanly across more than `LLMP_CFG_MAX_PENDING_UNREAD_PAGES`
+        //    rollovers (and also works with a second receiver attached at an explicit offset).
+        let mut p2p = LlmpClient::new_p2p(sp.clone(), ClientId(8)).unwrap();
+        for i in 0..8u8 {
+            p2p.send_buf(Tag(0x4400 + u32::from(i)), &half_plus)
+                .unwrap();
+            let (_sender, tag, buf) = p2p.recv_buf().unwrap().unwrap();
+            assert_eq!(tag, Tag(0x4400 + u32::from(i)));
+            assert_eq!(buf.len(), half_plus.len());
+        }
+        let offset_desc = p2p.receiver().describe().unwrap();
+        // # Safety
+        // `current_recv_shmem` is live, and checking `on_existing_shmem(..., Some(offset))`
+        // ensures attaching a new live receiver at an explicit offset joins its own slot.
+        let p2p_shm2 = sp
+            .clone_ref(&p2p.receiver().current_recv_shmem.shmem)
+            .unwrap();
+        let mut rx_at_offset =
+            LlmpReceiver::on_existing_shmem(sp, p2p_shm2, offset_desc.last_message_offset).unwrap();
+        // # Safety
+        // `rx_at_offset.current_recv_shmem` is live and initialized.
+        unsafe {
+            let page = rx_at_offset.current_recv_shmem.page();
+            assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 2);
+            assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 0);
+        }
+        p2p.send_buf(Tag(0x5555), &[9u8]).unwrap();
         assert_eq!(p2p.recv_buf().unwrap().unwrap().1, Tag(0x5555));
+        assert_eq!(rx_at_offset.recv_buf().unwrap().unwrap().1, Tag(0x5555));
     }
 
     #[test]
