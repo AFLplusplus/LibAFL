@@ -113,7 +113,16 @@ static inline long area_is_valid(const void *ptr, size_t len) {
     page_size = ps > 0 ? (size_t)ps : 4096;
   }
   if (unlikely(!dymmy_initialized)) {
-    dummy_fd[1] = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if ((dummy_fd[1] = open("/dev/urandom", O_WRONLY | O_CLOEXEC)) < 0) {
+      if (pipe(dummy_fd) < 0) {
+        dummy_fd[1] = -1;
+      } else {
+        fcntl(dummy_fd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(dummy_fd[1], F_SETFD, FD_CLOEXEC);
+        fcntl(dummy_fd[0], F_SETFL, O_NONBLOCK);
+        fcntl(dummy_fd[1], F_SETFL, O_NONBLOCK);
+      }
+    }
     dymmy_initialized = 1;
   }
   if (unlikely(dummy_fd[1] < 0)) { return 0; }
@@ -127,6 +136,10 @@ static inline long area_is_valid(const void *ptr, size_t len) {
     size_t rest = len - first;
     long   next = write(dummy_fd[1], (const uint8_t *)ptr + first, rest);
     if (next > 0 && (size_t)next <= rest) { valid += next; }
+  }
+  if (unlikely(dummy_fd[0] != 2)) {
+    uint8_t drain[CMPLOG_RTN_LEN];
+    while (read(dummy_fd[0], drain, sizeof(drain)) > 0) {}
   }
   return valid;
 #else
