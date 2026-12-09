@@ -138,9 +138,14 @@ pub unsafe fn inproc_qemu_crash_handler<E, EM, ET, I, OF, S, Z>(
             }
         } else {
             // qemu is not running, it is a bug in LibAFL
+            // # Safety
+            // `info` is the kernel-populated `siginfo_t` delivered to this `SA_SIGINFO` handler.
             let si_addr = unsafe { info.si_addr() as usize };
             log::error!("The fuzzer crashed at addr 0x{si_addr:x}... Bug in the fuzzer? Exiting.");
 
+            // # Safety
+            // `info` and `context` are the kernel-provided `siginfo_t` and `ucontext_t` records for
+            // the active signal, so any non-null machine-context pointers remain valid here.
             let bsod =
                 unsafe { minibsod::generate_minibsod_to_vec(signal, info, context.as_deref()) };
 

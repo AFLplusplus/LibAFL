@@ -238,6 +238,9 @@ pub unsafe fn dump_registers<W: Write>(
             "ucontext.uc_mcontext is null or unaligned",
         ));
     }
+    // # Safety
+    // `uc_mcontext` was checked to be non-null and aligned above, and the caller guarantees it
+    // points to a valid, initialized mcontext for the duration of this call.
     let mcontext = unsafe { &*ucontext.uc_mcontext };
     for reg in 0..29_u8 {
         writeln!(
@@ -272,6 +275,9 @@ pub unsafe fn dump_registers<W: Write>(
             "ucontext.uc_mcontext is null or unaligned",
         ));
     }
+    // # Safety
+    // `uc_mcontext` was checked to be non-null and aligned above, and the caller guarantees it
+    // points to a valid, initialized `__darwin_mcontext64` for the duration of this call.
     let mcontext = unsafe { *ucontext.uc_mcontext };
     let ss = mcontext.__ss;
 
@@ -734,6 +740,9 @@ fn write_crash<W: Write>(
     Ok(())
 }
 
+/// # Safety
+/// If `ucontext.uc_mcontext` is non-null and aligned, it must point to a valid, initialized
+/// mcontext instance for the duration of this call.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 unsafe fn write_crash<W: Write>(
     writer: &mut BufWriter<W>,
@@ -747,6 +756,9 @@ unsafe fn write_crash<W: Write>(
         )?;
         return Ok(());
     }
+    // # Safety
+    // `uc_mcontext` is non-null and aligned here, and the caller guarantees it points to a valid,
+    // initialized mcontext for the duration of this call.
     let mcontext = unsafe { &*ucontext.uc_mcontext };
     writeln!(
         writer,
@@ -757,6 +769,9 @@ unsafe fn write_crash<W: Write>(
     Ok(())
 }
 
+/// # Safety
+/// If `ucontext.uc_mcontext` is non-null and aligned, it must point to a valid, initialized
+/// mcontext instance for the duration of this call.
 #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
 unsafe fn write_crash<W: Write>(
     writer: &mut BufWriter<W>,
@@ -770,6 +785,9 @@ unsafe fn write_crash<W: Write>(
         )?;
         return Ok(());
     }
+    // # Safety
+    // `uc_mcontext` is non-null and aligned here, and the caller guarantees it points to a valid,
+    // initialized `__darwin_mcontext64` for the duration of this call.
     let mcontext = unsafe { *ucontext.uc_mcontext };
 
     writeln!(
@@ -933,6 +951,9 @@ fn write_crash<W: Write>(
     Ok(())
 }
 
+/// # Safety
+/// If `exception_pointers` is non-null and aligned, it must point to a valid
+/// `EXCEPTION_POINTERS` whose non-null, aligned `ExceptionRecord` points to a valid record.
 #[cfg(windows)]
 unsafe fn write_crash<W: Write>(
     writer: &mut BufWriter<W>,
@@ -945,8 +966,14 @@ unsafe fn write_crash<W: Write>(
         )?;
         return Ok(());
     }
+    // # Safety
+    // `exception_pointers` was verified non-null and aligned above, and the caller guarantees it
+    // points to a valid `EXCEPTION_POINTERS` struct.
     let rec_ptr = unsafe { (*exception_pointers).ExceptionRecord };
     let record_opt = if rec_ptr.is_aligned() {
+        // # Safety
+        // `rec_ptr` is aligned, `as_ref()` handles null, and the caller guarantees a non-null
+        // `ExceptionRecord` points to a valid `EXCEPTION_RECORD` for this call.
         unsafe { rec_ptr.as_ref() }
     } else {
         None
@@ -991,6 +1018,9 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
     ];
     let mib = arr.as_ptr();
     let miblen = arr.len() as u32;
+    // # Safety
+    // `mib` points to `arr` with `miblen` elements, `oldp` is null to query the required buffer
+    // size into `&mut s`, and `newp` is null with length 0.
     if unsafe {
         libc::sysctl(
             mib,
@@ -1005,6 +1035,9 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
         s = s.saturating_add(s / 3);
         let mut buf: alloc::boxed::Box<[u8]> = vec![0; s].into_boxed_slice();
         let bufptr = buf.as_mut_ptr().cast::<libc::c_void>();
+        // # Safety
+        // `mib` points to `arr` (`miblen` ints), `bufptr` points to `s` writable initialized bytes
+        // matching `&mut s`, and `newp` is null with length 0.
         if unsafe { libc::sysctl(mib, miblen, bufptr, &mut s, core::ptr::null_mut(), 0) } == 0 {
             let valid_len = s.min(buf.len());
             let path_off = core::mem::offset_of!(libc::kinfo_vmentry, kve_path);
@@ -1060,11 +1093,16 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
 fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Error> {
     let mut pentry = core::mem::MaybeUninit::<libc::kinfo_vmentry>::zeroed();
     let mut s = size_of::<libc::kinfo_vmentry>();
+    // # Safety
+    // `libc::getpid()` is a thread-safe POSIX syscall with no pointer arguments or preconditions.
     let arr = &[libc::CTL_KERN, libc::KERN_PROC_VMMAP, unsafe {
         libc::getpid()
     }];
     let mib = arr.as_ptr();
     let miblen = arr.len() as u32;
+    // # Safety
+    // `mib` points to `arr` (`miblen` ints), `pentry` provides `s` writable bytes for a single
+    // `kinfo_vmentry`, and `newp` is null with length 0.
     if unsafe {
         libc::sysctl(
             mib,
@@ -1106,6 +1144,8 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
 
 #[cfg(target_vendor = "apple")]
 fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Error> {
+    // # Safety
+    // `mach_task_self()` reads the current process's Mach task port global with no preconditions.
     let task = unsafe { mach_task_self() };
     let mut addr: mach_vm_address_t = 0;
     let mut cnt: mach_msg_type_number_t;
@@ -1118,6 +1158,9 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
             size_of::<vm_region_submap_info_64>() / size_of::<natural_t>(),
         )
         .unwrap();
+        // # Safety
+        // `task` is the current Mach task port, all out-pointers reference valid stack variables,
+        // and `pvminfo` holds a zeroed `vm_region_submap_info_64` matching word count `cnt`.
         let r = unsafe {
             mach_vm_region_recurse(
                 task,
@@ -1135,6 +1178,9 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
             break;
         };
 
+        // # Safety
+        // `pvminfo` was zero-initialized (valid for integer-only `vm_region_submap_info_64`) and
+        // populated by a successful `mach_vm_region_recurse` (`KERN_SUCCESS`) call.
         let vminfo = unsafe { pvminfo.assume_init() };
         if vminfo.is_submap == 0 {
             writeln!(writer, "{addr}-{next}")?;
@@ -1165,8 +1211,14 @@ fn write_minibsod<W: Write>(writer: &mut BufWriter<W>) -> Result<(), std::io::Er
     let mut c: i32 = 0;
 
     // Avoid `assume_init_ref`: `libc::image_info` contains non-nullable `fn()` fields that Haiku sets to NULL.
+    // # Safety
+    // `0` selects the current team, `&mut c` is a valid cookie pointer, and `p.as_mut_ptr()`
+    // points to writable `MaybeUninit<libc::image_info>` storage.
     while unsafe { libc::get_next_image_info(0, &mut c, p.as_mut_ptr()) } == libc::B_OK {
         let ptr = p.as_ptr();
+        // # Safety
+        // `get_next_image_info` returned `B_OK`, initializing `p`; we project only integer/array
+        // fields (`text`, `text_size`, `name`) via raw pointer without materializing `&image_info`.
         let (text, size, name) = unsafe {
             (
                 (*ptr).text as usize,
@@ -1250,6 +1302,9 @@ pub unsafe fn generate_minibsod<W: Write>(
     writeln!(writer, "{:━^100}", " CRASH ")?;
     if let Some(uctx) = ucontext {
         #[cfg(target_vendor = "apple")]
+        // # Safety
+        // Caller of `generate_minibsod` guarantees any non-null, aligned `uctx.uc_mcontext`
+        // points to a valid, initialized machine context for this call.
         unsafe {
             write_crash(writer, signal, uctx)?;
         }
@@ -1260,6 +1315,9 @@ pub unsafe fn generate_minibsod<W: Write>(
         {
             writeln!(writer, "{:━^100}", " REGISTERS ")?;
             #[cfg(target_vendor = "apple")]
+            // # Safety
+            // Caller of `generate_minibsod` guarantees any non-null, aligned `uctx.uc_mcontext`
+            // points to a valid, initialized machine context for this call.
             if let Err(err) = unsafe { dump_registers(writer, uctx) } {
                 if err.kind() == std::io::ErrorKind::InvalidInput {
                     writeln!(writer, "{err}")?;
@@ -1294,6 +1352,9 @@ pub unsafe fn generate_minibsod_to_vec(
     {
         let mut writer = BufWriter::new(&mut bsod);
 
+        // # Safety
+        // Caller upholds `generate_minibsod`'s preconditions on `ucontext`, and `writer` and
+        // `siginfo` are valid live references for the duration of this call.
         unsafe { generate_minibsod(&mut writer, signal, siginfo, ucontext)? };
 
         writer.flush()?;
@@ -1313,12 +1374,21 @@ pub unsafe fn generate_minibsod<W: Write>(
     exception_pointers: *mut EXCEPTION_POINTERS,
 ) -> Result<(), std::io::Error> {
     writeln!(writer, "{:━^100}", " CRASH ")?;
+    // # Safety
+    // Caller guarantees any non-null, aligned `exception_pointers` points to a valid
+    // `EXCEPTION_POINTERS` whose non-null `ExceptionRecord` is valid for this call.
     unsafe { write_crash(writer, exception_pointers)? };
     writeln!(writer, "{:━^100}", " REGISTERS ")?;
     if !exception_pointers.is_null()
         && exception_pointers.is_aligned()
+        // # Safety
+        // `exception_pointers` was checked non-null and aligned above, and the caller guarantees
+        // it points to a valid `EXCEPTION_POINTERS` struct.
         && let ctx_ptr = unsafe { (*exception_pointers).ContextRecord }
         && ctx_ptr.is_aligned()
+        // # Safety
+        // `ctx_ptr` was checked aligned above, `as_ref()` handles null, and the caller guarantees
+        // any non-null `ContextRecord` points to a valid `CONTEXT` for this call.
         && let Some(ctx) = unsafe { ctx_ptr.as_ref() }
     {
         dump_registers(writer, ctx)?;
@@ -1352,13 +1422,24 @@ mod tests {
         let mut writer = BufWriter::new(stdout());
         #[cfg(target_vendor = "apple")]
         {
+            // # Safety
+            // `ucontext_t` is a C struct of integers and raw pointers valid when zero-initialized.
             let mut uctx: ucontext_t = unsafe { core::mem::zeroed() };
+            // # Safety
+            // `uctx.uc_mcontext` is null from zero-initialization, which `dump_registers` checks
+            // and rejects without dereferencing.
             assert!(unsafe { dump_registers(&mut writer, &uctx) }.is_err());
             #[cfg(target_arch = "aarch64")]
+            // # Safety
+            // `mcontext64` is a `#[repr(C)]` POD register-state struct valid when zeroed.
             let mut mctx: exceptional::unix_signals::mcontext64 = unsafe { core::mem::zeroed() };
             #[cfg(target_arch = "x86_64")]
+            // # Safety
+            // `__darwin_mcontext64` is a `#[repr(C)]` POD register-state struct valid when zeroed.
             let mut mctx: libc::__darwin_mcontext64 = unsafe { core::mem::zeroed() };
             uctx.uc_mcontext = &raw mut mctx;
+            // # Safety
+            // `uctx.uc_mcontext` points to the live, aligned, initialized stack variable `mctx`.
             unsafe { dump_registers(&mut writer, &uctx) }.unwrap();
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -1372,10 +1453,17 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_generate_minibsod_to_vec() {
         #[cfg(target_vendor = "apple")]
+        // # Safety
+        // `ucontext_t` is a C struct of integers and raw pointers valid when zero-initialized.
         let uctx: ucontext_t = unsafe { core::mem::zeroed() };
         #[cfg(not(target_vendor = "apple"))]
         let uctx = ucontext().unwrap();
+        // # Safety
+        // `libc::siginfo_t` is a C POD union/struct valid when zero-initialized.
         let siginfo: libc::siginfo_t = unsafe { core::mem::zeroed() };
+        // # Safety
+        // `uctx` is either a valid context from `ucontext()` or zeroed on Apple with null
+        // `uc_mcontext` (handled without dereference), and `siginfo` is a valid initialized record.
         let bytes = unsafe {
             generate_minibsod_to_vec(Signal::SigSegmentationFault, &siginfo, Some(&uctx))
         }
@@ -1383,6 +1471,9 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("CRASH") && text.contains("BACKTRACE") && text.contains("MAPS"));
 
+        // # Safety
+        // `ucontext` is `None`, so no machine-context pointer is dereferenced, and `siginfo` is a
+        // valid initialized `siginfo_t`.
         let bytes_no_ctx =
             unsafe { generate_minibsod_to_vec(Signal::SigAbort, &siginfo, None) }.unwrap();
         assert!(String::from_utf8_lossy(&bytes_no_ctx).contains("Received signal SIGABRT"));

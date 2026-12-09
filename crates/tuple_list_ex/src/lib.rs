@@ -217,6 +217,9 @@ where
 {
     fn take<T: 'static>(mut self) -> (Option<&'a T>, Self) {
         if TypeId::of::<T>() == TypeId::of::<Head>() {
+            // # Safety
+            // `Head: 'static` and `T: 'static` have equal `TypeId`s, so they are the exact same
+            // concrete type and casting `&'a Head` to `&'a T` preserves layout and lifetime `'a`.
             let r = self
                 .0
                 .take()
@@ -236,6 +239,9 @@ where
 {
     fn take<T: 'static>(mut self) -> (Option<&'a T>, Self) {
         if TypeId::of::<T>() == TypeId::of::<Head>() {
+            // # Safety
+            // `Head: 'static` and `T: 'static` have equal `TypeId`s, so they are the same concrete
+            // type; `self.0.take()` consumes `&'a mut Head` and downgrades it to a shared `&'a T`.
             let r = self
                 .0
                 .take()
@@ -267,6 +273,9 @@ where
 {
     fn take<T: 'static>(mut self) -> (Option<&'a mut T>, Self) {
         if TypeId::of::<T>() == TypeId::of::<Head>() {
+            // # Safety
+            // `Head: 'static` and `T: 'static` have equal `TypeId`s, so they are the same concrete
+            // type; `self.0.take()` moves out the unique `&'a mut Head` reference as `&'a mut T`.
             let r = self
                 .0
                 .take()
