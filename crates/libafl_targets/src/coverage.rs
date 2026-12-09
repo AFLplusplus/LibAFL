@@ -452,19 +452,27 @@ mod swap {
                 ptr2
             );
 
-            let encoded = postcard::to_allocvec(&diff).unwrap();
-            let mut roundtripped: DifferentialAFLMapSwapObserver =
-                postcard::from_bytes(&encoded).unwrap();
+            // Simulate the state produced by `#[derive(Deserialize)]`, where `#[serde(skip)]` leaves
+            // `first_ptr` and `second_ptr` as `None`.
+            let mut detached = DifferentialAFLMapSwapObserver {
+                first_map: OwnedMutSlice::from(alloc::vec![0u8; 4]),
+                second_map: OwnedMutSlice::from(alloc::vec![0u8; 4]),
+                first_name: Cow::Borrowed("m1"),
+                second_name: Cow::Borrowed("m2"),
+                name: Cow::Borrowed("differential_m1_m2"),
+                first_ptr: None,
+                second_ptr: None,
+            };
             assert!(
                 <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_first(
-                    &mut roundtripped,
+                    &mut detached,
                     &mut (),
                 )
                 .is_err()
             );
             assert!(
                 <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_second(
-                    &mut roundtripped,
+                    &mut detached,
                     &mut (),
                 )
                 .is_err()

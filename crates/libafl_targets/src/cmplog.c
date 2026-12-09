@@ -113,9 +113,7 @@ static inline long area_is_valid(const void *ptr, size_t len) {
     page_size = ps > 0 ? (size_t)ps : 4096;
   }
   if (unlikely(!dymmy_initialized)) {
-    if ((dummy_fd[1] = open("/dev/urandom", O_WRONLY | O_CLOEXEC)) < 0) {
-      if (pipe(dummy_fd) < 0) { dummy_fd[1] = -1; }
-    }
+    dummy_fd[1] = open("/dev/null", O_WRONLY | O_CLOEXEC);
     dymmy_initialized = 1;
   }
   if (unlikely(dummy_fd[1] < 0)) { return 0; }
@@ -189,15 +187,13 @@ void __libafl_targets_cmplog_routines_strn(uintptr_t k, const uint8_t *ptr1,
   long l2 = area_is_valid(ptr2, len);
   if (l1 <= 0 || l2 <= 0) { return; }
 
-  size_t valid = (size_t)MIN(l1, l2);
   size_t n1 = strnlen((const char *)ptr1, (size_t)l1);
   size_t n2 = strnlen((const char *)ptr2, (size_t)l2);
-  size_t copy_len = (n1 == (size_t)l1 && n2 == (size_t)l2)
-                        ? valid
-                        : MIN(valid, MAX(n1, n2) + 1);
+  size_t copy1 = n1 < (size_t)l1 ? n1 + 1 : (size_t)l1;
+  size_t copy2 = n2 < (size_t)l2 ? n2 + 1 : (size_t)l2;
 
   k &= CMPLOG_MAP_W - 1;
-  cmplog_routines_checked(k, ptr1, ptr2, copy_len);
+  cmplog_routines_checked_2(k, ptr1, copy1, ptr2, copy2);
 }
 
 void __libafl_targets_cmplog_routines_extended(uintptr_t k, const uint8_t *ptr1,

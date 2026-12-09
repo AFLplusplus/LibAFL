@@ -255,12 +255,13 @@ unsafe fn map_shared_memory_internal<SHM: ShMemProvider>(
         )));
     }
     // # Safety
-    // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global updated with a leaked
-    // `'static` shared-memory mapping of at least `required_edges` bytes via an atomic `Release`
-    // store.
+    // `EDGES_MAP_PTR` and `__afl_map_size` are `'static`, naturally aligned globals updated with
+    // the leaked `'static` shared-memory mapping and its length via atomic `Release` stores.
     unsafe {
         core::sync::atomic::AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR)
             .store(leak_shmem(shmem), Ordering::Release);
+        core::sync::atomic::AtomicUsize::from_ptr(&raw mut __afl_map_size)
+            .store(mapped_len, Ordering::Release);
     }
     Ok(())
 }
@@ -513,10 +514,13 @@ impl ForkserverParent for MaybePersistentForkserverParent {
             // a child, wait it, and get a stopped signal. Moreover, was_killed is
             // true only if the forkserver killed such child. In all cases, the
             // last_child_pid will never be None.
-            if nix::sys::wait::waitpid(Pid::from_raw(self.last_child_pid.take().unwrap()), None)
-                .is_err()
-            {
-                return Err(Error::illegal_state("child_stopped && was_killed"));
+            let killed_pid = Pid::from_raw(self.last_child_pid.take().unwrap());
+            loop {
+                match nix::sys::wait::waitpid(killed_pid, None) {
+                    Ok(_) => break,
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => return Err(Error::illegal_state("child_stopped && was_killed")),
+                }
             }
         }
 
@@ -564,18 +568,23 @@ impl ForkserverParent for MaybePersistentForkserverParent {
     fn handle_child_requests(&mut self) -> Result<i32, Error> {
         let mut status = 0i32;
         // unwrap here: the field is assigned if we are parent process in `spawn_child`
-        if unsafe {
-            libc::waitpid(
-                *self.last_child_pid.as_ref().unwrap(),
-                &raw mut status,
-                if self.is_persistent {
-                    libc::WUNTRACED
-                } else {
-                    0
-                },
-            ) < 0
-        } {
-            return Err(Error::illegal_state("waitpid"));
+        let child_pid = *self.last_child_pid.as_ref().unwrap();
+        let options = if self.is_persistent {
+            libc::WUNTRACED
+        } else {
+            0
+        };
+        loop {
+            // # Safety
+            // `child_pid` is the live child spawned by this forkserver and `&raw mut status` is a
+            // valid writable stack `i32`.
+            let rc = unsafe { libc::waitpid(child_pid, &raw mut status, options) };
+            if rc >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return Err(Error::illegal_state("waitpid"));
+            }
         }
         if libc::WIFSTOPPED(status) {
             self.child_stopped = true;

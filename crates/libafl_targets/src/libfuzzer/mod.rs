@@ -24,6 +24,9 @@ unsafe extern "C" {
     // int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
     fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> c_int;
 
+    // libafl_targets_has_libfuzzer_init checks whether LLVMFuzzerInitialize is linked
+    fn libafl_targets_has_libfuzzer_init() -> c_int;
+
     // libafl_targets_libfuzzer_init calls LLVMFuzzerInitialize()
     fn libafl_targets_libfuzzer_init(argc: *mut c_int, argv: *mut *mut *mut c_char) -> c_int;
 }
@@ -35,6 +38,11 @@ unsafe extern "C" {
 /// Calls the libfuzzer-style init function which is native code.
 #[expect(clippy::must_use_candidate, clippy::similar_names)] // nobody uses that return code...
 pub unsafe fn libfuzzer_initialize(args: &[String]) -> i32 {
+    // # Safety
+    // `libafl_targets_has_libfuzzer_init` is a pure C shim checking a weak symbol pointer.
+    if unsafe { libafl_targets_has_libfuzzer_init() } == 0 {
+        return 0;
+    }
     let mut argc = c_int::try_from(args.len()).expect("args length exceeds c_int::MAX");
     // Leak NUL-terminated `argv` buffers for `LLVMFuzzerInitialize` callers that retain pointers.
     let mut argv: Vec<*mut c_char> = Vec::with_capacity(args.len() + 1);

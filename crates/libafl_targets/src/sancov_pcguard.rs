@@ -148,6 +148,12 @@ pub(crate) unsafe extern "C" fn nop_target_pc_guard(_guard: *mut u32, _pc: usize
 pub(crate) static LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK: AtomicPtr<()> =
     AtomicPtr::new(nop_target_pc_guard as *mut ());
 
+/// Replace the global hook invoked by `__libafl_targets_trace_pc_guard`.
+#[cfg(feature = "sancov_pcguard_dump_cov")]
+pub fn set_target_pc_guard_hook(hook: TargetPcGuardHook) {
+    LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
 use alloc::vec::Vec;
 #[cfg(any(
     feature = "sancov_ngram4",
@@ -199,24 +205,42 @@ impl<I, S> ExecutorHook<I, S> for NgramHook<I, S> {
     fn init(&mut self, _state: &mut S) {}
     fn pre_exec(&mut self, _state: &mut S, _input: &I) {
         // # Safety
-        // `PREV_ARRAY_4` is a `'static` `u32x4` of 4 contiguous `u32`-aligned lanes cleared via
-        // atomic `u32` stores.
+        // `PREV_ARRAY_4` is a `'static` `u32x4` (16-byte aligned) cleared via atomic stores.
         #[cfg(feature = "sancov_ngram4")]
         unsafe {
-            let ptr = (&raw mut PREV_ARRAY_4).cast::<u32>();
-            for i in 0..4 {
-                core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+            #[cfg(target_has_atomic = "64")]
+            {
+                let ptr = (&raw mut PREV_ARRAY_4).cast::<u64>();
+                for i in 0..2 {
+                    core::sync::atomic::AtomicU64::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(target_has_atomic = "64"))]
+            {
+                let ptr = (&raw mut PREV_ARRAY_4).cast::<u32>();
+                for i in 0..4 {
+                    core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+                }
             }
         }
 
         // # Safety
-        // `PREV_ARRAY_8` is a `'static` `u32x8` of 8 contiguous `u32`-aligned lanes cleared via
-        // atomic `u32` stores.
+        // `PREV_ARRAY_8` is a `'static` `u32x8` (32-byte aligned) cleared via atomic stores.
         #[cfg(feature = "sancov_ngram8")]
         unsafe {
-            let ptr = (&raw mut PREV_ARRAY_8).cast::<u32>();
-            for i in 0..8 {
-                core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+            #[cfg(target_has_atomic = "64")]
+            {
+                let ptr = (&raw mut PREV_ARRAY_8).cast::<u64>();
+                for i in 0..4 {
+                    core::sync::atomic::AtomicU64::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(target_has_atomic = "64"))]
+            {
+                let ptr = (&raw mut PREV_ARRAY_8).cast::<u32>();
+                for i in 0..8 {
+                    core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(0, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -261,7 +285,7 @@ impl<I, S> ExecutorHook<I, S> for CtxHook<I, S> {
 
 /// # Safety
 /// Accesses the `'static` `PREV_ARRAY_4` / `PREV_ARRAY_8` globals; safe to call from coverage
-/// hooks because each 32-bit lane is loaded and stored via `AtomicU32`.
+/// hooks because all lanes are loaded and stored via atomics.
 #[rustversion::nightly]
 #[expect(unused)]
 #[inline]
@@ -269,40 +293,84 @@ impl<I, S> ExecutorHook<I, S> for CtxHook<I, S> {
 unsafe fn update_ngram(pos: usize) -> usize {
     let mut reduced = pos;
     // # Safety
-    // `PREV_ARRAY_4` is a `'static` `u32x4` of 4 `u32`-aligned lanes accessed within `0..4`
-    // exclusively via `AtomicU32` loads and stores.
+    // `PREV_ARRAY_4` is a `'static` 16-byte-aligned `u32x4` accessed exclusively via atomic loads
+    // and stores (`[AtomicU64; 2]` on 64-bit-atomic targets, `[AtomicU32; 4]` otherwise).
     #[cfg(feature = "sancov_ngram4")]
     unsafe {
-        let ptr = (&raw mut PREV_ARRAY_4).cast::<u32>();
-        let mut lanes = [0u32; 4];
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            *lane = core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).load(Ordering::Relaxed);
+        #[cfg(target_has_atomic = "64")]
+        {
+            let ptr = (&raw mut PREV_ARRAY_4).cast::<u64>();
+            let words = [
+                core::sync::atomic::AtomicU64::from_ptr(ptr).load(Ordering::Relaxed),
+                core::sync::atomic::AtomicU64::from_ptr(ptr.add(1)).load(Ordering::Relaxed),
+            ];
+            let mut prev_array_4 =
+                Ngram4::from_array(core::mem::transmute::<[u64; 2], [u32; 4]>(words))
+                    .rotate_elements_right::<1>();
+            prev_array_4.shl_assign(SHR_4);
+            prev_array_4.as_mut_array()[0] = pos as u32;
+            let out: [u64; 2] = core::mem::transmute(*prev_array_4.as_array());
+            core::sync::atomic::AtomicU64::from_ptr(ptr).store(out[0], Ordering::Relaxed);
+            core::sync::atomic::AtomicU64::from_ptr(ptr.add(1)).store(out[1], Ordering::Relaxed);
+            reduced = prev_array_4.reduce_xor() as usize;
         }
-        let mut prev_array_4 = Ngram4::from_array(lanes).rotate_elements_right::<1>();
-        prev_array_4.shl_assign(SHR_4);
-        prev_array_4.as_mut_array()[0] = pos as u32;
-        for (i, &lane) in prev_array_4.as_array().iter().enumerate() {
-            core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(lane, Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let ptr = (&raw mut PREV_ARRAY_4).cast::<u32>();
+            let mut lanes = [0u32; 4];
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                *lane = core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).load(Ordering::Relaxed);
+            }
+            let mut prev_array_4 = Ngram4::from_array(lanes).rotate_elements_right::<1>();
+            prev_array_4.shl_assign(SHR_4);
+            prev_array_4.as_mut_array()[0] = pos as u32;
+            for (i, &lane) in prev_array_4.as_array().iter().enumerate() {
+                core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(lane, Ordering::Relaxed);
+            }
+            reduced = prev_array_4.reduce_xor() as usize;
         }
-        reduced = prev_array_4.reduce_xor() as usize;
     }
     // # Safety
-    // `PREV_ARRAY_8` is a `'static` `u32x8` of 8 `u32`-aligned lanes accessed within `0..8`
-    // exclusively via `AtomicU32` loads and stores.
+    // `PREV_ARRAY_8` is a `'static` 32-byte-aligned `u32x8` accessed exclusively via atomic loads
+    // and stores (`[AtomicU64; 4]` on 64-bit-atomic targets, `[AtomicU32; 8]` otherwise).
     #[cfg(feature = "sancov_ngram8")]
     unsafe {
-        let ptr = (&raw mut PREV_ARRAY_8).cast::<u32>();
-        let mut lanes = [0u32; 8];
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            *lane = core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).load(Ordering::Relaxed);
+        #[cfg(target_has_atomic = "64")]
+        {
+            let ptr = (&raw mut PREV_ARRAY_8).cast::<u64>();
+            let words = [
+                core::sync::atomic::AtomicU64::from_ptr(ptr).load(Ordering::Relaxed),
+                core::sync::atomic::AtomicU64::from_ptr(ptr.add(1)).load(Ordering::Relaxed),
+                core::sync::atomic::AtomicU64::from_ptr(ptr.add(2)).load(Ordering::Relaxed),
+                core::sync::atomic::AtomicU64::from_ptr(ptr.add(3)).load(Ordering::Relaxed),
+            ];
+            let mut prev_array_8 =
+                Ngram8::from_array(core::mem::transmute::<[u64; 4], [u32; 8]>(words))
+                    .rotate_elements_right::<1>();
+            prev_array_8.shl_assign(SHR_8);
+            prev_array_8.as_mut_array()[0] = pos as u32;
+            let out: [u64; 4] = core::mem::transmute(*prev_array_8.as_array());
+            core::sync::atomic::AtomicU64::from_ptr(ptr).store(out[0], Ordering::Relaxed);
+            core::sync::atomic::AtomicU64::from_ptr(ptr.add(1)).store(out[1], Ordering::Relaxed);
+            core::sync::atomic::AtomicU64::from_ptr(ptr.add(2)).store(out[2], Ordering::Relaxed);
+            core::sync::atomic::AtomicU64::from_ptr(ptr.add(3)).store(out[3], Ordering::Relaxed);
+            reduced = prev_array_8.reduce_xor() as usize;
         }
-        let mut prev_array_8 = Ngram8::from_array(lanes).rotate_elements_right::<1>();
-        prev_array_8.shl_assign(SHR_8);
-        prev_array_8.as_mut_array()[0] = pos as u32;
-        for (i, &lane) in prev_array_8.as_array().iter().enumerate() {
-            core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(lane, Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let ptr = (&raw mut PREV_ARRAY_8).cast::<u32>();
+            let mut lanes = [0u32; 8];
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                *lane = core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).load(Ordering::Relaxed);
+            }
+            let mut prev_array_8 = Ngram8::from_array(lanes).rotate_elements_right::<1>();
+            prev_array_8.shl_assign(SHR_8);
+            prev_array_8.as_mut_array()[0] = pos as u32;
+            for (i, &lane) in prev_array_8.as_array().iter().enumerate() {
+                core::sync::atomic::AtomicU32::from_ptr(ptr.add(i)).store(lane, Ordering::Relaxed);
+            }
+            reduced = prev_array_8.reduce_xor() as usize;
         }
-        reduced = prev_array_8.reduce_xor() as usize;
     }
     reduced %= EDGES_MAP_DEFAULT_SIZE;
     reduced
@@ -403,7 +471,7 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard(guard: *mut u32) {
 pub unsafe extern "C" fn __libafl_targets_trace_pc_guard(guard: *mut u32, pc: usize) {
     unsafe {
         sanitizer_cov_pcguard_impl(guard);
-        let hook_ptr = LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.load(Ordering::Relaxed);
+        let hook_ptr = LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.load(Ordering::Acquire);
         let hook: TargetPcGuardHook = core::mem::transmute(hook_ptr);
         (hook)(guard, pc);
     }
@@ -427,15 +495,14 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
     #[cfg(all(feature = "coverage", feature = "pointer_maps"))]
     unsafe {
         let edges_ptr_atomic = AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR);
-        if edges_ptr_atomic
-            .compare_exchange(
-                core::ptr::null_mut(),
-                (&raw mut EDGES_MAP).cast::<u8>(),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {}
+        if let Err(existing) = edges_ptr_atomic.compare_exchange(
+            core::ptr::null_mut(),
+            (&raw mut EDGES_MAP).cast::<u8>(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            debug_assert!(!existing.is_null());
+        }
     }
 
     #[cfg(feature = "coverage")]
