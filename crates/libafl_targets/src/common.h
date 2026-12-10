@@ -44,10 +44,10 @@ typedef uint128_t         u128;
 #endif
 
 #if defined _WIN32 && defined(_MSC_VER)
-  #define RETADDR (uintptr_t) _ReturnAddress()
+  #define RETADDR (uintptr_t)_ReturnAddress()
   #define EXPORT_FN __declspec(dllexport)
 #else
-  #define RETADDR (uintptr_t) __builtin_return_address(0)
+  #define RETADDR (uintptr_t)__builtin_return_address(0)
   #define EXPORT_FN
 #endif
 
@@ -81,11 +81,13 @@ typedef uint128_t         u128;
       _a < _b ? _a : _b;      \
     })
   #define MEMCPY __builtin_memcpy
+  #define MEMSET __builtin_memset
 #else
-  #include <string.h>  // needed to use memcpy on windows
+  #include <string.h>  // needed to use memcpy/memset on windows
   #define MAX(a, b) (((a) > (b)) ? (a) : (b))
   #define MIN(a, b) (((a) < (b)) ? (a) : (b))
   #define MEMCPY memcpy
+  #define MEMSET memset
 #endif
 
 #if defined _WIN32
