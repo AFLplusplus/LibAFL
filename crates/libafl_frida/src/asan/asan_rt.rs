@@ -70,19 +70,23 @@ thread_local! {
 
 /// RAII guard to set and reset the `ASAN_IN_HOOK` properly
 #[derive(Debug)]
-pub struct AsanInHookGuard;
+pub struct AsanInHookGuard {
+    previous: bool,
+}
 
 impl AsanInHookGuard {
-    /// Constructor to save the current last error
+    /// Sets `ASAN_IN_HOOK` until the guard is dropped, which restores the previous value so
+    /// that guards can nest
     #[must_use]
     pub fn new() -> Self {
-        ASAN_IN_HOOK.set(true);
-        AsanInHookGuard
+        Self {
+            previous: ASAN_IN_HOOK.replace(true),
+        }
     }
 }
 impl Drop for AsanInHookGuard {
     fn drop(&mut self) {
-        ASAN_IN_HOOK.set(false);
+        ASAN_IN_HOOK.set(self.previous);
     }
 }
 impl Default for AsanInHookGuard {
@@ -385,6 +389,9 @@ impl FridaRuntime for AsanRuntime {
 
     fn post_exec(&mut self, input_bytes: &[u8]) -> Result<(), libafl::Error> {
         self.disable_hooks();
+        // The clean-up below frees memory while holding the allocator lock, and the free
+        // hooks are always enabled and take that lock too: let them call the real function.
+        let _in_hook = AsanInHookGuard::new();
         if self.check_for_leaks_enabled {
             self.check_for_leaks();
         }
@@ -450,6 +457,8 @@ impl AsanRuntime {
 
     /// Make sure the specified memory is unpoisoned
     pub fn unpoison(&mut self, address: usize, size: usize) {
+        // Mapping new shadow frees memory while holding the allocator lock, see `post_exec`.
+        let _in_hook = AsanInHookGuard::new();
         self.allocator_mut()
             .map_shadow_for_region(address, address + size, true);
     }
