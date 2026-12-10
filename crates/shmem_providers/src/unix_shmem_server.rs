@@ -18,44 +18,291 @@ use core::{
     cell::RefCell,
     fmt::Debug,
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop, size_of},
     ops::{Deref, DerefMut},
+    ptr,
 };
-#[cfg(target_vendor = "apple")]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use std::fs;
+#[cfg(target_os = "android")]
+use std::os::android::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
 use std::{
     env,
-    io::{Read, Write},
-    os::fd::{AsFd, BorrowedFd},
-    sync::{Condvar, Mutex},
-    thread::JoinHandle,
-};
-#[cfg(all(feature = "std", unix))]
-use std::{
-    os::unix::{
-        io::{AsRawFd, RawFd},
-        net::{UnixListener, UnixStream},
+    io::{self, Read},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        unix::net::{SocketAddr, UnixListener, UnixStream},
     },
-    thread,
+    sync::{Condvar, Mutex},
+    thread::{self, JoinHandle},
 };
 
 #[cfg(feature = "alloc")]
 use hashbrown::HashMap;
-use nix::poll::PollTimeout;
-#[cfg(all(feature = "std", unix))]
-use nix::poll::{PollFd, PollFlags, poll};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::{Deserialize, Serialize};
-#[cfg(all(unix, feature = "std"))]
-use uds::{UnixListenerExt, UnixSocketAddr, UnixStreamExt};
 
 use crate::{Error, ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
-/// The default server name for our abstract shmem server
-#[cfg(all(unix, not(target_vendor = "apple")))]
-const UNIX_SERVER_NAME: &str = "@libafl_unix_shmem_server";
-/// `MacOS` server name is on disk, since `MacOS` doesn't support abtract domain sockets.
+/// Default abstract socket name on Linux/Android.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_SERVER_ABSTRACT_NAME: &[u8] = b"libafl_unix_shmem_server";
+/// On-disk socket path on Unix platforms without abstract sockets (macOS, BSDs, Solaris/illumos).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const UNIX_SERVER_PATH: &str = "./libafl_unix_shmem_server";
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const STALE_SOCKET_HINT: &str = "";
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const STALE_SOCKET_HINT: &str =
+    " You may need to remove the './libafl_unix_shmem_server' file and retry.";
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "fuchsia"
+))]
+const SENDMSG_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "fuchsia"
+)))]
+const SENDMSG_FLAGS: libc::c_int = 0;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const RECVMSG_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+const RECVMSG_FLAGS: libc::c_int = 0;
+
+#[repr(C)]
+struct CmsgBuf([libc::cmsghdr; 0], [u8; 64]);
+
+fn cmsg_cast<A, B: TryFrom<A>>(val: A) -> B {
+    B::try_from(val).ok().expect("cmsg length overflow")
+}
+
+fn service_addr() -> io::Result<SocketAddr> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        SocketAddr::from_abstract_name(UNIX_SERVER_ABSTRACT_NAME)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        SocketAddr::from_pathname(UNIX_SERVER_PATH)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn remove_socket_file() {
+    if let Err(err) = fs::remove_file(UNIX_SERVER_PATH)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("Failed to remove socket file {UNIX_SERVER_PATH}: {err}");
+    }
+}
+
+/// Set `SO_NOSIGPIPE` on accepted Apple sockets (`std`'s `accept()` does not set it).
 #[cfg(target_vendor = "apple")]
-const UNIX_SERVER_NAME: &str = "./libafl_unix_shmem_server";
+fn set_nosigpipe(stream: &UnixStream) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    // # Safety
+    // `stream` is an open socket fd and `one` is a valid `c_int` option value.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const one).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    (rc != -1)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
+
+/// Send `payload` over `stream`, optionally attaching `SCM_RIGHTS` fds (zero-alloc, `EINTR`-safe).
+fn send_msg(stream: &UnixStream, payload: &[u8], fds: &[RawFd]) -> Result<(), Error> {
+    if payload.is_empty() {
+        return if fds.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::illegal_argument(
+                "Cannot send fds with empty payload",
+            ))
+        };
+    }
+    let mut cmsg_buf = CmsgBuf([], [0; 64]);
+    let mut sent = 0_usize;
+    let mut pending = fds;
+    while sent < payload.len() {
+        let chunk = &payload[sent..];
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_ptr().cast_mut().cast(),
+            iov_len: chunk.len(),
+        };
+        // # Safety
+        // `msghdr` is zero-initialized and points to live stack buffers `iov` and `cmsg_buf`.
+        let n = unsafe {
+            let mut msg: libc::msghdr = mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            if !pending.is_empty() {
+                let data_len: libc::c_uint = cmsg_cast(size_of_val(pending));
+                let space = libc::CMSG_SPACE(data_len);
+                assert!((space as usize) <= cmsg_buf.1.len());
+                cmsg_buf.1[..space as usize].fill(0);
+                msg.msg_control = cmsg_buf.1.as_mut_ptr().cast();
+                msg.msg_controllen = cmsg_cast(space);
+                let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = cmsg_cast(libc::CMSG_LEN(data_len));
+                ptr::copy_nonoverlapping(
+                    pending.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    size_of_val(pending),
+                );
+            }
+            libc::sendmsg(stream.as_raw_fd(), &raw const msg, SENDMSG_FLAGS)
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg wrote 0 bytes").into());
+        }
+        sent += n.cast_unsigned();
+        pending = &[];
+    }
+    Ok(())
+}
+
+fn send_request(stream: &UnixStream, request: &ServedShMemRequest) -> Result<(), Error> {
+    let body = postcard::to_allocvec(request)?;
+    let len = u32::try_from(body.len())
+        .map_err(|_| Error::illegal_argument("ServedShMemRequest exceeds u32 length"))?;
+    let mut msg = Vec::with_capacity(4 + body.len());
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&body);
+    send_msg(stream, &msg, &[])
+}
+
+/// Receive `buf.len()` bytes and at most one `SCM_RIGHTS` fd, closing extras and any fds on `MSG_CTRUNC`.
+fn recv_exact_fd(stream: &UnixStream, buf: &mut [u8]) -> Result<Option<OwnedFd>, Error> {
+    // # Safety
+    // Pure `CMSG_*` size calculations for a single `RawFd`.
+    let (space, hdr_len) = unsafe {
+        let fd_sz: libc::c_uint = cmsg_cast(size_of::<RawFd>());
+        (libc::CMSG_SPACE(fd_sz), libc::CMSG_LEN(0) as usize)
+    };
+    let mut cmsg_buf = CmsgBuf([], [0; 64]);
+    assert!((space as usize) <= cmsg_buf.1.len());
+    let mut received: Option<OwnedFd> = None;
+    let mut read_total = 0_usize;
+
+    while read_total < buf.len() {
+        let chunk = &mut buf[read_total..];
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_mut_ptr().cast(),
+            iov_len: chunk.len(),
+        };
+        cmsg_buf.1[..space as usize].fill(0);
+        // # Safety
+        // `msghdr` points to live `chunk` and aligned `cmsg_buf`; all received fds are wrapped in `OwnedFd`.
+        let (n, flags) = unsafe {
+            let mut msg: libc::msghdr = mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.1.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_cast(space);
+            let n = libc::recvmsg(stream.as_raw_fd(), &raw mut msg, RECVMSG_FLAGS);
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let len: usize = cmsg_cast((*cmsg).cmsg_len);
+                    let count = len.saturating_sub(hdr_len) / size_of::<RawFd>();
+                    let data = libc::CMSG_DATA(cmsg);
+                    for i in 0..count {
+                        let mut raw: RawFd = -1;
+                        ptr::copy_nonoverlapping(
+                            data.add(i * size_of::<RawFd>()),
+                            (&raw mut raw).cast(),
+                            size_of::<RawFd>(),
+                        );
+                        let owned = OwnedFd::from_raw_fd(raw);
+                        if received.is_none() {
+                            received = Some(owned);
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+            }
+            (n, msg.msg_flags)
+        };
+        if (flags & libc::MSG_CTRUNC) != 0 {
+            return Err(Error::illegal_state(
+                "Ancillary data truncated on unix shmem socket",
+            ));
+        }
+        if n == 0 {
+            return Err(Error::illegal_state(
+                "Unix shmem server closed the connection",
+            ));
+        }
+        read_total += n.cast_unsigned();
+    }
+    if RECVMSG_FLAGS == 0
+        && let Some(ref fd) = received
+    {
+        // # Safety
+        // `fd` is an open descriptor owned by this caller.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(received)
+}
 
 /// Env variable. If set, we won't try to spawn the service
 const AFL_SHMEM_SERVICE_STARTED: &str = "AFL_SHMEM_SERVICE_STARTED";
@@ -123,33 +370,15 @@ where
 
 impl<SP> ServedShMemProvider<SP> {
     /// Send a request to the server, and wait for a response
-    #[expect(clippy::similar_names)] // id and fd
-    fn send_receive(&mut self, request: ServedShMemRequest) -> Result<(i32, i32), Error> {
-        //let bt = Backtrace::new();
-        //log::info!("Sending {:?} with bt:\n{:?}", request, bt);
-
-        let body = postcard::to_allocvec(&request)?;
-
-        let header = (body.len() as u32).to_be_bytes();
-        let mut message = header.to_vec();
-        message.extend(body);
-
-        self.stream.write_all(&message)?;
-        //.expect("Failed to send message");
-
+    fn send_receive(
+        &mut self,
+        request: ServedShMemRequest,
+    ) -> Result<(i32, Option<OwnedFd>), Error> {
+        send_request(&self.stream, &request)?;
         let mut shm_slice = [0_u8; 20];
-        let mut fd_buf = [-1; 1];
-        let (slice_size, fd_count) = self.stream.recv_fds(&mut shm_slice, &mut fd_buf)?;
-        //.expect("Did not receive a response");
-        if slice_size == 0 && fd_count == 0 {
-            return Err(Error::illegal_state(format!(
-                "Tried to receive 20 bytes and one fd via unix shmem socket, but got {slice_size} bytes and {fd_count} fds."
-            )));
-        }
-
-        let server_id = ShMemId::from_array(&shm_slice);
-        let server_fd = crate::parse_shmem_id_i32(server_id)?;
-        Ok((server_fd, fd_buf[0]))
+        let fd = recv_exact_fd(&self.stream, &mut shm_slice)?;
+        let server_fd = crate::parse_shmem_id_i32(ShMemId::from_array(&shm_slice))?;
+        Ok((server_fd, fd))
     }
 
     /// Tell the provider that we are about to restart and the worker should not kill the shared memory
@@ -190,16 +419,17 @@ where
         // Needed for `MacOS` and Android to get sharedmaps working.
         let service = ShMemService::<SP>::start();
 
+        let stream = UnixStream::connect_addr(&service_addr()?).map_err(|err| {
+            Error::illegal_state(format!(
+                "The ServedShMemProvider was not started or is no longer running.{STALE_SOCKET_HINT} Error details: {err:?}"
+            ))
+        })?;
         let mut res = Self {
-            stream: UnixStream::connect_to_unix_addr(&UnixSocketAddr::new(UNIX_SERVER_NAME)?).map_err(|err| Error::illegal_state(if cfg!(target_vendor = "apple") {
-                format!("The ServedShMemProvider was not started or is no longer running. You may need to remove the './libafl_unix_shmem_server' file and retry. Error details: {err:?}")
-            } else {
-                format!("The ServedShMemProvider was not started or is no longer running. Error details: {err:?}")
-            }))?,
+            stream,
             inner: SP::new()?,
             id: -1,
             service,
-            about_to_restart: false
+            about_to_restart: false,
         };
         let (id, _) = res.send_receive(ServedShMemRequest::Hello())?;
         res.id = id;
@@ -208,9 +438,12 @@ where
 
     fn new_shmem(&mut self, map_size: usize) -> Result<Self::ShMem, Error> {
         let (server_fd, client_fd) = self.send_receive(ServedShMemRequest::NewMap(map_size))?;
+        let client_fd = client_fd
+            .ok_or_else(|| Error::illegal_state("Shmem server did not send an fd for NewMap"))?;
         let shm = self
             .inner
-            .shmem_from_id_and_size(ShMemId::from_string(&format!("{client_fd}")), map_size)?;
+            .shmem_from_id_and_size(ShMemId::from_int(client_fd.as_raw_fd()), map_size)?;
+        mem::forget(client_fd);
         let client_id = shm.id();
 
         Ok(ServedShMem {
@@ -229,9 +462,13 @@ where
         let (server_fd, client_fd) = self.send_receive(ServedShMemRequest::ExistingMap(
             ShMemDescription::from_string_and_size(server_id_str, size),
         ))?;
+        let client_fd = client_fd.ok_or_else(|| {
+            Error::illegal_state("Shmem server did not send an fd for ExistingMap")
+        })?;
         let shm = self
             .inner
-            .shmem_from_id_and_size(ShMemId::from_string(&format!("{client_fd}")), size)?;
+            .shmem_from_id_and_size(ShMemId::from_int(client_fd.as_raw_fd()), size)?;
+        mem::forget(client_fd);
         let client_id = shm.id();
         Ok(ServedShMem {
             inner: Some(ManuallyDrop::new(shm)),
@@ -251,12 +488,8 @@ where
             if let ShMemService::Started { bg_thread, .. } = &self.service {
                 bg_thread.lock().unwrap().join_handle = None;
             }
-            //fn connect(&mut self) -> Result<Self, Error> {
-            //self.stream = UnixStream::connect_to_unix_addr(&UnixSocketAddr::new(UNIX_SERVER_NAME)?)?,
-
             // After fork, the child needs to reconnect as to not share the fds with the parent.
-            self.stream =
-                UnixStream::connect_to_unix_addr(&UnixSocketAddr::new(UNIX_SERVER_NAME)?)?;
+            self.stream = UnixStream::connect_addr(&service_addr()?)?;
             let (id, _) = self.send_receive(ServedShMemRequest::PostForkChildHello(self.id))?;
             self.id = id;
         }
@@ -361,36 +594,26 @@ pub struct ShMemServiceThread {
 
 impl Drop for ShMemServiceThread {
     fn drop(&mut self) {
-        if self.join_handle.is_some() {
+        if let Some(handle) = self.join_handle.take() {
             let mut running = SHMEM_SERVICE_RUNNING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             log::info!("Stopping ShMemService");
-            let Ok(mut stream) =
-                UnixStream::connect_to_unix_addr(&UnixSocketAddr::new(UNIX_SERVER_NAME).unwrap())
-            else {
-                *running = false;
-                return;
-            };
-
-            let body = postcard::to_allocvec(&ServedShMemRequest::Exit).unwrap();
-
-            let header = (body.len() as u32).to_be_bytes();
-            let mut message = header.to_vec();
-            message.extend(body);
-
-            stream
-                .write_all(&message)
-                .expect("Failed to send bye-message to ShMemService");
-            self.join_handle
-                .take()
-                .unwrap()
-                .join()
-                .expect("Failed to join ShMemService thread!")
-                .expect("Error in ShMemService background thread!");
-            // try to remove the file from fs, and ignore errors.
-            #[cfg(target_vendor = "apple")]
-            fs::remove_file(UNIX_SERVER_NAME).unwrap();
+            if let Ok(addr) = service_addr()
+                && let Ok(stream) = UnixStream::connect_addr(&addr)
+            {
+                if let Err(err) = send_request(&stream, &ServedShMemRequest::Exit) {
+                    log::warn!("Failed to send bye-message to ShMemService: {err}");
+                } else {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => log::warn!("ShMemService thread error: {err}"),
+                        Err(err) => log::warn!("Failed to join ShMemService thread: {err:?}"),
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            remove_socket_file();
 
             *running = false;
         }
@@ -436,7 +659,7 @@ where
                     return Err(e);
                 }
             };
-            match worker.listen(UNIX_SERVER_NAME, &childsyncpair) {
+            match worker.listen(&childsyncpair) {
                 Err(e) => {
                     log::error!("Error spawning ShMemService: {e:?}");
                     Err(e)
@@ -649,35 +872,44 @@ where
         match response {
             ServedShMemResponse::Mapping(mapping) => {
                 let id = mapping.as_ref().borrow().id();
-                let server_fd: i32 = id.to_string().parse().unwrap();
+                let server_fd = crate::parse_shmem_id_i32(id)?;
                 let client = self.clients.get_mut(&client_id).unwrap();
-                client
-                    .stream
-                    .send_fds(id.to_string().as_bytes(), &[server_fd])?;
+                send_msg(&client.stream, &id.id, &[server_fd])?;
                 client.maps.entry(server_fd).or_default().push(mapping);
             }
             ServedShMemResponse::Id(id) => {
                 let client = self.clients.get_mut(&client_id).unwrap();
-                client.stream.send_fds(id.to_string().as_bytes(), &[])?;
+                send_msg(&client.stream, &ShMemId::from_int(id).id, &[])?;
             }
             ServedShMemResponse::RefCount(refcount) => {
+                let payload = ShMemId::from_string(&refcount.to_string());
                 let client = self.clients.get_mut(&client_id).unwrap();
-                client
-                    .stream
-                    .send_fds(refcount.to_string().as_bytes(), &[])?;
+                send_msg(&client.stream, &payload.id, &[])?;
             }
         }
         Ok(())
     }
 
-    /// Listen on a filename (or abstract name) for new connections and serve them. This function
-    /// should not return.
+    /// Listen on the service address for new connections and serve them.
     fn listen(
         &mut self,
-        filename: &str,
         syncpair: &Arc<(Mutex<ShMemServiceStatus>, Condvar)>,
     ) -> Result<(), Error> {
-        let listener = match UnixListener::bind_unix_addr(&UnixSocketAddr::new(filename)?) {
+        let addr = service_addr()?;
+        let bind_res = UnixListener::bind_addr(&addr);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let bind_res = match bind_res {
+            Err(err)
+                if err.kind() == io::ErrorKind::AddrInUse
+                    && UnixStream::connect_addr(&addr)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) =>
+            {
+                remove_socket_file();
+                UnixListener::bind_addr(&addr)
+            }
+            other => other,
+        };
+        let listener = match bind_res {
             Ok(listener) => listener,
             Err(err) => {
                 let (lock, cvar) = &**syncpair;
@@ -724,13 +956,18 @@ where
                             }
                         }
                     } else {
-                        let (stream, _addr) = match listener.accept_unix_addr() {
+                        let (stream, _addr) = match listener.accept() {
                             Ok(stream_val) => stream_val,
                             Err(e) => {
                                 log::error!("Error accepting client: {e:?}");
                                 continue;
                             }
                         };
+                        #[cfg(target_vendor = "apple")]
+                        if let Err(e) = set_nosigpipe(&stream) {
+                            log::error!("Error setting SO_NOSIGPIPE on client socket: {e:?}");
+                            continue;
+                        }
 
                         log::info!("Received connection from {_addr:?}");
 
@@ -767,24 +1004,85 @@ where
     }
 }
 
-/*
-TODO: Fix test
-
 #[cfg(test)]
 mod tests {
-    use serial_test::serial;
-
-    use crate::{
-        os::unix_shmem_server::ServedShMemProvider,
-        shmem::{ShMem, ShMemProvider, UnixShMemProvider},
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::net::UnixStream},
     };
 
+    use nix::{
+        fcntl::{FcntlArg, FdFlag, fcntl},
+        unistd::pipe,
+    };
+
+    use super::{ShMemId, recv_exact_fd, send_msg};
+
     #[test]
-    #[serial]
-    fn test_shmem_server_connection() {
-        let mut sp = ServedShMemProvider::<UnixShMemProvider>::new().unwrap();
-        let map = sp.new_shmem(2 << 14).unwrap();
-        assert!(map.is_empty());
+    fn scm_rights_roundtrip_split_and_eof() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (pr, pw) = pipe().unwrap();
+        let id = ShMemId::from_int(42);
+        send_msg(&tx, &id.id, &[pr.as_raw_fd()]).unwrap();
+        drop(pr);
+
+        let mut buf = [0_u8; 20];
+        let fd = recv_exact_fd(&rx, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, id.id);
+        let flags = FdFlag::from_bits_truncate(fcntl(&fd, FcntlArg::F_GETFD).unwrap());
+        assert!(flags.contains(FdFlag::FD_CLOEXEC));
+
+        File::from(pw).write_all(b"ok").unwrap();
+        let mut out = [0_u8; 2];
+        File::from(fd).read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"ok");
+
+        let id2 = ShMemId::from_int(7);
+        send_msg(&tx, &id2.id[..5], &[]).unwrap();
+        send_msg(&tx, &id2.id[5..], &[]).unwrap();
+        assert!(recv_exact_fd(&rx, &mut buf).unwrap().is_none());
+        assert_eq!(buf, id2.id);
+
+        drop(tx);
+        assert!(recv_exact_fd(&rx, &mut buf).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ctrunc_does_not_leak_fds() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let pipes = [
+            pipe().unwrap(),
+            pipe().unwrap(),
+            pipe().unwrap(),
+            pipe().unwrap(),
+        ];
+        let write_fds = pipes.each_ref().map(|(_, w)| w.as_raw_fd());
+        send_msg(&tx, &ShMemId::from_int(99).id, &write_fds).unwrap();
+        // Drop local write ends so only the in-flight SCM_RIGHTS copies keep each pipe open.
+        let reads = pipes.map(|(r, _w)| r);
+        assert!(recv_exact_fd(&rx, &mut [0_u8; 20]).is_err());
+        drop(tx);
+        drop(rx);
+        for r in reads {
+            fcntl(&r, FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
+            assert_eq!(File::from(r).read(&mut [0_u8; 1]).unwrap(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn served_memfd_end_to_end() {
+        use crate::{ShMem, ShMemProvider, unix_shmem::memfd::MemfdShMemProvider};
+        let mut sp1 = super::ServedShMemProvider::<MemfdShMemProvider>::new().unwrap();
+        let mut sp2 = super::ServedShMemProvider::<MemfdShMemProvider>::new().unwrap();
+        let mut m1 = sp1.new_shmem(4096).unwrap();
+        m1[..4].copy_from_slice(b"ABXY");
+        let mut m2 = sp2.shmem_from_id_and_size(m1.id(), 4096).unwrap();
+        assert_eq!(&m2[..4], b"ABXY");
+        sp1.release_shmem(&mut m1);
+        sp2.release_shmem(&mut m2);
     }
 }
-*/
