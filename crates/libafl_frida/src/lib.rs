@@ -431,13 +431,24 @@ mod tests {
                 ),
                 ("malloc_heap_uaf_write", Some("heap use-after-free write")),
                 ("malloc_heap_uaf_read", Some("heap use-after-free read")),
+                // On Windows the harness links the CRT statically, so memcpy is part of the
+                // harness and is instrumented like any other code, instead of being an
+                // imported function the runtime hooks.
                 (
                     "heap_oob_memcpy_read",
-                    Some("function arg resulting in bad read"),
+                    Some(if cfg!(windows) {
+                        "heap out-of-bounds read"
+                    } else {
+                        "function arg resulting in bad read"
+                    }),
                 ),
                 (
                     "heap_oob_memcpy_write",
-                    Some("function arg resulting in bad write"),
+                    Some(if cfg!(windows) {
+                        "heap out-of-bounds write"
+                    } else {
+                        "function arg resulting in bad write"
+                    }),
                 ),
             ];
 
