@@ -301,14 +301,14 @@ fn run_testcases(filenames: &[&str], _dump_coverage_dir: Option<PathBuf>) {
     };
 
     let mut mgr = NopEventManager::new();
-    let mut executor = InProcessExecutor::new(
-        &mut harness,
-        tuple_list!(),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .unwrap();
+    let mut executor = InProcessExecutor::builder()
+        .harness(&mut harness)
+        .observers(tuple_list!())
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .unwrap();
 
     #[cfg(feature = "dump_cov")]
     let mut stage = ReplayStage::with_hook(CoverageDumpHook::new(_dump_coverage_dir));

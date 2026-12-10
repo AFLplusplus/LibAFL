@@ -462,13 +462,24 @@ pub mod windows_exception_handler {
                     event_mgr,
                     ExitKind::Crash,
                 );
+                // # Safety
+                // `GLOBAL_STATE.crashdump` is initialized before fuzzing starts and only read here
+                // after disarming `ptp_timer` and `in_target`, with no concurrent mutation.
                 if unsafe { GLOBAL_STATE.crashdump } {
                     let mut bsod = Vec::new();
                     {
                         let mut writer = std::io::BufWriter::new(&mut bsod);
                         writeln!(writer, "input: {:?}", input.generate_name(None)).unwrap();
-                        libafl_bolts::minibsod::generate_minibsod(&mut writer, exception_pointers)
-                            .unwrap();
+                        // # Safety
+                        // `exception_pointers` is either null or the OS-supplied
+                        // `EXCEPTION_POINTERS` record passed to `inproc_crash_handler`.
+                        unsafe {
+                            libafl_bolts::minibsod::generate_minibsod(
+                                &mut writer,
+                                exception_pointers,
+                            )
+                        }
+                        .unwrap();
                         writer.flush().unwrap();
                     }
                     log::error!("{}", core::str::from_utf8(&bsod).unwrap());
