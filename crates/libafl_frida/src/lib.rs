@@ -577,6 +577,9 @@ mod tests {
                 }
             }
 
+            // Unload the harness while the hooks are installed: its C runtime frees memory that
+            // the ASan allocator served during the runs, which the real allocator can't free.
+            drop(lib);
             frida_helper
                 .borrow_mut()
                 .deinit(GUM.get().expect("Gum uninitialized"));
