@@ -1,14 +1,18 @@
 //! Exception handling for Windows
 
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
-    cell::UnsafeCell,
+    cell::Cell,
     fmt::{self, Display, Formatter},
-    ptr::{self, write_volatile},
-    sync::atomic::{Ordering, compiler_fence},
+    mem,
+    ptr::{self, NonNull},
+    sync::atomic::{AtomicPtr, Ordering},
 };
-use std::os::raw::{c_long, c_void};
+use std::{
+    os::raw::{c_long, c_void},
+    sync::Mutex,
+};
 
 use libafl_core::Error;
 use num_enum::FromPrimitive;
@@ -17,7 +21,8 @@ pub use windows::Win32::{
     System::{
         Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, PHANDLER_ROUTINE, SetConsoleCtrlHandler},
         Diagnostics::Debug::{
-            AddVectoredExceptionHandler, EXCEPTION_POINTERS, UnhandledExceptionFilter,
+            AddVectoredExceptionHandler, EXCEPTION_POINTERS, EXCEPTION_RECORD,
+            UnhandledExceptionFilter,
         },
         Threading::{IsProcessorFeaturePresent, PROCESSOR_FEATURE_ID},
     },
@@ -26,9 +31,6 @@ pub use windows_core::BOOL;
 
 /// The special exit code when the target exited through ctrl-c
 pub const CTRL_C_EXIT: i32 = -1073741510;
-
-/// For VEH
-const EXCEPTION_CONTINUE_EXECUTION: c_long = -1;
 
 /// For VEH
 const EXCEPTION_CONTINUE_SEARCH: c_long = 0;
@@ -422,8 +424,9 @@ pub trait ExceptionHandler {
     /// Handle an exception
     ///
     /// # Safety
-    /// This is generally not safe to call. It should only be called through the signal it was registered for.
-    /// Signal handling is hard, don't mess with it :).
+    /// This is generally not safe to call. It should only be called through the exception/signal it was registered for.
+    /// `exception_pointers` may be null or synthetic on C runtime signal paths (e.g. `SIGABRT`), so implementations
+    /// must validate pointer fields defensively before dereferencing.
     unsafe fn handle(
         &mut self,
         exception_code: ExceptionCode,
@@ -433,154 +436,233 @@ pub trait ExceptionHandler {
     fn exceptions(&self) -> Vec<ExceptionCode>;
 }
 
-struct HandlerHolder {
-    handler: UnsafeCell<*mut dyn ExceptionHandler>,
-}
+struct HandlerHolder(NonNull<dyn ExceptionHandler>);
 
 pub const EXCEPTION_HANDLERS_SIZE: usize = 96;
 
-unsafe impl Send for HandlerHolder {}
+static EXCEPTION_HANDLERS: [AtomicPtr<HandlerHolder>; EXCEPTION_HANDLERS_SIZE] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; EXCEPTION_HANDLERS_SIZE];
+static VEH_INSTALLED: Mutex<bool> = Mutex::new(false);
 
-/// Keep track of which handler is registered for which exception
-static mut EXCEPTION_HANDLERS: [Option<HandlerHolder>; EXCEPTION_HANDLERS_SIZE] = [
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-];
+std::thread_local! {
+    /// Prevents same-thread VEH re-entrancy (e.g. MSVC `CPP_EH_EXCEPTION` from a panic inside a
+    /// handler) from aliasing `&mut dyn ExceptionHandler`.
+    static IN_EXCEPTION_HANDLER: Cell<bool> = const { Cell::new(false) };
+}
 
+struct ExceptionHandlerGuard;
+
+impl Drop for ExceptionHandlerGuard {
+    fn drop(&mut self) {
+        IN_EXCEPTION_HANDLER.set(false);
+    }
+}
+
+/// # Safety
+/// Registered `EXCEPTION_HANDLERS` entries must come from [`setup_exception_handler`] without
+/// concurrent aliasing on the inner handler, and `exception_pointers` must be null or point to a
+/// valid `EXCEPTION_POINTERS` for the callback's duration.
 unsafe fn internal_handle_exception(
     exception_code: ExceptionCode,
     exception_pointers: *mut EXCEPTION_POINTERS,
 ) -> i32 {
-    let index = EXCEPTION_CODES_MAPPING
+    if IN_EXCEPTION_HANDLER.replace(true) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let _guard = ExceptionHandlerGuard;
+
+    let Some(index) = EXCEPTION_CODES_MAPPING
         .iter()
         .position(|x| *x == exception_code)
-        .unwrap();
-    if let Some(handler_holder) = unsafe { &EXCEPTION_HANDLERS[index] } {
+    else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    let holder_ptr = EXCEPTION_HANDLERS[index].load(Ordering::Acquire);
+    // # Safety
+    // Non-null `EXCEPTION_HANDLERS` pointers come from `Box::into_raw` published with `Release`
+    // ordering in `setup_exception_handler` and remain valid for `'static`.
+    if let Some(holder) = unsafe { holder_ptr.as_ref() } {
         log::info!(
-            "{:?}: Handling exception {}",
-            std::process::id(),
-            exception_code
+            "{:?}: Handling exception {exception_code}",
+            std::process::id()
         );
-        let handler = unsafe { &mut **handler_holder.handler.get() };
-        unsafe {
-            handler.handle(exception_code, exception_pointers);
-        }
-        EXCEPTION_CONTINUE_EXECUTION
-    } else {
-        log::info!(
-            "{:?}: No handler for exception {}",
-            std::process::id(),
-            exception_code
-        );
-        // Go to Default one
-        let handler_holder = unsafe { &EXCEPTION_HANDLERS[EXCEPTION_HANDLERS_SIZE - 1] }
-            .as_ref()
-            .unwrap();
-        let handler = unsafe { &mut **handler_holder.handler.get() };
-        unsafe {
-            handler.handle(exception_code, exception_pointers);
-        }
-        EXCEPTION_CONTINUE_SEARCH
+        let mut handler_ptr = holder.0;
+        // # Safety
+        // `holder.0` was validated non-null and aligned in `setup_exception_handler`, whose caller
+        // guarantees the pointee remains valid and unaliased during exception dispatch.
+        let handler = unsafe { handler_ptr.as_mut() };
+        // # Safety
+        // Invokes the registered handler for `exception_code` while forwarding
+        // `internal_handle_exception`'s `exception_pointers` invariant.
+        unsafe { handler.handle(exception_code, exception_pointers) };
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    log::info!(
+        "{:?}: No handler for exception {exception_code}",
+        std::process::id()
+    );
+    let default_ptr = EXCEPTION_HANDLERS[EXCEPTION_HANDLERS_SIZE - 1].load(Ordering::Acquire);
+    // # Safety
+    // Non-null `default_ptr` was allocated via `Box::into_raw` and published with `Release`
+    // ordering in `setup_exception_handler`, remaining valid for `'static`.
+    if let Some(holder) = unsafe { default_ptr.as_ref() } {
+        let mut handler_ptr = holder.0;
+        // # Safety
+        // `holder.0` was checked for alignment in `setup_exception_handler`, whose caller
+        // guarantees exclusive, valid access for the duration of handler invocation.
+        let handler = unsafe { handler_ptr.as_mut() };
+        // # Safety
+        // Calls the fallback `ExceptionHandler::handle` with the active exception code and the
+        // caller-supplied `exception_pointers`.
+        unsafe { handler.handle(exception_code, exception_pointers) };
+    }
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// Function that is being called whenever an exception arrives (stdcall).
 /// # Safety
-/// This function is unsafe because it is called by the OS
+/// This function is unsafe because it is called by the OS. If non-null, `exception_pointers` must
+/// be aligned and point to a valid, initialized `EXCEPTION_POINTERS` for the callback's duration.
 pub unsafe extern "system" fn handle_exception(
     exception_pointers: *mut EXCEPTION_POINTERS,
 ) -> c_long {
-    let code = unsafe {
-        exception_pointers
-            .as_mut()
-            .unwrap()
-            .ExceptionRecord
-            .as_mut()
-            .unwrap()
-            .ExceptionCode
-    };
-    let exception_code = From::from(code.0);
-    log::info!("Received exception; code: {exception_code}");
-    unsafe { internal_handle_exception(exception_code, exception_pointers) }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if exception_pointers.is_null() || !exception_pointers.is_aligned() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // # Safety
+        // `exception_pointers` was checked non-null and aligned above, and the OS VEH dispatcher
+        // (or caller) guarantees it points to an initialized `EXCEPTION_POINTERS`.
+        let ptrs = unsafe { &*exception_pointers };
+        if ptrs.ExceptionRecord.is_null() || !ptrs.ExceptionRecord.is_aligned() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // # Safety
+        // `ExceptionRecord` was checked non-null and aligned above, and a valid
+        // `EXCEPTION_POINTERS` from the OS (or caller) references an initialized `EXCEPTION_RECORD`.
+        let record = unsafe { &*ptrs.ExceptionRecord };
+        let exception_code = From::from(record.ExceptionCode.0);
+        log::info!("Received exception; code: {exception_code}");
+        // # Safety
+        // `exception_pointers` was validated above and `EXCEPTION_HANDLERS` entries satisfy
+        // `setup_exception_handler`'s validity and non-aliasing invariants.
+        unsafe { internal_handle_exception(exception_code, exception_pointers) }
+    }))
+    .unwrap_or(EXCEPTION_CONTINUE_SEARCH)
 }
 
-/// Return `SIGIGN` this is 1 (when represented as u64)
+/// C signal handler pointer type (using `*const c_void` because sentinel `SIG_IGN = 1` is not a valid `fn`).
+pub type NativeSignalHandlerType = *const c_void;
+
+/// Return `SIG_IGN` (`1` cast to [`NativeSignalHandlerType`]).
 /// Check `https://github.com/ziglang/zig/blob/956f53beb09c07925970453d4c178c6feb53ba70/lib/libc/include/any-windows-any/signal.h#L51`
 /// # Safety
-/// It is just casting into another type, nothing unsafe.
+/// Passing the returned sentinel to `signal` instructs the C runtime to ignore the signal.
 #[must_use]
 pub const unsafe fn sig_ign() -> NativeSignalHandlerType {
-    unsafe { core::mem::transmute(1_usize) }
+    1_usize as NativeSignalHandlerType
 }
 
-type NativeSignalHandlerType = unsafe extern "C" fn(i32);
+// # Safety
+// `signal` matches the C runtime (`msvcrt`/`ucrt`) `void (*signal(int, void (*)(int)))(int)` ABI,
+// using `*const c_void` to represent both function pointers and sentinels like `SIG_IGN`.
 unsafe extern "C" {
     pub fn signal(signum: i32, func: NativeSignalHandlerType) -> *const c_void;
 }
 
+/// # Safety
+/// Must only be invoked as a C runtime signal callback after handlers are registered via
+/// [`setup_exception_handler`].
 unsafe extern "C" fn handle_signal(_signum: i32) {
-    // log::info!("Received signal {}", _signum);
-    unsafe {
-        internal_handle_exception(ExceptionCode::AssertionFailure, ptr::null_mut());
+    // # Safety
+    // `EXCEPTION_RECORD` is a plain C struct valid when zero-initialized, `ptrs` references the
+    // live stack `record` with a null `ContextRecord` (allowed on CRT signal paths), and
+    // `internal_handle_exception` dispatches to the registered `'static` handler.
+    if std::panic::catch_unwind(|| unsafe {
+        let mut record: EXCEPTION_RECORD = mem::zeroed();
+        record.ExceptionCode = NTSTATUS(STATUS_ASSERTION_FAILURE);
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut record,
+            ContextRecord: ptr::null_mut(),
+        };
+        internal_handle_exception(ExceptionCode::AssertionFailure, &raw mut ptrs)
+    })
+    .is_err()
+    {
+        log::error!("Signal handler panicked while handling SIGABRT");
     }
 }
 
 /// Setup Win32 exception handlers in a somewhat rusty way.
 ///
 /// # Safety
-/// Exception handlers are usually ugly, handle with care!
+/// `handler` must be non-null, aligned, and remain valid without concurrent `&T`/`&mut T` aliasing
+/// while installed; `T` must be zero-sized or ensure `handle` is never entered concurrently.
 #[cfg(feature = "alloc")]
 pub unsafe fn setup_exception_handler<T: 'static + ExceptionHandler>(
     handler: *mut T,
 ) -> Result<(), Error> {
+    let Some(handler_nn) = NonNull::new(handler) else {
+        return Err(Error::illegal_argument(
+            "Exception handler pointer must be non-null and properly aligned",
+        ));
+    };
+    if !handler.is_aligned() {
+        return Err(Error::illegal_argument(
+            "Exception handler pointer must be non-null and properly aligned",
+        ));
+    }
+    // # Safety
+    // `handler` was checked non-null and aligned above, and the caller guarantees it points to a
+    // valid, unaliased `T`.
     let exceptions = unsafe { (*handler).exceptions() };
     let mut catch_assertions = false;
-    for exception_code in exceptions {
+    for &exception_code in &exceptions {
         if exception_code == ExceptionCode::AssertionFailure {
             catch_assertions = true;
         }
+        if !EXCEPTION_CODES_MAPPING.contains(&exception_code) {
+            return Err(Error::illegal_argument(format!(
+                "Unmapped exception code: {exception_code}"
+            )));
+        }
+    }
+
+    let shared_holder = Box::into_raw(Box::new(HandlerHolder(
+        handler_nn as NonNull<dyn ExceptionHandler>,
+    )));
+    for exception_code in exceptions {
         let index = EXCEPTION_CODES_MAPPING
             .iter()
             .position(|x| *x == exception_code)
             .unwrap();
-        unsafe {
-            write_volatile(
-                &raw mut EXCEPTION_HANDLERS[index],
-                Some(HandlerHolder {
-                    handler: UnsafeCell::new(handler as *mut dyn ExceptionHandler),
-                }),
-            );
-        }
+        EXCEPTION_HANDLERS[index].store(shared_holder, Ordering::Release);
     }
-
-    unsafe {
-        write_volatile(
-            &raw mut (EXCEPTION_HANDLERS[EXCEPTION_HANDLERS_SIZE - 1]),
-            Some(HandlerHolder {
-                handler: UnsafeCell::new(handler as *mut dyn ExceptionHandler),
-            }),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
+    EXCEPTION_HANDLERS[EXCEPTION_HANDLERS_SIZE - 1].store(shared_holder, Ordering::Release);
     if catch_assertions {
+        // # Safety
+        // `handle_signal` is an `extern "C" fn(i32)` matching the C runtime `SIGABRT` callback ABI.
         unsafe {
-            signal(SIGABRT, handle_signal);
+            signal(
+                SIGABRT,
+                handle_signal as *const () as NativeSignalHandlerType,
+            );
         }
     }
     // SetUnhandledFilter does not work with frida since the stack is changed and exception handler is lost with Stalker enabled.
     // See https://github.com/AFLplusplus/LibAFL/pull/403
-    unsafe {
-        AddVectoredExceptionHandler(
-            0,
-            Some(core::mem::transmute::<
-                *const core::ffi::c_void,
-                unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32,
-            >(handle_exception as *const c_void)),
-        );
+    let mut installed = VEH_INSTALLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*installed {
+        // # Safety
+        // `handle_exception` matches Win32 `PVECTORED_EXCEPTION_HANDLER` (`extern "system"`), and
+        // `EXCEPTION_HANDLERS` entries were published with `Release` stores above.
+        let handle = unsafe { AddVectoredExceptionHandler(0, Some(handle_exception)) };
+        if handle.is_null() {
+            return Err(Error::unknown("AddVectoredExceptionHandler failed"));
+        }
+        *installed = true;
     }
     Ok(())
 }
@@ -592,13 +674,17 @@ pub trait CtrlHandler {
 }
 
 #[cfg(feature = "std")]
-struct CtrlHandlerHolder {
-    handler: UnsafeCell<*mut dyn CtrlHandler>,
-}
+struct CtrlHandlerPtr(NonNull<dyn CtrlHandler>);
 
-/// Keep track of which handler is registered for which exception
 #[cfg(feature = "std")]
-static mut CTRL_HANDLER: Option<CtrlHandlerHolder> = None;
+// # Safety
+// Access to `CtrlHandlerPtr` is serialized by `CTRL_HANDLER`'s `Mutex`, and `setup_ctrl_handler`
+// requires the `'static` pointee to remain valid and unaliased across threads while installed.
+unsafe impl Send for CtrlHandlerPtr {}
+
+/// Keep track of which handler is registered for Ctrl-C events.
+#[cfg(feature = "std")]
+static CTRL_HANDLER: Mutex<Option<CtrlHandlerPtr>> = Mutex::new(None);
 
 /// Set `ConsoleCtrlHandler` to catch Ctrl-C
 ///
@@ -606,43 +692,126 @@ static mut CTRL_HANDLER: Option<CtrlHandlerHolder> = None;
 /// Same safety considerations as in `setup_exception_handler`
 #[cfg(feature = "std")]
 pub unsafe fn setup_ctrl_handler<T: 'static + CtrlHandler>(handler: *mut T) -> Result<(), Error> {
-    unsafe {
-        write_volatile(
-            &raw mut (CTRL_HANDLER),
-            Some(CtrlHandlerHolder {
-                handler: UnsafeCell::new(handler as *mut dyn CtrlHandler),
-            }),
-        );
+    let Some(handler_nn) = NonNull::new(handler) else {
+        return Err(Error::illegal_argument(
+            "Ctrl handler pointer must be non-null and properly aligned",
+        ));
+    };
+    if !handler.is_aligned() {
+        return Err(Error::illegal_argument(
+            "Ctrl handler pointer must be non-null and properly aligned",
+        ));
     }
-    compiler_fence(Ordering::SeqCst);
+    let mut slot = CTRL_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let was_none = slot.is_none();
+    *slot = Some(CtrlHandlerPtr(handler_nn as NonNull<dyn CtrlHandler>));
 
-    // Log the result of SetConsoleCtrlHandler
-    let result = unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), true) };
-    match result {
-        Ok(()) => {
-            log::info!("SetConsoleCtrlHandler succeeded");
-            Ok(())
-        }
-        Err(err) => {
-            log::info!("SetConsoleCtrlHandler failed");
-            Err(Error::from(err))
-        }
+    // # Safety
+    // `ctrl_handler` matches the Win32 `PHANDLER_ROUTINE` (`extern "system"`) callback ABI and
+    // synchronizes handler access through the `CTRL_HANDLER` `Mutex`.
+    if was_none && let Err(err) = unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), true) } {
+        *slot = None;
+        log::info!("SetConsoleCtrlHandler failed");
+        return Err(Error::from(err));
     }
+    Ok(())
 }
 
+/// # Safety
+/// Must only be invoked by the OS console control dispatcher (or caller upholding the Win32
+/// `PHANDLER_ROUTINE` contract) while any stored `CTRL_HANDLER` pointer satisfies
+/// [`setup_ctrl_handler`]'s validity invariant.
 #[cfg(feature = "std")]
 unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
-    let handler = unsafe { ptr::read_volatile(&raw const (CTRL_HANDLER)) };
-    match handler {
-        Some(handler_holder) => {
+    std::panic::catch_unwind(|| {
+        let guard = CTRL_HANDLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(CtrlHandlerPtr(mut ptr)) = *guard {
+            // # Safety
+            // `ptr` is read while holding `CTRL_HANDLER`'s `Mutex`, was validated non-null and
+            // aligned in `setup_ctrl_handler`, and points to a valid `'static` handler without
+            // concurrent access.
+            let ctrl_handler_ref = unsafe { ptr.as_mut() };
             log::info!("{:?}: Handling ctrl {}", std::process::id(), ctrl_type);
-            let handler = unsafe { &mut *handler_holder.handler.get() };
-            if let Some(ctrl_handler) = unsafe { handler.as_mut() } {
-                (*ctrl_handler).handle(ctrl_type).into()
-            } else {
-                false.into()
+            return ctrl_handler_ref.handle(ctrl_type).into();
+        }
+        false.into()
+    })
+    .unwrap_or_else(|_| false.into())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use core::{
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use windows::Win32::{
+        Foundation::NTSTATUS,
+        System::Diagnostics::Debug::{EXCEPTION_POINTERS, EXCEPTION_RECORD},
+    };
+
+    use super::{
+        CtrlHandler, EXCEPTION_CONTINUE_SEARCH, ExceptionCode, ExceptionHandler, handle_exception,
+        setup_ctrl_handler, setup_exception_handler, sig_ign,
+    };
+
+    #[test]
+    fn test_windows_exception_validation_and_dispatch() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        struct TestHandler;
+        impl ExceptionHandler for TestHandler {
+            /// # Safety
+            /// Safe for test dispatch because `TestHandler` is a ZST that only increments an
+            /// atomic counter without dereferencing `_ptrs`.
+            unsafe fn handle(&mut self, _code: ExceptionCode, _ptrs: *mut EXCEPTION_POINTERS) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            fn exceptions(&self) -> alloc::vec::Vec<ExceptionCode> {
+                alloc::vec![ExceptionCode::AccessViolation]
             }
         }
-        None => false.into(),
+        struct DummyCtrl;
+        impl CtrlHandler for DummyCtrl {
+            fn handle(&mut self, _ctrl_type: u32) -> bool {
+                false
+            }
+        }
+
+        // # Safety
+        // `sig_ign()` is a pure `const` helper returning the `1` sentinel pointer.
+        assert_eq!(unsafe { sig_ign() } as usize, 1);
+        // # Safety
+        // `setup_exception_handler` rejects null pointers upfront before dereferencing `handler`.
+        assert!(unsafe { setup_exception_handler::<TestHandler>(ptr::null_mut()) }.is_err());
+        // # Safety
+        // `setup_ctrl_handler` checks for null pointers upfront before dereferencing `handler`.
+        assert!(unsafe { setup_ctrl_handler::<DummyCtrl>(ptr::null_mut()) }.is_err());
+        // # Safety
+        // `handle_exception` checks `exception_pointers.as_ref()` for null before dereferencing.
+        assert_eq!(
+            unsafe { handle_exception(ptr::null_mut()) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+
+        // # Safety
+        // `TestHandler` is a `'static` ZST, so `NonNull::dangling()` is non-null, aligned, and
+        // valid without aliasing; `EXCEPTION_RECORD` is a plain C struct valid when zeroed, and
+        // `&raw mut ptrs` points to a valid stack `EXCEPTION_POINTERS` referencing `rec`.
+        unsafe {
+            setup_exception_handler(ptr::NonNull::<TestHandler>::dangling().as_ptr()).unwrap();
+            let mut rec: EXCEPTION_RECORD = core::mem::zeroed();
+            rec.ExceptionCode = NTSTATUS(ExceptionCode::AccessViolation as i32);
+            let mut ptrs = EXCEPTION_POINTERS {
+                ExceptionRecord: &raw mut rec,
+                ContextRecord: ptr::null_mut(),
+            };
+            assert_eq!(handle_exception(&raw mut ptrs), EXCEPTION_CONTINUE_SEARCH);
+        }
+        assert_eq!(HITS.load(Ordering::Relaxed), 1);
     }
 }
