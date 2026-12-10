@@ -28,7 +28,7 @@ use libafl::{
     },
     observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
-    stages::{ShadowTracingStage, StdMutationalStage, TracingStage},
+    stages::{ShadowTracingStage, StdMutationalStage},
     state::{HasCorpus, StdState},
     Error, HasMetadata,
 };
@@ -206,13 +206,6 @@ pub extern "C" fn LLVMFuzzerRunDriver(
             .event_mgr(&mut mgr)
             .build()?;
 
-        // Secondary harness due to mut ownership
-        let mut harness = |input: &BytesInput| {
-            let target = input.target_bytes();
-            harness_fn(target.as_ptr(), target.len());
-            ExitKind::Ok
-        };
-
         let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
         // Setup a tracing stage in which we log comparisons
         let tracing = ShadowTracingStage::new();
@@ -250,14 +243,12 @@ pub extern "C" fn LLVMFuzzerRunDriver(
                     state.corpus().count()
                 );
             } else {
-                println!("Loading from {:?}", &input_dirs);
+                println!("Loading from {input_dirs:?}");
                 // Load from disk
                 // we used _forced since some Atheris testcases don't touch the map at all, hence, would not load any data.
                 state
                     .load_initial_inputs_forced(&mut fuzzer, &mut executor, &mut mgr, &input_dirs)
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to load initial corpus at {:?}", &input_dirs)
-                    });
+                    .unwrap_or_else(|_| panic!("Failed to load initial corpus at {input_dirs:?}"));
                 println!("We imported {} inputs from disk.", state.corpus().count());
             }
         }
