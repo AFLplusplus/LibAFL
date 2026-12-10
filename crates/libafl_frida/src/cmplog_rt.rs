@@ -401,9 +401,40 @@ impl CmpLogRuntime {
         self.ops_handle_tbnz_masking.as_ref().unwrap()
     }
 
+    /// Build the argument setup instructions for the `CmpLog` callback.
+    #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
+    fn comparison_call_arguments(size: u8, address: u64) -> [Instruction; 4] {
+        let arg_reg_1;
+        let arg_reg_2;
+        let arg_reg_3;
+        let arg_reg_4;
+
+        #[cfg(windows)]
+        {
+            arg_reg_1 = Register::CL;
+            arg_reg_2 = Register::RDX;
+            arg_reg_3 = Register::R8;
+            arg_reg_4 = Register::R9;
+        }
+
+        #[cfg(unix)]
+        {
+            arg_reg_1 = Register::DIL;
+            arg_reg_2 = Register::RSI;
+            arg_reg_3 = Register::RDX;
+            arg_reg_4 = Register::RCX;
+        }
+
+        [
+            Instruction::with2(Code::Mov_r8_imm8, arg_reg_1, u64::from(size)).unwrap(),
+            Instruction::with1(Code::Pop_r64, arg_reg_2).unwrap(),
+            Instruction::with1(Code::Pop_r64, arg_reg_3).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, arg_reg_4, address).unwrap(),
+        ]
+    }
+
     /// Emit the instrumentation code which is responsible for operands value extraction and cmplog map population
     #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
-    #[expect(clippy::too_many_lines)]
     #[inline]
     pub fn emit_comparison_handling(
         &self,
@@ -425,29 +456,11 @@ impl CmpLogRuntime {
         // self ptr is not used so far
         let mut size_op = 0;
 
-        let arg_reg_1;
-        let arg_reg_2;
-        let arg_reg_3;
-        let arg_reg_4;
         let mut tmp_reg = HashMap::new();
         tmp_reg.insert(8, Register::RAX);
         tmp_reg.insert(4, Register::EAX);
         tmp_reg.insert(2, Register::AX);
 
-        #[cfg(windows)]
-        {
-            arg_reg_1 = Register::CL;
-            arg_reg_2 = Register::RDX;
-            arg_reg_3 = Register::R8;
-            arg_reg_4 = Register::R9;
-        }
-        #[cfg(unix)]
-        {
-            arg_reg_1 = Register::DL;
-            arg_reg_2 = Register::RSI;
-            arg_reg_3 = Register::RDX;
-            arg_reg_4 = Register::RCX;
-        }
         let mut set_size = |s: usize| {
             if size_op == 0 {
                 size_op = s;
@@ -529,10 +542,10 @@ impl CmpLogRuntime {
             }
         }
 
-        insts.push(Instruction::with2(Code::Mov_r8_imm8, arg_reg_1, size_op as u64).unwrap());
-        insts.push(Instruction::with1(Code::Pop_r64, arg_reg_2).unwrap());
-        insts.push(Instruction::with1(Code::Pop_r64, arg_reg_3).unwrap());
-        insts.push(Instruction::with2(Code::Mov_r64_imm64, arg_reg_4, address).unwrap());
+        insts.extend(Self::comparison_call_arguments(
+            u8::try_from(size_op).unwrap(),
+            address,
+        ));
         let block = InstructionBlock::new(&insts, 0);
         let block = BlockEncoder::encode(64, block, DecoderOptions::NONE).unwrap();
         writer.put_bytes(block.code_buffer.as_slice());
@@ -864,5 +877,55 @@ impl Default for CmpLogRuntime {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "cmplog", target_arch = "x86_64", any(unix, windows)))]
+mod tests {
+    use iced_x86::{
+        BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, InstructionBlock,
+        Register,
+    };
+
+    use super::CmpLogRuntime;
+
+    #[test]
+    fn test_comparison_call_arguments() {
+        let address = 0x1234_5678_9abc_def0_u64;
+
+        #[cfg(unix)]
+        let expected_args = (Register::DIL, Register::RSI, Register::RDX, Register::RCX);
+
+        #[cfg(windows)]
+        let expected_args = (Register::CL, Register::RDX, Register::R8, Register::R9);
+
+        for expected_size in [2_u8, 4, 8] {
+            let instructions = CmpLogRuntime::comparison_call_arguments(expected_size, address);
+            let block = InstructionBlock::new(&instructions, 0);
+            let encoded = BlockEncoder::encode(64, block, BlockEncoderOptions::NONE).unwrap();
+
+            let mut decoder = Decoder::new(64, &encoded.code_buffer, DecoderOptions::NONE);
+            let decoded: Vec<_> = decoder.iter().collect();
+
+            assert_eq!(decoded.len(), 4);
+
+            assert_eq!(decoded[0].code(), Code::Mov_r8_imm8);
+            assert_eq!(
+                decoded[0].op0_register(),
+                expected_args.0,
+                "incorrect size argument register for size {expected_size}"
+            );
+            assert_eq!(decoded[0].immediate8(), expected_size);
+
+            assert_eq!(decoded[1].code(), Code::Pop_r64);
+            assert_eq!(decoded[1].op0_register(), expected_args.1);
+
+            assert_eq!(decoded[2].code(), Code::Pop_r64);
+            assert_eq!(decoded[2].op0_register(), expected_args.2);
+
+            assert_eq!(decoded[3].code(), Code::Mov_r64_imm64);
+            assert_eq!(decoded[3].op0_register(), expected_args.3);
+            assert_eq!(decoded[3].immediate64(), address);
+        }
     }
 }
