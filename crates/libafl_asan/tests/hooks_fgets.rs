@@ -41,20 +41,15 @@ mod tests {
         let mut buf = [0u8; 10];
         let stream = 0xdeadface as *mut FILE;
         // # Safety
-        // `fgets` returns null immediately when `n <= 0` after the non-null `stream` check without
-        // dereferencing `buf` or `stream`.
-        assert!(unsafe { fgets(buf.as_mut_ptr() as *mut c_char, 0, stream) }.is_null());
-        // # Safety
-        // `fgets` returns null immediately for negative `n` without dereferencing `buf` or
-        // `stream`.
-        assert!(unsafe { fgets(buf.as_mut_ptr() as *mut c_char, -5, stream) }.is_null());
-        // # Safety
-        // `fgets` returns null immediately when `n == 0` before checking or dereferencing `buf` or
-        // `stream`.
-        assert!(unsafe { fgets(null_mut(), 0, stream) }.is_null());
-        // # Safety
-        // `fgets` returns null immediately for negative `n` before checking or dereferencing `buf`
+        // `fgets` returns null immediately when `n <= 0` without checking or dereferencing `buf`
         // or `stream`.
-        assert!(unsafe { fgets(null_mut(), -5, stream) }.is_null());
+        unsafe {
+            assert!(fgets(buf.as_mut_ptr().cast::<c_char>(), 0, stream).is_null());
+            assert!(fgets(buf.as_mut_ptr().cast::<c_char>(), -5, stream).is_null());
+            assert!(fgets(null_mut(), 0, stream).is_null());
+            assert!(fgets(null_mut(), -5, stream).is_null());
+            assert!(fgets(buf.as_mut_ptr().cast::<c_char>(), 0, null_mut()).is_null());
+            assert!(fgets(null_mut(), -1, null_mut()).is_null());
+        }
     }
 }

@@ -19,22 +19,20 @@ impl Function for FunctionFgets {
 static FGETS_ADDR: AtomicGuestAddr = AtomicGuestAddr::new();
 
 /// # Safety
-/// If `stream` is non-null, it must point to a valid open `FILE` object. If `n > 0` and `buf`
-/// is non-null, `buf` must be valid for writes of at least `n` bytes, and the ASan runtime and
-/// underlying libc `fgets` symbol must be initialized.
+/// When `n > 0`, `buf` (if non-null) must be valid for writes of at least `n` bytes, `stream`
+/// (if non-null) must point to a valid open `FILE` object, and the ASan runtime and underlying
+/// libc `fgets` symbol must be initialized. When `n <= 0`, returns null without reading or
+/// writing either pointer (matching POSIX.1-2024, glibc, musl, and compiler-rt ASan).
 #[cfg_attr(not(feature = "test"), unsafe(no_mangle))]
 #[cfg_attr(feature = "test", unsafe(export_name = "patch_fgets"))]
 pub unsafe extern "C" fn fgets(buf: *mut c_char, n: c_int, stream: *mut FILE) -> *mut c_char {
     // # Safety
-    // Null `stream` or `buf` (when `n > 0`) triggers `asan_panic` with static NUL-terminated
-    // messages; `asan_store` and `asan_load` validate the `n`-byte buffer and `FILE` struct, and
+    // Non-positive `n` returns null immediately without touching `buf` or `stream`. For `n > 0`,
+    // null `buf` or `stream` triggers `asan_panic` with static NUL-terminated messages;
+    // `asan_store` and `asan_load` validate the `n`-byte buffer and `FILE` pointer, and
     // `FunctionFgets::as_ptr` reconstructs the resolved libc `fgets` symbol for the FFI call.
     unsafe {
         trace!("fgets - buf: {buf:p}, n: {n:#x}, stream: {stream:p}");
-
-        if stream.is_null() {
-            asan_panic(c"fgets - stream is null".as_ptr() as *const c_char);
-        }
 
         if n <= 0 {
             return core::ptr::null_mut();
@@ -42,6 +40,10 @@ pub unsafe extern "C" fn fgets(buf: *mut c_char, n: c_int, stream: *mut FILE) ->
 
         if buf.is_null() {
             asan_panic(c"fgets - buf is null".as_ptr() as *const c_char);
+        }
+
+        if stream.is_null() {
+            asan_panic(c"fgets - stream is null".as_ptr() as *const c_char);
         }
 
         asan_store(buf as *const c_void, n as usize);

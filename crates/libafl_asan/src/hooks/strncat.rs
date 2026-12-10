@@ -18,10 +18,6 @@ pub unsafe extern "C" fn strncat(s: *mut c_char, ct: *const c_char, n: size_t) -
             asan_panic(c"strncat - s is null".as_ptr() as *const c_char);
         }
 
-        if ct.is_null() {
-            asan_panic(c"strncat - ct is null".as_ptr() as *const c_char);
-        }
-
         let mut s_len = 0;
         while *s.add(s_len) != 0 {
             s_len += 1;
@@ -29,7 +25,12 @@ pub unsafe extern "C" fn strncat(s: *mut c_char, ct: *const c_char, n: size_t) -
         asan_load(s as *const c_void, s_len + 1);
         if n == 0 {
             asan_store(s.add(s_len) as *const c_void, 1);
+            *s.add(s_len) = 0;
             return s;
+        }
+
+        if ct.is_null() {
+            asan_panic(c"strncat - ct is null".as_ptr() as *const c_char);
         }
         let mut ct_len = 0;
         while ct_len < n && *ct.add(ct_len) != 0 {
