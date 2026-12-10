@@ -6,8 +6,8 @@
 // The following line is needed for shared memory testcase fuzzing
 __AFL_FUZZ_INIT();
 
-void vuln(const char *buf, int len) {
-  if (len >= 4 && strncmp(buf, "vuln", 4) == 0) { abort(); }
+void vuln(char *buf) {
+  if (strcmp(buf, "vuln") == 0) { abort(); }
 }
 
 int main(int argc, char **argv) {
@@ -27,12 +27,18 @@ int main(int argc, char **argv) {
   unsigned char *buf = __AFL_FUZZ_TESTCASE_BUF;  // must be after __AFL_INIT
   int            len = __AFL_FUZZ_TESTCASE_LEN;
 
-  if (len >= 3 && buf[0] == 'b') {
-    if (buf[1] == 'a') {
-      if (buf[2] == 'd') { abort(); }
+  if (len > 0 && buf[0] == 'b') {
+    if (len > 1 && buf[1] == 'a') {
+      if (len > 2 && buf[2] == 'd') { abort(); }
     }
   }
-  vuln((const char *)buf, len);
+  if (len > 0) {
+    char   str[16];
+    size_t n = (size_t)len < sizeof(str) - 1 ? (size_t)len : sizeof(str) - 1;
+    memcpy(str, buf, n);
+    str[n] = '\0';
+    vuln(str);
+  }
 
   return 0;
 }

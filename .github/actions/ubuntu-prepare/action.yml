@@ -15,13 +15,9 @@ runs:
     - name: Uninstall all currently installed Rust
       shell: bash
       run: |
-        mapfile -t rust_pkgs < <(
-          dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\n' 'cargo*' 'rust*' 'rustup*' 2>/dev/null \
-            | awk '$1 != "not-installed" { print $2 }'
-        )
-        if (( ${#rust_pkgs[@]} > 0 )); then
-          sudo apt-get purge -y "${rust_pkgs[@]}"
-        fi
+        sudo apt-get purge -y 'cargo*' || true
+        sudo apt-get purge -y 'rust*' || true
+        sudo apt-get purge -y 'rustup*' || true
 
     - name: Install and cache deps
       shell: bash
