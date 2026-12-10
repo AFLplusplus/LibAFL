@@ -18,7 +18,7 @@ use libafl::{
     observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::mutational::StdMutationalStage,
-    state::{HasCorpus, StdState},
+    state::{HasCorpus, HasMaxSize, StdState},
     HasMetadata,
 };
 use libafl_bolts::{
@@ -158,6 +158,7 @@ pub fn main() {
         &mut objective,
     )
     .unwrap();
+    state.set_max_size(opt.max_input_len);
 
     // The Monitor trait define how the fuzzer stats are reported to the user
     let monitor = SimpleMonitor::new(|s| {

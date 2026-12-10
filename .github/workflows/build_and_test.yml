@@ -14,6 +14,9 @@ env:
   AFL_PIZZA_MODE: "-1" # this is sad, I know, but it breaks on a certain spring day otherwise :(
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "60"
+  RUSTUP_MAX_RETRIES: "10"
   MAIN_LLVM_VERSION: 22
   # Keep the CI toolchain pinned until the Cargo 1.100 layout and Clippy changes are handled.
   CI_RUST_VERSION: "1.99.1"
