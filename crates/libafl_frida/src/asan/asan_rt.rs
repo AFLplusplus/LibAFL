@@ -1573,6 +1573,10 @@ impl AsanRuntime {
     extern "system" fn handle_trap(&mut self) {
         // log::error!("Attach the debugger to process {:#?}", std::process::id());
         // std::thread::sleep(std::time::Duration::from_secs(30));
+        // The lookup and the error report below allocate and free while the allocator lock is
+        // held. The free hooks are always enabled and take that lock, so let them call the
+        // real function instead of deadlocking.
+        let _in_hook = AsanInHookGuard::new();
         self.disable_hooks();
 
         self.dump_registers();
@@ -1760,6 +1764,8 @@ impl AsanRuntime {
     #[expect(clippy::cast_sign_loss)] // for displacement
     #[expect(clippy::too_many_lines)]
     extern "system" fn handle_trap(&mut self) {
+        // As on x86: keep the always-enabled free hooks from re-entering the allocator lock.
+        let _in_hook = AsanInHookGuard::new();
         self.disable_hooks();
         let mut actual_pc = self.regs[31];
         actual_pc = match self.stalked_addresses.get(&actual_pc) {
