@@ -15,7 +15,9 @@ pub mod unix_signal_handler {
         events::{EventFirer, EventRestarter},
         executors::{
             Executor, ExitKind, HasObservers, common_signals,
-            hooks::inprocess::{GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData},
+            hooks::inprocess::{
+                CURRENT_PANIC_HANDLER, GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData,
+            },
             inprocess::{HasInProcessHooks, run_observers_and_save_state},
         },
         feedbacks::Feedback,
@@ -41,7 +43,27 @@ pub mod unix_signal_handler {
     ) {
     }*/
 
-    #[cfg(unix)]
+    impl SignalHandler for crate::executors::hooks::inprocess::InProcessSignalHandler {
+        /// # Safety
+        /// Must be called from a Unix signal handler on the fuzzing thread with valid `info` and
+        /// `context` while `GLOBAL_STATE` is not concurrently borrowed and handler types match.
+        unsafe fn handle(
+            &mut self,
+            signal: Signal,
+            info: &mut siginfo_t,
+            context: Option<&mut ucontext_t>,
+        ) {
+            // # Safety
+            // The caller upholds the signal-handler context and `GLOBAL_STATE` invariants required
+            // by `handle_inprocess_signal`.
+            unsafe { handle_inprocess_signal(signal, info, context) };
+        }
+
+        fn signals(&self) -> Vec<Signal> {
+            common_signals()
+        }
+    }
+
     impl SignalHandler for InProcessExecutorHandlerData {
         /// # Safety
         /// This will access global state.
@@ -52,34 +74,9 @@ pub mod unix_signal_handler {
             context: Option<&mut ucontext_t>,
         ) {
             // # Safety
-            // This runs in a signal handler, no other threads access these variables/borrows anymore.
-            unsafe {
-                let data = &raw mut GLOBAL_STATE;
-                let (max_depth_reached, signal_depth) = (*data).signal_handler_enter();
-
-                if max_depth_reached {
-                    log::error!(
-                        "The in process signal handler has been triggered {signal_depth} times recursively, which is not expected. Exiting with error code {SIGNAL_RECURSION_EXIT}..."
-                    );
-                    libc::exit(SIGNAL_RECURSION_EXIT);
-                }
-
-                match signal {
-                    Signal::SigUser2 | Signal::SigAlarm => {
-                        if !(*data).timeout_handler.is_null() {
-                            let func: HandlerFuncPtr = transmute((*data).timeout_handler);
-                            (func)(signal, info, context, data);
-                        }
-                    }
-                    _ => {
-                        if !(*data).crash_handler.is_null() {
-                            let func: HandlerFuncPtr = transmute((*data).crash_handler);
-                            func(signal, info, context, data);
-                        }
-                    }
-                }
-                (*data).signal_handler_exit();
-            }
+            // The caller upholds the signal-handler context and `GLOBAL_STATE` invariants required
+            // by `handle_inprocess_signal`.
+            unsafe { handle_inprocess_signal(signal, info, context) };
         }
 
         fn signals(&self) -> Vec<Signal> {
@@ -87,23 +84,17 @@ pub mod unix_signal_handler {
         }
     }
 
-    /// invokes the `post_exec` hook on all observer in case of panic
-    pub fn setup_panic_hook<E, EM, I, OF, S, Z>()
-    where
-        E: Executor<EM, I, S, Z> + HasObservers,
-        E::Observers: ObserversTuple<I, S>,
-        EM: EventFirer<I, S> + EventRestarter<S>,
-        OF: Feedback<EM, I, E::Observers, S>,
-        S: HasExecutions + HasSolutions<I> + HasCurrentTestcase<I>,
-        Z: HasObjective<Objective = OF>,
-        I: Input + Clone,
-    {
-        let old_hook = panic::take_hook();
+    /// # Safety
+    /// Must be invoked from a signal handler on the fuzzing thread with valid `info` and
+    /// `context`, with no concurrent access to `GLOBAL_STATE` and matching handler function types.
+    unsafe fn handle_inprocess_signal(
+        signal: Signal,
+        info: &mut siginfo_t,
+        context: Option<&mut ucontext_t>,
+    ) {
         // # Safety
-        // The panic handler should only run when all other execution stopped.
-        // At this point, accessing the global state should be sound.
-        panic::set_hook(Box::new(move |panic_info| unsafe {
-            old_hook(panic_info);
+        // This runs in a signal handler, no other threads access these variables/borrows anymore.
+        unsafe {
             let data = &raw mut GLOBAL_STATE;
             let (max_depth_reached, signal_depth) = (*data).signal_handler_enter();
 
@@ -114,14 +105,55 @@ pub mod unix_signal_handler {
                 libc::exit(SIGNAL_RECURSION_EXIT);
             }
 
+            match signal {
+                Signal::SigUser2 | Signal::SigAlarm => {
+                    if !(*data).timeout_handler.is_null() {
+                        let func: HandlerFuncPtr = transmute((*data).timeout_handler);
+                        (func)(signal, info, context, data);
+                    }
+                }
+                _ => {
+                    if !(*data).crash_handler.is_null() {
+                        let func: HandlerFuncPtr = transmute((*data).crash_handler);
+                        func(signal, info, context, data);
+                    }
+                }
+            }
+            (*data).signal_handler_exit();
+        }
+    }
+
+    /// # Safety
+    /// `data` must be a valid, non-null pointer to `InProcessExecutorHandlerData` accessed without
+    /// concurrent borrows, and when `is_valid()` holds its pointers must match `E, EM, I, OF, S, Z`.
+    pub(crate) unsafe fn inproc_panic_handler<E, EM, I, OF, S, Z>(
+        data: *mut InProcessExecutorHandlerData,
+    ) where
+        E: Executor<EM, I, S, Z> + HasObservers,
+        E::Observers: ObserversTuple<I, S>,
+        EM: EventFirer<I, S> + EventRestarter<S>,
+        OF: Feedback<EM, I, E::Observers, S>,
+        S: HasExecutions + HasSolutions<I> + HasCurrentTestcase<I>,
+        Z: HasObjective<Objective = OF>,
+        I: Input + Clone,
+    {
+        // # Safety
+        // The caller guarantees `data` is valid and unaliased and that all stored pointers in
+        // `*data` match the concrete type parameters `E, EM, I, OF, S, Z` when `is_valid()` is true.
+        unsafe {
+            let (max_depth_reached, signal_depth) = (*data).signal_handler_enter();
+            if max_depth_reached {
+                log::error!(
+                    "The in process signal handler has been triggered {signal_depth} times recursively, which is not expected. Exiting with error code {SIGNAL_RECURSION_EXIT}..."
+                );
+                libc::exit(SIGNAL_RECURSION_EXIT);
+            }
             if (*data).is_valid() {
-                // We are fuzzing!
+                let input = (*data).take_current_input::<I>();
                 let executor = (*data).executor_mut::<E>();
                 let state = (*data).state_mut::<S>();
-                let input = (*data).take_current_input::<I>();
                 let fuzzer = (*data).fuzzer_mut::<Z>();
                 let event_mgr = (*data).event_mgr_mut::<EM>();
-
                 run_observers_and_save_state::<E, EM, I, OF, S, Z>(
                     executor,
                     state,
@@ -130,11 +162,50 @@ pub mod unix_signal_handler {
                     event_mgr,
                     ExitKind::Crash,
                 );
-
-                libafl_bolts::os::exit(128 + 6); // SIGABRT exit code
+                libafl_bolts::os::exit(128 + 6);
             }
-
             (*data).signal_handler_exit();
+        }
+    }
+
+    pub(crate) fn ensure_panic_hook_installed() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let old_hook = panic::take_hook();
+            panic::set_hook(Box::new(move |panic_info| {
+                old_hook(panic_info);
+                if let Some(func) = CURRENT_PANIC_HANDLER.get() {
+                    // # Safety
+                    // `CURRENT_PANIC_HANDLER` is thread-local and only populated during
+                    // `InProcessHooks::pre_exec`..`post_exec` on the fuzzing thread with a
+                    // `PanicHandlerFuncPtr` matching `GLOBAL_STATE`'s concrete types.
+                    unsafe { func(&raw mut GLOBAL_STATE) };
+                }
+            }));
+        });
+    }
+
+    /// Invokes the `post_exec` hook on all observers in case of panic.
+    ///
+    /// # Safety
+    /// Type parameters must match the concrete types stored in `GLOBAL_STATE` whenever `is_valid()` is `true`.
+    pub unsafe fn setup_panic_hook<E, EM, I, OF, S, Z>()
+    where
+        E: Executor<EM, I, S, Z> + HasObservers,
+        E::Observers: ObserversTuple<I, S>,
+        EM: EventFirer<I, S> + EventRestarter<S>,
+        OF: Feedback<EM, I, E::Observers, S>,
+        S: HasExecutions + HasSolutions<I> + HasCurrentTestcase<I>,
+        Z: HasObjective<Objective = OF>,
+        I: Input + Clone,
+    {
+        let old_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |panic_info| {
+            old_hook(panic_info);
+            // # Safety
+            // `&raw mut GLOBAL_STATE` is valid and the caller of `setup_panic_hook` guarantees the
+            // type parameters `E, EM, I, OF, S, Z` match `GLOBAL_STATE` whenever `is_valid()` holds.
+            unsafe { inproc_panic_handler::<E, EM, I, OF, S, Z>(&raw mut GLOBAL_STATE) };
         }));
     }
 
@@ -160,8 +231,9 @@ pub mod unix_signal_handler {
         I: Input + Clone,
     {
         unsafe {
-            // this stuff is for batch timeout
-            if !data.executor_ptr.is_null()
+            // this stuff is for batch timeout; avoid forming `&mut E` on nested signal entry
+            if data.signal_handler_depth == 1
+                && !data.executor_ptr.is_null()
                 && data
                     .executor_mut::<E>()
                     .inprocess_hooks_mut()
@@ -175,11 +247,11 @@ pub mod unix_signal_handler {
                 return;
             }
 
+            let input = data.take_current_input::<I>();
             let executor = data.executor_mut::<E>();
             let state = data.state_mut::<S>();
             let event_mgr = data.event_mgr_mut::<EM>();
             let fuzzer = data.fuzzer_mut::<Z>();
-            let input = data.take_current_input::<I>();
 
             log::error!("Timeout in fuzz run.");
 
@@ -228,12 +300,12 @@ pub mod unix_signal_handler {
 
             log::error!("Crashed with {signal}");
             if data.is_valid() {
+                let input = data.take_current_input::<I>();
                 let executor = data.executor_mut::<E>();
                 // disarms timeout in case of timeout
                 let state = data.state_mut::<S>();
                 let event_mgr = data.event_mgr_mut::<EM>();
                 let fuzzer = data.fuzzer_mut::<Z>();
-                let input = data.take_current_input::<I>();
 
                 log::error!("Child crashed!");
 
