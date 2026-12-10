@@ -37,7 +37,10 @@ fn main() {
     // use file to pass testcases
     // let args = vec!["test.exe".to_string(), "-f".to_string(), "@@".to_string()];
 
-    let coverage = OwnedMutPtr::Ptr(&raw mut COVERAGE);
+    // # Safety
+    // `&raw mut COVERAGE` is non-null, aligned, and points to an initialized `'static` `Vec<u64>`
+    // accessed sequentially by the single-threaded fuzzing loop and `TinyInstExecutor`.
+    let coverage = unsafe { OwnedMutPtr::from_raw_mut(&raw mut COVERAGE) };
     let observer = ListObserver::new("cov", coverage);
     let mut feedback = ListFeedback::new(&observer);
     #[cfg(windows)]

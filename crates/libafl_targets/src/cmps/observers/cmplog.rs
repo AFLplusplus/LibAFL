@@ -89,7 +89,10 @@ impl CmpLogObserver {
             name: Cow::from(name),
             size: None,
             add_meta,
-            map: OwnedMutPtr::Ptr(map),
+            // # Safety
+            // The caller of `with_map_ptr` guarantees `map` is non-null, aligned, and uniquely
+            // points to a valid, pinned `CmpLogMap` for the lifetime of this observer.
+            map: unsafe { OwnedMutPtr::from_raw_mut(map) },
         }
     }
 
