@@ -633,4 +633,129 @@ mod tests {
         let options: FuzzerOptions = FuzzerOptions::try_parse_from(simulated_args).unwrap();
         unsafe { test_asan(&options) }
     }
+
+    #[cfg(target_arch = "x86_64")]
+    static CALLEE_RETURN_ADDRESS: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    /// Stores its return address in [`CALLEE_RETURN_ADDRESS`].
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn record_return_address() {
+        core::arch::naked_asm!(
+            "mov rax, [rsp]",
+            "mov [rip + {slot}], rax",
+            "ret",
+            slot = sym CALLEE_RETURN_ADDRESS,
+        );
+    }
+
+    /// Called by the harness through a function pointer, which Stalker always follows.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    extern "C" fn call_record_return_address() {
+        record_return_address();
+        core::hint::black_box(());
+    }
+
+    /// Once the activation target is reached, a direct call into an excluded module, here this
+    /// test binary, runs natively. Stalker runs it from its code cache, so the callee returns
+    /// there, whereas a call that Stalker follows returns to the original code.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[serial]
+    fn activation_target_enables_excludes() {
+        use core::sync::atomic::Ordering;
+
+        use frida_gum::Process;
+        use libafl::fuzzer::Evaluator;
+
+        if std::env::var("CI").is_ok() {
+            println!("Skipping Frida test in CI");
+            return;
+        }
+        let Ok(out_dir) = std::env::var("OUT_DIR") else {
+            println!("OUT_DIR is not set!");
+            return;
+        };
+        #[cfg(unix)]
+        let test_harness_name = "test_harness.so";
+        #[cfg(windows)]
+        let test_harness_name = "test_harness.dll";
+        let test_harness = std::path::Path::new(&out_dir).join(test_harness_name);
+        if !test_harness.exists() {
+            println!("Skipping test, {} not found", test_harness.display());
+            return;
+        }
+
+        let gum = GUM.get_or_init(Gum::obtain);
+        let options = FuzzerOptions::try_parse_from([
+            "libafl_frida_test",
+            "-H",
+            test_harness.to_str().unwrap(),
+        ])
+        .unwrap();
+        let lib = unsafe { libloading::Library::new(&test_harness).unwrap() };
+        let target_func: libloading::Symbol<
+            unsafe extern "C" fn(data: *const u8, size: usize) -> i32,
+        > = unsafe { lib.get(b"call_input_function").unwrap() };
+        let target_address = *target_func as *const core::ffi::c_void;
+
+        let frida_helper = Rc::new(RefCell::new(FridaInstrumentationHelper::new(
+            gum,
+            &options,
+            tuple_list!(CoverageRuntime::new()),
+        )));
+        let mut feedback = ConstFeedback::new(false);
+        let mut objective = ConstFeedback::new(false);
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::<BytesInput>::new(),
+            &mut feedback,
+            &mut objective,
+        )
+        .unwrap();
+        let mut event_manager = NopEventManager::new();
+        let mut fuzzer = StdFuzzer::new(StdScheduler::new(), feedback, objective);
+        let mut harness = |input: &BytesInput| {
+            let target = input.target_bytes();
+            unsafe { target_func(target.as_ptr(), target.len()) };
+            ExitKind::Ok
+        };
+        let mut executor = FridaInProcessExecutor::new(
+            gum,
+            InProcessExecutor::builder()
+                .harness(&mut harness)
+                .observers(tuple_list!())
+                .fuzzer(&mut fuzzer)
+                .state(&mut state)
+                .event_mgr(&mut event_manager)
+                .build()
+                .unwrap(),
+            Rc::clone(&frida_helper),
+        )
+        .with_activation_target(target_address);
+
+        let callback = call_record_return_address as extern "C" fn() as usize;
+        let input = BytesInput::new(callback.to_ne_bytes().to_vec());
+        fuzzer
+            .evaluate_input(&mut state, &mut executor, &mut event_manager, &input)
+            .unwrap();
+        drop(executor);
+        frida_helper.borrow_mut().deinit(gum);
+
+        let return_address = CALLEE_RETURN_ADDRESS.load(Ordering::SeqCst) as u64;
+        let this_binary = Process::obtain(gum)
+            .find_module_by_address(callback)
+            .unwrap()
+            .range();
+        let start = this_binary.base_address().0 as u64;
+        let end = start + this_binary.size() as u64;
+        assert_ne!(return_address, 0, "the callback did not run");
+        assert!(
+            !(start..end).contains(&return_address),
+            "Stalker followed a direct call into an excluded module"
+        );
+    }
 }
