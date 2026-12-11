@@ -6,6 +6,21 @@ mod tests {
     use libafl_asan::{expect_panic, hooks::strcmp::strcmp};
 
     #[test]
+    fn test_strcmp_bounds() {
+        use libafl_asan::{asan_alloc, asan_dealloc};
+
+        unsafe {
+            let hi = [0x80u8, 0];
+            let lo = [0x7fu8, 0];
+            assert!(strcmp(hi.as_ptr().cast(), lo.as_ptr().cast()) > 0);
+            let short = asan_alloc(1, 8) as *mut u8;
+            *short = b'z';
+            assert!(strcmp(c"abcdef".as_ptr(), short.cast()) < 0);
+            asan_dealloc(short.cast());
+        }
+    }
+
+    #[test]
     fn test_strcmp_null_s1() {
         expect_panic();
         let data = [0u8; 10];
@@ -23,7 +38,8 @@ mod tests {
 
     #[test]
     fn test_strcmp_eq() {
-        let data = [1u8; 10];
+        let mut data = [1u8; 10];
+        data[9] = 0;
         let ret = unsafe {
             strcmp(
                 data.as_ptr() as *const c_char,
