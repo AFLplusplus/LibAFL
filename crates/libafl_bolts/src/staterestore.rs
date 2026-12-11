@@ -6,8 +6,7 @@ use core::{
     marker::PhantomData,
     mem::size_of,
     ptr,
-    ptr::read_volatile,
-    slice,
+    sync::atomic::{Ordering, fence},
 };
 use std::{
     env::temp_dir,
@@ -25,39 +24,87 @@ use crate::shmem::{ShMem, ShMemProvider};
 /// If the saved page content equals exactly this buf, the restarted child wants to exit cleanly.
 const EXITING_MAGIC: &[u8; 16] = b"LIBAFL_EXIT_NOW\0";
 
-/// The struct stored on the shared map, containing either the data, or the filename to read contents from.
+/// The header stored at the start of the shared map, followed immediately at
+/// `size_of::<StateShMemContent>()` by either serialized state bytes or a tmpfile name.
 #[repr(C)]
 struct StateShMemContent {
-    is_disk: bool,
+    /// Stored as `u8` (not `bool`) and read/written via volatile + fences so corrupt peer bytes
+    /// are sound and `&self` reads through `ShMem::deref` avoid Stacked Borrows `UnsafeCell` retags.
+    is_disk: u8,
     buf_len: usize,
-    buf: [u8; 0],
 }
 
-impl StateShMemContent {
-    /// Gets the (tmp-)filename, if the contents are stored on disk.
-    pub fn tmpfile(&self, shmem_size: usize) -> Result<Option<PathBuf>, Error> {
-        Ok(if self.is_disk {
-            let bytes = unsafe {
-                slice::from_raw_parts(self.buf.as_ptr(), self.buf_len_checked(shmem_size)?)
-            };
-            let filename = postcard::from_bytes::<String>(bytes)?;
-            Some(temp_dir().join(filename))
-        } else {
-            None
-        })
+const HDR_SIZE: usize = size_of::<StateShMemContent>();
+
+impl<SHM, SP> StateRestorer<SHM, SP>
+where
+    SHM: ShMem,
+    SP: ShMemProvider<ShMem = SHM>,
+{
+    #[inline]
+    fn is_disk_unordered(&self) -> bool {
+        let Some(hdr) = self.shmem.as_ptr_of::<StateShMemContent>() else {
+            return false;
+        };
+        unsafe { ptr::read_volatile(&raw const (*hdr).is_disk) != 0 }
     }
 
-    /// Get a length that's safe to deref from this map, or error.
-    pub fn buf_len_checked(&self, shmem_size: usize) -> Result<usize, Error> {
-        let buf_len = unsafe { read_volatile(&raw const self.buf_len) };
-        if size_of::<StateShMemContent>() + buf_len > shmem_size {
+    #[inline]
+    fn read_buf_len(&self) -> Option<usize> {
+        let hdr = self.shmem.as_ptr_of::<StateShMemContent>()?;
+        let buf_len = unsafe { ptr::read_volatile(&raw const (*hdr).buf_len) };
+        fence(Ordering::Acquire);
+        Some(buf_len)
+    }
+
+    #[inline]
+    fn publish_header(&mut self, is_disk: u8, len: usize) {
+        let hdr = self
+            .shmem
+            .as_mut_ptr_of::<StateShMemContent>()
+            .expect("ShMem too small or unaligned");
+        unsafe {
+            ptr::write_volatile(&raw mut (*hdr).is_disk, is_disk);
+            fence(Ordering::Release);
+            ptr::write_volatile(&raw mut (*hdr).buf_len, len);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_disk(&self) -> bool {
+        let disk = self.is_disk_unordered();
+        if self.shmem.len() >= HDR_SIZE {
+            fence(Ordering::Acquire);
+        }
+        disk
+    }
+
+    /// Get a payload length that is safe to read from this map, or an error if out of bounds.
+    fn buf_len_checked(&self) -> Result<usize, Error> {
+        let shmem_size = self.mapsize();
+        let Some(buf_len) = self.read_buf_len() else {
+            return Err(Error::illegal_state("ShMem too small or unaligned"));
+        };
+        if HDR_SIZE.saturating_add(buf_len) > shmem_size {
             Err(Error::illegal_state(format!(
                 "Stored buf_len is larger than the shared map! Shared data corrupted? Expected {shmem_size} bytes max, but got {} (buf_len {buf_len})",
-                size_of::<StateShMemContent>() + buf_len
+                HDR_SIZE.saturating_add(buf_len)
             )))
         } else {
             Ok(buf_len)
         }
+    }
+
+    /// Gets the (tmp-)filename, if the contents are stored on disk.
+    fn tmpfile(&self) -> Result<Option<PathBuf>, Error> {
+        let len = self.buf_len_checked()?;
+        if len == 0 || !self.is_disk_unordered() {
+            return Ok(None);
+        }
+        let bytes = &self.shmem[HDR_SIZE..HDR_SIZE + len];
+        Ok(Some(
+            temp_dir().join(postcard::from_bytes::<String>(bytes)?),
+        ))
     }
 }
 
@@ -119,25 +166,20 @@ where
             ));
         }
 
-        let shmem_len = self.shmem.len();
-        let content_ptr = ptr::from_mut::<StateShMemContent>(self.content_mut());
-        // Calculate available space: shmem.len() - sizeof(StateShMemContent)
-        let available = shmem_len
-            .checked_sub(size_of::<StateShMemContent>())
+        let available = self
+            .shmem
+            .len()
+            .checked_sub(HDR_SIZE)
             .ok_or(Error::illegal_state("ShMem too small"))?;
-
-        let buf_slice =
-            unsafe { slice::from_raw_parts_mut((*content_ptr).buf.as_mut_ptr(), available) };
+        if self.shmem.as_mut_ptr_of::<StateShMemContent>().is_none() {
+            return Err(Error::illegal_state("ShMem too small or unaligned"));
+        }
 
         // Try to serialize directly to shmem
-        match postcard::to_slice(state, buf_slice) {
+        match postcard::to_slice(state, &mut self.shmem[HDR_SIZE..]) {
             Ok(bytes) => {
-                // Success!
                 let len = bytes.len();
-                unsafe {
-                    ptr::write_volatile(&raw mut (*content_ptr).buf_len, len);
-                    ptr::write_volatile(&raw mut (*content_ptr).is_disk, false);
-                }
+                self.publish_header(0, len);
                 Ok(())
             }
             Err(postcard::Error::SerializeBufferFull) => {
@@ -166,15 +208,8 @@ where
                     )));
                 }
 
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        filename_buf.as_ptr(),
-                        (*content_ptr).buf.as_mut_ptr(),
-                        len,
-                    );
-                    ptr::write_volatile(&raw mut (*content_ptr).buf_len, len);
-                    ptr::write_volatile(&raw mut (*content_ptr).is_disk, true);
-                }
+                self.shmem[HDR_SIZE..HDR_SIZE + len].copy_from_slice(&filename_buf);
+                self.publish_header(1, len);
                 Ok(())
             }
             Err(e) => Err(Error::serialize(format!("Postcard internal error: {e}"))),
@@ -183,15 +218,16 @@ where
 
     /// Reset this [`StateRestorer`] to an empty state.
     pub fn reset(&mut self) {
-        let mapsize = self.mapsize();
-        let content_mut = self.content_mut();
-        if let Ok(Some(tmpfile)) = content_mut.tmpfile(mapsize) {
+        if let Ok(Some(tmpfile)) = self.tmpfile() {
             // Remove tmpfile and ignore result
             drop(fs::remove_file(tmpfile));
         }
-        unsafe {
-            ptr::write_volatile(&raw mut content_mut.is_disk, false);
-            ptr::write_volatile(&raw mut content_mut.buf_len, 0);
+        if let Some(content_ptr) = self.shmem.as_mut_ptr_of::<StateShMemContent>() {
+            unsafe {
+                ptr::write_volatile(&raw mut (*content_ptr).buf_len, 0);
+                fence(Ordering::Release);
+                ptr::write_volatile(&raw mut (*content_ptr).is_disk, 0);
+            }
         }
     }
 
@@ -201,19 +237,16 @@ where
         self.reset();
 
         let len = EXITING_MAGIC.len();
-
-        assert!(size_of::<StateShMemContent>() + len <= self.shmem.len());
-
-        let shmem_content = self.content_mut();
-        // # Safety
-        // `buf` is large enough to hold `[u8; 16]` and is properly aligned (u8 alignment is 1),
-        // and `buf_len` points to a valid field in shared memory.
+        assert!(HDR_SIZE + len <= self.shmem.len());
+        let content_ptr = self
+            .shmem
+            .as_mut_ptr_of::<StateShMemContent>()
+            .expect("ShMem too small or unaligned");
         unsafe {
-            ptr::write_volatile(
-                shmem_content.buf.as_mut_ptr().cast::<[u8; 16]>(),
-                *EXITING_MAGIC,
-            );
-            ptr::write_volatile(&raw mut shmem_content.buf_len, len);
+            let payload_ptr = content_ptr.cast::<u8>().add(HDR_SIZE);
+            ptr::write_volatile(payload_ptr.cast::<[u8; 16]>(), *EXITING_MAGIC);
+            fence(Ordering::Release);
+            ptr::write_volatile(&raw mut (*content_ptr).buf_len, len);
         }
     }
 
@@ -221,44 +254,20 @@ where
     /// This should be checked in the parent before deciding to restore the client.
     pub fn wants_to_exit(&self) -> bool {
         let len = EXITING_MAGIC.len();
-        assert!(size_of::<StateShMemContent>() + len <= self.shmem.len());
-        let content = self.content();
-        // # Safety
-        // `content.buf_len` points to a valid field in the shared memory map.
-        let buf_len = unsafe { read_volatile(&raw const content.buf_len) };
-        if buf_len != len {
+        if self.shmem.len() < HDR_SIZE + len
+            || self.read_buf_len() != Some(len)
+            || self.is_disk_unordered()
+        {
             return false;
         }
-        // # Safety
-        // `content.buf` is checked above to contain at least 16 bytes and is properly aligned (u8 alignment is 1).
-        let magic = unsafe { read_volatile(content.buf.as_ptr().cast::<[u8; 16]>()) };
+        let magic =
+            unsafe { ptr::read_volatile(self.shmem.as_ptr().add(HDR_SIZE).cast::<[u8; 16]>()) };
         magic == *EXITING_MAGIC
-    }
-
-    fn content_mut(&mut self) -> &mut StateShMemContent {
-        let ptr = self.shmem.as_ptr();
-        debug_assert_eq!(
-            ptr.align_offset(size_of::<StateShMemContent>()),
-            0,
-            "Beginning of the page is not aligned at {ptr:?}!"
-        );
-        #[expect(clippy::cast_ptr_alignment)] // Beginning of the page will always be aligned
-        unsafe {
-            &mut *(ptr as *mut StateShMemContent)
-        }
-    }
-
-    /// The content is either the name of the tmpfile, or the serialized bytes directly, if they fit on a single page.
-    fn content(&self) -> &StateShMemContent {
-        #[expect(clippy::cast_ptr_alignment)] // Beginning of the page will always be aligned
-        let ptr = self.shmem.as_ptr() as *const StateShMemContent;
-        unsafe { &*(ptr) }
     }
 
     /// Returns true, if this [`StateRestorer`] has contents.
     pub fn has_content(&self) -> bool {
-        let buf_len = unsafe { read_volatile(&raw const self.content().buf_len) };
-        buf_len > 0
+        self.read_buf_len().is_some_and(|len| len > 0)
     }
 
     /// Restores the contents saved in this [`StateRestorer`], if any are available.
@@ -267,18 +276,17 @@ where
     where
         S: DeserializeOwned,
     {
-        if !self.has_content() {
+        if self.shmem.len() < HDR_SIZE {
             return Ok(None);
         }
-        let state_shmem_content = self.content();
-        let bytes = unsafe {
-            slice::from_raw_parts(
-                state_shmem_content.buf.as_ptr(),
-                state_shmem_content.buf_len_checked(self.mapsize())?,
-            )
-        };
+        let buf_len = self.buf_len_checked()?;
+        if buf_len == 0 {
+            return Ok(None);
+        }
+        let is_disk = self.is_disk_unordered();
+        let bytes = &self.shmem[HDR_SIZE..HDR_SIZE + buf_len];
 
-        if bytes == EXITING_MAGIC {
+        if !is_disk && bytes == EXITING_MAGIC {
             return Err(Error::illegal_state(
                 "Trying to restore a state after send_exiting was called.",
             ));
@@ -286,9 +294,7 @@ where
 
         let mut state = bytes;
         let mut file_content;
-        if state_shmem_content.buf_len == 0 {
-            return Ok(None);
-        } else if state_shmem_content.is_disk {
+        if is_disk {
             let filename: String = postcard::from_bytes(bytes)?;
             let tmpfile = temp_dir().join(&filename);
             file_content = vec![];
@@ -341,12 +347,12 @@ mod tests {
         let restored = state_restorer.restore::<String>().unwrap().unwrap();
         log::info!("Restored {restored}");
         assert_eq!(restored, "hello world");
-        assert!(!state_restorer.content().is_disk);
+        assert!(!state_restorer.is_disk());
 
         state_restorer.reset();
 
         assert!(!state_restorer.has_content());
-        assert!(!state_restorer.content().is_disk);
+        assert!(!state_restorer.is_disk());
         assert!(state_restorer.restore::<String>().unwrap().is_none());
 
         let too_large = vec![4u8; TESTMAP_SIZE + 1];
@@ -358,15 +364,11 @@ mod tests {
         assert_eq!(large_restored.len(), too_large.len());
         assert_eq!(large_restored[TESTMAP_SIZE], 4u8);
 
-        assert!(state_restorer.content().is_disk);
-        assert_ne!(state_restorer.content().buf_len, 0);
+        assert!(state_restorer.is_disk());
+        assert_ne!(state_restorer.buf_len_checked().unwrap(), 0);
 
         // Check if file removal works on restore.
-        let state_shmem_content = state_restorer.content();
-        let tmpfile = state_shmem_content
-            .tmpfile(state_restorer.mapsize())
-            .unwrap()
-            .unwrap();
+        let tmpfile = state_restorer.tmpfile().unwrap().unwrap();
         assert!(!tmpfile.exists());
 
         state_restorer.reset();
@@ -375,15 +377,17 @@ mod tests {
 
         // Check if file removal works on reset without restore.
         state_restorer.save(&too_large).unwrap();
-        let tmpfile2 = state_restorer
-            .content()
-            .tmpfile(state_restorer.mapsize())
-            .unwrap()
-            .unwrap();
+        let tmpfile2 = state_restorer.tmpfile().unwrap().unwrap();
         assert!(tmpfile2.exists());
         state_restorer.reset();
         assert!(!state_restorer.has_content());
         assert!(!tmpfile2.exists());
+
+        // Verify arbitrary non-boolean `is_disk` byte values (e.g., 0xFF) never trigger UB.
+        state_restorer.shmem[0] = 0xFF;
+        assert!(state_restorer.is_disk());
+        state_restorer.reset();
+        assert!(!state_restorer.is_disk());
     }
 
     #[test]
@@ -411,5 +415,47 @@ mod tests {
         state_restorer.reset();
         assert!(!state_restorer.wants_to_exit());
         assert!(!state_restorer.has_content());
+    }
+
+    #[test]
+    fn test_state_restorer_zero_and_corrupted_shmem_miri() {
+        use alloc::string::String;
+
+        use crate::{
+            shmem::{NopShMem, NopShMemProvider, ShMemProvider},
+            staterestore::StateRestorer,
+        };
+
+        let mut provider = NopShMemProvider::new().unwrap();
+        // 0-byte and undersized maps must not dereference dangling pointers in `reset`/`has_content`/`save`.
+        let mut empty_restorer =
+            StateRestorer::<NopShMem, NopShMemProvider>::new(NopShMem::default());
+        assert!(!empty_restorer.has_content() && !empty_restorer.wants_to_exit());
+        assert!(!empty_restorer.is_disk());
+        empty_restorer.reset();
+        assert!(empty_restorer.save(&String::from("too small")).is_err());
+
+        let mut tiny_restorer =
+            StateRestorer::<NopShMem, NopShMemProvider>::new(provider.new_shmem(1).unwrap());
+        assert!(!tiny_restorer.has_content());
+        tiny_restorer.reset();
+
+        let mut valid_restorer =
+            StateRestorer::<NopShMem, NopShMemProvider>::new(provider.new_shmem(256).unwrap());
+        valid_restorer.save(&String::from("miri state")).unwrap();
+        assert_eq!(
+            valid_restorer.restore::<String>().unwrap().as_deref(),
+            Some("miri state")
+        );
+        valid_restorer.send_exiting();
+        assert!(valid_restorer.wants_to_exit() && valid_restorer.restore::<String>().is_err());
+        valid_restorer.shmem[0] = 0xFF;
+        assert!(valid_restorer.is_disk() && !valid_restorer.wants_to_exit());
+
+        // Corrupt `buf_len` to `usize::MAX`: `restore()` must return `Err` without OOB slice creation.
+        let buf_len_off = core::mem::offset_of!(super::StateShMemContent, buf_len);
+        valid_restorer.shmem[buf_len_off..buf_len_off + size_of::<usize>()]
+            .copy_from_slice(&usize::MAX.to_ne_bytes());
+        assert!(valid_restorer.restore::<String>().is_err());
     }
 }

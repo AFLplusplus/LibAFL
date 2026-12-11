@@ -251,14 +251,15 @@ impl VectorType for wide::u8x16 {
         Self::new(arr[0..Self::N].try_into().unwrap())
     }
 
+    #[inline]
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-        unsafe {
-            for j in base..(base + Self::N) {
-                let item = *map.get_unchecked(j);
-                if item > *hist.get_unchecked(j) {
-                    novelties.push(j);
-                }
-            }
+        let hist_v = Self::from_slice(&hist[base..]);
+        let map_v = Self::from_slice(&map[base..]);
+        let mut mask = (!map_v.max(hist_v).simd_eq(hist_v)).to_bitmask();
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            novelties.push(base + offset);
+            mask &= mask - 1;
         }
     }
 
@@ -291,24 +292,15 @@ impl VectorType for wide::u8x32 {
         Self::new(arr[0..Self::N].try_into().unwrap())
     }
 
+    #[inline]
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-        unsafe {
-            // Break into two loops so that LLVM will vectorize both loops.
-            // Or LLVM won't vectorize them and is super slow. We need a few
-            // extra intrinsic to wide and safe_arch to vectorize this manually.
-            for j in base..(base + Self::N / 2) {
-                let item = *map.get_unchecked(j);
-                if item > *hist.get_unchecked(j) {
-                    novelties.push(j);
-                }
-            }
-
-            for j in (base + Self::N / 2)..(base + Self::N) {
-                let item = *map.get_unchecked(j);
-                if item > *hist.get_unchecked(j) {
-                    novelties.push(j);
-                }
-            }
+        let hist_v = Self::from_slice(&hist[base..]);
+        let map_v = Self::from_slice(&map[base..]);
+        let mut mask = (!map_v.max(hist_v).simd_eq(hist_v)).to_bitmask();
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            novelties.push(base + offset);
+            mask &= mask - 1;
         }
     }
 
@@ -513,5 +505,30 @@ mod tests {
         std_simplify_map(&mut map_simd);
 
         assert_eq!(map_naive, map_simd);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn test_novelties_bounds_checked() {
+        let mut out = Vec::new();
+        <wide::u8x16 as VectorType>::novelties(&[], &[], 0, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn test_novelties_u8x32_overflow_checked() {
+        let mut out = Vec::new();
+        <wide::u8x32 as VectorType>::novelties(&[0u8; 32], &[0u8; 32], usize::MAX, &mut out);
+    }
+
+    #[test]
+    fn test_novelties_u8x32_both_halves() {
+        let hist = [1u8; 32];
+        let mut map = [1u8; 32];
+        map[3] = 2;
+        map[27] = 9;
+        let mut out = Vec::new();
+        <wide::u8x32 as VectorType>::novelties(&hist, &map, 0, &mut out);
+        assert_eq!(out, vec![3, 27]);
     }
 }
