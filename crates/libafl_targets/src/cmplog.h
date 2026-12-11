@@ -26,7 +26,7 @@
   ((CMPLOG_MAP_H * sizeof(CmpLogInstruction)) / sizeof(CmpLogRoutine))
 
 #define CMPLOG_MAP_RTN_EXTENDED_H \
-  ((CMPLOG_MAP_H * sizeof(CmpLogInstructionExtended)) / sizeof(CmpLogRoutine))
+  ((CMPLOG_MAP_H * sizeof(CmpLogInstructionExtended)) / sizeof(CmpLogRoutineExtended))
 
 #define CMPLOG_KIND_INS 0
 #define CMPLOG_KIND_RTN 1
@@ -110,10 +110,8 @@ extern uint8_t libafl_cmplog_enabled;
 static inline void cmplog_instructions_checked(uintptr_t k, uint8_t size,
                                                uint64_t arg1, uint64_t arg2,
                                                uint8_t arg1_is_const) {
-  if (!libafl_cmplog_enabled) { return; }
+  if (!libafl_cmplog_enabled || size == 0) { return; }
   libafl_cmplog_enabled = false;
-
-  if (size == 0) { return; }
   uint8_t shape = size - 1;
   uint16_t hits;
   if (libafl_cmplog_map_ptr->headers[k].kind != CMPLOG_KIND_INS) {
@@ -122,7 +120,11 @@ static inline void cmplog_instructions_checked(uintptr_t k, uint8_t size,
     libafl_cmplog_map_ptr->headers[k].shape = shape;
     hits = 0;
   } else {
-    hits = libafl_cmplog_map_ptr->headers[k].hits++;
+    uint16_t prev = libafl_cmplog_map_ptr->headers[k].hits;
+    hits = prev;
+    if (prev < UINT16_MAX) {
+      libafl_cmplog_map_ptr->headers[k].hits = prev + 1;
+    }
     if (libafl_cmplog_map_ptr->headers[k].shape < shape) {
       libafl_cmplog_map_ptr->headers[k].shape = shape;
     }
@@ -139,10 +141,9 @@ static inline void cmplog_instructions_checked(uintptr_t k, uint8_t size,
 static inline void cmplog_instructions_checked_extended(
     uintptr_t k, uint8_t size, uint64_t arg1, uint64_t arg2, uint8_t attr) {
 #ifdef CMPLOG_EXTENDED
-  if (!libafl_cmplog_enabled) { return; }
+  if (!libafl_cmplog_enabled || size == 0) { return; }
   libafl_cmplog_enabled = false;
-
-  if (size == 0) { return; }
+  if (size > 32) { size = 32; }
   uint8_t shape = size - 1;
 
   // printf("%ld %ld %ld\n", k, arg1, arg2);
@@ -153,7 +154,11 @@ static inline void cmplog_instructions_checked_extended(
     libafl_cmplog_map_extended_ptr->headers[k].shape = shape;
     hits = 0;
   } else {
-    hits = libafl_cmplog_map_extended_ptr->headers[k].hits++;
+    uint16_t prev = libafl_cmplog_map_extended_ptr->headers[k].hits;
+    hits = prev;
+    if (prev < 63) {
+      libafl_cmplog_map_extended_ptr->headers[k].hits = prev + 1;
+    }
     if (libafl_cmplog_map_extended_ptr->headers[k].shape < shape) {
       libafl_cmplog_map_extended_ptr->headers[k].shape = shape;
     }
@@ -174,28 +179,50 @@ static inline void cmplog_instructions_checked_extended(
 #endif
 }
 
-// cmplog routines after area check
-static inline void cmplog_routines_checked(uintptr_t k, const uint8_t *ptr1,
-                                           const uint8_t *ptr2, size_t len) {
+// cmplog routines after area check (with independent valid lengths per operand)
+static inline void cmplog_routines_checked_2(uintptr_t k, const uint8_t *ptr1,
+                                             size_t len1, const uint8_t *ptr2,
+                                             size_t len2) {
   libafl_cmplog_enabled = false;
+  if (len1 > CMPLOG_RTN_LEN) { len1 = CMPLOG_RTN_LEN; }
+  if (len2 > CMPLOG_RTN_LEN) { len2 = CMPLOG_RTN_LEN; }
+  size_t max_len = len1 > len2 ? len1 : len2;
+  if (max_len == 0) {
+    libafl_cmplog_enabled = true;
+    return;
+  }
   uint32_t hits;
 
   if (libafl_cmplog_map_ptr->headers[k].kind != CMPLOG_KIND_RTN) {
     libafl_cmplog_map_ptr->headers[k].kind = CMPLOG_KIND_RTN;
     libafl_cmplog_map_ptr->headers[k].hits = 1;
-    libafl_cmplog_map_ptr->headers[k].shape = len - 1;
+    libafl_cmplog_map_ptr->headers[k].shape = (uint8_t)(max_len - 1);
     hits = 0;
   } else {
-    hits = libafl_cmplog_map_ptr->headers[k].hits++;
-    if (libafl_cmplog_map_ptr->headers[k].shape < len) {
-      libafl_cmplog_map_ptr->headers[k].shape = len - 1;
+    uint16_t prev = libafl_cmplog_map_ptr->headers[k].hits;
+    hits = prev;
+    if (prev < UINT16_MAX) {
+      libafl_cmplog_map_ptr->headers[k].hits = prev + 1;
+    }
+    if (libafl_cmplog_map_ptr->headers[k].shape < max_len) {
+      libafl_cmplog_map_ptr->headers[k].shape = (uint8_t)(max_len - 1);
     }
   }
 
-  hits &= CMPLOG_MAP_RTN_H - 1;
-  MEMCPY(libafl_cmplog_map_ptr->vals.routines[k][hits].v0, ptr1, len);
-  MEMCPY(libafl_cmplog_map_ptr->vals.routines[k][hits].v1, ptr2, len);
+  hits %= CMPLOG_MAP_RTN_H;
+  uint8_t *dst0 = libafl_cmplog_map_ptr->vals.routines[k][hits].v0;
+  uint8_t *dst1 = libafl_cmplog_map_ptr->vals.routines[k][hits].v1;
+  MEMCPY(dst0, ptr1, len1);
+  if (len1 < CMPLOG_RTN_LEN) { MEMSET(dst0 + len1, 0, CMPLOG_RTN_LEN - len1); }
+  MEMCPY(dst1, ptr2, len2);
+  if (len2 < CMPLOG_RTN_LEN) { MEMSET(dst1 + len2, 0, CMPLOG_RTN_LEN - len2); }
   libafl_cmplog_enabled = true;
+}
+
+// cmplog routines after area check
+static inline void cmplog_routines_checked(uintptr_t k, const uint8_t *ptr1,
+                                           const uint8_t *ptr2, size_t len) {
+  cmplog_routines_checked_2(k, ptr1, len, ptr2, len);
 }
 
 // cmplog routines after area check
@@ -205,25 +232,38 @@ static inline void cmplog_routines_checked_extended(uintptr_t      k,
                                                     size_t         len) {
 #ifdef CMPLOG_EXTENDED
   libafl_cmplog_enabled = false;
+  if (len > CMPLOG_RTN_LEN) { len = CMPLOG_RTN_LEN; }
+  if (len == 0) {
+    libafl_cmplog_enabled = true;
+    return;
+  }
   uint32_t hits;
   // printf("RTN: %ld %ld %ld %ld\n", k, *ptr1, *ptr2, len);
   if (libafl_cmplog_map_extended_ptr->headers[k].type != CMPLOG_KIND_RTN) {
     libafl_cmplog_map_extended_ptr->headers[k].type = CMPLOG_KIND_RTN;
     libafl_cmplog_map_extended_ptr->headers[k].hits = 1;
-    libafl_cmplog_map_extended_ptr->headers[k].shape = len - 1;
+    libafl_cmplog_map_extended_ptr->headers[k].shape = (uint8_t)(len - 1);
     hits = 0;
   } else {
-    hits = libafl_cmplog_map_extended_ptr->headers[k].hits++;
+    uint16_t prev = libafl_cmplog_map_extended_ptr->headers[k].hits;
+    hits = prev;
+    if (prev < 63) {
+      libafl_cmplog_map_extended_ptr->headers[k].hits = prev + 1;
+    }
     if (libafl_cmplog_map_extended_ptr->headers[k].shape < len) {
-      libafl_cmplog_map_extended_ptr->headers[k].shape = len - 1;
+      libafl_cmplog_map_extended_ptr->headers[k].shape = (uint8_t)(len - 1);
     }
   }
 
-  hits &= CMPLOG_MAP_RTN_H - 1;
+  hits %= CMPLOG_MAP_RTN_EXTENDED_H;
   libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v0_len = 0x80 + len;
   libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v1_len = 0x80 + len;
-  MEMCPY(libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v0, ptr1, len);
-  MEMCPY(libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v1, ptr2, len);
+  uint8_t *dst0 = libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v0;
+  uint8_t *dst1 = libafl_cmplog_map_extended_ptr->vals.routines[k][hits].v1;
+  MEMCPY(dst0, ptr1, len);
+  if (len < CMPLOG_RTN_LEN) { MEMSET(dst0 + len, 0, CMPLOG_RTN_LEN - len); }
+  MEMCPY(dst1, ptr2, len);
+  if (len < CMPLOG_RTN_LEN) { MEMSET(dst1 + len, 0, CMPLOG_RTN_LEN - len); }
   libafl_cmplog_enabled = true;
 #else
   // just do nothing
@@ -237,14 +277,16 @@ static inline void cmplog_routines_checked_extended(uintptr_t      k,
 // Expose these three APIs so that you can still call into them from outside
 // libafl_targets
 
-void __libafl_targets_cmplog_instructions(uintptr_t k, uint8_t shape,
+void __libafl_targets_cmplog_instructions(uintptr_t k, uint8_t size,
                                           uint64_t arg1, uint64_t arg2);
-void __libafl_targets_cmplog_instructions_extended(uintptr_t k, uint8_t shape,
+void __libafl_targets_cmplog_instructions_extended(uintptr_t k, uint8_t size,
                                           uint64_t arg1, uint64_t arg2);
 void __libafl_targets_cmplog_routines(uintptr_t k, const uint8_t *ptr1,
                                       const uint8_t *ptr2);
 
 void __libafl_targets_cmplog_routines_len(uintptr_t k, const uint8_t *ptr1,
                                           const uint8_t *ptr2, size_t len);
+void __libafl_targets_cmplog_routines_strn(uintptr_t k, const uint8_t *ptr1,
+                                           const uint8_t *ptr2, size_t len);
 
 #endif
