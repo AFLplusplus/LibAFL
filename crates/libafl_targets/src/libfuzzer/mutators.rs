@@ -18,10 +18,6 @@ use libafl::{
 };
 use libafl_core::{Error, Named};
 
-// # Safety
-// These C shim helpers are compiled into `libafl_targets` (`libfuzzer.c`) with matching C ABI
-// signatures to probe and invoke weak `LLVMFuzzerCustomMutator` / `LLVMFuzzerCustomCrossOver`
-// symbols.
 unsafe extern "C" {
     fn libafl_targets_has_libfuzzer_custom_mutator() -> core::ffi::c_int;
     fn libafl_targets_libfuzzer_custom_mutator(
@@ -46,18 +42,12 @@ unsafe extern "C" {
 /// Detect the presence of a user-defined custom mutator
 #[must_use]
 pub fn has_custom_mutator() -> bool {
-    // # Safety
-    // `libafl_targets_has_libfuzzer_custom_mutator` is a side-effect-free C shim checking
-    // whether the weak `LLVMFuzzerCustomMutator` function pointer is non-null.
     unsafe { libafl_targets_has_libfuzzer_custom_mutator() != 0 }
 }
 
 /// Detect the presence of a user-defined custom crossover
 #[must_use]
 pub fn has_custom_crossover() -> bool {
-    // # Safety
-    // `libafl_targets_has_libfuzzer_custom_crossover` is a side-effect-free C shim checking
-    // whether the weak `LLVMFuzzerCustomCrossOver` function pointer is non-null.
     unsafe { libafl_targets_has_libfuzzer_custom_crossover() != 0 }
 }
 
@@ -178,10 +168,6 @@ where
             if let Some(mutator) = self.mutator.upgrade()
                 && let Ok(mut mutator) = mutator.try_borrow_mut()
             {
-                // # Safety
-                // `LLVMFuzzerMutate` is the sole caller; it rejects null `data` and `max_size ==
-                // 0`, and its caller contract guarantees `data` is readable for `clamped_size`
-                // bytes.
                 let mut intermediary =
                     BytesInput::from(unsafe { core::slice::from_raw_parts(data, clamped_size) });
                 let old = state.max_size();
@@ -198,11 +184,7 @@ where
                         *self.result.borrow_mut() =
                             Err(Error::illegal_state("Mutation result was too long!"));
                     } else {
-                        // # Safety
-                        // `target` is a separate `Vec<u8>` buffer with `target.len() <= max_size`,
-                        // and `LLVMFuzzerMutate`'s caller guarantees `data` is writable for
-                        // `max_size` bytes (`data[clamped_size..max_size]` may be uninitialized in
-                        // C callers).
+                        // `data[clamped_size..max_size]` may be uninitialized in C callers.
                         unsafe {
                             core::ptr::copy_nonoverlapping(target.as_ptr(), data, target.len());
                         }
@@ -239,9 +221,6 @@ impl<S, SM> LLVMCustomMutator<S, SM, false> {
     /// Only safe if the custom mutator implementation is correct.
     pub unsafe fn mutate(mutator: SM) -> Result<Self, Error> {
         if has_custom_mutator() {
-            // # Safety
-            // `has_custom_mutator()` confirmed the custom mutator symbol exists, and our caller
-            // upholds the precondition that the custom mutator implementation is sound.
             Ok(unsafe { Self::mutate_unchecked(mutator) })
         } else {
             Err(Error::illegal_state(
@@ -271,9 +250,6 @@ impl<S, SM> LLVMCustomMutator<S, SM, true> {
     /// Only safe if the custom mutator crossover implementation is correct.
     pub unsafe fn crossover(mutator: SM) -> Result<Self, Error> {
         if has_custom_crossover() {
-            // # Safety
-            // `has_custom_crossover()` confirmed the custom crossover symbol exists, and our caller
-            // upholds the precondition that the custom crossover implementation is sound.
             Ok(unsafe { Self::crossover_unchecked(mutator) })
         } else {
             Err(Error::illegal_state(
@@ -478,10 +454,6 @@ where
             let mut mutator = mutator.borrow_mut();
             mutator.replace(Box::new(proxy.weak()))
         });
-        // # Safety
-        // `input`, `data2`, and `out` are distinct live allocations valid for `len_orig`,
-        // `data2.len()`, and `max_len` bytes respectively, and `LLVMCustomMutator` construction
-        // guarantees a valid linked `LLVMFuzzerCustomCrossOver` symbol adhering to the C ABI.
         let new_len = unsafe {
             libafl_targets_libfuzzer_custom_crossover(
                 input.mutator_bytes().as_ptr(),
@@ -523,9 +495,6 @@ mod tests {
     #[test]
     fn test_llvm_fuzzer_mutate_null_and_zero_max_size() {
         let mut buf = [1u8, 2, 3, 4];
-        // # Safety
-        // `LLVMFuzzerMutate` rejects null `data` or `max_size == 0` immediately without
-        // dereferencing `data`, and `buf` is a live 4-byte stack array.
         unsafe {
             assert_eq!(LLVMFuzzerMutate(ptr::null_mut(), 4, 4), 0);
             assert_eq!(LLVMFuzzerMutate(buf.as_mut_ptr(), 4, 0), 0);

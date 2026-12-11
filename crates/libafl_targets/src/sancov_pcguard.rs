@@ -89,8 +89,7 @@ struct PcTables {
     tables: UnsafeCell<Vec<&'static [PcTableEntry]>>,
 }
 
-// # Safety
-// Access to `tables` is serialized by `locked` using Acquire/Release ordering.
+// SAFETY: Access to `tables` is serialized by `locked` using Acquire/Release ordering.
 unsafe impl Sync for PcTables {}
 
 struct PcTablesUnlockGuard<'a>(&'a AtomicBool);
@@ -118,8 +117,7 @@ impl PcTables {
             core::hint::spin_loop();
         }
         let _guard = PcTablesUnlockGuard(&self.locked);
-        // # Safety
-        // Exclusive access to `self.tables` is guaranteed while the `self.locked` spinlock is held.
+        // SAFETY: Exclusive access is guaranteed while `self.locked` is held.
         f(unsafe { &mut *self.tables.get() })
     }
 }
@@ -127,9 +125,6 @@ impl PcTables {
 static PC_TABLES: PcTables = PcTables::new();
 
 /// Type for the PC guard hook
-///
-/// # Safety
-/// The hook must adhere to the C ABI and only dereference the passed guard pointer when valid.
 pub type PcGuardHook = unsafe extern "C" fn(*mut u32);
 
 /// Type for the target PC guard hook (with PC)
@@ -137,9 +132,6 @@ pub type PcGuardHook = unsafe extern "C" fn(*mut u32);
 pub type TargetPcGuardHook = unsafe extern "C" fn(*mut u32, usize);
 
 /// Function ptr that does nothing.
-///
-/// # Safety
-/// This no-op hook ignores `_guard` and `_pc` and is safe to call with any arguments.
 #[cfg(feature = "sancov_pcguard_dump_cov")]
 pub(crate) unsafe extern "C" fn nop_target_pc_guard(_guard: *mut u32, _pc: usize) {}
 
@@ -204,8 +196,6 @@ impl<I, S> Default for CtxHook<I, S> {
 impl<I, S> ExecutorHook<I, S> for NgramHook<I, S> {
     fn init(&mut self, _state: &mut S) {}
     fn pre_exec(&mut self, _state: &mut S, _input: &I) {
-        // # Safety
-        // `PREV_ARRAY_4` is a `'static` `u32x4` (16-byte aligned) cleared via atomic stores.
         #[cfg(feature = "sancov_ngram4")]
         unsafe {
             #[cfg(target_has_atomic = "64")]
@@ -224,8 +214,6 @@ impl<I, S> ExecutorHook<I, S> for NgramHook<I, S> {
             }
         }
 
-        // # Safety
-        // `PREV_ARRAY_8` is a `'static` `u32x8` (32-byte aligned) cleared via atomic stores.
         #[cfg(feature = "sancov_ngram8")]
         unsafe {
             #[cfg(target_has_atomic = "64")]
@@ -272,9 +260,6 @@ impl<I, S> Default for NgramHook<I, S> {
 impl<I, S> ExecutorHook<I, S> for CtxHook<I, S> {
     fn init(&mut self, _state: &mut S) {}
     fn pre_exec(&mut self, _state: &mut S, _input: &I) {
-        // # Safety
-        // `__afl_prev_ctx` is a `'static`, naturally aligned `u32` global cleared via an atomic
-        // store.
         unsafe {
             core::sync::atomic::AtomicU32::from_ptr(&raw mut __afl_prev_ctx)
                 .store(0, Ordering::Relaxed);
@@ -283,18 +268,12 @@ impl<I, S> ExecutorHook<I, S> for CtxHook<I, S> {
     fn post_exec(&mut self, _state: &mut S, _input: &I) {}
 }
 
-/// # Safety
-/// Accesses the `'static` `PREV_ARRAY_4` / `PREV_ARRAY_8` globals; safe to call from coverage
-/// hooks because all lanes are loaded and stored via atomics.
 #[rustversion::nightly]
 #[expect(unused)]
 #[inline]
 #[cfg(any(feature = "sancov_ngram4", feature = "sancov_ngram8"))]
 unsafe fn update_ngram(pos: usize) -> usize {
     let mut reduced = pos;
-    // # Safety
-    // `PREV_ARRAY_4` is a `'static` 16-byte-aligned `u32x4` accessed exclusively via atomic loads
-    // and stores (`[AtomicU64; 2]` on 64-bit-atomic targets, `[AtomicU32; 4]` otherwise).
     #[cfg(feature = "sancov_ngram4")]
     unsafe {
         #[cfg(target_has_atomic = "64")]
@@ -330,9 +309,6 @@ unsafe fn update_ngram(pos: usize) -> usize {
             reduced = prev_array_4.reduce_xor() as usize;
         }
     }
-    // # Safety
-    // `PREV_ARRAY_8` is a `'static` 32-byte-aligned `u32x8` accessed exclusively via atomic loads
-    // and stores (`[AtomicU64; 4]` on 64-bit-atomic targets, `[AtomicU32; 8]` otherwise).
     #[cfg(feature = "sancov_ngram8")]
     unsafe {
         #[cfg(target_has_atomic = "64")]
@@ -376,17 +352,12 @@ unsafe fn update_ngram(pos: usize) -> usize {
     reduced
 }
 
-/// # Safety
-/// Identity fallback on non-nightly compilers; performs no unsafe memory accesses.
 #[rustversion::not(nightly)]
 #[cfg(any(feature = "sancov_ngram4", feature = "sancov_ngram8"))]
 unsafe fn update_ngram(pos: usize) -> usize {
     pos
 }
 
-// # Safety
-// `__afl_prev_ctx` is defined in `libafl_targets`'s C coverage runtime (`coverage.c`) as a
-// `uint32_t`.
 #[cfg(feature = "coverage")]
 unsafe extern "C" {
     /// The ctx variable
@@ -489,9 +460,6 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
     #[allow(unused_variables)] // only used with the `coverage` feature
     stop: *mut u32,
 ) {
-    // # Safety
-    // `EDGES_MAP_PTR` is a `'static`, naturally aligned pointer global atomically initialized to
-    // `&raw mut EDGES_MAP` if still null.
     #[cfg(all(feature = "coverage", feature = "pointer_maps"))]
     unsafe {
         let edges_ptr_atomic = AtomicPtr::from_ptr(&raw mut EDGES_MAP_PTR);
@@ -514,18 +482,10 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
             start.is_aligned() && stop.is_aligned(),
             "Unaligned PC guard range: {start:p}..{stop:p}"
         );
-        // # Safety
-        // `start` was verified non-null, `u32`-aligned, and `< stop`, and the caller guarantees
-        // `[start, stop)` is a readable and writable `u32` guard array.
         if unsafe { *start != 0 } {
             return;
         }
-        // # Safety
-        // `start < stop` are non-null `u32`-aligned pointers within the same SanitizerCoverage
-        // guard section allocation provided by the compiler runtime.
         let count = unsafe { stop.offset_from_unsigned(start) };
-        // # Safety
-        // `MAX_EDGES_FOUND` is a `'static`, naturally aligned `usize` global updated atomically.
         let max_edges_atomic =
             unsafe { core::sync::atomic::AtomicUsize::from_ptr(&raw mut MAX_EDGES_FOUND) };
         let base = max_edges_atomic.fetch_add(count, Ordering::Relaxed);
@@ -542,9 +502,6 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
             let guard_id = (base.wrapping_add(i) % EDGES_MAP_ALLOCATED_SIZE) as u32;
             #[cfg(not(feature = "pointer_maps"))]
             let guard_id = (base + i) as u32;
-            // # Safety
-            // `i < count` where `count == stop - start`, so `start.add(i)` is an aligned, writable
-            // `u32` slot within `[start, stop)`.
             unsafe {
                 *start.add(i) = guard_id;
             }
@@ -552,10 +509,6 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
     }
 }
 
-/// # Safety
-/// When `pcs_beg` and `pcs_end` are non-null and distinct, `[pcs_beg, pcs_end)` must be a
-/// `'static`, `usize`-aligned, even-length read-only array of `(pc, flags)` pairs from one
-/// allocation.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __sanitizer_cov_pcs_init(pcs_beg: *const usize, pcs_end: *const usize) {
     if pcs_beg.is_null() || pcs_end.is_null() || core::ptr::eq(pcs_beg, pcs_end) {
@@ -565,11 +518,6 @@ unsafe extern "C" fn __sanitizer_cov_pcs_init(pcs_beg: *const usize, pcs_end: *c
         pcs_beg.is_aligned() && pcs_end.is_aligned() && pcs_beg < pcs_end,
         "Invalid PC Table bounds - start: {pcs_beg:x?} end: {pcs_end:x?}"
     );
-    // # Safety
-    // `pcs_beg < pcs_end` are non-null and `usize`-aligned within the same `'static` PC table
-    // section; `PcTableEntry` is `#[repr(C, packed)]` of two `usize` fields (alignment 1, size `2 *
-    // size_of::<usize>()`), and `len` is asserted even so `len / 2` entries span `[pcs_beg,
-    // pcs_end)`.
     unsafe {
         let len = pcs_end.offset_from_unsigned(pcs_beg);
         assert_eq!(
@@ -619,9 +567,6 @@ mod tests {
     fn test_pcs_init_entry_count_and_empty_bounds() {
         static SAMPLE_PCS: [usize; 4] = [0x1000, 1, 0x1008, 0];
 
-        // # Safety
-        // Null and empty `[ptr, ptr)` bounds return immediately, and `[SAMPLE_PCS.as_ptr(), end)`
-        // spans a `'static`, `usize`-aligned 4-word array representing two `PcTableEntry` records.
         unsafe {
             // Empty / null bounds must be a safe no-op.
             __sanitizer_cov_pcs_init(core::ptr::null(), core::ptr::null());

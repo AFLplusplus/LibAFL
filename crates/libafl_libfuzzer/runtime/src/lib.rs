@@ -205,15 +205,9 @@ macro_rules! fuzz_with {
             let oom_observer = OomObserver::new($options.rss_limit(), $options.malloc_limit());
 
             // Create the Cmp observer
-            // # Safety
-            // `libafl_cmplog_map_ptr` points to the `'static` `libafl_cmplog_map` initialized by
-            // `libafl_targets`, and this is the sole `CmpLogObserver` in this client process.
             let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
             // Create an observer using the cmp map for value profile
-            // # Safety
-            // `CMP_MAP` is a valid `'static` byte array in `libafl_targets` referenced only by
-            // this `ConstMapObserver` in this client process between single-threaded target runs.
             let value_profile_observer = unsafe { ConstMapObserver::from_mut_ptr("cmps", nonnull_raw_mut!(CMP_MAP)) };
 
             // Create a stacktrace observer

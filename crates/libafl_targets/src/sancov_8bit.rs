@@ -48,10 +48,6 @@ pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop
     if start.is_null() || stop.is_null() || start >= stop {
         return;
     }
-    // # Safety
-    // `start` and `stop` were verified non-null with `start < stop`; the caller guarantees
-    // `[start, stop)` is a valid `'static` 8-bit counter section and accesses `COUNTERS_MAPS`
-    // exclusively during module initialization.
     unsafe {
         let start_addr = start as usize;
         let stop_addr = stop as usize;
@@ -92,9 +88,6 @@ pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_cleanup(start: *mut u8, s
     }
     let start_addr = start as usize;
     let stop_addr = stop as usize;
-    // # Safety
-    // `start` and `stop` were verified non-null with `start < stop`, and the caller guarantees
-    // exclusive access to `COUNTERS_MAPS` while unregistering ranges in `[start, stop)`.
     unsafe {
         let counters_maps = &mut *counters_maps_ptr_mut();
         counters_maps.retain(|existing| {
@@ -156,9 +149,6 @@ mod observers {
     /// `SanitizerCoverage` instrumentation. This is unsafe, and data in the map may be mutated from
     /// under us at any time. It should never be assumed constant.
     pub unsafe fn counters_maps_observer(name: &'static str) -> CountersMultiMapObserver<false> {
-        // # Safety
-        // `counters_maps_observer`'s caller upholds `CountersMultiMapObserver::new`'s contract
-        // that `COUNTERS_MAPS` is not concurrently mutated or mutably aliased while observed.
         unsafe { CountersMultiMapObserver::new(name) }
     }
 
@@ -212,9 +202,6 @@ mod observers {
             if !self.active {
                 return;
             }
-            // # Safety
-            // `self.active` confirms construction via an unsafe constructor whose caller guarantees
-            // `COUNTERS_MAPS` is not concurrently mutably aliased during observer reads.
             for map in unsafe { &*counters_maps_ptr() } {
                 hasher.write(map);
             }
@@ -245,9 +232,6 @@ mod observers {
             let elem = self.intervals.query(idx..=idx).next().unwrap();
             let i = elem.value;
             let j = idx - elem.interval.start;
-            // # Safety
-            // `self.active` was asserted above, and `CountersMultiMapObserver` construction
-            // guarantees `COUNTERS_MAPS` is initialized and not concurrently mutably aliased.
             unsafe { (&(*counters_maps_ptr()))[*i][j] }
         }
 
@@ -274,9 +258,6 @@ mod observers {
             }
             let initial = self.initial();
             let mut res = 0;
-            // # Safety
-            // `self.active` is true, and `CountersMultiMapObserver`'s constructor contract
-            // guarantees shared read access to `COUNTERS_MAPS` without concurrent mutable aliasing.
             for map in unsafe { &*counters_maps_ptr() } {
                 for x in &**map {
                     if *x != initial {
@@ -294,9 +275,6 @@ mod observers {
                 ));
             }
             let initial = self.initial();
-            // # Safety
-            // `self.active` is true and `&mut self` is held; `CountersMultiMapObserver`'s
-            // constructor contract guarantees exclusive mutable access to `COUNTERS_MAPS`.
             for map in unsafe { &mut *counters_maps_ptr_mut() } {
                 for x in &mut **map {
                     *x = initial;
@@ -334,17 +312,10 @@ mod observers {
 
     impl<const DIFFERENTIAL: bool> CountersMultiMapObserver<DIFFERENTIAL> {
         /// Creates a new [`CountersMultiMapObserver`], maybe in differential mode
-        ///
-        /// # Safety
-        /// [`super::COUNTERS_MAPS`] must be initialized and not concurrently mutated or mutably
-        /// aliased for the lifetime of the returned active observer.
         #[must_use]
         unsafe fn maybe_differential(name: &'static str) -> Self {
             let mut idx = 0;
             let mut intervals = IntervalTree::new();
-            // # Safety
-            // `maybe_differential`'s caller guarantees shared access to `COUNTERS_MAPS` without
-            // concurrent mutation.
             for (v, x) in unsafe { &*counters_maps_ptr() }.iter().enumerate() {
                 let l = x.len();
                 intervals.insert(idx..(idx + l), v);
@@ -368,9 +339,6 @@ mod observers {
         /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
         pub unsafe fn differential(name: &'static str) -> Self {
-            // # Safety
-            // `differential`'s caller upholds `maybe_differential`'s `COUNTERS_MAPS` non-aliasing
-            // contract.
             unsafe { Self::maybe_differential(name) }
         }
     }
@@ -382,8 +350,6 @@ mod observers {
         /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
         pub unsafe fn new(name: &'static str) -> Self {
-            // # Safety
-            // `new`'s caller upholds `maybe_differential`'s `COUNTERS_MAPS` non-aliasing contract.
             unsafe { Self::maybe_differential(name) }
         }
 
@@ -393,9 +359,6 @@ mod observers {
         /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
         pub unsafe fn owned(name: &'static str) -> Self {
-            // # Safety
-            // `owned`'s caller upholds `maybe_differential`'s `COUNTERS_MAPS` non-aliasing
-            // contract.
             unsafe { Self::maybe_differential(name) }
         }
     }
@@ -409,9 +372,6 @@ mod observers {
             if !self.active {
                 return [].iter().flatten();
             }
-            // # Safety
-            // `self.active` is true, and `CountersMultiMapObserver`'s constructor contract
-            // guarantees `COUNTERS_MAPS` is not concurrently mutably aliased for `'it`.
             unsafe {
                 let counters_maps = &*counters_maps_ptr();
                 counters_maps.iter().flatten()
@@ -427,10 +387,6 @@ mod observers {
             if !self.active {
                 return [].iter_mut().flatten();
             }
-            // # Safety
-            // `self.active` is true and `&'it mut self` is held; `CountersMultiMapObserver`'s
-            // constructor contract guarantees exclusive mutable access to `COUNTERS_MAPS` for
-            // `'it`.
             unsafe {
                 let counters_maps = &mut *counters_maps_ptr_mut();
                 counters_maps.iter_mut().flatten()
@@ -446,9 +402,6 @@ mod observers {
             if !self.active {
                 return [].iter().flatten();
             }
-            // # Safety
-            // `self.active` is true, and `CountersMultiMapObserver`'s constructor contract
-            // guarantees `COUNTERS_MAPS` is not concurrently mutably aliased for `'it`.
             unsafe { &*counters_maps_ptr() }.iter().flatten()
         }
     }
@@ -463,10 +416,6 @@ mod observers {
             if !self.active {
                 return [].iter_mut().flatten();
             }
-            // # Safety
-            // `self.active` is true and `&'it mut self` is held; `CountersMultiMapObserver`'s
-            // constructor contract guarantees exclusive mutable access to `COUNTERS_MAPS` for
-            // `'it`.
             unsafe { &mut *counters_maps_ptr_mut() }
                 .iter_mut()
                 .flatten()
@@ -505,15 +454,8 @@ mod tests {
     #[test]
     fn test_sancov_8bit_init_ignores_null_and_empty_ranges() {
         let mut buf = [0u8; 16];
-        // # Safety
-        // Single-threaded unit test reads `COUNTERS_MAPS` length with no concurrent mutators.
         let base_count = unsafe { (&*counters_maps_ptr()).len() };
 
-        // # Safety
-        // `start`, `mid`, and `stop` are in-bounds pointers within the 16-byte stack array `buf`,
-        // null/empty ranges return immediately without dereferencing, and
-        // `__sanitizer_cov_8bit_counters_cleanup` removes the registered stack range from
-        // `COUNTERS_MAPS` before `buf` drops.
         unsafe {
             __sanitizer_cov_8bit_counters_init(ptr::null_mut(), ptr::null_mut());
             __sanitizer_cov_8bit_counters_init(buf.as_mut_ptr(), buf.as_mut_ptr());

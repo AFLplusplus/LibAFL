@@ -10,9 +10,6 @@ use core::{
 #[cfg(feature = "sancov_cmplog")]
 use crate::{CMPLOG_ENABLED, CMPLOG_MAP_W, CMPLOG_RTN_LEN};
 
-// # Safety
-// These SanitizerCoverage comparison-tracing symbols are compiled into `libafl_targets` C shims
-// (`sancov_cmp.c` / `cmplog.c`) with matching C ABI signatures.
 unsafe extern "C" {
 
     /// Trace an 8 bit `cmp`
@@ -47,15 +44,9 @@ fn cmplog_key(called_pc: *const c_void) -> usize {
 #[cfg(feature = "sancov_cmplog")]
 #[inline]
 fn cmplog_is_enabled() -> bool {
-    // # Safety
-    // `CMPLOG_ENABLED` is a `'static`, naturally aligned `u8` global read via an atomic load.
     unsafe { AtomicU8::from_ptr(&raw mut CMPLOG_ENABLED).load(Ordering::Relaxed) != 0 }
 }
 
-/// # Safety
-/// When `result != 0` and cmplog is enabled, `s1` and `s2` must be valid pointers passed to a C
-/// string comparison routine (readable up to their NUL terminator or `n.min(CMPLOG_RTN_LEN)`
-/// bytes).
 #[cfg(feature = "sancov_cmplog")]
 #[inline]
 unsafe fn log_strn(
@@ -66,9 +57,6 @@ unsafe fn log_strn(
     result: c_int,
 ) {
     if result != 0 && cmplog_is_enabled() {
-        // # Safety
-        // `cmplog_key(called_pc)` masks the index to `< CMPLOG_MAP_W`, the length is capped to
-        // `CMPLOG_RTN_LEN`, and `log_strn`'s caller upholds `s1` and `s2` string pointer validity.
         unsafe {
             crate::__libafl_targets_cmplog_routines_strn(
                 cmplog_key(called_pc),
@@ -93,10 +81,6 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_memcmp(
     result: c_int,
 ) {
     if result != 0 && cmplog_is_enabled() {
-        // # Safety
-        // `cmplog_key(called_pc)` masks the index to `< CMPLOG_MAP_W`, the length is capped to
-        // `n.min(CMPLOG_RTN_LEN)`, and `memcmp`'s caller guarantees `s1` and `s2` are readable for
-        // `n` bytes.
         unsafe {
             crate::__libafl_targets_cmplog_routines_len(
                 cmplog_key(called_pc),
@@ -120,9 +104,6 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_strncmp(
     n: usize,
     result: c_int,
 ) {
-    // # Safety
-    // Forwards valid `strncmp` operand pointers `s1`, `s2`, and bound `n` from the sanitizer hook
-    // caller.
     unsafe {
         log_strn(called_pc, s1, s2, n, result);
     }
@@ -140,9 +121,6 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_strncasecmp(
     n: usize,
     result: c_int,
 ) {
-    // # Safety
-    // Forwards valid `strncasecmp` operand pointers `s1`, `s2`, and bound `n` from the sanitizer
-    // hook caller.
     unsafe {
         log_strn(called_pc, s1, s2, n, result);
     }
@@ -159,9 +137,6 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_strcmp(
     s2: *const c_char,
     result: c_int,
 ) {
-    // # Safety
-    // Forwards valid NUL-terminated `strcmp` operand pointers `s1` and `s2` bounded to
-    // `CMPLOG_RTN_LEN`.
     unsafe {
         log_strn(called_pc, s1, s2, CMPLOG_RTN_LEN, result);
     }
@@ -178,9 +153,6 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_strcasecmp(
     s2: *const c_char,
     result: c_int,
 ) {
-    // # Safety
-    // Forwards valid NUL-terminated `strcasecmp` operand pointers `s1` and `s2` bounded to
-    // `CMPLOG_RTN_LEN`.
     unsafe {
         log_strn(called_pc, s1, s2, CMPLOG_RTN_LEN, result);
     }
@@ -210,11 +182,6 @@ mod tests {
     #[test]
     fn test_sancov_cmp_guard_page_and_magic_logging() {
         let _guard = lock_cmplog_test();
-        // # Safety
-        // `_guard` serializes access to `CMPLOG_MAP_PTR` and `CMPLOG_ENABLED`; `mmap` allocates two
-        // anonymous pages whose second page is set `PROT_NONE` to test page-boundary-safe routine
-        // reads at `s1`/`s2` inside the first page, `c"..."` literals are valid NUL-terminated C
-        // strings, and `munmap` releases the 2-page mapping before returning.
         unsafe {
             let page_size = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap();
             let raw = libc::mmap(

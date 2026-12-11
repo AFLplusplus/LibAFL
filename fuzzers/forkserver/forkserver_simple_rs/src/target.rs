@@ -53,9 +53,6 @@ fn main() {
     let mut shm_provider = StdShMemProvider::new().unwrap();
 
     // Map the coverage map shared memory set up by the fuzzer.
-    // # Safety
-    // Called once on the main thread at process startup before `EDGES_MAP_PTR` is accessed, with
-    // `__AFL_SHM_ID` pointing to the coverage shared memory segment set up by the parent fuzzer.
     unsafe { map_shared_memory(&mut shm_provider) }.unwrap();
 
     #[cfg(feature = "shared_input_mem")]
@@ -63,9 +60,6 @@ fn main() {
         // SHM_FUZZING tells the forkserver parent that we can receive inputs
         // via shared memory instead of stdin. The parent will write the input
         // into the shared memory region and signal us to process it.
-        // # Safety
-        // Executed once at single-threaded startup before `SHM_FUZZING`, `INPUT_PTR`, or
-        // `INPUT_LENGTH_PTR` are read, using the fuzzer's `__AFL_SHM_FUZZ_ID` shared memory region.
         unsafe {
             SHM_FUZZING = 1;
             map_input_shared_memory(&mut shm_provider).unwrap();
@@ -75,9 +69,6 @@ fn main() {
     // `MaybePersistentForkserverParent` supports both one-shot and persistent
     // forkserver modes. In persistent mode, the child is resumed via SIGCONT
     // instead of being re-forked for each input.
-    // # Safety
-    // Called once in a single-threaded process after shared memory globals are initialized, so
-    // `fork()` and forkserver descriptor I/O cannot race with other threads.
     match unsafe { start_forkserver(&mut MaybePersistentForkserverParent::new()) }.unwrap() {
         ForkserverState::Child if is_persistent() => loop {
             process_input(read_input());

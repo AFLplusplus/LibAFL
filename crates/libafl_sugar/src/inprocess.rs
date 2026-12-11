@@ -162,9 +162,6 @@ where
             })
             .track_indices();
 
-            // # Safety
-            // `libafl_cmplog_map_ptr` points to the `'static` `libafl_cmplog_map` initialized by
-            // `libafl_targets`, and this is the sole `CmpLogObserver` in this client process.
             let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
             // New maximization map feedback linked to the edges observer and the feedback state

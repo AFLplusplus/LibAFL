@@ -71,9 +71,6 @@ mod tests {
             for t in 0..4usize {
                 s.spawn(move || {
                     for i in 0..64usize {
-                        // # Safety
-                        // `__libafl_target_call_hook` takes a plain `usize` ID and synchronizes via
-                        // `Mutex`.
                         unsafe {
                             __libafl_target_call_hook((t << 8) | i);
                         }
@@ -88,8 +85,6 @@ mod tests {
             });
         });
 
-        // # Safety
-        // `__libafl_target_call_hook` takes a plain `usize` ID and synchronizes via `Mutex`.
         unsafe {
             __libafl_target_call_hook(0xDEAD_BEEF);
         }

@@ -37,9 +37,6 @@ pub unsafe extern "C" fn __sanitizer_malloc_hook(ptr: *const c_void, size: usize
         return;
     }
     if RUNNING.load(Ordering::Relaxed) {
-        // # Safety
-        // `ptr` was checked non-null above and `__sanitizer_malloc_hook`'s caller guarantees `ptr`
-        // points to a live `malloc` allocation, as required by `libafl_check_malloc_size`.
         let size = match unsafe { libafl_check_malloc_size(ptr) } {
             0 => size, // either the malloc size function didn't work or it's really zero-sized
             real => real,
@@ -71,10 +68,6 @@ pub unsafe extern "C" fn __sanitizer_free_hook(ptr: *const c_void) {
         return;
     }
     if RUNNING.load(Ordering::Relaxed) {
-        // # Safety
-        // `ptr` was checked non-null above and `__sanitizer_free_hook`'s caller guarantees `ptr`
-        // points to a live heap allocation about to be freed, as required by
-        // `libafl_check_malloc_size`.
         let size = unsafe { libafl_check_malloc_size(ptr) };
         MALLOC_SIZE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |existing| {

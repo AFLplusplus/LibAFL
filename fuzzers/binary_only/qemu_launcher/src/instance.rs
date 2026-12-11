@@ -309,9 +309,6 @@ where
             )?;
 
             // Create an observation channel using cmplog map
-            // # Safety
-            // `libafl_cmplog_map_ptr` points to the `'static` `libafl_cmplog_map` initialized by
-            // `libafl_targets`, and this is the sole `CmpLogObserver` in this client process.
             let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
             let mut shadow_executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));

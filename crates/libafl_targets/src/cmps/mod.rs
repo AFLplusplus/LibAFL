@@ -45,9 +45,6 @@ pub const CMPLOG_KIND_RTN: u8 = 1;
 
 #[cfg(feature = "cmplog")]
 // void __libafl_targets_cmplog_instructions(uintptr_t k, uint8_t size, uint64_t arg1, uint64_t arg2)
-// # Safety
-// These declarations match the C ABI signatures and `#[repr(C)]` `CmpLogMap` pointer layout
-// defined in `libafl_targets`' bundled `cmplog.c` runtime.
 unsafe extern "C" {
     /// Logs an instruction for feedback during fuzzing
     pub fn __libafl_targets_cmplog_instructions(k: usize, size: u8, arg1: u64, arg2: u64);
@@ -465,17 +462,11 @@ impl CmpMap for CmpLogMap {
 /// The global `CmpLog` map for the current `LibAFL` run.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)] // expect breaks here for some reason
-// # Safety
-// `CmpLogMap` is a `#[repr(C)]` struct of plain integer headers and integer/byte union arrays,
-// so an all-zero bit pattern is a valid value.
 pub static mut libafl_cmplog_map: CmpLogMap = unsafe { zeroed() };
 
 /// The globale `CmpLog` map, aflpp style
 #[unsafe(no_mangle)]
 #[cfg(feature = "cmplog_extended_instrumentation")]
-// # Safety
-// `AflppCmpLogMap` is a `#[repr(C)]` struct of integer bitfield headers and packed `u64`/`u8`
-// union arrays, so an all-zero bit pattern is a valid value.
 pub static mut libafl_cmplog_map_extended: AflppCmpLogMap = unsafe { zeroed() };
 
 pub use libafl_cmplog_map as CMPLOG_MAP;
@@ -510,9 +501,6 @@ impl AflppCmpLogMap {
             .as_mut_ptr_of::<Self>()
             .filter(|p| p.is_aligned())
             .expect("Shared memory is too small or unaligned for AflppCmpLogMap");
-        // # Safety
-        // `as_mut_ptr_of` and `is_aligned` verified `ptr` is non-null, aligned, and backed by at
-        // least `size_of::<Self>()` bytes for `'a`, and the caller guarantees valid `Self` bytes.
         unsafe { OwnedRefMut::from_mut_ptr(ptr) }
     }
 
@@ -522,9 +510,6 @@ impl AflppCmpLogMap {
     /// runtime configuration.
     pub fn boxed() -> Box<Self> {
         let layout = Layout::new::<AflppCmpLogMap>();
-        // # Safety
-        // `AflppCmpLogMap` is non-zero-sized and valid when zeroed; `alloc_zeroed` allocates from
-        // the global allocator with `layout`, and null returns abort before `Box::from_raw`.
         unsafe {
             let raw = alloc_zeroed(layout);
             if raw.is_null() {
@@ -564,9 +549,6 @@ impl Serialize for AflppCmpLogMap {
     where
         S: Serializer,
     {
-        // # Safety
-        // `self` references a packed, padding-free `#[repr(C)]` `AflppCmpLogMap` with all
-        // `size_of::<Self>()` bytes initialized, and `u8` has alignment 1.
         let slice =
             unsafe { slice::from_raw_parts(ptr::from_ref(self) as *const u8, size_of::<Self>()) };
         serializer.serialize_bytes(slice)
@@ -607,9 +589,7 @@ impl<'de> Deserialize<'de> for AflppCmpLogMap {
                 if v.len() != size_of::<AflppCmpLogMap>() {
                     return Err(E::invalid_length(v.len(), &self));
                 }
-                // # Safety
-                // `v` has exact length `size_of::<AflppCmpLogMap>()`, does not overlap exclusive
-                // `&mut` target `self.0`, and any byte pattern is valid for `AflppCmpLogMap`.
+                // SAFETY: `v` has exact length `size_of::<AflppCmpLogMap>()` and does not overlap `self.0`.
                 unsafe {
                     ptr::copy_nonoverlapping(
                         v.as_ptr(),
@@ -624,9 +604,6 @@ impl<'de> Deserialize<'de> for AflppCmpLogMap {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                // # Safety
-                // `self.0` exclusively borrows a padding-free `AflppCmpLogMap` of
-                // `size_of::<AflppCmpLogMap>()` initialized bytes, and any `u8` values are valid.
                 let dst = unsafe {
                     slice::from_raw_parts_mut(
                         ptr::from_mut(self.0).cast::<u8>(),
@@ -707,9 +684,6 @@ impl CmpMap for AflppCmpLogMap {
                 }
             }
         } else {
-            // # Safety
-            // `AflppCmpLogVals` is a packed union of initialized byte/integer arrays, so every
-            // byte pattern is valid for `AflppCmpLogFnOperands` (clamped to `CMPLOG_RTN_LEN`).
             unsafe {
                 let v0_len =
                     (self.vals.fn_operands[idx][execution].v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8);
@@ -781,18 +755,12 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("invalid length 16"));
 
         let mut words = vec![0u64; size_of::<AflppCmpLogMap>().div_ceil(8) + 1];
-        // # Safety
-        // `words` holds at least `size_of::<AflppCmpLogMap>() + 8` initialized bytes, so
-        // offsetting by 1 byte stays in-bounds of the allocation at `u8` alignment 1.
         let unaligned = unsafe {
             slice::from_raw_parts_mut(
                 words.as_mut_ptr().cast::<u8>().add(1),
                 size_of::<AflppCmpLogMap>(),
             )
         };
-        // # Safety
-        // `boxed` and `unaligned` reside in separate heap allocations and are each valid for
-        // `size_of::<AflppCmpLogMap>()` initialized bytes at `u8` alignment.
         unsafe {
             ptr::copy_nonoverlapping(
                 ptr::from_ref(&*boxed).cast::<u8>(),
@@ -818,9 +786,6 @@ pub(crate) mod tests {
         let _guard = lock_cmplog_test();
         let lhs = [b'A'; 32];
         let rhs = [b'B'; 32];
-        // # Safety
-        // `_guard` serializes access to `CMPLOG_MAP_PTR` and `CMPLOG_ENABLED`, `map` is checked
-        // non-null, `CMPLOG_MAP_W - 1` is in-bounds, and `lhs`/`rhs` are valid 32-byte buffers.
         unsafe {
             let map = CMPLOG_MAP_PTR;
             assert!(!map.is_null());
