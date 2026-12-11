@@ -9,10 +9,6 @@ mod tests {
     fn test_strcasecmp_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `c"_"`, `c"A"`, `hi`, and `lo` are valid NUL-terminated strings; `short` is a 1-byte
-        // `asan_alloc` buffer set to `b'z'` where `strcasecmp(c"abcdef", short)` stops on the
-        // index-0 mismatch before `asan_dealloc` frees `short`.
         unsafe {
             assert!(strcasecmp(c"_".as_ptr(), c"A".as_ptr()) < 0);
             let hi = [0x80u8, 0];
@@ -45,9 +41,6 @@ mod tests {
     fn test_strcasecmp_eq() {
         let mut data = [1u8; 10];
         data[9] = 0;
-        // # Safety
-        // `data` is a 10-byte stack array NUL-terminated at index 9, so both pointers reference a
-        // valid C string.
         let ret = unsafe {
             strcasecmp(
                 data.as_ptr() as *const c_char,

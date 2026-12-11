@@ -141,26 +141,15 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn atol_test_underflow() {
         expect_panic();
-        // # Safety
-        // `c"-9223372036854775809"` is a valid NUL-terminated C string literal; `expect_panic()`
-        // intercepts the expected ASan underflow panic.
         unsafe { atol(c"-9223372036854775809".as_ptr() as *const c_char) };
         unreachable!();
     }
 
     #[test]
     fn atol_test_empty() {
-        // # Safety
-        // `c""` is a valid NUL-terminated empty C string literal.
         assert_eq!(unsafe { atol(c"".as_ptr()) }, 0);
-        // # Safety
-        // `c"   \t\n"` is a valid NUL-terminated whitespace-only C string literal.
         assert_eq!(unsafe { atol(c"   \t\n".as_ptr()) }, 0);
-        // # Safety
-        // `c"+"` is a valid NUL-terminated C string literal.
         assert_eq!(unsafe { atol(c"+".as_ptr()) }, 0);
-        // # Safety
-        // `c"-"` is a valid NUL-terminated C string literal.
         assert_eq!(unsafe { atol(c"-".as_ptr()) }, 0);
     }
 }

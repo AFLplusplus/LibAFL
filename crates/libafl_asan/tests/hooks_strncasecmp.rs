@@ -7,8 +7,6 @@ mod tests {
 
     #[test]
     fn test_strncasecmp_zero_length() {
-        // # Safety
-        // `strncasecmp` returns 0 immediately without dereferencing either pointer when `n == 0`.
         let ret = unsafe { strncasecmp(null(), null(), 0) };
         assert_eq!(ret, 0);
     }
@@ -185,10 +183,6 @@ mod tests {
     fn test_strncasecmp_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `p1` and `p2` are 4-byte `asan_alloc` buffers compared with `n = 4`, `short` is a 1-byte
-        // buffer set to `b'Z'` where comparison against `c"a"` stops on the index-0 mismatch, all
-        // C string literals are valid, and every `asan_alloc` buffer is freed once.
         unsafe {
             let p1 = asan_alloc(4, 8) as *mut u8;
             let p2 = asan_alloc(4, 8) as *mut u8;

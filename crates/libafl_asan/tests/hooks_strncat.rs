@@ -12,10 +12,6 @@ mod tests {
     fn test_strncat_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `asan_alloc` allocates disjoint 6-byte `s` (`"ab\0zzz"`) and 3-byte `ct` (`"cde"`)
-        // buffers, so `strncat(..., 3)` appends 3 bytes plus NUL within `s`'s 6-byte capacity
-        // before `asan_dealloc` frees both buffers.
         unsafe {
             let s = asan_alloc(6, 8) as *mut u8;
             core::slice::from_raw_parts_mut(s, 6).copy_from_slice(b"ab\0zzz");
@@ -35,9 +31,6 @@ mod tests {
     fn test_strncat_zero_length() {
         let mut dst = *b"ab\0";
         let src = c"cd";
-        // # Safety
-        // `dst` is a valid mutable NUL-terminated buffer and `src` is a disjoint valid C string;
-        // when `n == 0`, `strncat` validates `dst` without reading `ct` (matching glibc and ASan).
         unsafe {
             let dst_ptr = dst.as_mut_ptr().cast::<c_char>();
             assert_eq!(strncat(dst_ptr, src.as_ptr(), 0), dst_ptr);
@@ -51,9 +44,6 @@ mod tests {
     #[test]
     fn test_strncat_null_s_zero_length() {
         expect_panic();
-        // # Safety
-        // `strncat` always validates `s` even when `n == 0` and triggers `asan_panic` (caught by
-        // `expect_panic()`).
         unsafe { strncat(null_mut(), c"a".as_ptr(), 0) };
         unreachable!();
     }

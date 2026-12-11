@@ -107,9 +107,6 @@ mod tests {
     #[test]
     fn atoi_test_underflow() {
         expect_panic();
-        // # Safety
-        // `c"-2147483649"` is a valid NUL-terminated C string literal; `expect_panic()` intercepts
-        // the expected ASan underflow panic.
         unsafe { atoi(c"-2147483649".as_ptr() as *const c_char) };
         unreachable!();
     }
@@ -118,21 +115,10 @@ mod tests {
     fn atoi_test_empty() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `c""` is a valid NUL-terminated empty C string literal.
         assert_eq!(unsafe { atoi(c"".as_ptr()) }, 0);
-        // # Safety
-        // `c"   \t\n"` is a valid NUL-terminated whitespace-only C string literal.
         assert_eq!(unsafe { atoi(c"   \t\n".as_ptr()) }, 0);
-        // # Safety
-        // `c"+"` is a valid NUL-terminated C string literal.
         assert_eq!(unsafe { atoi(c"+".as_ptr()) }, 0);
-        // # Safety
-        // `c"-"` is a valid NUL-terminated C string literal.
         assert_eq!(unsafe { atoi(c"-".as_ptr()) }, 0);
-        // # Safety
-        // `asan_alloc(3, 8)` allocates 3 tracked writable bytes initialized to `"42x"`, so `atoi`
-        // stops at `'x'` within the 3-byte allocation before `asan_dealloc` frees `buf`.
         unsafe {
             let buf = asan_alloc(3, 8) as *mut u8;
             core::slice::from_raw_parts_mut(buf, 3).copy_from_slice(b"42x");

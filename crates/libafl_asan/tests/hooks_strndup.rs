@@ -13,10 +13,6 @@ mod tests {
     fn test_strndup_bounds() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `asan_alloc(4, 8)` allocates 4 initialized bytes (`"abcd"`) for `strndup(..., 4)`, which
-        // returns a 5-byte NUL-terminated ASan allocation (`dup`) read via `from_raw_parts` and
-        // freed alongside `src` via `asan_dealloc`.
         unsafe {
             let src = asan_alloc(4, 8) as *mut u8;
             core::slice::from_raw_parts_mut(src, 4).copy_from_slice(b"abcd");
@@ -29,9 +25,6 @@ mod tests {
 
     #[test]
     fn test_strndup_cs_null_zero_length() {
-        // # Safety
-        // `strndup` does not dereference `cs` when `n == 0` and returns a 1-byte NUL-terminated
-        // buffer.
         let ret = unsafe { strndup(null() as *const c_char, 0x0) };
         assert_ne!(ret, null_mut());
         assert_eq!(unsafe { *ret }, 0);

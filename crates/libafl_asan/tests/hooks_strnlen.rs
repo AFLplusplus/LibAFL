@@ -28,9 +28,6 @@ mod tests {
     #[test]
     fn test_strnlen_full() {
         let data = c"abcdefghij";
-        // # Safety
-        // `data` is a valid NUL-terminated C string literal readable for `data.count_bytes()`
-        // bytes.
         let ret = unsafe { strnlen(data.as_ptr() as *const c_char, data.count_bytes()) };
         assert_eq!(ret, 10);
     }
@@ -39,13 +36,7 @@ mod tests {
     fn test_strnlen_bounded() {
         use libafl_asan::{asan_alloc, asan_dealloc};
 
-        // # Safety
-        // `c"abcdefghij"` is a valid 10-byte C string literal, so reading at most 5 bytes is
-        // in-bounds.
         assert_eq!(unsafe { strnlen(c"abcdefghij".as_ptr(), 5) }, 5);
-        // # Safety
-        // `asan_alloc(4, 8)` allocates 4 bytes initialized to `"abcd"`, so `strnlen(..., 4)` reads
-        // at most those 4 bytes before `asan_dealloc` frees `exact`.
         unsafe {
             let exact = asan_alloc(4, 8) as *mut u8;
             core::slice::from_raw_parts_mut(exact, 4).copy_from_slice(b"abcd");

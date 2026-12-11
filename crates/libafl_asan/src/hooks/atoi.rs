@@ -4,20 +4,12 @@ use log::trace;
 
 use crate::{asan_load, asan_panic};
 
-/// # Safety
-/// If `s` is non-null, it must point to readable memory within a single allocation up through
-/// the first non-digit byte following optional whitespace and sign (e.g., a NUL-terminated C
-/// string), and the ASan runtime must be initialized.
 pub(super) unsafe fn parse_c_int(
     s: *const c_char,
     max_pos: u64,
     null_msg: &'static CStr,
     overflow_msg: &'static CStr,
 ) -> i64 {
-    // # Safety
-    // `null_msg` and `overflow_msg` are static `CStr`s with valid NUL-terminated pointers. Once
-    // `s` is checked non-null, the caller guarantees `bytes.add(i)` stays within readable memory
-    // through the terminating non-digit byte, and `asan_load` checks the `i`-byte read range.
     unsafe {
         if s.is_null() {
             asan_panic(null_msg.as_ptr());
@@ -72,14 +64,9 @@ pub(super) unsafe fn parse_c_int(
 }
 
 /// # Safety
-/// If `s` is non-null, it must point to a valid NUL-terminated C string (or readable bytes up
-/// through the first non-digit character after optional whitespace and sign) under an
-/// initialized ASan runtime.
+/// See man pages
 #[unsafe(export_name = "patch_atoi")]
 pub unsafe extern "C" fn atoi(s: *const c_char) -> c_int {
-    // # Safety
-    // Forwards `s` under `atoi`'s caller precondition with `c_int::MAX` bounds and static NUL-
-    // terminated `CStr` panic messages to `parse_c_int`.
     unsafe {
         trace!("atoi - s: {s:p}");
         parse_c_int(
