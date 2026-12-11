@@ -3,35 +3,47 @@
    --------------------------------------------------
 
    Written by Dongjia Zhang <toka@aflplus.plus>
+   Based on AFL++'s afl-llvm-dict2file.so.cc by Marc Heuse <mh@mh-sec.de>
 
-   Copyright 2022-2023 AFLplusplus Project. All rights reserved.
+   Copyright 2019-2024 AFLplusplus Project. All rights reserved.
+   Modifications Copyright 2022-2026 The LibAFL Authors.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
    You may obtain a copy of the License at:
 
-     http://www.apache.org/licenses/LICENSE-2.0
+     https://www.apache.org/licenses/LICENSE-2.0
+
+   SPDX-License-Identifier: Apache-2.0
 
 */
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #ifndef _WIN32
   #include <unistd.h>
-  #include <sys/time.h>
 #else
   #include <io.h>
+  #include <sys/stat.h>
 #endif
-#include <string.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <ctype.h>
 
-#include <list>
+#include <algorithm>
+#include <optional>
 #include <string>
-#include <fstream>
-#include <set>
+#include <vector>
+
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include "common-llvm.h"
 
@@ -39,28 +51,203 @@
   #define O_DSYNC O_SYNC
 #endif
 
-// The max length of a token
-#define MAX_AUTO_EXTRA 32
-
-#define USE_AUTO_EXTRAS 4096
-#define MAX_AUTO_EXTRAS (USE_AUTO_EXTRAS * 8)
-
-#include <iostream>
-
 using namespace llvm;
 
 namespace {
 
-class AutoTokensPass : public PassInfoMixin<AutoTokensPass> {
- public:
-  AutoTokensPass() {
+constexpr size_t kMaxAutoExtra = 32;
+constexpr size_t kMaxAutoExtras = 4096 * 8;
+constexpr size_t kMaxSectionBytes = 0xfffff0;
+
+enum class RoutineKind {
+  None,
+  Memcmp,
+  Strcmp,
+  Strcasecmp,
+  Strncmp,
+  Strncasecmp,
+  Strstr,
+  GStrstrLen,
+  Strnstr,
+  Memmem,
+  StdString,
+};
+
+RoutineKind classifyRoutine(StringRef Name, FunctionType *FT,
+                            PointerType *PtrTy) {
+  RoutineKind Kind =
+      StringSwitch<RoutineKind>(Name)
+          .Cases("memcmp", "bcmp", "CRYPTO_memcmp", "OPENSSL_memcmp",
+                 "memcmp_const_time", "memcmpct", RoutineKind::Memcmp)
+          .Cases("strcmp", "xmlStrcmp", "xmlStrEqual", "g_strcmp0",
+                 "curl_strequal", "strcsequal", "g_str_has_prefix",
+                 "g_str_has_suffix", RoutineKind::Strcmp)
+          .Cases("strcasecmp", "stricmp", "_stricmp", "ap_cstr_casecmp",
+                 "apr_cstr_casecmp", "OPENSSL_strcasecmp", "xmlStrcasecmp",
+                 RoutineKind::Strcasecmp)
+          .Cases("g_strcasecmp", "g_ascii_strcasecmp", "Curl_strcasecompare",
+                 "Curl_safe_strcasecompare", "cmsstrcasecmp", "sqlite3_stricmp",
+                 "sqlite3StrICmp", RoutineKind::Strcasecmp)
+          .Cases("strncmp", "xmlStrncmp", "curl_strnequal",
+                 RoutineKind::Strncmp)
+          .Cases("strncasecmp", "strnicmp", "_strnicmp", "ap_cstr_casecmpn",
+                 "apr_cstr_casecmpn", "OPENSSL_strncasecmp",
+                 RoutineKind::Strncasecmp)
+          .Cases("xmlStrncasecmp", "g_ascii_strncasecmp",
+                 "Curl_strncasecompare", "g_strncasecmp", "sqlite3_strnicmp",
+                 RoutineKind::Strncasecmp)
+          .Cases("strstr", "strcasestr", "ap_strcasestr", "xmlStrstr",
+                 "xmlStrcasestr", RoutineKind::Strstr)
+          .Case("g_strstr_len", RoutineKind::GStrstrLen)
+          .Case("strnstr", RoutineKind::Strnstr)
+          .Case("memmem", RoutineKind::Memmem)
+          .Default(RoutineKind::None);
+
+  if (Kind == RoutineKind::None && Name.contains("basic_string") &&
+      (Name.contains("compare") || Name.contains("find"))) {
+    Kind = RoutineKind::StdString;
   }
 
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+  const unsigned N = FT->getNumParams();
+  auto isPtr = [&](unsigned i) { return FT->getParamType(i)->isPointerTy(); };
+  auto isInt = [&](unsigned i) { return FT->getParamType(i)->isIntegerTy(); };
+  auto isP0 = [&](unsigned i) { return FT->getParamType(i) == PtrTy; };
+  const bool retI32 = FT->getReturnType()->isIntegerTy(32);
+  const bool retPtr = FT->getReturnType()->isPointerTy();
 
- protected:
- private:
-  std::vector<std::string> dictionary;
+  bool ok = false;
+  switch (Kind) {
+    case RoutineKind::Strcmp:
+    case RoutineKind::Strcasecmp:
+      ok = N == 2 && retI32 && isP0(0) && isP0(1);
+      break;
+    case RoutineKind::Memcmp:
+      ok = N == 3 && retI32 && isPtr(0) && isPtr(1) && isInt(2);
+      break;
+    case RoutineKind::Strncmp:
+    case RoutineKind::Strncasecmp:
+      ok = N == 3 && retI32 && isP0(0) && isP0(1) && isInt(2);
+      break;
+    case RoutineKind::Strstr:
+      ok = N == 2 && isPtr(0) && isPtr(1);
+      break;
+    case RoutineKind::GStrstrLen:
+      ok = N == 3 && retPtr && isPtr(0) && isInt(1) && isPtr(2);
+      break;
+    case RoutineKind::Strnstr:
+      ok = N == 3 && retPtr && isPtr(0) && isPtr(1) && isInt(2);
+      break;
+    case RoutineKind::Memmem:
+      ok = N == 4 && retPtr && isPtr(0) && isInt(1) && isPtr(2) && isInt(3);
+      break;
+    case RoutineKind::StdString:
+      ok = N >= 2 && isPtr(0) && isPtr(1);
+      break;
+    case RoutineKind::None:
+      break;
+  }
+  return ok ? Kind : RoutineKind::None;
+}
+
+Value *stripZeroIndexGEPs(Value *V) {
+  V = V->stripPointerCasts();
+  while (auto *GEP = dyn_cast<GEPOperator>(V)) {
+    if (!GEP->hasAllZeroIndices()) { break; }
+    V = GEP->getPointerOperand()->stripPointerCasts();
+  }
+  return V;
+}
+
+bool extractGlobalDataArray(Value *V, const DataLayout &DL, std::string &Out) {
+  APInt  Offset(DL.getIndexTypeSizeInBits(V->getType()), 0);
+  Value *Base = V->stripAndAccumulateConstantOffsets(DL, Offset, true);
+  auto  *Var = dyn_cast<GlobalVariable>(Base);
+  if (!Var || !Var->isConstant() || !Var->hasDefinitiveInitializer()) {
+    return false;
+  }
+  auto *Array = dyn_cast<ConstantDataArray>(Var->getInitializer());
+  if (!Array || Array->getElementByteSize() != 1) { return false; }
+
+  StringRef Raw = Array->getRawDataValues();
+  if (Offset.isNegative() || Offset.getZExtValue() >= Raw.size()) {
+    return false;
+  }
+  Out = Raw.drop_front(static_cast<size_t>(Offset.getZExtValue())).str();
+  return !Out.empty();
+}
+
+bool extractConstantBytes(Value *V, bool AllowConstStr, bool TrimAtNul,
+                          const DataLayout                     &DL,
+                          const DenseMap<Value *, std::string> &ValueMap,
+                          std::string                          &Out) {
+  if (!AllowConstStr) { return false; }
+
+  // Check the bool return value because getConstantStringInfo does not clear
+  // TmpStr on failure.
+  StringRef TmpStr;
+  if (getConstantStringInfo(V, TmpStr, TrimAtNul) && !TmpStr.empty()) {
+    Out = TmpStr.str();
+    return true;
+  }
+
+  if (extractGlobalDataArray(V, DL, Out)) { return true; }
+
+  auto It = ValueMap.find(stripZeroIndexGEPs(V));
+  if (It != ValueMap.end() && !It->second.empty()) {
+    Out = It->second;
+    return true;
+  }
+
+  return false;
+}
+
+void writeAllOrFatal(int fd, const char *data, size_t len) {
+  size_t written = 0;
+  while (written < len) {
+#ifndef _WIN32
+    ssize_t n = write(fd, data + written, len - written);
+    if (n < 0 && errno == EINTR) { continue; }
+#else
+    int n =
+        _write(fd, data + written, static_cast<unsigned int>(len - written));
+#endif
+    if (n <= 0) { FATAL("Could not write to the dictionary file"); }
+    written += static_cast<size_t>(n);
+  }
+}
+
+void appendDictLine(std::string &out, const uint8_t *mem, uint32_t len) {
+  out.push_back('"');
+  bool binary = false;
+  char tmp[8];
+  for (uint32_t i = 0; i < len; ++i) {
+    unsigned char ch = mem[i];
+    if (isprint(ch) && ch != '\\' && ch != '"') {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      if (i + 1 != len || ch != 0 || binary || len == 4 || len == 8) {
+        snprintf(tmp, sizeof(tmp), "\\x%02x", static_cast<unsigned int>(ch));
+        out.append(tmp);
+      }
+      binary = true;
+    }
+  }
+  out.append("\"\n");
+}
+
+void encodeIntTargetOrder(uint64_t val, uint32_t len, bool isLE,
+                          uint8_t (&buf)[8]) {
+  for (uint32_t i = 0; i < len; ++i) {
+    uint32_t shift = 8 * (isLE ? i : (len - 1 - i));
+    buf[i] = static_cast<uint8_t>(val >> shift);
+  }
+}
+
+class AutoTokensPass : public PassInfoMixin<AutoTokensPass> {
+ public:
+  AutoTokensPass() = default;
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &);
 };
 
 }  // namespace
@@ -68,495 +255,268 @@ class AutoTokensPass : public PassInfoMixin<AutoTokensPass> {
 extern "C" ::llvm::PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "AutoTokensPass", "v0.1",
-          /* lambda to insert our pass into the pass pipeline. */
           [](PassBuilder &PB) {
-            PB.registerOptimizerLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel OL
+            PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
+                                                  OptimizationLevel
 #if LLVM_VERSION_MAJOR >= 20
-                   ,
-                   ThinOrFullLTOPhase Phase
+                                                  ,
+                                                  ThinOrFullLTOPhase Phase
 #endif
-                ) { MPM.addPass(AutoTokensPass()); });
+                                               ) {
+#if LLVM_VERSION_MAJOR >= 20
+              if (Phase == ThinOrFullLTOPhase::ThinLTOPostLink ||
+                  Phase == ThinOrFullLTOPhase::FullLTOPostLink) {
+                return;
+              }
+#endif
+              MPM.addPass(AutoTokensPass());
+            });
           }};
 }
 
-void dict2file(int fd, uint8_t *mem, uint32_t len) {
-  uint32_t i, j, binary = 0;
-  char     line[MAX_AUTO_EXTRA * 8], tmp[8];
+PreservedAnalyses AutoTokensPass::run(Module &M, ModuleAnalysisManager &) {
+  DenseMap<Value *, std::string> valueMap;
+  std::vector<std::string>       dictionary;
+  std::string                    fileBuffer;
 
-  strcpy(line, "\"");
-  j = 1;
-  for (i = 0; i < len; i++) {
-    if (isprint(mem[i]) && mem[i] != '\\' && mem[i] != '"') {
-      line[j++] = mem[i];
+  const bool  handleMain = getenv("AFL_LLVM_DICT2FILE_NO_MAIN") == nullptr;
+  const char *dictPath = getenv("AFL_LLVM_DICT2FILE");
+  const bool  useFile = dictPath != nullptr && sys::path::is_absolute(dictPath);
+  const DataLayout &DL = M.getDataLayout();
+  const bool        isLE = DL.isLittleEndian();
+  PointerType      *PtrTy = PointerType::get(M.getContext(), 0);
 
+  auto emitToken = [&](const uint8_t *data, uint32_t len) {
+    if (useFile) {
+      appendDictLine(fileBuffer, data, len);
     } else {
-      if (i + 1 != len || mem[i] != 0 || binary || len == 4 || len == 8) {
-        line[j] = 0;
-        sprintf(tmp, "\\x%02x", (uint8_t)mem[i]);
-        strcat(line, tmp);
-        j = strlen(line);
-      }
-
-      binary = 1;
+      dictionary.emplace_back(reinterpret_cast<const char *>(data), len);
     }
-  }
-
-  line[j] = 0;
-  strcat(line, "\"\n");
-  if (write(fd, line, strlen(line)) <= 0) {
-    FATAL("Could not write to the dictionary file");
-  }
-#ifndef _WIN32
-  fsync(fd);
-#endif
-}
-
-PreservedAnalyses AutoTokensPass::run(Module &M, ModuleAnalysisManager &MAM) {
-  DenseMap<Value *, std::string *> valueMap;
-  char                            *ptr;
-  int                              fd, found = 0;
-  bool                             use_file = true;
-
-  /* Show a banner */
-  setvbuf(stdout, NULL, _IONBF, 0);
-
-  ptr = getenv("AFL_LLVM_DICT2FILE");
-
-  if (!ptr || *ptr != '/') {
-    // fprintf(stderr, "AFL_LLVM_DICT2FILE is not set to an absolute path:
-    // %s\n", ptr); fprintf(stderr, "Writing tokens into libafl_tokens
-    // section\n");
-
-    use_file = false;
-  }
-
-  if (use_file) {
-#ifndef _WIN32
-    if ((fd = open(ptr, O_WRONLY | O_APPEND | O_CREAT | O_DSYNC, 0644)) < 0)
-#else
-    if ((fd = open(ptr, O_WRONLY | O_APPEND | O_CREAT, 0644)) < 0)
-#endif
-      FATAL("Could not open/create %s.", ptr);
-  }
-
-  /* Instrument all the things! */
+  };
 
   for (auto &F : M) {
-    if (isIgnoreFunction(&F)) { continue; }
-
-    /*  Some implementation notes.
-     *
-     *  We try to handle 3 cases:
-     *  - memcmp("foo", arg, 3) <- literal string
-     *  - static char globalvar[] = "foo";
-     *    memcmp(globalvar, arg, 3) <- global variable
-     *  - char localvar[] = "foo";
-     *    memcmp(locallvar, arg, 3) <- local variable
-     *
-     *  The local variable case is the hardest. We can only detect that
-     *  case if there is no reassignment or change in the variable.
-     *  And it might not work across llvm version.
-     *  What we do is hooking the initializer function for local variables
-     *  (llvm.memcpy.p0i8.p0i8.i64) and note the string and the assigned
-     *  variable. And if that variable is then used in a compare function
-     *  we use that noted string.
-     *  This seems not to work for tokens that have a size <= 4 :-(
-     *
-     *  - if the compared length is smaller than the string length we
-     *    save the full string. This is likely better for fuzzing but
-     *    might be wrong in a few cases depending on optimizers
-     *
-     *  - not using StringRef because there is a bug in the llvm 11
-     *    checkout I am using which sometimes points to wrong strings
-     *
-     *  Over and out. Took me a full day. damn. mh/vh
-     */
+    if (!handleMain && F.getName() == "main") { continue; }
+    if (isIgnoreFunction(&F) || F.empty()) { continue; }
 
     for (auto &BB : F) {
       for (auto &IN : BB) {
-        CallInst *callInst = nullptr;
-        CmpInst  *cmpInst = nullptr;
+        if (IN.getMetadata("afl.skip")) { continue; }
 
-        if ((cmpInst = dyn_cast<CmpInst>(&IN))) {
-          Value       *op = cmpInst->getOperand(1);
-          ConstantInt *ilen = dyn_cast<ConstantInt>(op);
+        if (auto *cmpInst = dyn_cast<ICmpInst>(&IN)) {
+          auto *ilen = dyn_cast<ConstantInt>(cmpInst->getOperand(1));
+          CmpInst::Predicate pred = cmpInst->getPredicate();
+          if (!ilen) {
+            ilen = dyn_cast<ConstantInt>(cmpInst->getOperand(0));
+            pred = cmpInst->getSwappedPredicate();
+          }
 
-          /* We skip > 64 bit integers. why? first because their value is
-             difficult to obtain, and second because clang does not support
-             literals > 64 bit (as of llvm 12) */
+          if (ilen && ilen->getValue().getActiveBits() <= 64) {
+            const unsigned bw = ilen->getBitWidth();
+            uint32_t       len = 0;
+            if (bw == 32) {
+              len = 4;
+            } else if (bw == 64) {
+              len = 8;
+            }
 
-          if (ilen && ilen->uge(0xffffffffffffffff) == false) {
-            uint64_t val2 = 0, val = ilen->getZExtValue();
-            uint32_t len = 0;
-            if (val > 0x10000 && val < 0xffffffff) { len = 4; }
-            if (val > 0x100000001 && val < 0xffffffffffffffff) { len = 8; }
-
-            if (len) {
-              auto c = cmpInst->getPredicate();
-
-              switch (c) {
-                case CmpInst::FCMP_OGT:  // fall through
-                case CmpInst::FCMP_OLE:  // fall through
-                case CmpInst::ICMP_SLE:  // fall through
+            const uint64_t val = ilen->getZExtValue();
+            const uint64_t widthMax =
+                (len == 4) ? 0xffffffffULL : 0xffffffffffffffffULL;
+            if (len != 0 && val >= 0x10000ULL && val < widthMax) {
+              // Two's-complement +1 / -1 is identical for signed and unsigned:
+              // GT/LE boundary sits at val + 1, LT/GE boundary sits at val - 1.
+              constexpr uint64_t      kLowWordMask = 0xffffULL;
+              std::optional<uint64_t> val2;
+              switch (pred) {
                 case CmpInst::ICMP_SGT:
-
-                  // signed comparison and it is a negative constant
-                  if ((len == 4 && (val & 80000000)) ||
-                      (len == 8 && (val & 8000000000000000))) {
-                    if ((val & 0xffff) != 1) { val2 = val - 1; }
-                    break;
-                  }
-
-                  // fall through
-
-                case CmpInst::FCMP_UGT:  // fall through
-                case CmpInst::FCMP_ULE:  // fall through
-                case CmpInst::ICMP_UGT:  // fall through
+                case CmpInst::ICMP_SLE:
+                case CmpInst::ICMP_UGT:
                 case CmpInst::ICMP_ULE:
-                  if ((val & 0xffff) != 0xfffe) val2 = val + 1;
-                  break;
-
-                case CmpInst::FCMP_OLT:  // fall through
-                case CmpInst::FCMP_OGE:  // fall through
-                case CmpInst::ICMP_SLT:  // fall through
-                case CmpInst::ICMP_SGE:
-
-                  // signed comparison and it is a negative constant
-                  if ((len == 4 && (val & 80000000)) ||
-                      (len == 8 && (val & 8000000000000000))) {
-                    if ((val & 0xffff) != 1) val2 = val - 1;
-                    break;
+                  if ((val & kLowWordMask) != 0xfffeULL && val < widthMax) {
+                    val2 = val + 1;
                   }
-
-                  // fall through
-
-                case CmpInst::FCMP_ULT:  // fall through
-                case CmpInst::FCMP_UGE:  // fall through
-                case CmpInst::ICMP_ULT:  // fall through
-                case CmpInst::ICMP_UGE:
-                  if ((val & 0xffff) != 1) val2 = val - 1;
                   break;
-
+                case CmpInst::ICMP_SLT:
+                case CmpInst::ICMP_SGE:
+                case CmpInst::ICMP_ULT:
+                case CmpInst::ICMP_UGE:
+                  if ((val & kLowWordMask) != 1 && val > 0) { val2 = val - 1; }
+                  break;
                 default:
-                  val2 = 0;
+                  break;
               }
 
-              if (use_file) {
-                dict2file(fd, (uint8_t *)&val, len);
-              } else {
-                dictionary.push_back(std::string((char *)&val, len));
-              }
-
-              found++;
+              uint8_t bytes[8];
+              encodeIntTargetOrder(val, len, isLE, bytes);
+              emitToken(bytes, len);
               if (val2) {
-                if (use_file) {
-                  dict2file(fd, (uint8_t *)&val2, len);
-                } else {
-                  dictionary.push_back(std::string((char *)&val2, len));
-                }
-                found++;
+                encodeIntTargetOrder(*val2, len, isLE, bytes);
+                emitToken(bytes, len);
               }
             }
           }
+          continue;
         }
 
-        if ((callInst = dyn_cast<CallInst>(&IN))) {
-          bool   isStrcmp = true;
-          bool   isMemcmp = true;
-          bool   isStrncmp = true;
-          bool   isStrcasecmp = true;
-          bool   isStrncasecmp = true;
-          bool   isIntMemcpy = true;
-          bool   isStdString = true;
-          bool   addedNull = false;
-          size_t optLen = 0;
+        // Invalidate tracked stack buffers overwritten by non-constant stores.
+        if (auto *storeInst = dyn_cast<StoreInst>(&IN)) {
+          valueMap.erase(stripZeroIndexGEPs(storeInst->getPointerOperand()));
+          continue;
+        }
 
-          Function *Callee = callInst->getCalledFunction();
-          if (!Callee) continue;
-          if (callInst->getCallingConv() != llvm::CallingConv::C) continue;
-          std::string FuncName = Callee->getName().str();
-          isStrcmp &= !FuncName.compare("strcmp");
-          isMemcmp &=
-              (!FuncName.compare("memcmp") || !FuncName.compare("bcmp"));
-          isStrncmp &= !FuncName.compare("strncmp");
-          isStrcasecmp &= !FuncName.compare("strcasecmp");
-          isStrncasecmp &= !FuncName.compare("strncasecmp");
-          isIntMemcpy &= !FuncName.compare("llvm.memcpy.p0i8.p0i8.i64");
-          isStdString &= ((FuncName.find("basic_string") != std::string::npos &&
-                           FuncName.find("compare") != std::string::npos) ||
-                          (FuncName.find("basic_string") != std::string::npos &&
-                           FuncName.find("find") != std::string::npos));
-
-          if (!isStrcmp && !isMemcmp && !isStrncmp && !isStrcasecmp &&
-              !isStrncasecmp && !isIntMemcpy && !isStdString)
-            continue;
-
-          /* Verify the strcmp/memcmp/strncmp/strcasecmp/strncasecmp function
-           * prototype */
-          FunctionType *FT = Callee->getFunctionType();
-
-          isStrcmp &=
-              FT->getNumParams() == 2 && FT->getReturnType()->isIntegerTy(32) &&
-              FT->getParamType(0) == FT->getParamType(1) &&
-              FT->getParamType(0) == PointerType::get(M.getContext(), 0);
-          isStrcasecmp &=
-              FT->getNumParams() == 2 && FT->getReturnType()->isIntegerTy(32) &&
-              FT->getParamType(0) == FT->getParamType(1) &&
-              FT->getParamType(0) == PointerType::get(M.getContext(), 0);
-          isMemcmp &= FT->getNumParams() == 3 &&
-                      FT->getReturnType()->isIntegerTy(32) &&
-                      FT->getParamType(0)->isPointerTy() &&
-                      FT->getParamType(1)->isPointerTy() &&
-                      FT->getParamType(2)->isIntegerTy();
-          isStrncmp &=
-              FT->getNumParams() == 3 && FT->getReturnType()->isIntegerTy(32) &&
-              FT->getParamType(0) == FT->getParamType(1) &&
-              FT->getParamType(0) == PointerType::get(M.getContext(), 0) &&
-              FT->getParamType(2)->isIntegerTy();
-          isStrncasecmp &=
-              FT->getNumParams() == 3 && FT->getReturnType()->isIntegerTy(32) &&
-              FT->getParamType(0) == FT->getParamType(1) &&
-              FT->getParamType(0) == PointerType::get(M.getContext(), 0) &&
-              FT->getParamType(2)->isIntegerTy();
-          isStdString &= FT->getNumParams() >= 2 &&
-                         FT->getParamType(0)->isPointerTy() &&
-                         FT->getParamType(1)->isPointerTy();
-
-          if (!isStrcmp && !isMemcmp && !isStrncmp && !isStrcasecmp &&
-              !isStrncasecmp && !isIntMemcpy && !isStdString)
-            continue;
-
-          /* is a str{n,}{case,}cmp/memcmp, check if we have
-           * str{case,}cmp(x, "const") or str{case,}cmp("const", x)
-           * strn{case,}cmp(x, "const", ..) or strn{case,}cmp("const", x, ..)
-           * memcmp(x, "const", ..) or memcmp("const", x, ..) */
-          Value *Str1P = callInst->getArgOperand(0),
-                *Str2P = callInst->getArgOperand(1);
-          std::string Str1, Str2;
-          StringRef   TmpStr;
-          bool        HasStr1;
-          getConstantStringInfo(Str1P, TmpStr);
-
-          if (TmpStr.empty()) {
-            HasStr1 = false;
-
-          } else {
-            HasStr1 = true;
-            Str1 = TmpStr.str();
-          }
-
-          bool HasStr2;
-          getConstantStringInfo(Str2P, TmpStr);
-          if (TmpStr.empty()) {
-            HasStr2 = false;
-
-          } else {
-            HasStr2 = true;
-            Str2 = TmpStr.str();
-          }
-
-          // we handle the 2nd parameter first because of llvm memcpy
-          if (!HasStr2) {
-            auto *Ptr = dyn_cast<ConstantExpr>(Str2P);
-            if (Ptr && Ptr->getOpcode() == Instruction::GetElementPtr) {
-              if (auto *Var = dyn_cast<GlobalVariable>(Ptr->getOperand(0))) {
-                if (Var->hasInitializer()) {
-                  if (auto *Array =
-                          dyn_cast<ConstantDataArray>(Var->getInitializer())) {
-                    HasStr2 = true;
-                    Str2 = Array->getRawDataValues().str();
+        // Track local stack buffer initializers copied from constant globals.
+        if (auto *memInst = dyn_cast<MemIntrinsic>(&IN)) {
+          Value *destKey = stripZeroIndexGEPs(memInst->getDest());
+          if (auto *transfer = dyn_cast<MemTransferInst>(memInst)) {
+            std::string srcStr;
+            if (extractConstantBytes(transfer->getSource(), true, false, DL,
+                                     valueMap, srcStr)) {
+              if (auto *ilen = dyn_cast<ConstantInt>(transfer->getLength())) {
+                if (ilen->getValue().getActiveBits() <= 64) {
+                  uint64_t copyLen = ilen->getZExtValue();
+                  if (srcStr.length() + 1 == copyLen) {
+                    srcStr.push_back('\0');
+                  } else if (copyLen < srcStr.length()) {
+                    srcStr.resize(static_cast<size_t>(copyLen));
                   }
                 }
               }
-            }
-          }
-
-          // for the internal memcpy routine we only care for the second
-          // parameter and are not reporting anything.
-          if (isIntMemcpy == true) {
-            if (HasStr2 == true) {
-              Value       *op2 = callInst->getArgOperand(2);
-              ConstantInt *ilen = dyn_cast<ConstantInt>(op2);
-              if (ilen) {
-                uint64_t literalLength = Str2.length();
-                uint64_t optLength = ilen->getZExtValue();
-                if (literalLength + 1 == optLength) {
-                  Str2.append("\0", 1);  // add null byte
-                }
-
-                if (optLength > Str2.length()) { optLength = Str2.length(); }
-              }
-
-              valueMap[Str1P] = new std::string(Str2);
+              valueMap[destKey] = std::move(srcStr);
               continue;
             }
-
-            continue;
           }
-
-          // Neither a literal nor a global variable?
-          // maybe it is a local variable that we saved
-          if (!HasStr2) {
-            std::string *strng = valueMap[Str2P];
-            if (strng && !strng->empty()) {
-              Str2 = *strng;
-              HasStr2 = true;
-            }
-          }
-
-          if (!HasStr1) {
-            auto Ptr = dyn_cast<ConstantExpr>(Str1P);
-
-            if (Ptr && Ptr->getOpcode() == Instruction::GetElementPtr) {
-              if (auto *Var = dyn_cast<GlobalVariable>(Ptr->getOperand(0))) {
-                if (Var->hasInitializer()) {
-                  if (auto *Array =
-                          dyn_cast<ConstantDataArray>(Var->getInitializer())) {
-                    HasStr1 = true;
-                    Str1 = Array->getRawDataValues().str();
-                  }
-                }
-              }
-            }
-          }
-
-          // Neither a literal nor a global variable?
-          // maybe it is a local variable that we saved
-          if (!HasStr1) {
-            std::string *strng = valueMap[Str1P];
-            if (strng && !strng->empty()) {
-              Str1 = *strng;
-              HasStr1 = true;
-            }
-          }
-
-          /* handle cases of one string is const, one string is variable */
-          if (!(HasStr1 ^ HasStr2)) continue;
-
-          std::string thestring;
-
-          if (HasStr1)
-            thestring = Str1;
-          else
-            thestring = Str2;
-
-          optLen = thestring.length();
-
-          if (optLen < 2 || (optLen == 2 && !thestring[1])) { continue; }
-
-          if (isMemcmp || isStrncmp || isStrncasecmp) {
-            Value       *op2 = callInst->getArgOperand(2);
-            ConstantInt *ilen = dyn_cast<ConstantInt>(op2);
-
-            if (!ilen) {
-              op2 = callInst->getArgOperand(1);
-              ilen = dyn_cast<ConstantInt>(op2);
-            }
-
-            if (ilen) {
-              uint64_t literalLength = optLen;
-              optLen = ilen->getZExtValue();
-              if (optLen > thestring.length()) { optLen = thestring.length(); }
-              if (optLen < 2) { continue; }
-              if (literalLength + 1 == optLen) {  // add null byte
-                thestring.append("\0", 1);
-                addedNull = true;
-              }
-            }
-          }
-
-          // add null byte if this is a string compare function and a null
-          // was not already added
-          if (!isMemcmp) {
-            if (addedNull == false && thestring[optLen - 1] != '\0') {
-              thestring.append("\0", 1);  // add null byte
-              optLen++;
-            }
-
-            if (!isStdString) {
-              // ensure we do not have garbage
-              size_t offset = thestring.find('\0', 0);
-              if (offset + 1 < optLen) optLen = offset + 1;
-              thestring = thestring.substr(0, optLen);
-            }
-          }
-
-          // we take the longer string, even if the compare was to a
-          // shorter part. Note that depending on the optimizer of the
-          // compiler this can be wrong, but it is more likely that this
-          // is helping the fuzzer
-          if (optLen != thestring.length()) optLen = thestring.length();
-          if (optLen > MAX_AUTO_EXTRA) optLen = MAX_AUTO_EXTRA;
-          if (optLen < 3)  // too short? skip
-            continue;
-
-          ptr = (char *)thestring.c_str();
-
-          if (use_file) {
-            dict2file(fd, (uint8_t *)ptr, optLen);
-          } else {
-            dictionary.push_back(thestring.substr(0, optLen));
-          }
-          found++;
+          valueMap.erase(destKey);
+          continue;
         }
+
+        auto *callBase = dyn_cast<CallBase>(&IN);
+        if (!callBase) { continue; }
+
+        Function *Callee = callBase->getCalledFunction();
+        if (!Callee || Callee->isIntrinsic()) { continue; }
+        if (callBase->getCallingConv() != CallingConv::C) { continue; }
+
+        RoutineKind kind = classifyRoutine(Callee->getName(),
+                                           Callee->getFunctionType(), PtrTy);
+        if (kind == RoutineKind::None) { continue; }
+
+        const bool isSubstring =
+            kind == RoutineKind::Strstr || kind == RoutineKind::GStrstrLen ||
+            kind == RoutineKind::Strnstr || kind == RoutineKind::Memmem;
+        const bool isBinary = kind == RoutineKind::Memcmp ||
+                              kind == RoutineKind::Memmem ||
+                              kind == RoutineKind::StdString;
+        const bool isCmpString =
+            kind == RoutineKind::Strcmp || kind == RoutineKind::Strcasecmp ||
+            kind == RoutineKind::Strncmp || kind == RoutineKind::Strncasecmp;
+
+        Value *Str1P = callBase->getArgOperand(0);
+        Value *Str2P =
+            (kind == RoutineKind::GStrstrLen || kind == RoutineKind::Memmem)
+                ? callBase->getArgOperand(2)
+                : callBase->getArgOperand(1);
+
+        std::string Str1;
+        std::string Str2;
+        bool HasStr1 = extractConstantBytes(Str1P, !isSubstring, !isBinary, DL,
+                                            valueMap, Str1);
+        bool HasStr2 =
+            extractConstantBytes(Str2P, true, !isBinary, DL, valueMap, Str2);
+
+        if (!(HasStr1 ^ HasStr2)) { continue; }
+
+        std::string thestring = HasStr1 ? std::move(Str1) : std::move(Str2);
+        if (thestring.length() < 2 ||
+            (thestring.length() == 2 && thestring[1] == '\0')) {
+          continue;
+        }
+
+        if (kind == RoutineKind::Memcmp || kind == RoutineKind::Strncmp ||
+            kind == RoutineKind::Strncasecmp || kind == RoutineKind::Memmem) {
+          unsigned lenArgIdx = (kind == RoutineKind::Memmem) ? 3 : 2;
+          if (auto *ilen =
+                  dyn_cast<ConstantInt>(callBase->getArgOperand(lenArgIdx))) {
+            if (ilen->getValue().getActiveBits() <= 64) {
+              uint64_t cmpLen = ilen->getZExtValue();
+              if (cmpLen < 2) { continue; }
+              if (isBinary && cmpLen < thestring.length()) {
+                thestring.resize(static_cast<size_t>(cmpLen));
+              } else if (thestring.length() + 1 == cmpLen) {
+                thestring.push_back('\0');
+              }
+            }
+          }
+        }
+
+        if (!isBinary) {
+          size_t nulPos = thestring.find('\0');
+          if (nulPos != std::string::npos) {
+            thestring.resize(isCmpString ? (nulPos + 1) : nulPos);
+          } else if (isCmpString) {
+            thestring.push_back('\0');
+          }
+        }
+
+        size_t optLen = std::min(thestring.length(), kMaxAutoExtra);
+        if (optLen < 3) { continue; }
+
+        emitToken(reinterpret_cast<const uint8_t *>(thestring.data()),
+                  static_cast<uint32_t>(optLen));
       }
     }
   }
 
-  if (use_file) {
-    close(fd);
-    auto PA = PreservedAnalyses::all();
-    return PA;
-  }
-
-  LLVMContext &Ctx = M.getContext();
-
-  if (dictionary.size()) {
-    size_t memlen = 0, count = 0, offset = 0;
-
-    // sort and unique the dictionary
-    std::sort(dictionary.begin(), dictionary.end());
-    auto last = std::unique(dictionary.begin(), dictionary.end());
-    dictionary.erase(last, dictionary.end());
-
-    for (auto token : dictionary) {
-      memlen += token.length();
-      count++;
-    }
-
-    if (count) {
-      auto ptrhld = std::unique_ptr<char[]>(new char[memlen + count]);
-
-      count = 0;
-
-      for (auto token : dictionary) {
-        if (offset + token.length() < 0xfffff0 && count < MAX_AUTO_EXTRAS) {
-          // This lenght is guranteed to be < MAX_AUTO_EXTRA
-          ptrhld.get()[offset++] = (uint8_t)token.length();
-          memcpy(ptrhld.get() + offset, token.c_str(), token.length());
-          offset += token.length();
-          count++;
-        }
-      }
-
-      // Type
-      ArrayType *arrayTy = ArrayType::get(IntegerType::get(Ctx, 8), offset);
-      // The actual dict
-      GlobalVariable *dict = new GlobalVariable(
-          M, arrayTy, true, GlobalVariable::WeakAnyLinkage,
-          ConstantDataArray::get(Ctx,
-                                 *(new ArrayRef<char>(ptrhld.get(), offset))),
-          "libafl_dictionary_" + M.getName());
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
-    defined(__OpenBSD__) || defined(__DragonFly__)
-      dict->setSection("libafl_token");
-#elif defined(__APPLE__)
-      dict->setSection("__DATA,__libafl_token");
+  if (useFile) {
+    if (!fileBuffer.empty()) {
+#ifndef _WIN32
+      int fd = open(dictPath, O_WRONLY | O_APPEND | O_CREAT | O_DSYNC, 0644);
+#else
+      int fd = _open(dictPath, _O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY,
+                     _S_IREAD | _S_IWRITE);
+#endif
+      if (fd < 0) { FATAL("Could not open/create %s.", dictPath); }
+      writeAllOrFatal(fd, fileBuffer.data(), fileBuffer.size());
+#ifndef _WIN32
+      if (close(fd) != 0) { FATAL("Could not close the dictionary file"); }
+#else
+      if (_close(fd) != 0) { FATAL("Could not close the dictionary file"); }
 #endif
     }
+    return PreservedAnalyses::all();
   }
 
-  auto PA = PreservedAnalyses::all();
-  return PA;
+  if (dictionary.empty()) { return PreservedAnalyses::all(); }
+
+  std::sort(dictionary.begin(), dictionary.end());
+  dictionary.erase(std::unique(dictionary.begin(), dictionary.end()),
+                   dictionary.end());
+
+  std::string blob;
+  size_t      count = 0;
+  for (const auto &token : dictionary) {
+    if (blob.size() + 1 + token.length() < kMaxSectionBytes &&
+        count < kMaxAutoExtras) {
+      blob.push_back(static_cast<char>(static_cast<uint8_t>(token.length())));
+      blob.append(token);
+      ++count;
+    }
+  }
+
+  if (blob.empty()) { return PreservedAnalyses::all(); }
+
+  LLVMContext &Ctx = M.getContext();
+  Constant    *init = ConstantDataArray::getString(Ctx, blob, false);
+  auto        *dict =
+      new GlobalVariable(M, init->getType(), true, GlobalValue::PrivateLinkage,
+                         init, "libafl_dictionary_" + M.getName());
+  dict->setAlignment(Align(1));
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
+  dict->setSection("libafl_token");
+#elif defined(__APPLE__)
+  dict->setSection("__DATA,__libafl_token");
+#endif
+  appendToCompilerUsed(M, {dict});
+
+  return PreservedAnalyses::none();
 }
