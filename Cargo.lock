@@ -2754,7 +2754,6 @@ dependencies = [
  "static_assertions",
  "tuple_list",
  "tuple_list_ex",
- "uds",
  "wide",
  "winapi",
  "windows 0.62.2",
@@ -5105,7 +5104,6 @@ dependencies = [
  "rustversion",
  "serde",
  "serial_test",
- "uds",
  "uuid",
  "windows 0.62.2",
 ]
@@ -5969,15 +5967,6 @@ name = "typewit"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "214ca0b2191785cbc06209b9ca1861e048e39b5ba33574b3cedd58363d5bb5f6"
-
-[[package]]
-name = "uds"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "885c31f06fce836457fe3ef09a59f83fe8db95d270b11cd78f40a4666c4d1661"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "unicase"
