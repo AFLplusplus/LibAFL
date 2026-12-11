@@ -46,7 +46,7 @@ use crate::utils::{AccessType, operand_details};
 #[cfg(target_arch = "aarch64")]
 use crate::utils::{instruction_width, writer_register};
 use crate::{
-    allocator::Allocator,
+    allocator::{Allocator, ReleaseError},
     asan::errors::{ASAN_ERRORS, AsanError, AsanErrors, AsanReadWriteError},
     helper::{FridaRuntime, SkipRange},
     utils::disas_count,
@@ -426,6 +426,34 @@ impl AsanRuntime {
     /// Gets the allocator (mutable)
     pub fn allocator_mut(&mut self) -> MutexGuard<'_, Allocator> {
         self.allocator.lock().unwrap()
+    }
+
+    /// Releases an allocation and reports any misuse once the allocator lock is released.
+    ///
+    /// # Safety
+    /// See [`Allocator::release`].
+    pub unsafe fn release(&mut self, ptr: *mut c_void) {
+        let error = unsafe { self.allocator_mut().release(ptr) };
+        if let Some(error) = error {
+            Self::report_release_error(error);
+        }
+    }
+
+    /// Reports a misuse found by [`Allocator::release`], panicking unless the runtime
+    /// continues on errors. Call it without holding the allocator lock.
+    pub fn report_release_error(error: ReleaseError) {
+        let error = match error {
+            ReleaseError::UnallocatedFree(ptr) => {
+                AsanError::UnallocatedFree((ptr, Backtrace::new()))
+            }
+            ReleaseError::DoubleFree(ptr, metadata) => {
+                AsanError::DoubleFree((ptr, metadata, Backtrace::new()))
+            }
+        };
+        #[allow(clippy::manual_assert)]
+        if AsanErrors::get_mut_blocking().report_error(error) {
+            panic!("ASAN: Crashing target!");
+        }
     }
 
     /// Check if the test leaked any memory and report it if so.
@@ -3457,5 +3485,63 @@ impl Default for AsanRuntime {
             hooks_enabled: false,
             // thread_in_hook: ThreadLocal::new(|| Cell::new(false)),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use core::{
+        panic::AssertUnwindSafe,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use std::{panic, sync::Mutex};
+
+    use clap::Parser;
+    use frida_gum::Gum;
+    use libafl_bolts::cli::FuzzerOptions;
+    use serial_test::serial;
+
+    use super::AsanRuntime;
+    use crate::{allocator::Allocator, asan::errors::AsanErrors};
+
+    /// Saving the crash after an address sanitizer panic needs other threads to get through the
+    /// allocator hooks, so the panic for a double free must not happen while the allocator lock
+    /// is held.
+    #[test]
+    #[serial]
+    fn double_free_panics_without_holding_the_allocator_lock() {
+        static LOCK_FREE_DURING_PANIC: AtomicBool = AtomicBool::new(false);
+
+        crate::tests::GUM.get_or_init(Gum::obtain);
+        let options = FuzzerOptions::try_parse_from(["libafl_frida_test", "-A"]).unwrap();
+        let mut runtime = AsanRuntime::new(&options);
+        runtime.allocator_mut().init();
+        let ptr = unsafe { runtime.allocator_mut().alloc(32, 8) };
+        unsafe { runtime.release(ptr) };
+
+        AsanErrors::get_mut_blocking().set_continue_on_error(false);
+        let allocator = core::ptr::from_ref(&runtime.allocator) as usize;
+        let previous_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |_| {
+            let allocator = unsafe { &*(allocator as *const Mutex<Allocator>) };
+            LOCK_FREE_DURING_PANIC.store(allocator.try_lock().is_ok(), Ordering::SeqCst);
+        }));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe { runtime.release(ptr) }));
+        panic::set_hook(previous_hook);
+
+        let mut errors = AsanErrors::get_mut_blocking();
+        let description = errors
+            .errors
+            .last()
+            .map(|error| error.description().to_owned());
+        errors.clear();
+        errors.set_continue_on_error(true);
+        drop(errors);
+
+        assert!(result.is_err(), "a double free should panic");
+        assert_eq!(description.as_deref(), Some("double-free"));
+        assert!(
+            LOCK_FREE_DURING_PANIC.load(Ordering::SeqCst),
+            "the allocator lock was held during the panic"
+        );
     }
 }
