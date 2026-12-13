@@ -82,6 +82,9 @@ fn main() {
         let mut cmd = std::process::Command::new(clangpp);
         let status = cmd
             .args(compiler.args())
+            // Keep `memcpy` and friends as calls into libc, which the runtime hooks, instead of
+            // compiler builtins that get expanded inline.
+            .arg("-fno-builtin")
             .arg("-shared")
             .arg("-fPIC")
             .arg("test_harness.cpp")
