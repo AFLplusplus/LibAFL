@@ -113,6 +113,19 @@ pub struct AllocationMetadata {
     pub is_malloc_zero: bool,
 }
 
+/// A misuse of the allocator found by [`Allocator::release`].
+///
+/// It is returned instead of reported because the caller holds the allocator lock: reporting
+/// resolves symbols and, unless the runtime continues on errors, panics to save the crash, and
+/// both of those need other threads to get through the allocator hooks.
+#[derive(Debug)]
+pub enum ReleaseError {
+    /// The address was not allocated by this allocator
+    UnallocatedFree(usize),
+    /// The allocation at the address was already released
+    DoubleFree(usize, AllocationMetadata),
+}
+
 impl Allocator {
     /// Creates a new [`Allocator`] (not supported on this platform!)
     #[cfg(not(any(
@@ -272,28 +285,20 @@ impl Allocator {
     }
 
     /// Releases the allocation at the given address.
+    ///
+    /// Returns the misuse it found, if any, for the caller to report once it has released
+    /// the allocator lock.
     #[expect(clippy::missing_safety_doc)]
-    pub unsafe fn release(&mut self, ptr: *mut c_void) {
+    #[must_use]
+    pub unsafe fn release(&mut self, ptr: *mut c_void) -> Option<ReleaseError> {
         // log::info!("releasing {:?}", ptr);
         let Some(metadata) = self.allocations.get_mut(&(ptr as usize)) else {
-            if !ptr.is_null()
-                && AsanErrors::get_mut_blocking()
-                    .report_error(AsanError::UnallocatedFree((ptr as usize, Backtrace::new())))
-            {
-                panic!("ASAN: Crashing target!");
-            }
-            return;
+            return (!ptr.is_null()).then_some(ReleaseError::UnallocatedFree(ptr as usize));
         };
 
-        if metadata.freed
-            && AsanErrors::get_mut_blocking().report_error(AsanError::DoubleFree((
-                ptr as usize,
-                metadata.clone(),
-                Backtrace::new(),
-            )))
-        {
-            panic!("ASAN: Crashing target!");
-        }
+        let error = metadata
+            .freed
+            .then(|| ReleaseError::DoubleFree(ptr as usize, metadata.clone()));
         let shadow_mapping_start = map_to_shadow!(self, ptr as usize);
 
         metadata.freed = true;
@@ -305,6 +310,7 @@ impl Allocator {
         unsafe {
             Self::poison(shadow_mapping_start, metadata.size);
         }
+        error
     }
 
     /// Finds the metadata for the allocation at the given address.
