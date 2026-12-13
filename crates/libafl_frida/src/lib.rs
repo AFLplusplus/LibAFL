@@ -353,7 +353,7 @@ impl Default for FridaOptions {
 #[cfg(test)]
 mod tests {
     use alloc::rc::Rc;
-    use core::{cell::RefCell, num::NonZero, time::Duration};
+    use core::{cell::RefCell, num::NonZero};
     use std::sync::OnceLock;
 
     use clap::Parser;
@@ -548,14 +548,18 @@ mod tests {
                             .fuzzer(&mut fuzzer)
                             .state(&mut state)
                             .event_mgr(&mut event_manager)
-                            // Printing a report symbolizes a backtrace under Stalker, which
-                            // can take longer than the default timeout
-                            .timeout(Duration::from_secs(120))
                             .build()
                             .unwrap(),
                         // &mut frida_helper,
                         Rc::clone(&frida_helper),
                     );
+                    // Without this Stalker also follows the hooks and their error reports,
+                    // which crashes on x86_64 machines with AVX-512
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        executor = executor
+                            .with_activation_target(*target_func as *const core::ffi::c_void);
+                    }
 
                     let mutator = HavocScheduledMutator::new(tuple_list!(BitFlipMutator::new()));
                     let mut stages = tuple_list!(StdMutationalStage::with_max_iterations(
