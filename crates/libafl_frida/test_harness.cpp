@@ -217,6 +217,16 @@ EXTERN int heap_oob_memcpy_write_avx(const uint8_t *_data, size_t _size) {
   return 0;
 }
 
+// Calls the function whose address is the input, so that tests can call back
+// into themselves from instrumented code.
+EXTERN int call_input_function(const uint8_t *data, size_t size) {
+  void (*function)(void);
+  if (size < sizeof(function)) { return 0; }
+  memcpy(&function, data, sizeof(function));
+  function();
+  return 0;
+}
+
 EXTERN int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   // abort();
   (void)data;
