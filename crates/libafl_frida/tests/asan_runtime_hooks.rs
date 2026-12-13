@@ -18,7 +18,8 @@ use std::{
 
 use clap::Parser;
 use frida_gum::{
-    Gum,
+    Gum, Process,
+    interceptor::{Interceptor, InvocationContext, InvocationListener},
     stalker::{NoneEventSink, Stalker},
 };
 use libafl_bolts::{
@@ -41,7 +42,7 @@ const PHASES: [&str; 6] = [
     "post_exec",
     "reporting an error",
     "running other threads",
-    "running the hooks without TLS",
+    "starting and ending threads",
 ];
 
 /// Index into [`PHASES`] of what the test thread is doing
@@ -54,15 +55,7 @@ const OTHER_THREADS: usize = 4;
 struct Outcome {
     out_of_bounds_reports: usize,
     other_threads_reports: usize,
-    #[cfg(target_arch = "x86_64")]
     without_tls: WithoutTls,
-}
-
-#[cfg(target_arch = "x86_64")]
-struct WithoutTls {
-    had_tls: bool,
-    allocated: bool,
-    reports: usize,
 }
 
 /// Allocates like the target does. The compiler knows `malloc` and `free`, and removes the
@@ -174,61 +167,83 @@ fn other_threads_keep_going_through_the_hooks(helper: &mut Helper) -> usize {
     take_reported_errors()
 }
 
-/// Runs `f` like a thread whose TLS is not set up, which is how the hooks get called while
-/// Windows starts or ends a thread. `f` must not access a thread local, so it can't panic.
-#[cfg(target_arch = "x86_64")]
-unsafe fn without_tls<R>(f: impl FnOnce() -> R) -> R {
-    use core::arch::asm;
+/// Counts the calls of a hooked function that come from a thread without TLS
+struct CallsWithoutTls(&'static AtomicUsize);
 
-    // `ThreadLocalStoragePointer` of the thread environment block, as `has_tls` reads it
-    let tls: usize;
-    unsafe {
-        asm!("mov {}, gs:[0x58]", out(reg) tls, options(nostack, preserves_flags));
-        asm!(
-            "mov qword ptr gs:[0x58], 0",
-            options(nostack, preserves_flags)
-        );
+impl InvocationListener for CallsWithoutTls {
+    fn on_enter(&mut self, _context: InvocationContext) {
+        if !libafl_bolts::has_tls() {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
-    let ret = f();
-    unsafe {
-        asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
-    }
-    ret
+
+    fn on_leave(&mut self, _context: InvocationContext) {}
 }
 
-/// What [`hooks_run_without_tls`] does without TLS. It is not inlined, as the compiler would
-/// reuse the address of `ASAN_IN_HOOK` that it got while the thread had its TLS.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn free_without_tls(managed: *mut c_void) -> (bool, *mut c_void) {
-    let had_tls = libafl_bolts::has_tls();
-    let in_runtime = AsanInHookGuard::new();
-    // The allocation hooks leave a thread without TLS to the real allocator.
-    let unmanaged = malloc(64);
-    unsafe { free(unmanaged) };
-    drop(in_runtime);
-    unsafe { free(managed) };
-    (had_tls, unmanaged)
+/// What [`threads_start_and_exit`] found
+struct WithoutTls {
+    allocations: usize,
+    frees: usize,
+    reports: usize,
 }
 
-/// The guard and the hooks must not access `ASAN_IN_HOOK` on a thread without TLS, and the
-/// free hooks, which run there too, must still release what the `ASan` allocator served.
-#[cfg(target_arch = "x86_64")]
-fn hooks_run_without_tls(helper: &mut Helper) -> WithoutTls {
+/// While Windows starts and ends threads, it calls the hooked heap functions on threads that
+/// have no TLS. The hooks must not access `ASAN_IN_HOOK` there, and the free hooks, which check
+/// these calls too, have to get the allocator lock that the runtime holds while it maps
+/// shadow memory.
+fn threads_start_and_exit(gum: &Gum, helper: &mut Helper) -> WithoutTls {
+    static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+    static GO: AtomicBool = AtomicBool::new(false);
+
     PHASE.store(5, Ordering::SeqCst);
-    let input = vec![0_u8; 16];
-    helper.pre_exec(&input).unwrap();
+    let inputs: Vec<Vec<u8>> = (0..4).map(|_| vec![0_u8; 4 << 20]).collect();
+    // These only count: it is the hooks of the runtime that have to cope with the calls.
+    let ntdll = Process::obtain(gum).find_module_by_name("ntdll").unwrap();
+    let mut interceptor = Interceptor::obtain(gum);
+    let mut allocations = CallsWithoutTls(&ALLOCATIONS);
+    let mut frees = CallsWithoutTls(&FREES);
+    let listeners = [
+        interceptor
+            .attach(
+                ntdll.find_export_by_name("RtlAllocateHeap").unwrap(),
+                &mut allocations,
+            )
+            .unwrap(),
+        interceptor
+            .attach(
+                ntdll.find_export_by_name("RtlFreeHeap").unwrap(),
+                &mut frees,
+            )
+            .unwrap(),
+    ];
+    let starter = thread::spawn(|| {
+        while !GO.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        for _ in 0..32 {
+            thread::spawn(|| unsafe { free(malloc(64)) })
+                .join()
+                .unwrap();
+        }
+    });
 
-    // Served by the ASan allocator, as the thread has its TLS here.
-    let managed = malloc(64);
-    let (had_tls, unmanaged) = unsafe { without_tls(|| free_without_tls(managed)) };
-    // A double free for the ASan allocator, but only if it got the free above.
-    unsafe { free(managed) };
-    helper.post_exec(&input).unwrap();
+    helper.pre_exec(&inputs[0]).unwrap();
+    GO.store(true, Ordering::SeqCst);
+    while !starter.is_finished() {
+        for input in &inputs {
+            helper.pre_exec(input).unwrap();
+        }
+    }
+    helper.post_exec(&inputs[0]).unwrap();
 
+    starter.join().unwrap();
+    for listener in listeners {
+        interceptor.detach(listener);
+    }
     WithoutTls {
-        had_tls,
-        allocated: !managed.is_null() && !unmanaged.is_null(),
+        allocations: ALLOCATIONS.load(Ordering::SeqCst),
+        frees: FREES.load(Ordering::SeqCst),
         reports: take_reported_errors(),
     }
 }
@@ -270,8 +285,7 @@ fn runtime_does_not_wait_for_its_own_allocator_lock() {
                 *heap_oob_read,
             ),
             other_threads_reports: other_threads_keep_going_through_the_hooks(&mut helper),
-            #[cfg(target_arch = "x86_64")]
-            without_tls: hooks_run_without_tls(&mut helper),
+            without_tls: threads_start_and_exit(&gum, &mut helper),
         };
 
         helper.deinit(&gum);
@@ -303,14 +317,13 @@ fn runtime_does_not_wait_for_its_own_allocator_lock() {
         outcome.other_threads_reports, OTHER_THREADS,
         "the hooks did not check the frees of the other threads"
     );
-    #[cfg(target_arch = "x86_64")]
-    {
-        let without_tls = outcome.without_tls;
-        assert!(!without_tls.had_tls, "the thread still had its TLS");
-        assert!(without_tls.allocated);
-        assert_eq!(
-            without_tls.reports, 1,
-            "the free on the thread without TLS did not reach the ASan allocator"
-        );
-    }
+    let without_tls = outcome.without_tls;
+    assert!(
+        without_tls.allocations + without_tls.frees > 0,
+        "no thread called the hooks without TLS"
+    );
+    assert_eq!(
+        without_tls.reports, 0,
+        "errors were reported while threads started and ended"
+    );
 }
