@@ -104,12 +104,14 @@ jobs:
     name: libafl_frida tests (${{ matrix.os }})
     strategy:
       matrix:
-        # Not macOS yet: run_test_asan fails there, as the out-of-bounds read of
-        # heap_oob_memcpy_read is reported as "heap out-of-bounds read" instead of
-        # "function arg resulting in bad read"
-        os: [ubuntu-24.04, windows-latest]
+        # Not Linux or macOS yet. On Linux the tests passed in one run and hung in the next.
+        # On macOS run_test_asan fails, as the out-of-bounds read of heap_oob_memcpy_read is
+        # reported as "heap out-of-bounds read" instead of "function arg resulting in bad read"
+        os: [windows-latest]
       fail-fast: false
     runs-on: ${{ matrix.os }}
+    # The tests take a few minutes, and some of them wait for ever when the runtime deadlocks
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - if: runner.os == 'Linux'
