@@ -71,22 +71,29 @@ thread_local! {
 /// RAII guard to set and reset the `ASAN_IN_HOOK` properly
 #[derive(Debug)]
 pub struct AsanInHookGuard {
-    previous: bool,
+    /// `None` if the thread had no TLS, and so no `ASAN_IN_HOOK` to restore
+    previous: Option<bool>,
 }
 
 impl AsanInHookGuard {
     /// Sets `ASAN_IN_HOOK` until the guard is dropped, which restores the previous value so
-    /// that guards can nest
+    /// that guards can nest.
+    ///
+    /// `ASAN_IN_HOOK` is per thread, so this only affects the hooks called on the current
+    /// thread. It does nothing on a thread whose TLS is not set up, where `ASAN_IN_HOOK`
+    /// can't be accessed and the hooks use `TLS_LESS_LOCK` instead.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            previous: ASAN_IN_HOOK.replace(true),
+            previous: has_tls().then(|| ASAN_IN_HOOK.replace(true)),
         }
     }
 }
 impl Drop for AsanInHookGuard {
     fn drop(&mut self) {
-        ASAN_IN_HOOK.set(self.previous);
+        if let Some(previous) = self.previous {
+            ASAN_IN_HOOK.set(previous);
+        }
     }
 }
 impl Default for AsanInHookGuard {
@@ -3533,8 +3540,34 @@ mod tests {
     use libafl_bolts::cli::FuzzerOptions;
     use serial_test::serial;
 
-    use super::AsanRuntime;
+    use super::{ASAN_IN_HOOK, AsanInHookGuard, AsanRuntime};
     use crate::{allocator::Allocator, asan::errors::AsanErrors};
+
+    /// The runtime holds a guard while hooks that hold one call back into it, and other
+    /// threads have to keep going through the hooks meanwhile.
+    #[test]
+    #[serial]
+    fn in_hook_guard_nests_and_only_marks_its_own_thread() {
+        assert!(!ASAN_IN_HOOK.get());
+        {
+            let _outer = AsanInHookGuard::new();
+            {
+                let _inner = AsanInHookGuard::new();
+                assert!(ASAN_IN_HOOK.get());
+            }
+            assert!(
+                ASAN_IN_HOOK.get(),
+                "dropping a nested guard cleared the outer one"
+            );
+
+            let marked_on_other_thread = std::thread::spawn(|| ASAN_IN_HOOK.get()).join().unwrap();
+            assert!(
+                !marked_on_other_thread,
+                "the guard marked a thread that does not hold it"
+            );
+        }
+        assert!(!ASAN_IN_HOOK.get());
+    }
 
     /// Saving the crash after an address sanitizer panic needs other threads to get through the
     /// allocator hooks, so the panic for a double free must not happen while the allocator lock
