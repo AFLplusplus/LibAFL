@@ -101,6 +101,8 @@ jobs:
       # libafl_frida is not a default member, so `just test-serial` does not test it
       - name: Run libafl_frida tests
         if: runner.os != 'Windows'
+        # These tests install hooks into the process, so a bug in them tends to hang
+        timeout-minutes: 20
         run: cargo test --release -p libafl_frida -- --test-threads 1
 
   ubuntu-doc-build:

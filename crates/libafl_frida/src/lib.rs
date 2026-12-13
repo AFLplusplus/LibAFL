@@ -353,7 +353,7 @@ impl Default for FridaOptions {
 #[cfg(test)]
 mod tests {
     use alloc::rc::Rc;
-    use core::{cell::RefCell, num::NonZero};
+    use core::{cell::RefCell, num::NonZero, time::Duration};
     use std::sync::OnceLock;
 
     use clap::Parser;
@@ -548,6 +548,9 @@ mod tests {
                             .fuzzer(&mut fuzzer)
                             .state(&mut state)
                             .event_mgr(&mut event_manager)
+                            // Printing a report symbolizes a backtrace under Stalker, which
+                            // can take longer than the default timeout
+                            .timeout(Duration::from_secs(120))
                             .build()
                             .unwrap(),
                         // &mut frida_helper,

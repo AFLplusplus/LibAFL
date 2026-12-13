@@ -1,9 +1,10 @@
 //! Errors that can be caught by the `libafl_frida` address sanitizer.
 use alloc::borrow::Cow;
-use core::{fmt::Debug, marker::PhantomData};
+use core::{fmt::Debug, marker::PhantomData, time::Duration};
 use std::{
     io::Write,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, TryLockError},
+    thread,
 };
 
 use backtrace::Backtrace;
@@ -661,11 +662,26 @@ impl AsanErrorsObserver {
     }
 
     /// Gets the [`struct@AsanErrors`] from the previous run
+    ///
+    /// The crash and timeout handlers call this, and can interrupt a report that holds the lock
+    /// on the same thread. Waiting for it would never end, so this returns no errors if the lock
+    /// stays taken.
     #[must_use]
     pub fn errors(&self) -> AsanErrors {
         match self {
             Self::Ptr(errors) => errors.as_ref().clone(),
-            Self::Static => AsanErrors::get_mut_blocking().clone(),
+            Self::Static => {
+                // Another thread may be in the middle of a report, so give it some time
+                for _ in 0..100 {
+                    match ASAN_ERRORS.try_lock() {
+                        Ok(errors) => return errors.clone(),
+                        Err(TryLockError::Poisoned(errors)) => return errors.into_inner().clone(),
+                        Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                log::warn!("ASan errors are locked by an interrupted report, ignoring them");
+                AsanErrors::new(true)
+            }
         }
     }
 }
@@ -741,5 +757,26 @@ impl<S> AsanErrorsFeedback<S> {
             observer_handle: obs.handle(),
             phantom: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serial_test::serial;
+
+    use super::{AsanErrors, AsanErrorsObserver};
+
+    /// A timeout or crash while an error is being reported runs the feedbacks on the thread that
+    /// holds the lock, so reading the errors must not wait for it for ever.
+    #[test]
+    #[serial]
+    fn errors_returns_while_the_same_thread_holds_the_lock() {
+        let report = AsanErrors::get_mut_blocking();
+        assert!(
+            AsanErrorsObserver::from_static_asan_errors()
+                .errors()
+                .is_empty()
+        );
+        drop(report);
     }
 }
