@@ -619,7 +619,9 @@ pub fn has_tls() -> bool {
         }
         return true;
     }
-    #[cfg(target_arch = "aarch64")]
+    // `TPIDRRO_EL0` is Apple's thread register. It is zero on Linux, where reading through it
+    // faults.
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     unsafe {
         let mut tid: u64;
         std::arch::asm!(
