@@ -606,11 +606,6 @@ mod tests {
 
         SimpleStdoutLogger::set_logger().unwrap();
 
-        if std::env::var("CI").is_ok() {
-            println!("Skipping Frida ASAN test in CI");
-            return;
-        }
-
         if let Ok(out_dir) = std::env::var("OUT_DIR") {
             println!("OUT_DIR is set to: {out_dir}");
         } else {
