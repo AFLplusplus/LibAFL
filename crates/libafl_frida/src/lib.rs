@@ -684,10 +684,6 @@ mod tests {
         use frida_gum::Process;
         use libafl::fuzzer::Evaluator;
 
-        if std::env::var("CI").is_ok() {
-            println!("Skipping Frida test in CI");
-            return;
-        }
         let Ok(out_dir) = std::env::var("OUT_DIR") else {
             println!("OUT_DIR is not set!");
             return;
