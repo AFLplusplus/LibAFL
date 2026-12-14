@@ -112,7 +112,7 @@ cmplog = ["common"]
 ## Compile C code for forkserver support.
 ## This feature compiles `forkserver.rs` and enables the forkserver protocol for communicating with the fuzzer.
 ## It allows the target to be spawned and controlled by a parent fuzzer process.
-forkserver = ["common", "nix", "libafl/std"]
+forkserver = ["common", "coverage", "nix", "libafl/std"]
 
 ## Compile C code for ASan on Windows.
 ## This feature compiles `windows_asan.c` and `windows_asan.rs` to provide AddressSanitizer support on Windows.
