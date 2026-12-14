@@ -20,7 +20,7 @@ pub unsafe extern "C" fn rawmemchr(s: *const c_void, c: c_int) -> *mut c_void {
         while *pc.add(len) != c as c_char {
             len += 1;
         }
-        asan_load(s, len);
+        asan_load(s, len + 1);
         s.add(len) as *mut c_void
     }
 }
