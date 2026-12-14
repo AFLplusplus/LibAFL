@@ -43,29 +43,51 @@ pub unsafe fn extra_counters() -> Vec<OwnedMutSlice<'static, u8>> {
 ///
 /// # Safety
 /// Start and stop are being dereferenced.
+/// Replacing fully enclosed ranges can shift indices in [`COUNTERS_MAPS`], so callers must not
+/// invoke this while an active observer indexes into [`COUNTERS_MAPS`].
 #[unsafe(no_mangle)]
-#[expect(clippy::cast_sign_loss)]
 pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
+    if start.is_null() || stop.is_null() || start >= stop {
+        return;
+    }
     unsafe {
+        let start_addr = start.addr();
+        let stop_addr = stop.addr();
         let counters_maps = &mut *counters_maps_ptr_mut();
-        for existing in counters_maps {
-            let range = existing.as_mut_ptr()..=existing.as_mut_ptr().add(existing.len());
-            if range.contains(&start) || range.contains(&stop) {
-                // we have overlapping or touching ranges; merge them
-                let &start = range.start().min(&start);
-                let &stop = range.end().max(&stop);
-                *existing =
-                    OwnedMutSlice::from_raw_parts_mut(start, stop.offset_from(start) as usize);
+        for existing in counters_maps.iter() {
+            let existing_start = existing.as_ptr().addr();
+            let existing_stop = existing_start.saturating_add(existing.len());
+            if start_addr >= existing_start && stop_addr <= existing_stop {
+                // Already covered by an existing registered module range.
                 return;
             }
         }
-
-        let counters_maps = &mut *counters_maps_ptr_mut();
-        // we didn't overlap; keep going
-        counters_maps.push(OwnedMutSlice::from_raw_parts_mut(
-            start,
-            stop.offset_from(start) as usize,
-        ));
+        // Drop ranges fully enclosed in `[start, stop)`, then trim `[start, stop)` against any
+        // partially overlapping existing ranges so every stored slice stays pairwise disjoint and
+        // retains its original mutable pointer provenance (without widening or merging adjacent DSOs).
+        counters_maps.retain(|existing| {
+            let existing_start = existing.as_ptr().addr();
+            let existing_stop = existing_start.saturating_add(existing.len());
+            !(start_addr <= existing_start && existing_stop <= stop_addr)
+        });
+        let mut new_start = start_addr;
+        let mut new_stop = stop_addr;
+        for existing in counters_maps.iter() {
+            let existing_start = existing.as_ptr().addr();
+            let existing_stop = existing_start.saturating_add(existing.len());
+            if existing_start < start_addr && existing_stop > start_addr {
+                new_start = new_start.max(existing_stop);
+            }
+            if existing_start < stop_addr && existing_stop > stop_addr {
+                new_stop = new_stop.min(existing_start);
+            }
+        }
+        if new_start < new_stop {
+            counters_maps.push(OwnedMutSlice::from_raw_parts_mut(
+                start.add(new_start - start_addr),
+                new_stop - new_start,
+            ));
+        }
     }
 }
 
@@ -76,15 +98,22 @@ pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop
 ///
 /// # Safety
 /// Start and stop are being dereferenced.
+/// Removing enclosed ranges can shift indices in [`COUNTERS_MAPS`], so callers must not
+/// invoke this while an active observer indexes into [`COUNTERS_MAPS`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_cleanup(start: *mut u8, stop: *mut u8) {
+    if start.is_null() || stop.is_null() || start >= stop {
+        return;
+    }
+    let start_addr = start.addr();
+    let stop_addr = stop.addr();
     unsafe {
         let counters_maps = &mut *counters_maps_ptr_mut();
         counters_maps.retain(|existing| {
-            let existing_start = existing.as_ptr().cast_mut();
-            let existing_stop = existing_start.add(existing.len());
+            let existing_start = existing.as_ptr().addr();
+            let existing_stop = existing_start.saturating_add(existing.len());
             // keep every range that is not fully contained within the range being cleaned up
-            !(existing_start >= start && existing_stop <= stop)
+            !(existing_start >= start_addr && existing_stop <= stop_addr)
         });
     }
 }
@@ -99,8 +128,7 @@ mod observers {
         fmt::Debug,
         hash::{Hash, Hasher},
         iter::Flatten,
-        mem::size_of,
-        slice::{Iter, IterMut, from_raw_parts},
+        slice::{Iter, IterMut},
     };
 
     use libafl::{
@@ -143,15 +171,18 @@ mod observers {
     }
 
     /// The [`CountersMultiMapObserver`] observes all the counters that may be set by
-    /// `SanitizerCoverage` in [`super::COUNTERS_MAPS`]
-    #[derive(Serialize, Deserialize, Debug, Clone)]
-    #[expect(clippy::unsafe_derive_deserialize)]
+    /// `SanitizerCoverage` in [`super::COUNTERS_MAPS`].
+    ///
+    /// Does not implement `Clone` because two active observers could create aliasing mutable
+    /// references to [`super::COUNTERS_MAPS`].
+    #[derive(Serialize, Deserialize, Debug)]
     pub struct CountersMultiMapObserver<const DIFFERENTIAL: bool> {
         intervals: IntervalTree<usize, usize>,
         len: usize,
         initial: u8,
         name: Cow<'static, str>,
-        iter_idx: usize,
+        #[serde(skip)]
+        active: bool,
     }
 
     impl<I, S> Observer<I, S> for CountersMultiMapObserver<false>
@@ -181,19 +212,17 @@ mod observers {
     impl<const DIFFERENTIAL: bool> HasLen for CountersMultiMapObserver<DIFFERENTIAL> {
         #[inline]
         fn len(&self) -> usize {
-            self.len
+            if self.active { self.len } else { 0 }
         }
     }
 
     impl<const DIFFERENTIAL: bool> Hash for CountersMultiMapObserver<DIFFERENTIAL> {
         fn hash<H: Hasher>(&self, hasher: &mut H) {
+            if !self.active {
+                return;
+            }
             for map in unsafe { &*counters_maps_ptr() } {
-                let slice = &**map;
-                let ptr = slice.as_ptr();
-                let map_size = slice.len() / size_of::<u8>();
-                unsafe {
-                    hasher.write(from_raw_parts(ptr, map_size));
-                }
+                hasher.write(map);
             }
         }
     }
@@ -215,6 +244,10 @@ mod observers {
 
         #[inline]
         fn get(&self, idx: usize) -> u8 {
+            assert!(
+                self.active,
+                "Deserialized CountersMultiMapObserver is detached from COUNTERS_MAPS"
+            );
             let elem = self.intervals.query(idx..=idx).next().unwrap();
             let i = elem.value;
             let j = idx - elem.interval.start;
@@ -223,6 +256,10 @@ mod observers {
 
         #[inline]
         fn set(&mut self, idx: usize, val: u8) {
+            assert!(
+                self.active,
+                "Deserialized CountersMultiMapObserver is detached from COUNTERS_MAPS"
+            );
             let elem = self.intervals.query_mut(idx..=idx).next().unwrap();
             let i = elem.value;
             let j = idx - elem.interval.start;
@@ -235,6 +272,9 @@ mod observers {
         }
 
         fn count_bytes(&self) -> u64 {
+            if !self.active {
+                return 0;
+            }
             let initial = self.initial();
             let mut res = 0;
             for map in unsafe { &*counters_maps_ptr() } {
@@ -248,6 +288,11 @@ mod observers {
         }
 
         fn reset_map(&mut self) -> Result<(), Error> {
+            if !self.active {
+                return Err(Error::illegal_state(
+                    "Deserialized CountersMultiMapObserver cannot reset COUNTERS_MAPS",
+                ));
+            }
             let initial = self.initial();
             for map in unsafe { &mut *counters_maps_ptr_mut() } {
                 for x in &mut **map {
@@ -300,7 +345,7 @@ mod observers {
                 len: idx,
                 name: Cow::from(name),
                 initial: u8::default(),
-                iter_idx: 0,
+                active: true,
             }
         }
     }
@@ -332,24 +377,7 @@ mod observers {
         /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
         pub unsafe fn owned(name: &'static str) -> Self {
-            let mut idx = 0;
-            let mut v = 0;
-            let mut intervals = IntervalTree::new();
-            unsafe { &mut *counters_maps_ptr_mut() }
-                .iter_mut()
-                .for_each(|m| {
-                    let l = m.len();
-                    intervals.insert(idx..(idx + l), v);
-                    idx += l;
-                    v += 1;
-                });
-            Self {
-                intervals,
-                len: idx,
-                name: Cow::from(name),
-                initial: u8::default(),
-                iter_idx: 0,
-            }
+            Self::maybe_differential(name)
         }
     }
 
@@ -359,6 +387,9 @@ mod observers {
         type IntoIter = Flatten<Iter<'it, OwnedMutSlice<'static, u8>>>;
 
         fn as_iter(&'it self) -> Self::IntoIter {
+            if !self.active {
+                return [].iter().flatten();
+            }
             unsafe {
                 let counters_maps = &*counters_maps_ptr();
                 counters_maps.iter().flatten()
@@ -371,6 +402,9 @@ mod observers {
         type IntoIterMut = Flatten<IterMut<'it, OwnedMutSlice<'static, u8>>>;
 
         fn as_iter_mut(&'it mut self) -> Self::IntoIterMut {
+            if !self.active {
+                return [].iter_mut().flatten();
+            }
             unsafe {
                 let counters_maps = &mut *counters_maps_ptr_mut();
                 counters_maps.iter_mut().flatten()
@@ -383,6 +417,9 @@ mod observers {
         type IntoIter = Flatten<Iter<'it, OwnedMutSlice<'static, u8>>>;
 
         fn into_iter(self) -> Self::IntoIter {
+            if !self.active {
+                return [].iter().flatten();
+            }
             unsafe { &*counters_maps_ptr() }.iter().flatten()
         }
     }
@@ -394,6 +431,9 @@ mod observers {
         type IntoIter = Flatten<IterMut<'it, OwnedMutSlice<'static, u8>>>;
 
         fn into_iter(self) -> Self::IntoIter {
+            if !self.active {
+                return [].iter_mut().flatten();
+            }
             unsafe { &mut *counters_maps_ptr_mut() }
                 .iter_mut()
                 .flatten()
@@ -418,4 +458,66 @@ mod observers {
     }
 
     impl<OTA, OTB, I, S> DifferentialObserver<OTA, OTB, I, S> for CountersMultiMapObserver<true> {}
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr;
+
+    use super::{
+        __sanitizer_cov_8bit_counters_cleanup, __sanitizer_cov_8bit_counters_init,
+        counters_maps_ptr, counters_maps_ptr_mut,
+    };
+
+    #[test]
+    fn test_sancov_8bit_init_ignores_null_and_empty_ranges() {
+        const BUF_LEN: usize = 16;
+        let mut buf = [0u8; BUF_LEN];
+        let base_count = unsafe { (&*counters_maps_ptr()).len() };
+
+        unsafe {
+            __sanitizer_cov_8bit_counters_init(ptr::null_mut(), ptr::null_mut());
+            let start = buf.as_mut_ptr();
+            __sanitizer_cov_8bit_counters_init(start, start);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count);
+
+            let mid = start.add(8);
+            let stop = start.add(BUF_LEN);
+            __sanitizer_cov_8bit_counters_init(start, mid);
+            __sanitizer_cov_8bit_counters_init(mid, stop);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count + 2);
+            __sanitizer_cov_8bit_counters_init(start, mid);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count + 2);
+            // `[start + 4, mid + 4)` is already covered by the two adjacent slices.
+            __sanitizer_cov_8bit_counters_init(start.add(4), mid.add(4));
+            assert_eq!((&*counters_maps_ptr()).len(), base_count + 2);
+            // A full enclosing range replaces both enclosed slices with its own provenance.
+            __sanitizer_cov_8bit_counters_init(start, stop);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count + 1);
+
+            __sanitizer_cov_8bit_counters_cleanup(ptr::null_mut(), ptr::null_mut());
+            assert_eq!((&*counters_maps_ptr()).len(), base_count + 1);
+
+            __sanitizer_cov_8bit_counters_cleanup(start, stop);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count);
+
+            // Gap-bridging partial overlap keeps only the uncovered `[6, 10)` sub-slice and
+            // preserves mutable provenance on every registered slice.
+            __sanitizer_cov_8bit_counters_init(start, start.add(6));
+            __sanitizer_cov_8bit_counters_init(start.add(10), stop);
+            __sanitizer_cov_8bit_counters_init(start.add(4), start.add(12));
+            let maps = &mut *counters_maps_ptr_mut();
+            assert_eq!(maps.len(), base_count + 3);
+            let mut total_len = 0;
+            for slice in &mut maps[base_count..] {
+                total_len += slice.len();
+                slice.fill(1);
+            }
+            assert_eq!(total_len, BUF_LEN);
+
+            __sanitizer_cov_8bit_counters_cleanup(start, stop);
+            assert_eq!((&*counters_maps_ptr()).len(), base_count);
+        }
+        assert_eq!(buf, [1u8; BUF_LEN]);
+    }
 }

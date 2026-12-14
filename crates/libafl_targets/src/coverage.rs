@@ -64,7 +64,7 @@ pub(crate) fn has_autotokens() -> bool {
     unsafe {
         !__token_start.is_null()
             && !__token_stop.is_null()
-            && __token_stop.offset_from(__token_start) != 0
+            && __token_stop.addr() > __token_start.addr()
     }
 }
 
@@ -202,20 +202,20 @@ pub fn edges_map_mut_ptr() -> *mut u8 {
 ))]
 #[must_use]
 pub fn edges_max_num() -> usize {
-    unsafe {
-        if MAX_EDGES_FOUND > 0 {
-            MAX_EDGES_FOUND
-        } else {
-            #[cfg(feature = "pointer_maps")]
-            {
-                EDGES_MAP_ALLOCATED_SIZE // the upper bound
-            }
-            #[cfg(not(feature = "pointer_maps"))]
-            {
-                let edges_map_ptr = &raw const EDGES_MAP;
-                (*edges_map_ptr).len()
-            }
-        }
+    let max_edges = unsafe { MAX_EDGES_FOUND };
+    let clamped = if max_edges > 0 {
+        max_edges.min(EDGES_MAP_ALLOCATED_SIZE)
+    } else {
+        EDGES_MAP_ALLOCATED_SIZE
+    };
+    if cfg!(any(
+        feature = "sancov_ngram4",
+        feature = "sancov_ngram8",
+        feature = "sancov_ctx"
+    )) {
+        clamped.max(EDGES_MAP_DEFAULT_SIZE)
+    } else {
+        clamped
     }
 }
 
@@ -239,7 +239,6 @@ mod swap {
     /// Observer to be used with `DiffExecutor`s when executing a differential target that shares
     /// the AFL map in order to swap out the maps (and thus allow for map observing the two targets
     /// separately).
-    #[expect(clippy::unsafe_derive_deserialize)]
     #[derive(Debug, Serialize, Deserialize)]
     pub struct DifferentialAFLMapSwapObserver<'a, 'b> {
         first_map: OwnedMutSlice<'a, u8>,
@@ -247,6 +246,8 @@ mod swap {
         first_name: Cow<'static, str>,
         second_name: Cow<'static, str>,
         name: Cow<'static, str>,
+        #[serde(skip)]
+        active: bool,
     }
 
     impl<'a, 'b> DifferentialAFLMapSwapObserver<'a, 'b> {
@@ -271,6 +272,7 @@ mod swap {
                     let slice = second.map_mut();
                     OwnedMutSlice::from_raw_parts_mut(slice.as_mut_ptr(), slice.len())
                 },
+                active: true,
             }
         }
 
@@ -311,19 +313,96 @@ mod swap {
         for DifferentialAFLMapSwapObserver<'_, '_>
     {
         fn pre_observe_first(&mut self, _: &mut OTA) -> Result<(), Error> {
-            let slice = &mut self.first_map;
-            unsafe {
-                EDGES_MAP_PTR = slice.as_mut_ptr();
-            }
-            Ok(())
+            swap_edges_map(self.active, &mut self.first_map)
         }
 
         fn pre_observe_second(&mut self, _: &mut OTB) -> Result<(), Error> {
-            let slice = &mut self.second_map;
-            unsafe {
-                EDGES_MAP_PTR = slice.as_mut_ptr();
+            swap_edges_map(self.active, &mut self.second_map)
+        }
+    }
+
+    fn swap_edges_map(active: bool, map: &mut OwnedMutSlice<'_, u8>) -> Result<(), Error> {
+        if !active {
+            return Err(Error::illegal_state(
+                "Deserialized DifferentialAFLMapSwapObserver cannot update EDGES_MAP_PTR",
+            ));
+        }
+        if map.is_empty() {
+            return Err(Error::illegal_state(
+                "DifferentialAFLMapSwapObserver cannot update EDGES_MAP_PTR with an empty map",
+            ));
+        }
+        unsafe {
+            EDGES_MAP_PTR = map.as_mut_ptr();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct RestoreEdgesPtr(*mut u8);
+
+        impl Drop for RestoreEdgesPtr {
+            fn drop(&mut self) {
+                unsafe {
+                    EDGES_MAP_PTR = self.0;
+                }
             }
-            Ok(())
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn test_differential_afl_map_swap_observer_swaps_and_rejects_deserialized() {
+            let _restore = RestoreEdgesPtr(unsafe { EDGES_MAP_PTR });
+            let mut buf1 = [0u8; 64];
+            let mut buf2 = [0u8; 64];
+            let ptr1 = buf1.as_mut_ptr();
+            let ptr2 = buf2.as_mut_ptr();
+
+            let mut obs1 = unsafe { StdMapObserver::from_mut_ptr("m1", ptr1, buf1.len()) };
+            let mut obs2 = unsafe { StdMapObserver::from_mut_ptr("m2", ptr2, buf2.len()) };
+            let mut diff = unsafe { DifferentialAFLMapSwapObserver::new(&mut obs1, &mut obs2) };
+
+            <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_first(
+                &mut diff,
+                &mut (),
+            )
+            .unwrap();
+            assert_eq!(unsafe { EDGES_MAP_PTR }, ptr1);
+
+            <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_second(
+                &mut diff,
+                &mut (),
+            )
+            .unwrap();
+            assert_eq!(unsafe { EDGES_MAP_PTR }, ptr2);
+
+            // Simulate the state produced by `#[derive(Deserialize)]`, where `#[serde(skip)]` leaves
+            // `active` as `false`.
+            let mut detached = DifferentialAFLMapSwapObserver {
+                first_map: OwnedMutSlice::from(alloc::vec![0u8; 4]),
+                second_map: OwnedMutSlice::from(alloc::vec![0u8; 4]),
+                first_name: Cow::Borrowed("m1"),
+                second_name: Cow::Borrowed("m2"),
+                name: Cow::Borrowed("differential_m1_m2"),
+                active: false,
+            };
+            assert!(
+                <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_first(
+                    &mut detached,
+                    &mut (),
+                )
+                .is_err()
+            );
+            assert!(
+                <DifferentialAFLMapSwapObserver as DifferentialObserver<(), (), (), ()>>::pre_observe_second(
+                    &mut detached,
+                    &mut (),
+                )
+                .is_err()
+            );
         }
     }
 }

@@ -358,5 +358,7 @@ void __libafl_targets_cmplog_routines(uintptr_t k, const uint8_t *ptr1,
                                       const uint8_t *ptr2);
 void __libafl_targets_cmplog_routines_len(uintptr_t k, const uint8_t *ptr1,
                                           const uint8_t *ptr2, size_t len);
+void __libafl_targets_cmplog_routines_strn(uintptr_t k, const uint8_t *ptr1,
+                                           const uint8_t *ptr2, size_t len);
 
 #endif
