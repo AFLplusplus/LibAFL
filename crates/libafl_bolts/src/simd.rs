@@ -243,12 +243,12 @@ pub trait VectorType {
 impl VectorType for wide::u8x16 {
     const N: usize = Self::LANES as usize;
     const ZERO: Self = Self::ZERO;
-    const ONE: Self = Self::new([0x1u8; Self::N]);
-    const EIGHTY: Self = Self::new([0x80u8; Self::N]);
+    const ONE: Self = Self::from_array([0x1u8; Self::N]);
+    const EIGHTY: Self = Self::from_array([0x80u8; Self::N]);
 
     #[inline]
     fn from_slice(arr: &[u8]) -> Self {
-        Self::new(arr[0..Self::N].try_into().unwrap())
+        Self::from_array(arr[0..Self::N].try_into().unwrap())
     }
 
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
@@ -283,12 +283,12 @@ impl VectorType for wide::u8x16 {
 impl VectorType for wide::u8x32 {
     const N: usize = Self::LANES as usize;
     const ZERO: Self = Self::ZERO;
-    const ONE: Self = Self::new([0x1u8; Self::N]);
-    const EIGHTY: Self = Self::new([0x80u8; Self::N]);
+    const ONE: Self = Self::from_array([0x1u8; Self::N]);
+    const EIGHTY: Self = Self::from_array([0x80u8; Self::N]);
 
     #[inline]
     fn from_slice(arr: &[u8]) -> Self {
-        Self::new(arr[0..Self::N].try_into().unwrap())
+        Self::from_array(arr[0..Self::N].try_into().unwrap())
     }
 
     fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
