@@ -82,7 +82,8 @@ impl<B: GlobalAlloc + Send, S: Shadow, T: Tracking> AllocatorFrontend for Defaul
         let data = if align == 0 {
             rz
         } else {
-            rz + align - (rz % align)
+            let rem = rz % align;
+            if rem == 0 { rz } else { rz + align - rem }
         };
         assert!(align == 0 || data.is_multiple_of(align));
         assert!(data + len <= orig + allocated_size);
@@ -106,9 +107,9 @@ impl<B: GlobalAlloc + Send, S: Shadow, T: Tracking> AllocatorFrontend for Defaul
         self.shadow
             .unpoison(data, len)
             .map_err(|e| DefaultFrontendError::ShadowError(e))?;
-        let poison_len = Self::align_up(len) - len + self.red_zone_size;
+        let poison_len = (orig + allocated_size) - (data + len);
         self.shadow
-            .poison(data + len, poison_len, PoisonType::AsanStackRightRz)
+            .poison(data + len, poison_len, PoisonType::AsanHeapRightRz)
             .map_err(|e| DefaultFrontendError::ShadowError(e))?;
 
         #[cfg(feature = "initialize")]
