@@ -97,9 +97,12 @@ impl CmpLogObserver {
     }
 
     #[cfg(feature = "cmplog")]
-    /// Creates a new [`CmpLogObserver`] with the given name from the default cmplog map
+    /// Creates a new [`CmpLogObserver`] with the given name from the default cmplog map.
+    ///
+    /// # Safety
+    /// [`libafl_cmplog_map_ptr`] must point to a valid, unaliased [`CmpLogMap`].
     #[must_use]
-    pub fn new(name: &'static str, add_meta: bool) -> Self {
+    pub unsafe fn new(name: &'static str, add_meta: bool) -> Self {
         unsafe { Self::with_map_ptr(name, libafl_cmplog_map_ptr, add_meta) }
     }
 

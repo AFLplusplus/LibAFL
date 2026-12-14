@@ -139,7 +139,7 @@ mod observers {
     /// `SanitizerCoverage` instrumentation. This is unsafe, and data in the map may be mutated from
     /// under us at any time. It should never be assumed constant.
     pub unsafe fn counters_maps_observer(name: &'static str) -> CountersMultiMapObserver<false> {
-        CountersMultiMapObserver::new(name)
+        unsafe { CountersMultiMapObserver::new(name) }
     }
 
     /// The [`CountersMultiMapObserver`] observes all the counters that may be set by
@@ -306,23 +306,32 @@ mod observers {
     }
 
     impl CountersMultiMapObserver<true> {
-        /// Creates a new [`CountersMultiMapObserver`] in differential mode
+        /// Creates a new [`CountersMultiMapObserver`] in differential mode.
+        ///
+        /// # Safety
+        /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
-        pub fn differential(name: &'static str) -> Self {
+        pub unsafe fn differential(name: &'static str) -> Self {
             Self::maybe_differential(name)
         }
     }
 
     impl CountersMultiMapObserver<false> {
-        /// Creates a new [`CountersMultiMapObserver`]
+        /// Creates a new [`CountersMultiMapObserver`].
+        ///
+        /// # Safety
+        /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
-        pub fn new(name: &'static str) -> Self {
+        pub unsafe fn new(name: &'static str) -> Self {
             Self::maybe_differential(name)
         }
 
-        /// Creates a new [`CountersMultiMapObserver`] with an owned map
+        /// Creates a new [`CountersMultiMapObserver`] with an owned map.
+        ///
+        /// # Safety
+        /// [`super::COUNTERS_MAPS`] must not be concurrently mutated or mutably aliased while used.
         #[must_use]
-        pub fn owned(name: &'static str) -> Self {
+        pub unsafe fn owned(name: &'static str) -> Self {
             let mut idx = 0;
             let mut v = 0;
             let mut intervals = IntervalTree::new();
