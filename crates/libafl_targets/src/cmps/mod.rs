@@ -596,10 +596,10 @@ impl CmpMap for AflppCmpLogMap {
             } else {
                 CMPLOG_MAP_H
             }
-        } else if self.executions_for(idx) < CMPLOG_MAP_RTN_H {
+        } else if self.executions_for(idx) < CMPLOG_MAP_RTN_EXTENDED_H {
             self.executions_for(idx)
         } else {
-            CMPLOG_MAP_RTN_H
+            CMPLOG_MAP_RTN_EXTENDED_H
         }
     }
 
