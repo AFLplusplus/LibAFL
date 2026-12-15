@@ -75,7 +75,7 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
-    let cmplog_observer = CmpLogObserver::new("cmplog", true);
+    let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
     // Feedback to rate the interestingness of an input
     // This one is composed by two Feedbacks in OR
@@ -128,13 +128,13 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
 
     // Create the executor for an in-process function with just one observer for edge coverage
     let mut executor = ShadowExecutor::new(
-        InProcessExecutor::new(
-            &mut harness,
-            tuple_list!(edges_observer, time_observer),
-            &mut fuzzer,
-            &mut state,
-            &mut restarting_mgr,
-        )?,
+        InProcessExecutor::builder()
+            .harness(&mut harness)
+            .observers(tuple_list!(edges_observer, time_observer))
+            .fuzzer(&mut fuzzer)
+            .state(&mut state)
+            .event_mgr(&mut restarting_mgr)
+            .build()?,
         tuple_list!(cmplog_observer),
     );
 
