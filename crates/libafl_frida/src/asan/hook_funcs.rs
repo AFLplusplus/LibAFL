@@ -269,13 +269,16 @@ impl AsanRuntime {
         if !allocator.is_managed(ptr) {
             return original(handle, flags, ptr, size);
         }
-        let ret = unsafe {
+        let (ret, error) = unsafe {
             let ret = allocator.alloc(size, 8);
 
             memcpy(ret, ptr, allocator.get_usable_size(ptr));
-            allocator.release(ptr);
-            ret
+            (ret, allocator.release(ptr))
         };
+        drop(allocator);
+        if let Some(error) = error {
+            Self::report_release_error(error);
+        }
 
         if flags & 8 == 8 {
             unsafe extern "C" {
@@ -314,13 +317,16 @@ impl AsanRuntime {
         if !allocator.is_managed(ptr) {
             return original(handle, flags, ptr, size);
         }
-        let ret = unsafe {
+        let (ret, error) = unsafe {
             let ret = allocator.alloc(size, 8);
 
             memcpy(ret, ptr, allocator.get_usable_size(ptr));
-            allocator.release(ptr);
-            ret
+            (ret, allocator.release(ptr))
         };
+        drop(allocator);
+        if let Some(error) = error {
+            Self::report_release_error(error);
+        }
 
         if flags & 8 == 8 {
             unsafe extern "C" {
@@ -361,7 +367,7 @@ impl AsanRuntime {
         ptr: *mut c_void,
     ) -> usize {
         log::trace!("hook_RtlFreeHeap address handle {_handle:#?} flags 0x{_flags:x} ptr {ptr:#?}");
-        unsafe { self.allocator_mut().release(ptr) };
+        unsafe { self.release(ptr) };
         0
     }
     #[inline]
@@ -387,7 +393,7 @@ impl AsanRuntime {
         ptr: *mut c_void,
     ) -> bool {
         log::trace!("hook_HeapFree");
-        unsafe { self.allocator_mut().release(ptr) };
+        unsafe { self.release(ptr) };
         true
     }
     #[inline]
@@ -501,7 +507,7 @@ impl AsanRuntime {
                 let copy_size = if size < old_size { size } else { old_size };
                 (mem as *mut u8).copy_to(ret as *mut u8, copy_size);
             }
-            self.allocator_mut().release(mem);
+            self.release(mem);
             ret
         }
     }
@@ -521,7 +527,7 @@ impl AsanRuntime {
         mem: *mut c_void,
     ) -> *mut c_void {
         log::trace!("hook_LocalFree");
-        unsafe { self.allocator_mut().release(mem) };
+        unsafe { self.release(mem) };
         mem
     }
 
@@ -645,7 +651,7 @@ impl AsanRuntime {
                 let copy_size = if size < old_size { size } else { old_size };
                 (mem as *mut u8).copy_to(ret as *mut u8, copy_size);
             }
-            self.allocator_mut().release(mem);
+            self.release(mem);
             ret
         }
     }
@@ -663,7 +669,7 @@ impl AsanRuntime {
         mem: *mut c_void,
     ) -> *mut c_void {
         log::trace!("hook_GlobalFree");
-        unsafe { self.allocator_mut().release(mem) };
+        unsafe { self.release(mem) };
         mem
     }
 
@@ -981,7 +987,7 @@ impl AsanRuntime {
         log::trace!("hook_realloc");
         unsafe {
             if size == 0 {
-                self.allocator_mut().release(ptr);
+                self.release(ptr);
                 #[cfg(not(target_vendor = "apple"))]
                 return ptr::null_mut();
                 #[cfg(target_vendor = "apple")]
@@ -992,7 +998,7 @@ impl AsanRuntime {
                 let old_size = self.allocator_mut().get_usable_size(ptr);
                 let copy_size = if size < old_size { size } else { old_size };
                 (ptr as *mut u8).copy_to(ret as *mut u8, copy_size);
-                self.allocator_mut().release(ptr);
+                self.release(ptr);
             }
             ret
         }
@@ -1015,7 +1021,7 @@ impl AsanRuntime {
     ) -> *mut c_void {
         unsafe {
             if size == 0 {
-                self.allocator_mut().release(ptr);
+                self.release(ptr);
                 return self.allocator_mut().alloc(0, 0x8);
             }
             let ret = self.allocator_mut().alloc(size, 0x8);
@@ -1024,7 +1030,7 @@ impl AsanRuntime {
                 let copy_size = if size < old_size { size } else { old_size };
                 (ptr as *mut u8).copy_to(ret as *mut u8, copy_size);
             }
-            self.allocator_mut().release(ptr);
+            self.release(ptr);
             ret
         }
     }
@@ -1046,7 +1052,7 @@ impl AsanRuntime {
                 let copy_size = if size < old_size { size } else { old_size };
                 (ptr as *mut u8).copy_to(ret as *mut u8, copy_size);
             }
-            self.allocator_mut().release(ptr);
+            self.release(ptr);
             ret
         }
     }
@@ -1068,7 +1074,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("hook__o_free");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1085,7 +1091,7 @@ impl AsanRuntime {
         ptr: *mut c_void,
     ) -> usize {
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1290,7 +1296,7 @@ impl AsanRuntime {
         ptr: *mut c_void,
     ) -> usize {
         unsafe {
-            self.allocator_mut().release(ptr.sub(0x80));
+            self.release(ptr.sub(0x80));
         }
         0
     }
@@ -1413,7 +1419,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[]");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1429,7 +1435,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[]");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1446,7 +1452,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[](void*, std::size_t)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1462,7 +1468,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[](void*, std::size_t, std::align_val_t)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1483,7 +1489,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[](void*, std::nothrow_t const&)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1499,7 +1505,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete[](void*, std::align_val_t)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1513,7 +1519,7 @@ impl AsanRuntime {
         ptr: *mut c_void,
     ) -> usize {
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1529,7 +1535,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete(void*)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1546,7 +1552,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete(void*)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1562,7 +1568,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete(void*)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1583,7 +1589,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete(void*)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }
@@ -1599,7 +1605,7 @@ impl AsanRuntime {
     ) -> usize {
         log::trace!("delete(void*)");
         if ptr != ptr::null_mut() {
-            unsafe { self.allocator_mut().release(ptr) }
+            unsafe { self.release(ptr) }
         }
         0
     }

@@ -15,7 +15,9 @@ runs:
     - name: Uninstall all currently installed Rust
       shell: bash
       run: |
-        sudo apt purge -y 'cargo*' 'rust*' 'rustup*'
+        sudo apt-get purge -y 'cargo*' || true
+        sudo apt-get purge -y 'rust*' || true
+        sudo apt-get purge -y 'rustup*' || true
 
     - name: Install and cache deps
       shell: bash

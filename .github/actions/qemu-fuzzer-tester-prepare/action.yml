@@ -11,7 +11,10 @@ runs:
           gcc-arm-linux-gnueabi g++-arm-linux-gnueabi cmake
     - name: Remove old rust
       shell: bash
-      run: sudo apt purge -y 'rust*' 'cargo*' 'rustup*'
+      run: |
+        sudo apt-get purge -y 'cargo*' || true
+        sudo apt-get purge -y 'rust*' || true
+        sudo apt-get purge -y 'rustup*' || true
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ env.CI_RUST_VERSION }}

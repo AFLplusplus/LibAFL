@@ -224,44 +224,27 @@ fn main() {
         println!("cargo:rerun-if-changed=src/cmplog.h");
         println!("cargo:rerun-if-changed=src/cmplog.c");
 
-        #[cfg(unix)]
+        let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+        let mut cmplog = cc::Build::new();
+
+        #[cfg(feature = "cmplog_extended_instrumentation")]
+        cmplog.define("CMPLOG_EXTENDED", Some("1"));
+
+        #[cfg(feature = "whole_archive")]
         {
-            let mut cmplog = cc::Build::new();
-
-            #[cfg(feature = "cmplog_extended_instrumentation")]
-            cmplog.define("CMPLOG_EXTENDED", Some("1"));
-
-            #[cfg(feature = "whole_archive")]
-            {
-                cmplog.link_lib_modifier("+whole-archive");
-            }
-
-            cmplog
-                .flag("-Wno-pointer-sign") // UNIX ONLY FLAGS
-                .flag("-Wno-sign-compare")
-                .define("CMP_MAP_SIZE", Some(&*format!("{cmp_map_size}")))
-                .define("CMPLOG_MAP_W", Some(&*format!("{cmplog_map_w}")))
-                .define("CMPLOG_MAP_H", Some(&*format!("{cmplog_map_h}")))
-                .file(src_dir.join("cmplog.c"))
-                .compile("cmplog");
+            cmplog.link_lib_modifier("+whole-archive");
         }
 
-        #[cfg(not(unix))]
-        {
-            let mut cmplog = cc::Build::new();
-
-            #[cfg(feature = "whole_archive")]
-            {
-                cmplog.link_lib_modifier("+whole-archive");
-            }
-
-            cmplog
-                .define("CMP_MAP_SIZE", Some(&*format!("{cmp_map_size}")))
-                .define("CMPLOG_MAP_W", Some(&*format!("{cmplog_map_w}")))
-                .define("CMPLOG_MAP_H", Some(&*format!("{cmplog_map_h}")))
-                .file(src_dir.join("cmplog.c"))
-                .compile("cmplog");
+        if target_family == "unix" {
+            cmplog.flag("-Wno-pointer-sign").flag("-Wno-sign-compare");
         }
+
+        cmplog
+            .define("CMP_MAP_SIZE", Some(&*format!("{cmp_map_size}")))
+            .define("CMPLOG_MAP_W", Some(&*format!("{cmplog_map_w}")))
+            .define("CMPLOG_MAP_H", Some(&*format!("{cmplog_map_h}")))
+            .file(src_dir.join("cmplog.c"))
+            .compile("cmplog");
     }
 
     #[cfg(feature = "windows_asan")]
