@@ -139,7 +139,11 @@ static SHM_MAP_GUARD: OnceLock<()> = OnceLock::new();
 ///
 /// If anything failed, the forkserver will be notified with
 /// [`FS_ERROR_SHM_OPEN`].
-pub fn map_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> Result<(), Error> {
+///
+/// # Safety
+/// Forkserver fd `FORKSRV_FD + 1` must not alias an unrelated open file, and no thread may
+/// concurrently access [`EDGES_MAP_PTR`].
+pub unsafe fn map_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> Result<(), Error> {
     if SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
@@ -163,7 +167,13 @@ static INPUT_SHM_MAP_GUARD: OnceLock<()> = OnceLock::new();
 ///
 /// If anything failed, the forkserver will be notified with
 /// [`FS_ERROR_SHM_OPEN`].
-pub fn map_input_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> Result<(), Error> {
+///
+/// # Safety
+/// Forkserver fd `FORKSRV_FD + 1` must not alias an unrelated open file, and no thread may
+/// concurrently access [`INPUT_LENGTH_PTR`] or [`INPUT_PTR`].
+pub unsafe fn map_input_shared_memory<SHM: ShMemProvider>(
+    shmem_provider: &mut SHM,
+) -> Result<(), Error> {
     if INPUT_SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
@@ -196,8 +206,13 @@ static CMPLOG_SHM_MAP_GUARD: OnceLock<()> = OnceLock::new();
 ///
 /// If anything failed, the forkserver will be notified with
 /// [`FS_ERROR_SHM_OPEN`].
+/// # Safety
+/// Forkserver fd `FORKSRV_FD + 1` must not alias an unrelated open file, and no thread may
+/// concurrently access [`CMPLOG_MAP_PTR`].
 #[cfg(feature = "cmplog")]
-pub fn map_cmplog_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> Result<(), Error> {
+pub unsafe fn map_cmplog_shared_memory<SHM: ShMemProvider>(
+    shmem_provider: &mut SHM,
+) -> Result<(), Error> {
     if CMPLOG_SHM_MAP_GUARD.set(()).is_err() {
         return Err(Error::illegal_state("shared memory has been mapped before"));
     }
@@ -416,7 +431,12 @@ static FORKSERVER_GUARD: OnceLock<()> = OnceLock::new();
 /// Before invoking this function, you should initialize [`EDGES_MAP_PTR`],
 /// [`INPUT_PTR`] and [`INPUT_LENGTH_PTR`] properly. [`map_shared_memory`] and
 /// [`map_input_shared_memory`] can be used, for example.
-pub fn start_forkserver<P: ForkserverParent>(
+///
+/// # Safety
+/// The caller must ensure the process is single-threaded prior to forking, that file descriptors
+/// `FORKSRV_FD` and `FORKSRV_FD + 1` are either closed or exclusively dedicated to the AFL
+/// forkserver control/status pipes, and that shared-memory globals have been validly initialized.
+pub unsafe fn start_forkserver<P: ForkserverParent>(
     forkserver_parent: &mut P,
 ) -> Result<ForkserverState, Error> {
     if FORKSERVER_GUARD.set(()).is_err() {

@@ -64,9 +64,12 @@ thread_local! {
 
 /// Mutator which is available for user-defined mutator/crossover
 /// See: [Structure-Aware Fuzzing with libFuzzer](https://github.com/google/fuzzing/blob/master/docs/structure-aware-fuzzing.md)
+/// # Safety
+/// If `max_size > 0`, `data` must be non-null and valid for reads of `size.min(max_size)` bytes
+/// and writes of `max_size` bytes within a single live allocation for the duration of the call.
 #[allow(non_snake_case)] // expect breaks here for some reason
 #[unsafe(no_mangle)]
-pub extern "C" fn LLVMFuzzerMutate(data: *mut u8, size: usize, max_size: usize) -> usize {
+pub unsafe extern "C" fn LLVMFuzzerMutate(data: *mut u8, size: usize, max_size: usize) -> usize {
     MUTATOR.with(|mutator| {
         if let Ok(mut mutator) = mutator.try_borrow_mut()
             && let Some(mutator) = &mut *mutator

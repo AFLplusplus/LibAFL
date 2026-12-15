@@ -251,7 +251,11 @@ mod swap {
 
     impl<'a, 'b> DifferentialAFLMapSwapObserver<'a, 'b> {
         /// Create a new `DifferentialAFLMapSwapObserver`.
-        pub fn new<const D1: bool, const D2: bool>(
+        /// # Safety
+        ///
+        /// `first` and `second` maps must outlive this observer and cover all instrumented guards
+        /// without concurrent mutable aliasing while `EDGES_MAP_PTR` points to them.
+        pub unsafe fn new<const D1: bool, const D2: bool>(
             first: &mut StdMapObserver<'a, u8, D1>,
             second: &mut StdMapObserver<'b, u8, D2>,
         ) -> Self {
