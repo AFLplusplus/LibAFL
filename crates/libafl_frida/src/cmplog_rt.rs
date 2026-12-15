@@ -93,7 +93,7 @@ pub enum CmplogOperandType {
     /// An immediate value
     Imm(u64),
     /// A memory operand
-    Mem(Register, Register, i64, u32, MemorySize), // base, index, disp, scale, mem_size
+    Mem(Register, Register, i64, u32, MemorySize, Register), // base, index, disp, scale, mem_size, segment_prefix
 }
 
 /// `Frida`-based binary-only innstrumentation that logs compares to the fuzzer
@@ -433,25 +433,13 @@ impl CmpLogRuntime {
         ]
     }
 
-    /// Emit the instrumentation code which is responsible for operands value extraction and cmplog map population
+    /// Build the instruction sequence for operand extraction and the `CmpLog` callback.
     #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
-    #[inline]
-    pub fn emit_comparison_handling(
-        &self,
+    fn build_comparison_instructions(
         address: u64,
-        output: &StalkerOutput,
-        op1: &CmplogOperandType, //first operand of the comparsion
-        op2: &CmplogOperandType, //second operand of the comparsion
-        _shift: &Option<SpecialCmpLogCase>,
-        _special_case: &Option<SpecialCmpLogCase>,
-    ) {
-        let writer = output.writer();
-
-        writer.put_bytes(&self.save_registers.clone().unwrap());
-
-        // let int3 = [0xcc];
-        // writer.put_bytes(&int3);
-
+        op1: &CmplogOperandType,
+        op2: &CmplogOperandType,
+    ) -> Vec<Instruction> {
         let mut insts = vec![];
         // self ptr is not used so far
         let mut size_op = 0;
@@ -491,7 +479,14 @@ impl CmpLogRuntime {
                         insts.push(Instruction::with1(Code::Push_rm64, reg_largest).unwrap());
                     }
                 }
-                CmplogOperandType::Mem(reg_base, reg_index, disp, scale, mem_size) => {
+                CmplogOperandType::Mem(
+                    reg_base,
+                    reg_index,
+                    disp,
+                    scale,
+                    mem_size,
+                    segment_prefix,
+                ) => {
                     let (size, inst) = match *mem_size {
                         MemorySize::UInt64 | MemorySize::Int64 => (8, Code::Mov_r64_rm64),
                         MemorySize::UInt32 | MemorySize::Int32 => (4, Code::Mov_r32_rm32),
@@ -524,12 +519,14 @@ impl CmpLogRuntime {
                         Instruction::with2(
                             inst,
                             tmp_reg_adjusted,
-                            MemoryOperand::with_base_index_scale_displ_size(
+                            MemoryOperand::new(
                                 reg_base,
                                 *reg_index,
                                 *scale,
                                 disp_adjusted,
                                 1,
+                                false,
+                                *segment_prefix,
                             ),
                         )
                         .unwrap(),
@@ -546,6 +543,26 @@ impl CmpLogRuntime {
             u8::try_from(size_op).unwrap(),
             address,
         ));
+        insts
+    }
+
+    /// Emit the instrumentation code which is responsible for operands value extraction and cmplog map population
+    #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
+    #[inline]
+    pub fn emit_comparison_handling(
+        &self,
+        address: u64,
+        output: &StalkerOutput,
+        op1: &CmplogOperandType, // first operand of the comparison.
+        op2: &CmplogOperandType, // second operand of the comparison.
+        _shift: &Option<SpecialCmpLogCase>,
+        _special_case: &Option<SpecialCmpLogCase>,
+    ) {
+        let writer = output.writer();
+
+        writer.put_bytes(&self.save_registers.clone().unwrap());
+
+        let insts = Self::build_comparison_instructions(address, op1, op2);
         let block = InstructionBlock::new(&insts, 0);
         let block = BlockEncoder::encode(64, block, DecoderOptions::NONE).unwrap();
         writer.put_bytes(block.code_buffer.as_slice());
@@ -640,23 +657,18 @@ impl CmpLogRuntime {
         ));
     }
 
+    /// Decode a supported comparison instruction and extract its operands.
     #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
-    #[inline]
-    /// Check if the current instruction is cmplog relevant one(any opcode which sets the flags)
-    #[must_use]
-    pub fn cmplog_is_interesting_instruction(
-        _decoder: InstDecoder,
-        _address: u64,
-        instr: &Insn,
+    fn decode_interesting_instruction(
+        bytes: &[u8],
+        address: u64,
     ) -> Option<(
         CmplogOperandType,
         CmplogOperandType,
         Option<SpecialCmpLogCase>,
         Option<SpecialCmpLogCase>,
     )> {
-        let bytes = instr.bytes();
-        let mut decoder =
-            iced_x86::Decoder::with_ip(64, bytes, instr.address(), DecoderOptions::NONE);
+        let mut decoder = iced_x86::Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
         if !decoder.can_decode() {
             return None;
         }
@@ -700,6 +712,7 @@ impl CmpLogRuntime {
                     instruction.memory_displacement64() as i64,
                     instruction.memory_index_scale(),
                     instruction.memory_size(),
+                    instruction.segment_prefix(),
                 )
             }
             _ => {
@@ -722,6 +735,7 @@ impl CmpLogRuntime {
                     instruction.memory_displacement64() as i64,
                     instruction.memory_index_scale(),
                     instruction.memory_size(),
+                    instruction.segment_prefix(),
                 )
             }
             _ => {
@@ -745,6 +759,23 @@ impl CmpLogRuntime {
         }
 
         Some((op1, op2, None, None))
+    }
+
+    /// Check whether the current instruction is supported by `CmpLog`.
+    #[cfg(all(feature = "cmplog", target_arch = "x86_64"))]
+    #[inline]
+    #[must_use]
+    pub fn cmplog_is_interesting_instruction(
+        _decoder: InstDecoder,
+        _address: u64,
+        instr: &Insn,
+    ) -> Option<(
+        CmplogOperandType,
+        CmplogOperandType,
+        Option<SpecialCmpLogCase>,
+        Option<SpecialCmpLogCase>,
+    )> {
+        Self::decode_interesting_instruction(instr.bytes(), instr.address())
     }
 
     #[cfg(all(feature = "cmplog", target_arch = "aarch64"))]
@@ -884,10 +915,10 @@ impl Default for CmpLogRuntime {
 mod tests {
     use iced_x86::{
         BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, InstructionBlock,
-        Register,
+        MemorySize, Register,
     };
 
-    use super::CmpLogRuntime;
+    use super::{CmpLogRuntime, CmplogOperandType};
 
     #[test]
     fn test_comparison_call_arguments() {
@@ -926,6 +957,130 @@ mod tests {
             assert_eq!(decoded[3].code(), Code::Mov_r64_imm64);
             assert_eq!(decoded[3].op0_register(), expected_args.3);
             assert_eq!(decoded[3].immediate64(), address);
+        }
+    }
+
+    #[test]
+    fn test_segment_prefix_preserved() {
+        #[derive(Copy, Clone)]
+        enum MemOperandPos {
+            Op0,
+            Op1,
+        }
+
+        struct SegmentPrefixTestCase {
+            label: &'static str,
+            bytes: &'static [u8],
+            expected_segment: Register,
+            expected_base: Register,
+            expected_disp: u64,
+            mem_pos: MemOperandPos,
+        }
+
+        let address = 0x1000_u64;
+        let test_cases = [
+            // GCC -fstack-protector-strong stack canary check.
+            SegmentPrefixTestCase {
+                label: "sub rax, qword ptr fs:[0x28]",
+                bytes: &[0x64, 0x48, 0x2b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00],
+                expected_segment: Register::FS,
+                expected_base: Register::None,
+                expected_disp: 0x28,
+                mem_pos: MemOperandPos::Op1,
+            },
+            SegmentPrefixTestCase {
+                label: "sub rax, qword ptr gs:[0x30]",
+                bytes: &[0x65, 0x48, 0x2b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00],
+                expected_segment: Register::GS,
+                expected_base: Register::None,
+                expected_disp: 0x30,
+                mem_pos: MemOperandPos::Op1,
+            },
+            SegmentPrefixTestCase {
+                label: "cmp qword ptr fs:[0x28], rax",
+                bytes: &[0x64, 0x48, 0x39, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00],
+                expected_segment: Register::FS,
+                expected_base: Register::None,
+                expected_disp: 0x28,
+                mem_pos: MemOperandPos::Op0,
+            },
+            SegmentPrefixTestCase {
+                label: "cmp rax, qword ptr [rbx + 0x10]",
+                bytes: &[0x48, 0x3b, 0x43, 0x10],
+                expected_segment: Register::None,
+                expected_base: Register::RBX,
+                expected_disp: 0x10,
+                mem_pos: MemOperandPos::Op1,
+            },
+        ];
+
+        for case in &test_cases {
+            let (op1, op2, _, _) = CmpLogRuntime::decode_interesting_instruction(
+                case.bytes, address,
+            )
+            .unwrap_or_else(|| panic!("expected interesting instruction for `{}`", case.label));
+
+            let mem_op = match case.mem_pos {
+                MemOperandPos::Op0 => op1,
+                MemOperandPos::Op1 => op2,
+            };
+            let CmplogOperandType::Mem(base, index, disp, scale, mem_size, segment_prefix) = mem_op
+            else {
+                panic!(
+                    "expected memory operand for `{}`, got {mem_op:?}",
+                    case.label
+                );
+            };
+            assert_eq!(
+                base, case.expected_base,
+                "unexpected base for `{}`",
+                case.label
+            );
+            assert_eq!(
+                index,
+                Register::None,
+                "unexpected index for `{}`",
+                case.label
+            );
+            assert_eq!(
+                disp,
+                i64::try_from(case.expected_disp).unwrap(),
+                "unexpected displacement for `{}`",
+                case.label
+            );
+            assert_eq!(scale, 1, "unexpected scale for `{}`", case.label);
+            assert_eq!(
+                mem_size,
+                MemorySize::UInt64,
+                "unexpected memory size for `{}`",
+                case.label
+            );
+            assert_eq!(
+                segment_prefix, case.expected_segment,
+                "unexpected segment prefix for `{}`",
+                case.label
+            );
+
+            let instructions = CmpLogRuntime::build_comparison_instructions(address, &op1, &op2);
+            let block = InstructionBlock::new(&instructions, 0);
+            let encoded = BlockEncoder::encode(64, block, BlockEncoderOptions::NONE).unwrap();
+
+            let mut decoder = Decoder::new(64, &encoded.code_buffer, DecoderOptions::NONE);
+            let decoded: Vec<_> = decoder.iter().collect();
+            let mov_inst = decoded
+                .iter()
+                .find(|inst| inst.code() == Code::Mov_r64_rm64)
+                .unwrap_or_else(|| panic!("missing mov instruction for `{}`", case.label));
+
+            assert_eq!(
+                mov_inst.segment_prefix(),
+                case.expected_segment,
+                "segment prefix lost after re-encoding `{}`",
+                case.label
+            );
+            assert_eq!(mov_inst.memory_base(), case.expected_base);
+            assert_eq!(mov_inst.memory_index(), Register::None);
+            assert_eq!(mov_inst.memory_displacement64(), case.expected_disp);
         }
     }
 }

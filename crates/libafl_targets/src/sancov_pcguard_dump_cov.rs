@@ -5,7 +5,6 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::sync::atomic::Ordering;
 use std::{collections::HashMap, fs::File, io::Write as IoWrite, path::PathBuf, sync::Mutex};
 
 use libafl::{
@@ -15,7 +14,7 @@ use libafl::{
     state::HasCorpus,
 };
 
-use crate::sancov_pcguard::{LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK, nop_target_pc_guard};
+use crate::sancov_pcguard::{nop_target_pc_guard, set_target_pc_guard_hook};
 
 static COVERED_PCS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
@@ -84,15 +83,16 @@ pub fn clear_covered_lines() {
 /// Enable coverage collection for `dump_cov` mode.
 /// Get the covered lines using [`dump_covered_lines`].
 pub fn pcguard_enable_coverage_collection() {
-    LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.store(
-        __libafl_targets_trace_pc_guard_impl as *mut (),
-        Ordering::Release,
-    );
+    unsafe {
+        set_target_pc_guard_hook(__libafl_targets_trace_pc_guard_impl);
+    }
 }
 
 /// Disable coverage collection for `dump_cov` mode.
 pub fn pcguard_disable_coverage_collection() {
-    LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.store(nop_target_pc_guard as *mut (), Ordering::Release);
+    unsafe {
+        set_target_pc_guard_hook(nop_target_pc_guard);
+    }
 }
 
 /// A hook that dumps coverage to files

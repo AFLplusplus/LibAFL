@@ -9,6 +9,35 @@ mod tests {
     use libafl_asan::{expect_panic, hooks::rawmemchr::rawmemchr};
 
     #[test]
+    fn test_rawmemchr_bounds() {
+        use libafl_asan::{asan_alloc, asan_dealloc};
+
+        unsafe {
+            let buf = asan_alloc(4, 8) as *mut u8;
+            core::slice::from_raw_parts_mut(buf, 4).copy_from_slice(b"abcx");
+            assert_eq!(
+                rawmemchr(buf.cast(), b'x' as c_int),
+                buf.add(3) as *mut c_void
+            );
+            asan_dealloc(buf.cast());
+        }
+    }
+
+    #[test]
+    fn test_rawmemchr_poisoned_match() {
+        use libafl_asan::{asan_alloc, asan_dealloc};
+
+        expect_panic();
+        unsafe {
+            let buf = asan_alloc(1, 8) as *mut u8;
+            *buf = b'x';
+            asan_dealloc(buf.cast());
+            rawmemchr(buf.cast(), b'x' as c_int);
+        }
+        unreachable!();
+    }
+
+    #[test]
     fn test_rawmemchr_null_buffer() {
         expect_panic();
         unsafe { rawmemchr(null_mut(), 0) };

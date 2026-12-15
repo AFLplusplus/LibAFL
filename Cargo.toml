@@ -171,7 +171,7 @@ typeid = "1.0.3" # Safe type_eq that doesn't rely on std specialization
 unicorn-engine = "2.1.5" # Used in libafl_unicorn
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 which = "8.0.5"
-wide = ">=1.5.0, <1.8.0" # 1.8.0 deprecates `new` for `from_array`, which 1.7 doesn't have
+wide = "1.8.0"
 windows = "0.62.2"
 windows-core = "0.62.2"
 z3 = { version = "0.21.0", default-features = false }
