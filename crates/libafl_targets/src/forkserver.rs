@@ -1,10 +1,7 @@
 //! Forkserver logic into targets
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::{
-    os::fd::{AsFd, AsRawFd, BorrowedFd},
-    sync::OnceLock,
-};
+use std::sync::OnceLock;
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use libafl::executors::forkserver::FS_NEW_OPT_AUTODTCT;
@@ -29,68 +26,87 @@ use shmem_providers::{ShMem, ShMemId, ShMemProvider};
 use crate::cmps::EXTENDED_CMPLOG_MAP_PTR;
 #[cfg(feature = "cmplog")]
 use crate::cmps::{AflppCmpLogMap, CMPLOG_MAP_PTR};
-use crate::coverage::{__afl_map_size, EDGES_MAP_PTR, INPUT_LENGTH_PTR, INPUT_PTR, SHM_FUZZING};
+use crate::{
+    EDGES_MAP_ALLOCATED_SIZE, EDGES_MAP_DEFAULT_SIZE,
+    coverage::{__afl_map_size, EDGES_MAP_PTR, INPUT_LENGTH_PTR, INPUT_PTR, SHM_FUZZING},
+};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use crate::{
     coverage::{__token_start, __token_stop},
     has_autotokens,
 };
 
-/// SAFETY:
-///
-/// This fd will be closed after being forked as a child. Thus this fd shall never be
-/// used after that.
-const FORKSRV_R_FD: BorrowedFd<'static> = unsafe { BorrowedFd::borrow_raw(FORKSRV_FD) };
-/// SAFETY:
-///
-/// This fd will be closed after being forked as a child. Thus this fd shall never be
-/// used after that.
-const FORKSRV_W_FD: BorrowedFd<'static> = unsafe { BorrowedFd::borrow_raw(FORKSRV_FD + 1) };
+// Use raw fds rather than `BorrowedFd<'static>`: the forkserver pipes may not be open in
+// standalone runs and are closed in the forked child.
+const FORKSRV_R_RAW_FD: libc::c_int = FORKSRV_FD;
+const FORKSRV_W_RAW_FD: libc::c_int = FORKSRV_FD + 1;
 
 fn fs_opt_set_error(error: i32) -> i32 {
     (error & 0xFFFF) << 8
 }
 
-fn write_to_forkserver(message: &[u8]) -> Result<(), Error> {
-    let bytes_written = nix::unistd::write(FORKSRV_W_FD, message)?;
-    if bytes_written != message.len() {
-        return Err(Error::illegal_state(format!(
-            "Could not write to target fd. Expected {} bytes, wrote {bytes_written} bytes",
-            message.len()
-        )));
+fn retry_eintr(mut op: impl FnMut() -> isize, err_msg: &'static str) -> Result<usize, Error> {
+    loop {
+        let ret = op();
+        if ret >= 0 {
+            #[expect(clippy::cast_sign_loss)]
+            return Ok(ret as usize);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(Error::os_error(err, err_msg));
+        }
+    }
+}
+
+fn read_raw_fd(fd: libc::c_int, buf: &mut [u8]) -> Result<usize, Error> {
+    retry_eintr(
+        || unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) },
+        "read from forkserver fd failed",
+    )
+}
+
+fn write_all_to_fd(fd: libc::c_int, mut message: &[u8]) -> Result<(), Error> {
+    while !message.is_empty() {
+        let bytes_written = retry_eintr(
+            || unsafe { libc::write(fd, message.as_ptr().cast::<libc::c_void>(), message.len()) },
+            "write to forkserver fd failed",
+        )?;
+        if bytes_written == 0 {
+            return Err(Error::illegal_state(
+                "Could not write all bytes to target fd: write returned 0",
+            ));
+        }
+        message = &message[bytes_written..];
     }
     Ok(())
 }
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn write_all_to_forkserver(message: &[u8]) -> Result<(), Error> {
-    let mut remain_len = message.len();
-    while remain_len > 0 {
-        let bytes_written = nix::unistd::write(FORKSRV_W_FD, message)?;
-        remain_len -= bytes_written;
-    }
-    Ok(())
-}
+
 fn write_u32_to_forkserver(message: u32) -> Result<(), Error> {
-    write_to_forkserver(&message.to_ne_bytes())
+    write_all_to_fd(FORKSRV_W_RAW_FD, &message.to_ne_bytes())
 }
+
 fn write_error_to_forkserver(error: i32) -> Result<(), Error> {
-    if error == 0 || error > 0xFFFF {
+    if error <= 0 || error > 0xFFFF {
         return Err(Error::illegal_argument("illegal error sent to forkserver"));
     }
     #[expect(clippy::cast_sign_loss)]
     write_u32_to_forkserver((fs_opt_set_error(error) | FS_OPT_ERROR) as u32)
 }
 
-fn read_from_forkserver(message: &mut [u8]) -> Result<(), Error> {
-    let bytes_read = nix::unistd::read(FORKSRV_R_FD.as_fd(), message)?;
-    if bytes_read != message.len() {
-        return Err(Error::illegal_state(format!(
-            "Could not read from st pipe. Expected {} bytes, got {bytes_read} bytes",
-            message.len()
-        )));
+fn read_from_forkserver(mut message: &mut [u8]) -> Result<(), Error> {
+    while !message.is_empty() {
+        let bytes_read = read_raw_fd(FORKSRV_R_RAW_FD, message)?;
+        if bytes_read == 0 {
+            return Err(Error::illegal_state(
+                "Unexpected EOF reading from forkserver",
+            ));
+        }
+        message = &mut message[bytes_read..];
     }
     Ok(())
 }
+
 fn read_u32_from_forkserver() -> Result<u32, Error> {
     let mut buf = [0u8; 4];
     read_from_forkserver(&mut buf)?;
@@ -111,7 +127,7 @@ fn map_shared_memory_common<SHM: ShMemProvider>(
     map_env_var: &str,
     map_size_env_var: &str,
     map_size_default_fallback: usize,
-) -> Result<*mut u8, Error> {
+) -> Result<SHM::ShMem, Error> {
     let Ok(id_str) = std::env::var(map_env_var) else {
         write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
         return Err(Error::illegal_argument(format!(
@@ -125,10 +141,14 @@ fn map_shared_memory_common<SHM: ShMemProvider>(
     } else {
         map_size_default_fallback
     };
+    if map_size == 0 {
+        write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
+        return Err(Error::illegal_argument(format!(
+            "Shared memory size for {map_env_var} must be greater than 0"
+        )));
+    }
 
-    let shmem = shmem_provider.shmem_from_id_and_size(ShMemId::from_string(&id_str), map_size)?;
-
-    Ok(shmem_into_raw(shmem))
+    shmem_provider.shmem_from_id_and_size(ShMemId::from_string(&id_str), map_size)
 }
 
 /// Guard [`map_shared_memory`] is invoked only once
@@ -151,10 +171,32 @@ pub unsafe fn map_shared_memory<SHM: ShMemProvider>(shmem_provider: &mut SHM) ->
 }
 
 fn map_shared_memory_internal<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> Result<(), Error> {
-    let target_ptr =
-        map_shared_memory_common(shmem_provider, SHM_ENV_VAR, AFL_MAP_SIZE_ENV_VAR, 65536)?;
+    let clamped_edges = unsafe { crate::coverage::MAX_EDGES_FOUND }.min(EDGES_MAP_ALLOCATED_SIZE);
+    let required_edges = if cfg!(any(
+        feature = "sancov_ngram4",
+        feature = "sancov_ngram8",
+        feature = "sancov_ctx"
+    )) {
+        clamped_edges.max(EDGES_MAP_DEFAULT_SIZE)
+    } else {
+        clamped_edges
+    };
+    let shmem = map_shared_memory_common(
+        shmem_provider,
+        SHM_ENV_VAR,
+        AFL_MAP_SIZE_ENV_VAR,
+        required_edges.max(EDGES_MAP_DEFAULT_SIZE),
+    )?;
+    let mapped_len = shmem.len();
+    if mapped_len < required_edges {
+        write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
+        return Err(Error::illegal_state(format!(
+            "Mapped coverage region ({mapped_len} bytes) is smaller than required guard count ({required_edges})"
+        )));
+    }
     unsafe {
-        EDGES_MAP_PTR = target_ptr;
+        EDGES_MAP_PTR = shmem_into_raw(shmem);
+        __afl_map_size = mapped_len;
     }
     Ok(())
 }
@@ -183,13 +225,20 @@ pub unsafe fn map_input_shared_memory<SHM: ShMemProvider>(
 fn map_input_shared_memory_internal<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
 ) -> Result<(), Error> {
-    let target_ptr = map_shared_memory_common(
+    let shmem = map_shared_memory_common(
         shmem_provider,
         SHM_FUZZ_ENV_VAR,
         SHM_FUZZ_MAP_SIZE_ENV_VAR,
         MAX_INPUT_SIZE_DEFAULT + SHMEM_FUZZ_HDR_SIZE,
     )?;
-    let map: *mut u32 = target_ptr.cast();
+    let mapped_len = shmem.len();
+    if mapped_len < SHMEM_FUZZ_HDR_SIZE || shmem.as_ptr_of::<u32>().is_none() {
+        write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
+        return Err(Error::illegal_argument(format!(
+            "Shared memory input region ({mapped_len} bytes) is smaller than header ({SHMEM_FUZZ_HDR_SIZE} bytes) or unaligned"
+        )));
+    }
+    let map: *mut u32 = shmem_into_raw(shmem);
     unsafe {
         INPUT_LENGTH_PTR = map;
         INPUT_PTR = map.add(1).cast();
@@ -231,7 +280,15 @@ fn map_cmplog_shared_memory_internal<SHM: ShMemProvider>(
     };
     let map_size = size_of::<AflppCmpLogMap>();
     let shmem = shmem_provider.shmem_from_id_and_size(ShMemId::from_string(&id_str), map_size)?;
-
+    let valid = shmem.as_ptr_of::<crate::cmps::CmpLogMap>().is_some()
+        && (!cfg!(feature = "cmplog_extended_instrumentation")
+            || shmem.as_ptr_of::<AflppCmpLogMap>().is_some());
+    if !valid {
+        write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
+        return Err(Error::illegal_state(
+            "Shared memory cmplog region is too small or unaligned",
+        ));
+    }
     let target_ptr = shmem_into_raw(shmem);
     unsafe {
         CMPLOG_MAP_PTR = target_ptr;
@@ -337,10 +394,13 @@ impl ForkserverParent for MaybePersistentForkserverParent {
             // a child, wait it, and get a stopped signal. Moreover, was_killed is
             // true only if the forkserver killed such child. In all cases, the
             // last_child_pid will never be None.
-            if nix::sys::wait::waitpid(Pid::from_raw(self.last_child_pid.take().unwrap()), None)
-                .is_err()
-            {
-                return Err(Error::illegal_state("child_stopped && was_killed"));
+            let killed_pid = Pid::from_raw(self.last_child_pid.take().unwrap());
+            loop {
+                match nix::sys::wait::waitpid(killed_pid, None) {
+                    Ok(_) => break,
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => return Err(Error::illegal_state("child_stopped && was_killed")),
+                }
             }
         }
 
@@ -388,18 +448,23 @@ impl ForkserverParent for MaybePersistentForkserverParent {
     fn handle_child_requests(&mut self) -> Result<i32, Error> {
         let mut status = 0i32;
         // unwrap here: the field is assigned if we are parent process in `spawn_child`
-        if unsafe {
-            libc::waitpid(
-                *self.last_child_pid.as_ref().unwrap(),
-                &raw mut status,
-                if self.is_persistent {
-                    libc::WUNTRACED
-                } else {
-                    0
-                },
-            ) < 0
-        } {
-            return Err(Error::illegal_state("waitpid"));
+        let child_pid = *self.last_child_pid.as_ref().unwrap();
+        let options = if self.is_persistent {
+            libc::WUNTRACED
+        } else {
+            0
+        };
+        loop {
+            // # Safety
+            // `child_pid` is the live child spawned by this forkserver and `&raw mut status` is a
+            // valid writable stack `i32`.
+            let rc = unsafe { libc::waitpid(child_pid, &raw mut status, options) };
+            if rc >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return Err(Error::illegal_state("waitpid"));
+            }
         }
         if libc::WIFSTOPPED(status) {
             self.child_stopped = true;
@@ -481,18 +546,22 @@ fn start_forkserver_internal<P: ForkserverParent>(
     // Now send the parameters for the set options, increasing by option number
 
     // FS_NEW_OPT_MAPSIZE - we always send the map size
-    write_u32_to_forkserver(unsafe { __afl_map_size as u32 })?;
+    let map_size = u32::try_from(unsafe { __afl_map_size })
+        .map_err(|_| Error::illegal_state("__afl_map_size exceeds u32::MAX"))?;
+    write_u32_to_forkserver(map_size)?;
 
     // FS_NEW_OPT_AUTODICT - send autotokens
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     if autotokens_on {
-        #[expect(clippy::cast_sign_loss)]
-        let tokens_len = unsafe { __token_stop.offset_from(__token_start) } as u32;
+        let tokens_len_usize = unsafe { __token_stop.addr().checked_sub(__token_start.addr()) }
+            .ok_or_else(|| Error::illegal_state("autotokens section bounds inverted"))?;
+        let tokens_len = u32::try_from(tokens_len_usize)
+            .map_err(|_| Error::illegal_state("autotokens section exceeds u32::MAX"))?;
         write_u32_to_forkserver(tokens_len).inspect_err(|_| {
             log::error!("Error: could not send autotokens len");
         })?;
-        write_all_to_forkserver(unsafe {
-            core::slice::from_raw_parts(__token_start, tokens_len as usize)
+        write_all_to_fd(FORKSRV_W_RAW_FD, unsafe {
+            core::slice::from_raw_parts(__token_start, tokens_len_usize)
         })
         .inspect_err(|_| {
             log::error!("could not send autotokens");
@@ -514,8 +583,14 @@ fn start_forkserver_internal<P: ForkserverParent>(
         match fork_result {
             ForkResult::Child => {
                 // FORKSRV_FD is for communication with AFL, we don't need it in the child
-                let _ = nix::unistd::close(FORKSRV_R_FD.as_raw_fd());
-                let _ = nix::unistd::close(FORKSRV_W_FD.as_raw_fd());
+                unsafe {
+                    if libc::close(FORKSRV_R_RAW_FD) < 0 {
+                        log::debug!("Failed to close FORKSRV_R_RAW_FD in child");
+                    }
+                    if libc::close(FORKSRV_W_RAW_FD) < 0 {
+                        log::debug!("Failed to close FORKSRV_W_RAW_FD in child");
+                    }
+                }
                 return Ok(ForkserverState::Child);
             }
             ForkResult::Parent(child_pid) => {
@@ -538,13 +613,47 @@ fn start_forkserver_internal<P: ForkserverParent>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_write_all_to_fd_advances_slice_completely() {
+        const PAYLOAD_LEN: usize = 131_072;
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_LEN).collect();
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(PAYLOAD_LEN);
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = read_raw_fd(read_fd, &mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(unsafe { libc::close(read_fd) }, 0);
+            out
+        });
+
+        write_all_to_fd(write_fd, &payload).unwrap();
+        assert_eq!(unsafe { libc::close(write_fd) }, 0);
+
+        assert_eq!(reader.join().unwrap(), payload);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_maybe_persistent_forkserver_parent_persistent_mode() {
         unsafe { std::env::set_var("__AFL_PERSISTENT", "1") };
         let mut parent = MaybePersistentForkserverParent::new();
         parent.pre_fuzzing().unwrap();
+        unsafe { std::env::remove_var("__AFL_PERSISTENT") };
 
         let result = parent.spawn_child(false).unwrap();
 
