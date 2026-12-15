@@ -3,9 +3,13 @@
 #[rustversion::nightly]
 #[cfg(any(feature = "sancov_ngram4", feature = "sancov_ngram8"))]
 use core::simd::num::SimdUint;
-use core::slice;
 #[cfg(feature = "sancov_pcguard_dump_cov")]
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::AtomicPtr;
+use core::{
+    cell::UnsafeCell,
+    slice,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(any(
     feature = "sancov_ngram4",
@@ -15,15 +19,29 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 #[rustversion::nightly]
 use libafl::executors::hooks::ExecutorHook;
 
-#[cfg(any(feature = "sancov_ngram4", feature = "sancov_ngram8"))]
+#[cfg(feature = "coverage")]
+use crate::EDGES_MAP_ALLOCATED_SIZE;
+#[cfg(any(
+    feature = "sancov_ngram4",
+    feature = "sancov_ngram8",
+    feature = "sancov_ctx"
+))]
 #[allow(unused_imports)] // only used in an unused function
 use crate::EDGES_MAP_DEFAULT_SIZE;
-#[cfg(feature = "coverage")]
+#[cfg(all(
+    feature = "coverage",
+    any(
+        doc,
+        feature = "pointer_maps",
+        feature = "sancov_pcguard_edges",
+        feature = "sancov_pcguard_hitcounts"
+    )
+))]
 use crate::coverage::EDGES_MAP;
+#[cfg(all(feature = "coverage", feature = "pointer_maps"))]
+use crate::coverage::EDGES_MAP_PTR;
 #[cfg(feature = "coverage")]
 use crate::coverage::MAX_EDGES_FOUND;
-#[cfg(feature = "pointer_maps")]
-use crate::{EDGES_MAP_ALLOCATED_SIZE, coverage::EDGES_MAP_PTR};
 
 #[cfg(all(feature = "sancov_pcguard_edges", feature = "sancov_pcguard_hitcounts"))]
 #[cfg(not(any(doc, feature = "clippy", test)))]
@@ -63,7 +81,45 @@ pub static SHR_4: Ngram4 = Ngram4::from_array([1, 1, 1, 1]);
 #[rustversion::nightly]
 pub static SHR_8: Ngram8 = Ngram8::from_array([1, 1, 1, 1, 1, 1, 1, 1]);
 
-static mut PC_TABLES: Vec<&'static [PcTableEntry]> = Vec::new();
+struct PcTables {
+    locked: AtomicBool,
+    tables: UnsafeCell<Vec<&'static [PcTableEntry]>>,
+}
+
+// SAFETY: Access to `tables` is serialized by `locked` using Acquire/Release ordering.
+unsafe impl Sync for PcTables {}
+
+struct PcTablesUnlockGuard<'a>(&'a AtomicBool);
+
+impl Drop for PcTablesUnlockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl PcTables {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            tables: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    fn with_lock<R>(&self, f: impl FnOnce(&mut Vec<&'static [PcTableEntry]>) -> R) -> R {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _guard = PcTablesUnlockGuard(&self.locked);
+        // SAFETY: Exclusive access is guaranteed while `self.locked` is held.
+        f(unsafe { &mut *self.tables.get() })
+    }
+}
+
+static PC_TABLES: PcTables = PcTables::new();
 
 /// Type for the PC guard hook
 pub type PcGuardHook = unsafe extern "C" fn(*mut u32);
@@ -78,8 +134,18 @@ pub(crate) unsafe extern "C" fn nop_target_pc_guard(_guard: *mut u32, _pc: usize
 
 /// The global hook for `__libafl_targets_trace_pc_guard`
 #[cfg(feature = "sancov_pcguard_dump_cov")]
-pub static LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK: AtomicPtr<()> =
+static LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK: AtomicPtr<()> =
     AtomicPtr::new(nop_target_pc_guard as *mut ());
+
+/// Sets the global hook invoked by `__libafl_targets_trace_pc_guard`.
+///
+/// # Safety
+/// `hook` must be valid to invoke from `__libafl_targets_trace_pc_guard` with any `(guard, pc)`
+/// passed by instrumentation.
+#[cfg(feature = "sancov_pcguard_dump_cov")]
+pub unsafe fn set_target_pc_guard_hook(hook: TargetPcGuardHook) {
+    LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.store(hook as *mut (), Ordering::Release);
+}
 
 use alloc::vec::Vec;
 #[cfg(any(
@@ -212,6 +278,7 @@ unsafe fn update_ngram(pos: usize) -> usize {
     pos
 }
 
+#[cfg(feature = "coverage")]
 unsafe extern "C" {
     /// The ctx variable
     pub static mut __afl_prev_ctx: u32;
@@ -234,10 +301,11 @@ pub(crate) unsafe fn sanitizer_cov_pcguard_impl(guard: *mut u32) {
         #[cfg(feature = "sancov_ctx")]
         {
             pos ^= __afl_prev_ctx as usize;
-            // println!("Writing to {} {}", pos, EDGES_MAP_DEFAULT_SIZE);
+            pos %= EDGES_MAP_DEFAULT_SIZE;
         }
 
-        #[cfg(feature = "pointer_maps")]
+        #[cfg(all(feature = "coverage", feature = "pointer_maps"))]
+        #[cfg(any(feature = "sancov_pcguard_hitcounts", feature = "sancov_pcguard_edges"))]
         {
             #[cfg(feature = "sancov_pcguard_edges")]
             {
@@ -250,7 +318,7 @@ pub(crate) unsafe fn sanitizer_cov_pcguard_impl(guard: *mut u32) {
                 addr.write(val);
             }
         }
-        #[cfg(not(feature = "pointer_maps"))]
+        #[cfg(all(feature = "coverage", not(feature = "pointer_maps")))]
         #[cfg(any(feature = "sancov_pcguard_hitcounts", feature = "sancov_pcguard_edges"))]
         {
             #[cfg(feature = "sancov_pcguard_edges")]
@@ -292,7 +360,7 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard(guard: *mut u32) {
 pub unsafe extern "C" fn __libafl_targets_trace_pc_guard(guard: *mut u32, pc: usize) {
     unsafe {
         sanitizer_cov_pcguard_impl(guard);
-        let hook_ptr = LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.load(Ordering::Relaxed);
+        let hook_ptr = LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK.load(Ordering::Acquire);
         let hook: TargetPcGuardHook = core::mem::transmute(hook_ptr);
         (hook)(guard, pc);
     }
@@ -305,16 +373,12 @@ pub unsafe extern "C" fn __libafl_targets_trace_pc_guard(guard: *mut u32, pc: us
 /// Should usually not be called directly, but is called by `llvm`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
-    #[allow(unused_mut)] // only mut with the `coverage` feature
     #[allow(unused_variables)] // only used with the `coverage` feature
-    mut start: *mut u32,
+    start: *mut u32,
     #[allow(unused_variables)] // only used with the `coverage` feature
     stop: *mut u32,
 ) {
-    // # Safety
-    // Dereferences at `start` and writes to it, as it sais on this function's title.
-    // As unsafe as the caller wants it to be.
-    #[cfg(feature = "pointer_maps")]
+    #[cfg(all(feature = "coverage", feature = "pointer_maps"))]
     unsafe {
         if EDGES_MAP_PTR.is_null() {
             EDGES_MAP_PTR = &raw mut EDGES_MAP as *mut u8;
@@ -322,35 +386,43 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
     }
 
     #[cfg(feature = "coverage")]
-    if core::ptr::eq(start, stop) || unsafe { *start != 0 } {
-        return;
-    }
-
-    #[cfg(feature = "coverage")]
-    while start < stop {
-        unsafe {
-            *start = MAX_EDGES_FOUND as u32;
-            start = start.add(1);
+    {
+        if start.is_null() || stop.is_null() || start >= stop {
+            return;
         }
-
+        assert!(
+            start.is_aligned() && stop.is_aligned(),
+            "Unaligned PC guard range: {start:p}..{stop:p}"
+        );
+        if unsafe { *start != 0 } {
+            return;
+        }
+        let count = unsafe { stop.offset_from_unsigned(start) };
+        let base = unsafe { MAX_EDGES_FOUND };
         #[cfg(feature = "pointer_maps")]
-        {
-            // SAFETY: we're the only ones accessing this static
-            unsafe {
-                MAX_EDGES_FOUND = MAX_EDGES_FOUND.wrapping_add(1) % EDGES_MAP_ALLOCATED_SIZE;
-            }
+        unsafe {
+            // Cap `MAX_EDGES_FOUND` so callers using it directly as a map length stay in bounds
+            // even when guard IDs wrap across `EDGES_MAP_ALLOCATED_SIZE`.
+            MAX_EDGES_FOUND = base.saturating_add(count).min(EDGES_MAP_ALLOCATED_SIZE);
         }
         #[cfg(not(feature = "pointer_maps"))]
         {
-            let edges_map_ptr = &raw const EDGES_MAP;
-            // SAFETY: we're the only ones accessing these statics
+            let edges_map_len = EDGES_MAP_ALLOCATED_SIZE;
+            assert!(
+                base.saturating_add(count) <= edges_map_len,
+                "The number of edges reported by SanitizerCoverage exceed the size of the edges map ({edges_map_len}). Use the LIBAFL_EDGES_MAP_DEFAULT_SIZE env to increase it at compile time."
+            );
             unsafe {
-                let edges_map_len = (*edges_map_ptr).len();
-                MAX_EDGES_FOUND = MAX_EDGES_FOUND.wrapping_add(1);
-                assert!(
-                    MAX_EDGES_FOUND <= edges_map_len,
-                    "The number of edges reported by SanitizerCoverage exceed the size of the edges map ({edges_map_len}). Use the LIBAFL_EDGES_MAP_DEFAULT_SIZE env to increase it at compile time."
-                );
+                MAX_EDGES_FOUND = base + count;
+            }
+        }
+        for i in 0..count {
+            #[cfg(feature = "pointer_maps")]
+            let guard_id = (base.wrapping_add(i) % EDGES_MAP_ALLOCATED_SIZE) as u32;
+            #[cfg(not(feature = "pointer_maps"))]
+            let guard_id = (base + i) as u32;
+            unsafe {
+                *start.add(i) = guard_id;
             }
         }
     }
@@ -358,26 +430,23 @@ pub unsafe extern "C" fn __sanitizer_cov_trace_pc_guard_init(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __sanitizer_cov_pcs_init(pcs_beg: *const usize, pcs_end: *const usize) {
-    // "The Unsafe Code Guidelines also notably defines that usize and isize are respectively compatible with uintptr_t and intptr_t defined in C."
+    if pcs_beg.is_null() || pcs_end.is_null() || core::ptr::eq(pcs_beg, pcs_end) {
+        return;
+    }
+    assert!(
+        pcs_beg.is_aligned() && pcs_end.is_aligned() && pcs_beg < pcs_end,
+        "Invalid PC Table bounds - start: {pcs_beg:x?} end: {pcs_end:x?}"
+    );
     unsafe {
-        let len = pcs_end.offset_from(pcs_beg);
-        let Ok(len) = usize::try_from(len) else {
-            panic!("Invalid PC Table bounds - start: {pcs_beg:x?} end: {pcs_end:x?}")
-        };
+        let len = pcs_end.offset_from_unsigned(pcs_beg);
         assert_eq!(
             len % 2,
             0,
-            "PC Table size is not evens - start: {pcs_beg:x?} end: {pcs_end:x?}"
-        );
-        assert_eq!(
-            (pcs_beg as usize) % align_of::<PcTableEntry>(),
-            0,
-            "Unaligned PC Table - start: {pcs_beg:x?} end: {pcs_end:x?}"
+            "PC Table size is not even - start: {pcs_beg:x?} end: {pcs_end:x?}"
         );
 
-        let pc_tables_ptr = &raw mut PC_TABLES;
-        let pc_tables = &mut *pc_tables_ptr;
-        pc_tables.push(slice::from_raw_parts(pcs_beg as *const PcTableEntry, len));
+        let table = slice::from_raw_parts(pcs_beg.cast::<PcTableEntry>(), len / 2);
+        PC_TABLES.with_lock(|pc_tables| pc_tables.push(table));
     }
 }
 
@@ -405,11 +474,34 @@ impl PcTableEntry {
 
 /// Returns an iterator over the PC tables. If no tables were registered, this will be empty.
 pub fn sanitizer_cov_pc_table<'a>() -> impl Iterator<Item = &'a [PcTableEntry]> {
-    // SAFETY: Once PCS_BEG and PCS_END have been initialized, will not be written to again. So
-    // there's no TOCTOU issue.
-    unsafe {
-        let pc_tables_ptr = &raw const PC_TABLES;
-        let pc_tables = &*pc_tables_ptr;
-        pc_tables.iter().copied()
+    let snapshot: Vec<&'a [PcTableEntry]> = PC_TABLES.with_lock(|pc_tables| pc_tables.clone());
+    snapshot.into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{__sanitizer_cov_pcs_init, sanitizer_cov_pc_table};
+
+    #[test]
+    fn test_pcs_init_entry_count_and_empty_bounds() {
+        static SAMPLE_PCS: [usize; 4] = [0x1000, 1, 0x1008, 0];
+
+        unsafe {
+            // Empty / null bounds must be a safe no-op.
+            __sanitizer_cov_pcs_init(core::ptr::null(), core::ptr::null());
+            __sanitizer_cov_pcs_init(SAMPLE_PCS.as_ptr(), SAMPLE_PCS.as_ptr());
+
+            let end = SAMPLE_PCS.as_ptr().add(SAMPLE_PCS.len());
+            __sanitizer_cov_pcs_init(SAMPLE_PCS.as_ptr(), end);
+        }
+
+        let found = sanitizer_cov_pc_table()
+            .find(|tbl| !tbl.is_empty() && tbl[0].addr() == 0x1000)
+            .expect("registered PC table must be present");
+        // 4 usize words == 2 PcTableEntry items (not 4!).
+        assert_eq!(found.len(), 2);
+        assert!(found[0].is_function_entry());
+        assert_eq!(found[1].addr(), 0x1008);
+        assert!(!found[1].is_function_entry());
     }
 }

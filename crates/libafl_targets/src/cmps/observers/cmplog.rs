@@ -85,6 +85,10 @@ impl CmpLogObserver {
     /// Will keep a ptr to the map. The map may not move in memory!
     #[must_use]
     pub unsafe fn with_map_ptr(name: &'static str, map: *mut CmpLogMap, add_meta: bool) -> Self {
+        assert!(
+            !map.is_null(),
+            "CmpLogObserver map pointer must not be null"
+        );
         Self {
             name: Cow::from(name),
             size: None,

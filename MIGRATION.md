@@ -16,6 +16,15 @@
 - `IfElseRuntime` evaluates its condition during initialization and keeps the selected branch for runtime lookup, execution hooks, and deinitialization.
 - Use `FridaRuntimeTuple::match_runtime_mut` to search initialized conditional branches. Custom runtime containers can override `find_runtime_mut` and `match_runtime_mut`; existing implementations retain their flat lookup through the default methods.
 
+### LibAFL Targets
+
+- `FUNCTION_LIST` is now `pub static LazyLock<Mutex<HashMap<usize, usize>>>` instead of `pub static mut LazyCell<HashMap<usize, usize>>`.
+- `LIBAFL_TARGETS_TRACE_PC_GUARD_HOOK` is now private; call `unsafe fn set_target_pc_guard_hook` instead.
+- `CountersMultiMapObserver` no longer implements `Clone`, and deserialized `CountersMultiMapObserver` / `DifferentialAFLMapSwapObserver` instances stay detached from the global coverage maps.
+- `sancov_cmplog` now enables `cmplog`, and the `__sanitizer_weak_hook_*` comparison hooks require `sancov_cmplog`. `libafl_cmplog_map_extended_ptr` is gated on `cmplog_extended_instrumentation` to match `cmplog.c`.
+- `CmpLogMap::values_of` returns `None` for wider/unknown comparison shapes instead of panicking, and `sanitizer_cov_pc_table` now iterates over a cloned snapshot of registered tables.
+- Under `pointer_maps`, `__sanitizer_cov_trace_pc_guard_init` caps `MAX_EDGES_FOUND` at `EDGES_MAP_ALLOCATED_SIZE` instead of wrapping it back down.
+
 ## 0.15.0 -> 0.16.0
 
 ### LibAFL

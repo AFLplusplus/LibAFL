@@ -458,6 +458,11 @@ void __libafl_targets_cmplog_routines_len(uintptr_t k, const uint8_t *ptr1,
   cmplog_rtn_len_common(k, ptr1, ptr2, len, 0);
 }
 
+void __libafl_targets_cmplog_routines_strn(uintptr_t k, const uint8_t *ptr1,
+                                           const uint8_t *ptr2, size_t len) {
+  cmplog_rtn_str_common(k, ptr1, ptr2, len, 0);
+}
+
 void __libafl_targets_cmplog_routines_extended(uintptr_t k, const uint8_t *ptr1,
                                                const uint8_t *ptr2) {
   cmplog_rtn_common(k, ptr1, ptr2, 1);
