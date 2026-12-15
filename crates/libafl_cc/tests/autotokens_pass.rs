@@ -1,39 +1,15 @@
 #![cfg(all(unix, feature = "autotokens"))]
 
-use core::fmt::Write;
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+mod common;
 
+use core::fmt::Write;
+use std::{fs, process::Command};
+
+use common::TempDir;
 use libafl_cc::{
     ClangWrapper, LLVMPasses, ToolWrapper,
     clang::{CLANG_PATH, LIBAFL_CC_LLVM_VERSION},
 };
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.0) {
-            eprintln!("warning: failed to remove {}: {err}", self.0.display());
-        }
-    }
-}
 
 fn dict_token(bytes: &[u8]) -> String {
     let mut out = String::from("\"");
