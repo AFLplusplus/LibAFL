@@ -2664,6 +2664,7 @@ dependencies = [
  "itertools 0.15.0",
  "libafl_asan_layout",
  "libc",
+ "linux-raw-sys",
  "log",
  "mockall",
  "nostd-musl",

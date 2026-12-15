@@ -902,6 +902,7 @@ impl Default for Allocator {
 }
 
 #[test]
+#[serial_test::serial]
 fn check_shadow() {
     use frida_gum::Gum;
     crate::tests::GUM.get_or_init(Gum::obtain);
