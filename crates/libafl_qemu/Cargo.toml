@@ -140,7 +140,7 @@ thread_local = "1.1.10"
 capstone = "0.14.0"
 rangemap = { workspace = true }
 log = { workspace = true }
-object = "0.40.0"
+object = "0.41.1"
 addr2line = "0.27.1"
 paste = { workspace = true }
 enum-map = "3.1.0"
@@ -148,7 +148,7 @@ serde_yaml = { workspace = true, optional = true } # For parsing the injections 
 toml = { workspace = true, optional = true } # For parsing the injections toml file
 pyo3 = { workspace = true, optional = true, features = ["multiple-pymethods"] }
 typed-builder = { workspace = true }
-getset = "0.1.7"
+getset = "0.1.8"
 libvharness_sys = { workspace = true }
 
 # Document all features of this crate (for `cargo doc`)

@@ -20,7 +20,7 @@ debug = true
 [dependencies]
 libafl = { default-features = false, path = "../../../crates/libafl" }
 libafl_bolts = { default-features = false, path = "../../../crates/libafl_bolts" }
-static-alloc = "0.2.3"
+static-alloc = "0.4.1"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.159"
+libc = "0.2.191"

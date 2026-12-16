@@ -21,8 +21,8 @@ opt-level = 3
 debug = true
 
 [build-dependencies]
-cc = { version = "1.1.21", features = ["parallel"] }
-which = "6.0.3"
+cc = { version = "1.14.0", features = ["parallel"] }
+which = "8.0.7"
 
 [dependencies]
 libafl = { path = "../../../crates/libafl", features = ["default", "cmin"] }
@@ -35,8 +35,8 @@ libafl_targets = { path = "../../../crates/libafl_targets", features = [
 # TODO Include it only when building cc
 libafl_cc = { path = "../../../crates/libafl_cc" }
 
-env_logger = "0.11.5"
-mimalloc = { version = "0.1.43", default-features = false }
+env_logger = "0.11.13"
+mimalloc = { version = "0.1.52", default-features = false }
 
 [lib]
 name = "libfuzzer_libpng"

@@ -145,10 +145,10 @@ simd = ["alloc", "wide"]
 rustversion = { workspace = true }
 
 [dev-dependencies]
-clap = { version = "4.6", features = ["derive", "env"] }
-rand = "0.10.2"
-chrono = "0.4.45"
-itertools = "0.15.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+rand = "0.10.5"
+chrono = "0.4.46"
+itertools = "0.16.0"
 
 [dependencies]
 build_id2 = { workspace = true, optional = true }
@@ -179,7 +179,7 @@ hashbrown = { workspace = true, features = [
   "default-hasher",
   "raw-entry",
 ], default-features = false, optional = true } # A faster hashmap, nostd compatible
-xxhash-rust = { version = "0.8.18", features = [
+xxhash-rust = { version = "0.8.21", features = [
   "xxh3",
 ], optional = true } # xxh3 hashing for rust
 serde = { workspace = true, default-features = false, features = [
@@ -187,7 +187,7 @@ serde = { workspace = true, default-features = false, features = [
 ] } # serialization lib
 postcard = { workspace = true, optional = true } # no_std compatible serde serialization format
 
-ctor = { optional = true, version = "1.0.12" }
+ctor = { optional = true, version = "1.0.15" }
 miniz_oxide = { version = "0.9.1", optional = true }
 hostname = { version = "0.4.2", optional = true } # Is there really no gethostname in the stdlib?
 log = { workspace = true }
@@ -228,7 +228,7 @@ windows = { workspace = true, features = [
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
-winapi = { version = "0.3", features = [
+winapi = { version = "0.3.9", features = [
   "fileapi",
   "handleapi",
   "processenv",
@@ -236,13 +236,9 @@ winapi = { version = "0.3", features = [
   "winbase",
   "winnt",
 ] }
-windows-result = "0.4.1"
 
 [target.'cfg(windows)'.build-dependencies]
 windows = { workspace = true }
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-mach2 = "0.7.0"
 
 #[profile.release]
 #lto = true

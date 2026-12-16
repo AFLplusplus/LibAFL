@@ -18,8 +18,8 @@ opt-level = 3
 debug = true
 
 [build-dependencies]
-cc = { version = "1.4.0", features = ["parallel"] }
-which = "8.0.5"
+cc = { version = "1.14.0", features = ["parallel"] }
+which = "8.0.7"
 
 [dependencies]
 libafl = { path = "../../../crates/libafl", features = [
@@ -32,10 +32,10 @@ libafl_targets = { path = "../../../crates/libafl_targets", features = [
   "libfuzzer",
   "sancov_cmplog",
 ] }
-serde = { version = "1.0.229", default-features = false, features = [
+serde = { version = "1.0.230", default-features = false, features = [
   "alloc",
 ] } # serialization lib
-lain = { version = "0.5.6", features = [
+lain = { version = "0.5.7", features = [
   "serde_support",
 ], git = "https://github.com/AFLplusplus/lain.git" }
 # TODO Include it only when building cc

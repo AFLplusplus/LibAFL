@@ -20,8 +20,8 @@ debug = false
 strip = true
 
 [build-dependencies]
-cc = { version = "1.1.22", features = ["parallel"] }
-which = "6.0.3"
+cc = { version = "1.14.0", features = ["parallel"] }
+which = "8.0.7"
 
 [dependencies]
 libafl = { path = "../../../crates/libafl" }
@@ -32,8 +32,8 @@ libafl_targets = { path = "../../../crates/libafl_targets", features = [
   "pointer_maps",
 ] }
 libafl_cc = { path = "../../../crates/libafl_cc" }
-clap = { version = "4.5.18", features = ["default"] }
-nix = { version = "0.31.2", features = ["signal"] }
+clap = { version = "4.6.10", features = ["default"] }
+nix = { version = "0.32.0", features = ["signal"] }
 
 [[bin]]
 name = "sand_cc"

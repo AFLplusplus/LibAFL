@@ -197,7 +197,7 @@ fn libnoaslr() -> Result<()> {
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-#[ctor]
+#[ctor(unsafe)]
 fn init() {
     libnoaslr().unwrap();
 }

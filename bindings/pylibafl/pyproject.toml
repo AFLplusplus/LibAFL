@@ -7,7 +7,7 @@ name = "PyLibAFL"
 version = "0.16.1"
 description = "Advanced Fuzzing Library for Python"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
 classifiers = [
   "License :: OSI Approved :: Apache Software License",

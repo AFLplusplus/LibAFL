@@ -87,7 +87,7 @@ ahash = { workspace = true, default-features = true }
 paste = { workspace = true }
 log = { workspace = true }
 mmap-rs = "0.7.0"
-yaxpeax-arch = "0.3.2"
+yaxpeax-arch = "0.3.3"
 
 document-features = { workspace = true, optional = true } # Document all features of this crate (for `cargo doc`)
 
@@ -96,22 +96,22 @@ serial_test = { workspace = true, default-features = false, features = [
   "logging",
 ] }
 clap = { workspace = true, features = ["derive"] }
-libloading = "0.9.0"
+libloading = "0.9.1"
 mimalloc = { workspace = true, default-features = false }
 
 [lints]
 workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-yaxpeax-arm = "0.4.0"
+yaxpeax-arm = "0.5.0"
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "x86"))'.dependencies]
-yaxpeax-x86 = "2.2.0"
-iced-x86 = { version = "1.21.0", features = ["code_asm"], optional = true }
+yaxpeax-x86 = "2.2.1"
+iced-x86 = { version = "1.22.0", features = ["code_asm"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
-winapi = { version = "0.3", features = [
+winapi = { version = "0.3.9", features = [
   "processthreadsapi",
   "winnt",
   "memoryapi",
@@ -120,6 +120,6 @@ winapi = { version = "0.3", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-errno = "0.3"
+errno = "0.3.15"
 [target.'cfg(target_vendor="apple")'.dependencies]
 mach-sys = { version = "0.5.4" }

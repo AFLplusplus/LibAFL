@@ -31,8 +31,8 @@ libafl_targets = { path = "../../../crates/libafl_targets", features = [
 ] }
 # TODO Include it only when building cc
 libafl_cc = { path = "../../../crates/libafl_cc" }
-clap = { version = "4.5.18", features = ["derive"] }
-mimalloc = { version = "0.1.43", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+mimalloc = { version = "0.1.52", default-features = false }
 
 [lib]
 name = "nautilus_sync"
