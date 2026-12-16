@@ -10,8 +10,8 @@ keywords = ["ci"]
 categories = ["development-tools::testing"]
 
 [dependencies]
-cargo_toml = "1.0.0"
-walkdir = "2.5.0"
+cargo_toml = "1.0.1"
+walkdir = "3.1.1"
 
 [lints]
 workspace = true

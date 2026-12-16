@@ -516,11 +516,25 @@ impl From<TryFromSliceError> for Error {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 impl From<windows_result::Error> for Error {
-    #[allow(unused_variables)] // err is unused without std
+    fn from(err: windows_result::Error) -> Self {
+        let msg = format!("Windows API error: {err:?}");
+        Self::os_error(io::Error::from(err), msg)
+    }
+}
+
+#[cfg(all(windows, feature = "alloc", not(feature = "std")))]
+impl From<windows_result::Error> for Error {
     fn from(err: windows_result::Error) -> Self {
         Self::unknown(format!("Windows API error: {err:?}"))
+    }
+}
+
+#[cfg(all(windows, not(feature = "alloc")))]
+impl From<windows_result::Error> for Error {
+    fn from(_err: windows_result::Error) -> Self {
+        Self::unknown("Windows API error")
     }
 }
 

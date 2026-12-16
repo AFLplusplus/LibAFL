@@ -11,12 +11,12 @@ crate-type = ["dylib"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-anyhow = { version = "1.0", default-features = false }
-ctor = "0.4.0"
-nix = { version = "0.31.2", default-features = false, features = [
+anyhow = { version = "1.0.105", default-features = false }
+ctor = "1.0.15"
+nix = { version = "0.32.0", default-features = false, features = [
   "process",
   "personality",
 ] }
 
 [target.'cfg(any(target_os = "freebsd", target_os = "netbsd"))'.dependencies]
-libc = "0.2"
+libc = "0.2.191"

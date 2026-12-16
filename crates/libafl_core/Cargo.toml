@@ -26,7 +26,7 @@ document-features = ["dep:document-features"]
 #! ### General Features
 
 ## Enables features that need rust's `std` lib to work, like print, env, ... support
-std = ["alloc"]
+std = ["alloc", "windows-result/std"]
 
 ## Enables all features that allocate in `no_std`
 alloc = []
@@ -61,7 +61,7 @@ nonzero_macros = { workspace = true }
 serde = { workspace = true, features = ["derive", "alloc"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-result = "0.4.1"
+windows-result = { workspace = true, default-features = false }
 
 
 [lints]
