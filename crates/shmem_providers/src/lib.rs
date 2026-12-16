@@ -50,9 +50,6 @@ extern crate std;
 #[doc(hidden)]
 pub extern crate alloc;
 
-#[cfg(feature = "alloc")]
-use alloc::vec;
-
 pub use libafl_core::Error;
 
 #[cfg(all(unix, feature = "std"))]
@@ -63,7 +60,7 @@ pub mod unix_shmem_server;
 #[cfg(feature = "alloc")]
 use alloc::{rc::Rc, string::ToString, vec::Vec};
 #[cfg(feature = "alloc")]
-use core::{cell::RefCell, fmt, fmt::Display, mem::ManuallyDrop};
+use core::{cell::RefCell, fmt, fmt::Display};
 use core::{
     fmt::Debug,
     mem::size_of,
@@ -164,6 +161,29 @@ pub type StdServedShMemProvider = RcShMemProvider<ServedShMemProvider<MmapShMemP
 ))]
 pub type StdServedShMemProvider = RcShMemProvider<ServedShMemProvider<MmapShMemProvider>>;
 
+/// Minimum base-pointer alignment (in bytes) guaranteed by every [`ShMem`] implementation.
+///
+/// Explicitly `8` rather than `align_of::<u64>()` because 32-bit targets such as `i686` have
+/// `align_of::<u64>() == 4` while `align_of::<AtomicU64>() == 8`.
+pub const SHMEM_ALIGN: usize = 8;
+
+const _: () = assert!(SHMEM_ALIGN >= align_of::<u64>());
+
+/// Storage unit aligned to [`SHMEM_ALIGN`] on every target, including 32-bit `i686`.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Copy, Clone, Default)]
+#[repr(C, align(8))]
+pub(crate) struct ShMemAlignedWord(u64);
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(
+    align_of::<ShMemAlignedWord>() == SHMEM_ALIGN && size_of::<ShMemAlignedWord>() == SHMEM_ALIGN
+);
+
+/// Suffix appended to an environment variable name when storing a [`ShMemDescription`]'s byte size.
+#[cfg(feature = "std")]
+const ENV_SIZE_SUFFIX: &str = "_SIZE";
+
 /// Description of a shared map.
 /// May be used to restore the map by id.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -183,6 +203,45 @@ impl ShMemDescription {
             id: ShMemId::from_string(id_str),
         }
     }
+
+    /// Read a [`ShMemDescription`] previously stored in environment variables under `env_name`.
+    #[cfg(feature = "std")]
+    pub fn from_env(env_name: &str) -> Result<Self, Error> {
+        let map_shm_str = env::var(env_name)?;
+        let id = ShMemId::try_from_str(&map_shm_str)?;
+        let size = env::var(format!("{env_name}{ENV_SIZE_SUFFIX}"))?.parse::<usize>()?;
+        Ok(Self { size, id })
+    }
+
+    /// Write this description to environment variables under `env_name`.
+    ///
+    /// # Safety
+    /// Writes to env variables and may only be done single-threaded.
+    #[cfg(feature = "std")]
+    pub unsafe fn write_to_env(&self, env_name: &str) {
+        let map_size_env = format!("{env_name}{ENV_SIZE_SUFFIX}");
+        // # Safety
+        // Caller guarantees single-threaded environment access.
+        unsafe {
+            env::set_var(env_name, self.id.to_string());
+            env::set_var(map_size_env, format!("{}", self.size));
+        }
+    }
+
+    /// Remove the environment variables written by [`Self::write_to_env`] for `env_name`.
+    ///
+    /// # Safety
+    /// Modifies env variables and may only be done single-threaded.
+    #[cfg(feature = "std")]
+    pub unsafe fn remove_from_env(env_name: &str) {
+        let map_size_env = format!("{env_name}{ENV_SIZE_SUFFIX}");
+        // # Safety
+        // Caller guarantees single-threaded environment access.
+        unsafe {
+            env::remove_var(env_name);
+            env::remove_var(map_size_env);
+        }
+    }
 }
 
 /// The id describing shared memory for the current provider
@@ -195,21 +254,43 @@ impl ShMemDescription {
 /// In these two cases, you can use shmat(id) or `OpenFileMappingA`(id) to gain access to the shmem
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct ShMemId {
-    id: [u8; 20],
+    id: [u8; Self::LEN],
 }
 
 impl ShMemId {
+    /// Length in bytes of the NUL-terminated backing buffer of a [`ShMemId`].
+    pub const LEN: usize = 20;
+
     /// Create a new id from a fixed-size string/bytes array
     /// It should contain a valid cstring.
     #[must_use]
-    pub fn from_array(array: &[u8; 20]) -> Self {
+    pub fn from_array(array: &[u8; Self::LEN]) -> Self {
         Self { id: *array }
     }
 
     /// Try to create a new id from a bytes string.
-    /// The slice must have a length of at least 20 bytes and contain a valid cstring.
+    /// The slice must have a length of at least [`Self::LEN`] bytes and contain a valid cstring.
     pub fn try_from_slice(slice: &[u8]) -> Result<Self, Error> {
-        Ok(Self::from_array(&slice[0..20].try_into()?))
+        Ok(Self::from_array(&slice[0..Self::LEN].try_into()?))
+    }
+
+    /// Try to create a NUL-terminated [`ShMemId`] from `val`, failing if it does not fit with a
+    /// trailing NUL byte or contains an interior NUL byte.
+    pub fn try_from_str(val: &str) -> Result<Self, Error> {
+        let bytes = val.as_bytes();
+        if bytes.len() >= Self::LEN {
+            return Err(Error::illegal_argument(
+                "ShMemId string exceeds maximum NUL-terminated length",
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(Error::illegal_argument(
+                "ShMemId string contains an interior NUL byte",
+            ));
+        }
+        let mut id = [0_u8; Self::LEN];
+        id[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self { id })
     }
 
     /// Create a new id from an int
@@ -222,7 +303,7 @@ impl ShMemId {
     /// Create a new id from a string
     #[must_use]
     pub fn from_string(val: &str) -> Self {
-        let mut slice: [u8; 20] = [0; 20];
+        let mut slice: [u8; Self::LEN] = [0; Self::LEN];
         for (i, val) in val.as_bytes().iter().enumerate() {
             slice[i] = *val;
         }
@@ -238,7 +319,7 @@ impl ShMemId {
 
     /// Get the id as a fixed-length slice
     #[must_use]
-    pub const fn as_array(&self) -> &[u8; 20] {
+    pub const fn as_array(&self) -> &[u8; Self::LEN] {
         &self.id
     }
 
@@ -279,6 +360,24 @@ pub(crate) fn parse_shmem_id_i32(id: ShMemId) -> Result<i32, Error> {
         .ok_or_else(|| Error::illegal_argument(format!("Invalid ShMemId {id:?}")))
 }
 
+/// Duplicate a borrowed file descriptor with `FD_CLOEXEC` so each fd-backed [`ShMem`]
+/// handle owns an independent descriptor and cannot double-close a caller's fd on drop.
+#[cfg(all(unix, feature = "std", not(target_os = "haiku")))]
+pub(crate) fn dup_fd_cloexec(fd: i32) -> Result<i32, Error> {
+    if fd < 0 {
+        return Err(Error::illegal_argument(format!("Invalid negative fd {fd}")));
+    }
+    // # Safety
+    // `F_DUPFD_CLOEXEC` only inspects the descriptor number `fd` and returns `-1` if invalid.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped == -1 {
+        return Err(Error::last_os_error(format!(
+            "Failed to duplicate shmem fd {fd}"
+        )));
+    }
+    Ok(duped)
+}
+
 #[cfg(feature = "alloc")]
 impl Display for ShMemId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -299,37 +398,92 @@ impl Display for ShMemId {
 /// (`LlmpPage`, `LlmpMsg`) directly at the start of the shared memory page. Unaligned buffers
 /// will lead to Undefined Behavior and hardware alignment faults on architectures like ARM.
 /// Moving `Self` or calling [`ShMem::id`] must not change `as_ptr()`/`len()` or invalidate
-/// pointers derived from `as_mut_ptr()` (e.g. `id(&self)` must not deref the mapping).
+/// pointers derived from `as_mut_ptr()` / [`ShMem::as_raw_mut_ptr`].
+///
+/// The default implementations of [`ShMem::map_size`], [`ShMem::as_raw_ptr`], and
+/// [`ShMem::as_raw_mut_ptr`] delegate to [`Deref`]/[`DerefMut`] for backwards compatibility,
+/// which creates a slice reference over the whole mapping and can invalidate previously
+/// derived raw pointers or alias concurrent writes. Custom implementations should override
+/// all three to return their stored length and pointer directly whenever callers may hold
+/// raw pointers or share the mapping concurrently (all in-tree implementations do).
 pub unsafe trait ShMem: Sized + Debug + DerefMut<Target = [u8]> {
     /// Get the id of this shared memory mapping
     fn id(&self) -> ShMemId;
 
+    /// Get the size of this shared memory mapping in bytes without dereferencing it.
+    ///
+    /// The default calls `self.len()` through [`Deref`] for backwards compatibility;
+    /// implementors should override this to return their stored size directly so calling
+    /// [`Self::description`], `write_to_env`, or [`ShMemProvider::clone_ref`] does not
+    /// create a shared `&[u8]` over a live mapping.
+    fn map_size(&self) -> usize {
+        self.len()
+    }
+
+    /// Get a raw const pointer to the start of the mapping without forming a `&[u8]` slice.
+    ///
+    /// The default calls `self.as_ptr()` through [`Deref`] for backwards compatibility;
+    /// implementors should override this to return their stored pointer directly when the
+    /// mapping may be accessed concurrently or via previously derived mutable pointers.
+    fn as_raw_ptr(&self) -> *const u8 {
+        self.as_ptr()
+    }
+
+    /// Get a raw mutable pointer to the start of the mapping without forming a `&mut [u8]` slice.
+    ///
+    /// The default calls `self.as_mut_ptr()` through [`DerefMut`] for backwards compatibility;
+    /// implementors should override this to return their stored pointer directly when the
+    /// mapping may be accessed concurrently by another thread or process.
+    fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+        self.as_mut_ptr()
+    }
+
+    /// Returns `true` when this handle created the underlying segment and no other mapping or
+    /// handle currently references it.
+    ///
+    /// # Synchronization Contract (for `unsafe impl ShMem`)
+    ///
+    /// Returning `true` must:
+    /// 1. Synchronize-with (`Acquire`) all prior detaches/drops of other handles to the segment,
+    ///    so the caller may safely reuse and write the backing memory without racing with prior
+    ///    readers.
+    /// 2. Participate in a single total order (e.g., a shared mutex/kernel lock, or `SeqCst`
+    ///    fences) with concurrent [`ShMemProvider::shmem_from_id_and_size`] attaches, so a
+    ///    `Release` atomic store performed before `is_sole_mapping()` is visible to any attach
+    ///    ordered after it.
+    ///
+    /// Defaults to `false`. Implemented for Linux System V `unix_shmem::UnixShMem` via
+    /// `shmctl(IPC_STAT)` (`shm_nattch == 1`), where Linux serializes `shmctl`, `shmat`, and
+    /// `shmdt` under the segment's `shm_perm.lock`.
+    #[inline]
+    fn is_sole_mapping(&self) -> bool {
+        false
+    }
+
     /// Convert to a ptr of a given type, checking the size and alignment.
     /// If the map is too small or unaligned for `T`, returns `None`
     fn as_ptr_of<T: Sized>(&self) -> Option<*const T> {
-        let ptr = self.as_ptr().cast::<T>();
-        if self.len() >= size_of::<T>() && ptr.is_aligned() {
-            Some(ptr)
-        } else {
-            None
+        if self.map_size() < size_of::<T>() {
+            return None;
         }
+        let ptr = self.as_raw_ptr().cast::<T>();
+        ptr.is_aligned().then_some(ptr)
     }
 
     /// Convert to a mut ptr of a given type, checking the size and alignment.
     /// If the map is too small or unaligned for `T`, returns `None`
     fn as_mut_ptr_of<T: Sized>(&mut self) -> Option<*mut T> {
-        let ptr = self.as_mut_ptr().cast::<T>();
-        if self.len() >= size_of::<T>() && ptr.is_aligned() {
-            Some(ptr)
-        } else {
-            None
+        if self.map_size() < size_of::<T>() {
+            return None;
         }
+        let ptr = self.as_raw_mut_ptr().cast::<T>();
+        ptr.is_aligned().then_some(ptr)
     }
 
     /// Get the description of the shared memory mapping
     fn description(&self) -> ShMemDescription {
         ShMemDescription {
-            size: self.len(),
+            size: self.map_size(),
             id: self.id(),
         }
     }
@@ -340,12 +494,9 @@ pub unsafe trait ShMem: Sized + Debug + DerefMut<Target = [u8]> {
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
     unsafe fn write_to_env(&self, env_name: &str) -> Result<(), Error> {
-        let map_size = self.len();
-        let map_size_env = format!("{env_name}_SIZE");
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { env::set_var(env_name, self.id().to_string()) };
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { env::set_var(map_size_env, format!("{map_size}")) };
+        // # Safety
+        // Caller guarantees single-threaded environment access.
+        unsafe { self.description().write_to_env(env_name) };
         Ok(())
     }
 }
@@ -399,20 +550,15 @@ pub trait ShMemProvider: Clone + Default + Debug {
         self.shmem_from_id_and_size(description.id, description.size)
     }
 
-    /// Create a new sharedmap reference from an existing `id` and `len`
+    /// Create a new sharedmap reference from an existing `id` and `map_size`
     fn clone_ref(&mut self, mapping: &Self::ShMem) -> Result<Self::ShMem, Error> {
-        self.shmem_from_id_and_size(mapping.id(), mapping.len())
+        self.shmem_from_id_and_size(mapping.id(), mapping.map_size())
     }
 
     /// Reads an existing map config from env vars, then maps it
     #[cfg(feature = "std")]
     fn existing_from_env(&mut self, env_name: &str) -> Result<Self::ShMem, Error> {
-        let map_shm_str = env::var(env_name)?;
-        let map_size = str::parse::<usize>(&env::var(format!("{env_name}_SIZE"))?)?;
-        self.shmem_from_description(ShMemDescription::from_string_and_size(
-            &map_shm_str,
-            map_size,
-        ))
+        self.shmem_from_description(ShMemDescription::from_env(env_name)?)
     }
 
     /// This method should be called before a fork or a thread creation event, allowing the [`ShMemProvider`] to
@@ -466,12 +612,18 @@ impl ShMemProvider for NopShMemProvider {
         id: ShMemId,
         map_size: usize,
     ) -> Result<Self::ShMem, Error> {
-        let u64_count = map_size.div_ceil(size_of::<u64>());
-        Ok(NopShMem {
-            id,
-            buf: vec![0; u64_count],
-            map_size,
-        })
+        let word_count = map_size.div_ceil(size_of::<ShMemAlignedWord>());
+        // Allocate via `new_zeroed_slice` so the allocator can use `calloc` / zeroed OS pages
+        // instead of eagerly filling each `ShMemAlignedWord` (which does not hit `vec!`'s zero
+        // specialization).
+        // # Safety
+        // `ShMemAlignedWord` is `#[repr(C, align(8))]` wrapping a single `u64`, so all-zero bytes
+        // are a valid initialized value with no padding.
+        let buf = unsafe {
+            alloc::boxed::Box::<[ShMemAlignedWord]>::new_zeroed_slice(word_count).assume_init()
+        }
+        .into_vec();
+        Ok(NopShMem { id, buf, map_size })
     }
 }
 
@@ -480,16 +632,29 @@ impl ShMemProvider for NopShMemProvider {
 #[derive(Debug, Clone, Default)]
 pub struct NopShMem {
     id: ShMemId,
-    buf: Vec<u64>,
+    buf: Vec<ShMemAlignedWord>,
     map_size: usize,
 }
 
 // # Safety
-// `NopShMem` allocates an 8-byte aligned `Vec<u64>` buffer internally, fulfilling the alignment guarantee required by `ShMem`.
+// `NopShMem` allocates a `Vec<ShMemAlignedWord>` buffer aligned to `SHMEM_ALIGN` (including on
+// 32-bit targets where `align_of::<u64>() == 4`), fulfilling the `ShMem` alignment guarantee.
 #[cfg(feature = "alloc")]
 unsafe impl ShMem for NopShMem {
     fn id(&self) -> ShMemId {
         self.id
+    }
+
+    fn map_size(&self) -> usize {
+        self.map_size
+    }
+
+    fn as_raw_ptr(&self) -> *const u8 {
+        self.buf.as_ptr().cast::<u8>()
+    }
+
+    fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr().cast::<u8>()
     }
 }
 
@@ -527,7 +692,7 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    internal: ManuallyDrop<SHM>,
+    internal: SHM,
     provider: Rc<RefCell<SP>>,
 }
 
@@ -540,6 +705,23 @@ where
 {
     fn id(&self) -> ShMemId {
         self.internal.id()
+    }
+
+    fn map_size(&self) -> usize {
+        SP::ShMem::map_size(&self.internal)
+    }
+
+    fn as_raw_ptr(&self) -> *const u8 {
+        SP::ShMem::as_raw_ptr(&self.internal)
+    }
+
+    fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+        SP::ShMem::as_raw_mut_ptr(&mut self.internal)
+    }
+
+    #[inline]
+    fn is_sole_mapping(&self) -> bool {
+        SP::ShMem::is_sole_mapping(&self.internal)
     }
 }
 
@@ -613,18 +795,17 @@ where
 
     fn new_shmem(&mut self, map_size: usize) -> Result<Self::ShMem, Error> {
         Ok(Self::ShMem {
-            internal: ManuallyDrop::new(self.internal.borrow_mut().new_shmem(map_size)?),
+            internal: self.internal.borrow_mut().new_shmem(map_size)?,
             provider: self.internal.clone(),
         })
     }
 
     fn shmem_from_id_and_size(&mut self, id: ShMemId, size: usize) -> Result<Self::ShMem, Error> {
         Ok(Self::ShMem {
-            internal: ManuallyDrop::new(
-                self.internal
-                    .borrow_mut()
-                    .shmem_from_id_and_size(id, size)?,
-            ),
+            internal: self
+                .internal
+                .borrow_mut()
+                .shmem_from_id_and_size(id, size)?,
             provider: self.internal.clone(),
         })
     }
@@ -635,7 +816,7 @@ where
 
     fn clone_ref(&mut self, mapping: &Self::ShMem) -> Result<Self::ShMem, Error> {
         Ok(Self::ShMem {
-            internal: ManuallyDrop::new(self.internal.borrow_mut().clone_ref(&mapping.internal)?),
+            internal: self.internal.borrow_mut().clone_ref(&mapping.internal)?,
             provider: self.internal.clone(),
         })
     }
@@ -756,7 +937,7 @@ impl<SP> RcShMemProvider<ServedShMemProvider<SP>> {
 pub mod unix_shmem {
     /// Mmap [`ShMem`] for Unix
     #[cfg(not(target_os = "android"))]
-    pub use default::{MAX_MMAP_FILENAME_LEN, MmapShMem, MmapShMemProvider};
+    pub use default::{MAX_MMAP_FILENAME_LEN, MAX_MMAP_NAME_BYTES, MmapShMem, MmapShMemProvider};
 
     #[cfg(doc)]
     use crate::ShMem;
@@ -793,8 +974,13 @@ pub mod unix_shmem {
         use crate::ShMemDescription;
         use crate::{ShMem, ShMemId, ShMemProvider, parse_shmem_id_i32};
 
-        /// The max number of bytes used when generating names for [`MmapShMem`]s.
-        pub const MAX_MMAP_FILENAME_LEN: usize = 20;
+        /// The max number of bytes used when generating names for [`MmapShMem`]s
+        /// (including the leading `'/'` and trailing NUL byte).
+        pub const MAX_MMAP_FILENAME_LEN: usize = ShMemId::LEN;
+
+        /// Maximum caller-supplied name bytes stored in an [`MmapShMem`] path, reserving space
+        /// for the leading `'/'` and trailing NUL byte.
+        pub const MAX_MMAP_NAME_BYTES: usize = MAX_MMAP_FILENAME_LEN - b"/\0".len();
 
         /// Mmap-based The sharedmap impl for unix using [`shm_open`] and [`mmap`].
         /// Default on `MacOS` and `iOS`, where we need a central point to unmap
@@ -802,13 +988,17 @@ pub mod unix_shmem {
         #[derive(Debug)]
         pub struct MmapShMem {
             /// The path of this shared memory segment.
-            /// None in case we didn't [`shm_open`] this ourselves, but someone sent us the FD.
+            /// None in case we didn't [`shm_open`] this ourselves, or once unlinked.
             filename_path: Option<[u8; MAX_MMAP_FILENAME_LEN]>,
+            /// PID of the creating process so forked children do not unlink the parent's name.
+            owner_pid: u32,
+            /// Whether [`Drop`] unlinks `filename_path` (true for fd-addressed segments).
+            unlink_on_drop: bool,
             /// The size of this map
             map_size: usize,
             /// The map ptr
             map: *mut u8,
-            /// The shmem id, containing the file descriptor and size, to send over the wire
+            /// The shmem id, containing the file descriptor or filename, to send over the wire
             id: ShMemId,
             /// The file descriptor of the shmem
             shm_fd: c_int,
@@ -821,19 +1011,31 @@ pub mod unix_shmem {
             ///
             /// At most [`MAX_MMAP_FILENAME_LEN`] - 2 bytes from filename will be used.
             ///
-            /// This will *NOT* automatically delete the shmem files, meaning that it's user's responsibility to delete them after fuzzing
+            /// When `use_fd_as_id` is `true`, the segment is unlinked automatically when the
+            /// creating process drops it. When `use_fd_as_id` is `false`, [`Drop`] leaves the
+            /// name linked so restarting peers can still reopen it; call
+            /// [`ShMemProvider::release_shmem`] to unlink it explicitly.
             pub fn new(
                 map_size: usize,
                 path: impl AsRef<Path>,
                 use_fd_as_id: bool,
             ) -> Result<Self, Error> {
-                let filename_bytes = path.as_ref().as_os_str().as_encoded_bytes();
+                let filename_bytes = if use_fd_as_id {
+                    let raw = path.as_ref().as_os_str().as_encoded_bytes();
+                    &raw[..usize::min(raw.len(), MAX_MMAP_NAME_BYTES)]
+                } else {
+                    // Validate UTF-8 before `shm_open` (avoiding leaks on error) and truncate
+                    // on a char boundary so valid multi-byte names are not split.
+                    let name = path.as_ref().to_str().ok_or_else(|| {
+                        Error::illegal_argument("MmapShMem filename is not valid UTF-8")
+                    })?;
+                    let end = name.floor_char_boundary(MAX_MMAP_NAME_BYTES);
+                    &name.as_bytes()[..end]
+                };
 
-                let mut filename_path: [u8; 20] = [0_u8; MAX_MMAP_FILENAME_LEN];
-                // Keep room for the leading slash and trailing NULL.
-                let max_copy = usize::min(filename_bytes.len(), MAX_MMAP_FILENAME_LEN - 2);
+                let mut filename_path: [u8; MAX_MMAP_FILENAME_LEN] = [0_u8; MAX_MMAP_FILENAME_LEN];
                 filename_path[0] = b'/';
-                filename_path[1..=max_copy].copy_from_slice(&filename_bytes[..max_copy]);
+                filename_path[1..=filename_bytes.len()].copy_from_slice(filename_bytes);
 
                 log::info!(
                     "{} Creating shmem {} {:?}",
@@ -891,11 +1093,13 @@ pub mod unix_shmem {
                     let id = if use_fd_as_id {
                         ShMemId::from_string(&format!("{shm_fd}"))
                     } else {
-                        ShMemId::from_string(core::str::from_utf8(&filename_path)?)
+                        ShMemId::from_array(&filename_path)
                     };
 
                     Ok(Self {
                         filename_path: Some(filename_path),
+                        owner_pid: process::id(),
+                        unlink_on_drop: use_fd_as_id,
                         map: map as *mut u8,
                         map_size,
                         shm_fd,
@@ -915,7 +1119,7 @@ pub mod unix_shmem {
                 // FFI Calls.
                 unsafe {
                     let shm_fd = if use_fd_as_id {
-                        parse_shmem_id_i32(id)?
+                        crate::dup_fd_cloexec(parse_shmem_id_i32(id)?)?
                     } else {
                         let c_filename =
                             core::ffi::CStr::from_bytes_until_nul(&id.id).map_err(|_| {
@@ -930,8 +1134,11 @@ pub mod unix_shmem {
                         fd
                     };
                     let close_opened = || {
-                        if !use_fd_as_id {
-                            close(shm_fd);
+                        if close(shm_fd) != 0 {
+                            log::warn!(
+                                "Failed to close MmapShMem fd {shm_fd}: {}",
+                                io::Error::last_os_error()
+                            );
                         }
                     };
                     let mut stat = core::mem::MaybeUninit::<libc::stat>::zeroed();
@@ -963,13 +1170,53 @@ pub mod unix_shmem {
                         close_opened();
                         return Err(err);
                     }
+                    let owned_id = if use_fd_as_id {
+                        ShMemId::from_int(shm_fd)
+                    } else {
+                        id
+                    };
                     Ok(Self {
                         filename_path: None,
+                        owner_pid: 0,
+                        unlink_on_drop: false,
                         map: map.cast::<u8>(),
                         map_size,
                         shm_fd,
-                        id,
+                        id: owned_id,
                     })
+                }
+            }
+
+            fn close_fd(&mut self) {
+                if self.shm_fd != -1 {
+                    let fd = self.shm_fd;
+                    self.shm_fd = -1;
+                    // # Safety
+                    // `fd` is an owned descriptor opened or adopted by `MmapShMem`, and
+                    // resetting `self.shm_fd` to `-1` prevents a double-close.
+                    if unsafe { close(fd) } != 0 {
+                        log::warn!(
+                            "Failed to close MmapShMem fd {fd}: {}",
+                            io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
+
+            fn unlink_if_owner(&mut self) {
+                if let Some(filename_path) = self.filename_path.take()
+                    && process::id() == self.owner_pid
+                {
+                    // # Safety
+                    // `filename_path` is always NUL-terminated by `MmapShMem::new`.
+                    if unsafe { shm_unlink(filename_path.as_ptr().cast()) } != 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::NotFound {
+                            log::debug!("MmapShMem {filename_path:?} was already unlinked");
+                        } else {
+                            log::warn!("Failed to shm_unlink MmapShMem {filename_path:?}: {err}");
+                        }
+                    }
                 }
             }
 
@@ -1018,10 +1265,22 @@ pub mod unix_shmem {
         }
 
         // # Safety
-        // `MmapShMem` is backed by OS `mmap`, which returns page-aligned memory addresses (4096-byte aligned).
+        // `MmapShMem` is backed by OS `mmap`, which returns page-aligned memory addresses (at least `SHMEM_ALIGN` bytes).
         unsafe impl ShMem for MmapShMem {
             fn id(&self) -> ShMemId {
                 self.id
+            }
+
+            fn map_size(&self) -> usize {
+                self.map_size
+            }
+
+            fn as_raw_ptr(&self) -> *const u8 {
+                self.map.cast_const()
+            }
+
+            fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+                self.map
             }
         }
 
@@ -1045,26 +1304,22 @@ pub mod unix_shmem {
 
         impl Drop for MmapShMem {
             fn drop(&mut self) {
-                // # Safety
-                // No user-provided potentially unsafe parameters.
-                // Mutable borrow so no possible race.
-                unsafe {
-                    assert!(
-                        !self.map.is_null(),
-                        "Map should never be null for MmapShMem (on Drop)"
-                    );
-
-                    munmap(self.map as *mut _, self.map_size);
+                if !self.map.is_null() {
+                    // # Safety
+                    // `self.map` was returned by `mmap` with length `self.map_size` and is
+                    // unmapped once; resetting it to null prevents repeated unmapping.
+                    if unsafe { munmap(self.map.cast(), self.map_size) } != 0 {
+                        log::warn!(
+                            "Failed to munmap MmapShMem (size {}): {}",
+                            self.map_size,
+                            io::Error::last_os_error()
+                        );
+                    }
                     self.map = ptr::null_mut();
-
-                    // None in case we didn't [`shm_open`] this ourselves, but someone sent us the FD.
-                    // log::info!("Dropping {:#?}", self.filename_path);
-                    // if let Some(filename_path) = self.filename_path {
-                    // shm_unlink(filename_path.as_ptr() as *const _);
-                    // }
-                    // We cannot shm_unlink here!
-                    // unlike unix common shmem we don't have refcounter.
-                    // so there's no guarantee that there's no other process still using it.
+                }
+                self.close_fd();
+                if self.unlink_on_drop {
+                    self.unlink_if_owner();
                 }
             }
         }
@@ -1121,12 +1376,21 @@ pub mod unix_shmem {
             }
 
             fn new_shmem(&mut self, map_size: usize) -> Result<Self::ShMem, Error> {
+                const MAX_SHM_OPEN_ATTEMPTS: usize = 8;
                 let mut rand = StdRand::with_seed(fast_rands::random_seed());
-                let id = rand.next() as u32;
-                let mut full_file_name = format!("libafl_{}_{}", process::id(), id);
-                // leave one byte space for the null byte.
-                full_file_name.truncate(MAX_MMAP_FILENAME_LEN - 1);
-                MmapShMem::new(map_size, full_file_name, self.use_fd_as_id)
+                let pid = process::id();
+                let mut attempt = 0;
+                loop {
+                    attempt += 1;
+                    let id = rand.next() as u32;
+                    let full_file_name = format!("la_{pid:x}_{id:x}");
+                    match MmapShMem::new(map_size, full_file_name, self.use_fd_as_id) {
+                        Err(Error::OsError(io_err, _, _))
+                            if io_err.kind() == io::ErrorKind::AlreadyExists
+                                && attempt < MAX_SHM_OPEN_ATTEMPTS => {}
+                        res => return res,
+                    }
+                }
             }
 
             fn shmem_from_id_and_size(
@@ -1138,13 +1402,8 @@ pub mod unix_shmem {
             }
 
             fn release_shmem(&mut self, shmem: &mut Self::ShMem) {
-                if shmem.shm_fd != -1 {
-                    // # Safety
-                    // `shmem.shm_fd != -1` is an owned descriptor opened by `MmapShMem`, and
-                    // resetting it to `-1` immediately prevents a double-close.
-                    unsafe { close(shmem.shm_fd) };
-                    shmem.shm_fd = -1;
-                }
+                shmem.close_fd();
+                shmem.unlink_if_owner();
             }
         }
 
@@ -1154,8 +1413,8 @@ pub mod unix_shmem {
         ///
         /// - **Linux**: The kernel tracks attachment reference counts (`shm_nattch`). Calling `shmctl(IPC_RMID)`
         ///   marks the segment for destruction, and the kernel automatically frees the memory once the last
-        ///   attached process detaches (`shmdt`). Note that once `IPC_RMID` is marked, new processes cannot attach
-        ///   via `shmat`.
+        ///   attached process detaches (`shmdt`, `shm_nattch == 0`). Unlike strict POSIX, Linux still permits
+        ///   new `shmat` calls on an `IPC_RMID`-marked segment while `shm_nattch > 0`.
         /// - **macOS / Darwin**: Drops the segment prematurely upon `shmctl(IPC_RMID)` instead of waiting for all
         ///   attached processes to detach.
         ///
@@ -1167,9 +1426,11 @@ pub mod unix_shmem {
         #[derive(Debug)]
         pub struct CommonUnixShMem {
             id: ShMemId,
+            shmid: c_int,
             map: *mut u8,
             map_size: usize,
-            owner: bool,
+            /// PID of the creating process so forked children do not `IPC_RMID` the parent's segment.
+            owner_pid: Option<u32>,
         }
 
         unsafe impl Send for CommonUnixShMem {}
@@ -1211,9 +1472,10 @@ pub mod unix_shmem {
 
                     Ok(Self {
                         id: ShMemId::from_int(os_id),
+                        shmid: os_id,
                         map,
                         map_size,
-                        owner: true,
+                        owner_pid: Some(process::id()),
                     })
                 }
             }
@@ -1221,26 +1483,11 @@ pub mod unix_shmem {
             /// Get a [`CommonUnixShMem`] of the existing shared memory mapping identified by id
             pub fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
                 // # Safety
-                // `shmctl(IPC_STAT)` initializes `ds` so `assume_init_ref()` can verify
-                // `shm_segsz >= map_size`, and `shmat`'s pointer is checked against null and `-1`.
+                // Attach with `shmat` first (checked against null and `-1`) so `shm_nattch >= 1`
+                // pins the segment and prevents a TOCTOU `shmid` reuse race before `shmctl(IPC_STAT)`
+                // initializes `ds` and verifies `shm_segsz >= map_size`. On error we detach `map`.
                 unsafe {
                     let id_int = parse_shmem_id_i32(id)?;
-                    let mut ds = core::mem::MaybeUninit::<libc::shmid_ds>::zeroed();
-                    if shmctl(id_int, libc::IPC_STAT, ds.as_mut_ptr()) != 0 {
-                        return Err(Error::last_os_error(format!(
-                            "Failed to stat shared memory segment with id {id_int}"
-                        )));
-                    }
-                    #[cfg(target_os = "openbsd")]
-                    let actual_size = usize::try_from(ds.assume_init_ref().shm_segsz).unwrap_or(0);
-                    #[cfg(not(target_os = "openbsd"))]
-                    let actual_size: usize = ds.assume_init_ref().shm_segsz;
-                    if actual_size < map_size {
-                        return Err(Error::illegal_argument(format!(
-                            "Requested map_size ({map_size}) exceeds actual SysV shm segment size ({actual_size}) for id {id_int}"
-                        )));
-                    }
-
                     let map = shmat(id_int, ptr::null(), 0) as *mut c_uchar;
 
                     if map.is_null()
@@ -1251,29 +1498,93 @@ pub mod unix_shmem {
                         )));
                     }
 
+                    let detach = || {
+                        if shmdt(map.cast()) != 0 {
+                            log::warn!(
+                                "Failed to detach SysV shm segment {id_int}: {}",
+                                io::Error::last_os_error()
+                            );
+                        }
+                    };
+
+                    let mut ds = core::mem::MaybeUninit::<libc::shmid_ds>::zeroed();
+                    if shmctl(id_int, libc::IPC_STAT, ds.as_mut_ptr()) != 0 {
+                        let err = Error::last_os_error(format!(
+                            "Failed to stat shared memory segment with id {id_int}"
+                        ));
+                        detach();
+                        return Err(err);
+                    }
+                    #[cfg(target_os = "openbsd")]
+                    let actual_size = usize::try_from(ds.assume_init_ref().shm_segsz).unwrap_or(0);
+                    #[cfg(not(target_os = "openbsd"))]
+                    let actual_size: usize = ds.assume_init_ref().shm_segsz;
+                    if actual_size < map_size {
+                        detach();
+                        return Err(Error::illegal_argument(format!(
+                            "Requested map_size ({map_size}) exceeds actual SysV shm segment size ({actual_size}) for id {id_int}"
+                        )));
+                    }
+
                     Ok(Self {
                         id,
+                        shmid: id_int,
                         map,
                         map_size,
-                        owner: false,
+                        owner_pid: None,
                     })
                 }
             }
 
-            /// Returns `true` if this instance is the owner/creator of the underlying shared memory segment.
+            /// Returns `true` if this instance is the owner/creator of the underlying shared memory segment
+            /// in the current process.
             #[must_use]
             #[inline]
             pub fn is_owner(&self) -> bool {
-                self.owner
+                self.owner_pid == Some(process::id())
             }
         }
 
         // # Safety
-        // `CommonUnixShMem` is backed by OS `shmat`/`mmap`, which returns page-aligned memory addresses (4096-byte aligned).
+        // `CommonUnixShMem` is backed by OS `shmat`/`mmap`, which returns page-aligned memory addresses (at least `SHMEM_ALIGN` bytes).
         #[cfg(unix)]
         unsafe impl ShMem for CommonUnixShMem {
             fn id(&self) -> ShMemId {
                 self.id
+            }
+
+            fn map_size(&self) -> usize {
+                self.map_size
+            }
+
+            fn as_raw_ptr(&self) -> *const u8 {
+                self.map.cast_const()
+            }
+
+            fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+                self.map
+            }
+
+            #[inline]
+            fn is_sole_mapping(&self) -> bool {
+                #[cfg(target_os = "linux")]
+                {
+                    if !self.is_owner() || self.map.is_null() {
+                        return false;
+                    }
+                    let mut ds = core::mem::MaybeUninit::<libc::shmid_ds>::zeroed();
+                    // # Safety
+                    // `ds` is valid writable storage for `libc::shmid_ds`; `shm_nattch` is read
+                    // only when `shmctl(IPC_STAT)` succeeds.
+                    unsafe {
+                        shmctl(self.shmid, libc::IPC_STAT, ds.as_mut_ptr()) == 0
+                            && ds.assume_init_ref().shm_nattch == 1
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
             }
         }
 
@@ -1295,13 +1606,25 @@ pub mod unix_shmem {
         #[cfg(unix)]
         impl Drop for CommonUnixShMem {
             fn drop(&mut self) {
+                // # Safety
+                // `self.shmid` and `self.map` were returned by `shmget`/`shmat` for this handle;
+                // only the creating process issues `IPC_RMID`.
                 unsafe {
-                    if self.owner {
-                        let id_int: i32 = self.id.into();
-                        shmctl(id_int, libc::IPC_RMID, ptr::null_mut());
+                    if self.is_owner() && shmctl(self.shmid, libc::IPC_RMID, ptr::null_mut()) != 0 {
+                        log::warn!(
+                            "Failed to IPC_RMID SysV shm segment {}: {}",
+                            self.shmid,
+                            io::Error::last_os_error()
+                        );
                     }
 
-                    shmdt(self.map as *mut _);
+                    if shmdt(self.map.cast()) != 0 {
+                        log::warn!(
+                            "Failed to detach SysV shm segment {}: {}",
+                            self.shmid,
+                            io::Error::last_os_error()
+                        );
+                    }
                 }
             }
         }
@@ -1353,7 +1676,7 @@ pub mod unix_shmem {
 
         use libc::{
             MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, c_uint, c_ulong, c_void, close, ioctl, mmap,
-            open,
+            munmap, open,
         };
 
         use crate::{Error, ShMem, ShMemId, ShMemProvider};
@@ -1364,6 +1687,9 @@ pub mod unix_shmem {
             id: ShMemId,
             map: *mut u8,
             map_size: usize,
+            /// PID of the creating process (`0` for attached non-owner handles), so neither
+            /// non-owners nor forked children unpin a region still used by the creator.
+            owner_pid: u32,
         }
 
         unsafe impl Send for AshmemShMem {}
@@ -1440,21 +1766,32 @@ pub mod unix_shmem {
                         id: ShMemId::from_string(&format!("{fd}")),
                         map: map as *mut u8,
                         map_size,
+                        owner_pid: std::process::id(),
                     })
                 }
             }
 
             /// Get a [`crate::unix_shmem::UnixShMem`] of the existing [`ShMem`] mapping identified by id.
             pub fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
-                let fd = crate::parse_shmem_id_i32(id)?;
+                let fd = crate::dup_fd_cloexec(crate::parse_shmem_id_i32(id)?)?;
                 // # Safety
-                // `ASHMEM_GET_SIZE` takes no pointer arg and verifies the region holds at least
-                // `map_size` bytes before `mmap` maps `fd` and checks against null/`MAP_FAILED`.
+                // `fd` is an owned duplicate; `ASHMEM_GET_SIZE` takes no pointer arg and verifies
+                // the region holds at least `map_size` bytes before `mmap` maps `fd` and checks
+                // against null/`MAP_FAILED`. On error, `fd` is closed once.
                 unsafe {
+                    let close_fd = || {
+                        if close(fd) != 0 {
+                            log::warn!(
+                                "Failed to close AshmemShMem fd {fd}: {}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
+                    };
                     #[allow(trivial_numeric_casts)]
                     let actual_size = ioctl(fd, ASHMEM_GET_SIZE as _);
                     #[expect(clippy::cast_sign_loss)]
                     if actual_size < 0 || (actual_size as usize) < map_size {
+                        close_fd();
                         return Err(Error::unknown(
                             "The mapping's size differs from the requested size".to_string(),
                         ));
@@ -1469,25 +1806,39 @@ pub mod unix_shmem {
                         0,
                     );
                     if map.is_null() || ptr::addr_eq(map, libc::MAP_FAILED) {
-                        return Err(Error::last_os_error(
-                            "Failed to map the ashmem mapping".to_string(),
-                        ));
+                        let err =
+                            Error::last_os_error("Failed to map the ashmem mapping".to_string());
+                        close_fd();
+                        return Err(err);
                     }
 
                     Ok(Self {
-                        id,
+                        id: ShMemId::from_int(fd),
                         map: map as *mut u8,
                         map_size,
+                        owner_pid: 0,
                     })
                 }
             }
         }
 
         // # Safety
-        // `AshmemShMem` is backed by Android ashmem `mmap`, which returns page-aligned memory addresses (4096-byte aligned).
+        // `AshmemShMem` is backed by Android ashmem `mmap`, which returns page-aligned memory addresses (at least `SHMEM_ALIGN` bytes).
         unsafe impl ShMem for AshmemShMem {
             fn id(&self) -> ShMemId {
                 self.id
+            }
+
+            fn map_size(&self) -> usize {
+                self.map_size
+            }
+
+            fn as_raw_ptr(&self) -> *const u8 {
+                self.map.cast_const()
+            }
+
+            fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+                self.map
             }
         }
 
@@ -1509,21 +1860,46 @@ pub mod unix_shmem {
         impl Drop for AshmemShMem {
             #[allow(trivial_numeric_casts)]
             fn drop(&mut self) {
-                if let Ok(fd) = crate::parse_shmem_id_i32(self.id) {
+                if !self.map.is_null() {
                     // # Safety
-                    // `ASHMEM_GET_SIZE` takes no pointer arg, `ap` is a valid `#[repr(C)]`
-                    // `ashmem_pin` for `ASHMEM_UNPIN`, and `Drop` closes `fd` once.
-                    unsafe {
-                        let length = ioctl(fd, ASHMEM_GET_SIZE as _);
-                        if length >= 0 {
-                            #[expect(clippy::cast_sign_loss)]
-                            let ap = ashmem_pin {
-                                offset: 0,
-                                len: length as u32,
-                            };
-                            ioctl(fd, ASHMEM_UNPIN as _, &ap);
+                    // `self.map` was returned by `mmap` with length `self.map_size` and is
+                    // unmapped once; resetting it to null prevents repeated unmapping.
+                    if unsafe { munmap(self.map.cast(), self.map_size) } != 0 {
+                        log::warn!(
+                            "Failed to munmap AshmemShMem (size {}): {}",
+                            self.map_size,
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    self.map = ptr::null_mut();
+                }
+                match crate::parse_shmem_id_i32(self.id) {
+                    Ok(fd) => {
+                        // # Safety
+                        // `ap` is a valid `#[repr(C)]` `ashmem_pin` for `ASHMEM_UNPIN` (`len: 0`
+                        // unpins through `PAGE_ALIGN(size)`, avoiding `EINVAL` on non-page-aligned
+                        // sizes), and `Drop` closes the owned `fd` once. Only the creating process
+                        // unpins so non-owners and forked children cannot purge live peer pages.
+                        unsafe {
+                            if self.owner_pid != 0 && std::process::id() == self.owner_pid {
+                                let ap = ashmem_pin { offset: 0, len: 0 };
+                                if ioctl(fd, ASHMEM_UNPIN as _, &ap) < 0 {
+                                    log::warn!(
+                                        "Failed to unpin AshmemShMem fd {fd}: {}",
+                                        std::io::Error::last_os_error()
+                                    );
+                                }
+                            }
+                            if close(fd) != 0 {
+                                log::warn!(
+                                    "Failed to close AshmemShMem fd {fd}: {}",
+                                    std::io::Error::last_os_error()
+                                );
+                            }
                         }
-                        close(fd);
+                    }
+                    Err(err) => {
+                        log::warn!("Failed to parse AshmemShMem fd on drop: {err}");
                     }
                 }
             }
@@ -1641,18 +2017,29 @@ pub mod unix_shmem {
             }
 
             fn shmem_from_id_and_size(id: ShMemId, map_size: usize) -> Result<Self, Error> {
-                let fd = crate::parse_shmem_id_i32(id)?;
+                let fd = crate::dup_fd_cloexec(crate::parse_shmem_id_i32(id)?)?;
                 // # Safety
-                // `libc::stat` is valid when zeroed, `fstat` populates `&raw mut stat` to verify
-                // `st_size >= map_size`, and `mmap`'s pointer is checked against `MAP_FAILED`.
+                // `fd` is an owned duplicate; `libc::stat` is valid when zeroed, `fstat` populates
+                // `&raw mut stat` to verify `st_size >= map_size`, and `mmap`'s pointer is checked
+                // against `MAP_FAILED`. On error, `fd` is closed once.
                 unsafe {
+                    let close_fd = || {
+                        if close(fd) != 0 {
+                            log::warn!(
+                                "Failed to close MemfdShMem fd {fd}: {}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
+                    };
                     let mut stat = core::mem::zeroed();
                     if fstat(fd, &raw mut stat) == -1 {
-                        return Err(Error::last_os_error(
-                            "Failed to stat the memfd mapping".to_string(),
-                        ));
+                        let err =
+                            Error::last_os_error("Failed to stat the memfd mapping".to_string());
+                        close_fd();
+                        return Err(err);
                     }
                     if !u64::try_from(stat.st_size).is_ok_and(|sz| sz >= map_size as u64) {
+                        close_fd();
                         return Err(Error::illegal_argument(
                             "The mapping's size is smaller than the requested size".to_string(),
                         ));
@@ -1666,9 +2053,10 @@ pub mod unix_shmem {
                         0,
                     );
                     if ptr::addr_eq(map, libc::MAP_FAILED) {
-                        return Err(Error::last_os_error(format!(
-                            "mmap() failed for map with fd {fd:?}"
-                        )));
+                        let err =
+                            Error::last_os_error(format!("mmap() failed for map with fd {fd:?}"));
+                        close_fd();
+                        return Err(err);
                     }
                     Ok(Self {
                         id: ShMemId::from_int(fd),
@@ -1680,11 +2068,23 @@ pub mod unix_shmem {
         }
 
         // # Safety
-        // `MemfdShMem` is backed by Linux memfd `mmap`, which returns page-aligned memory addresses (4096-byte aligned).
+        // `MemfdShMem` is backed by Linux memfd `mmap`, which returns page-aligned memory addresses (at least `SHMEM_ALIGN` bytes).
         #[cfg(unix)]
         unsafe impl ShMem for MemfdShMem {
             fn id(&self) -> ShMemId {
                 self.id
+            }
+
+            fn map_size(&self) -> usize {
+                self.map_size
+            }
+
+            fn as_raw_ptr(&self) -> *const u8 {
+                self.map.cast_const()
+            }
+
+            fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+                self.map
             }
         }
 
@@ -1891,10 +2291,22 @@ pub mod win32_shmem {
     }
 
     // # Safety
-    // `Win32ShMem` is backed by Windows `MapViewOfFile`, which returns page-aligned memory addresses (4096-byte aligned).
+    // `Win32ShMem` is backed by Windows `MapViewOfFile`, which returns page-aligned memory addresses (at least `SHMEM_ALIGN` bytes).
     unsafe impl ShMem for Win32ShMem {
         fn id(&self) -> ShMemId {
             self.id
+        }
+
+        fn map_size(&self) -> usize {
+            self.map_size
+        }
+
+        fn as_raw_ptr(&self) -> *const u8 {
+            self.map.cast_const()
+        }
+
+        fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+            self.map
         }
     }
 
@@ -2143,6 +2555,7 @@ mod tests {
 
                 assert!(status.success());
                 assert_eq!(shmem[0], 1);
+                provider.release_shmem(&mut shmem);
             }
             Err(e) => panic!("{e}"),
         }
@@ -2177,6 +2590,19 @@ mod tests {
         provider.release_shmem(&mut shmem);
         drop(shmem);
 
+        // fd-mode attach must duplicate the fd so dropping the clone never closes the owner's fd.
+        let mut fd_owner = MmapShMem::new(4096, format!("la_dp_{:x}", std::process::id()), true)?;
+        fd_owner[0] = 0x5A;
+        let fd_clone = MmapShMem::shmem_from_id_and_size(fd_owner.id(), 4096, true)?;
+        assert_ne!(fd_clone.id(), fd_owner.id());
+        assert_eq!(fd_clone[0], 0x5A);
+        drop(fd_clone);
+        let owner_fd: i32 = fd_owner.id().into();
+        // # Safety
+        // `F_GETFD` only queries whether `owner_fd` is still open.
+        assert_ne!(unsafe { libc::fcntl(owner_fd, libc::F_GETFD) }, -1);
+        drop(fd_owner);
+
         assert!(MmapShMem::shmem_from_id_and_size(ShMemId::from_string("-1"), 4096, true).is_err());
         let non_nul = ShMemId { id: [b'9'; 20] };
         assert!(MmapShMem::shmem_from_id_and_size(non_nul, 4096, true).is_err());
@@ -2189,12 +2615,14 @@ mod tests {
     #[cfg(all(unix, feature = "std", not(target_os = "haiku")))]
     #[cfg_attr(miri, ignore)]
     fn test_rc_shmem_release() -> Result<(), Error> {
-        use crate::RcShMemProvider;
+        use crate::{RcShMemProvider, ShMem as _};
 
         let mut provider = RcShMemProvider::<StdShMemProvider>::new()?;
         let shmem = provider.new_shmem(1024)?;
+        let id = shmem.id();
         assert_eq!(shmem.len(), 1024);
         drop(shmem);
+        assert!(provider.shmem_from_id_and_size(id, 1024).is_err());
         Ok(())
     }
 
@@ -2218,7 +2646,12 @@ mod tests {
         );
         assert!(
             provider
-                .shmem_from_id_and_size(ShMemId { id: [b'9'; 20] }, 1024)
+                .shmem_from_id_and_size(
+                    ShMemId {
+                        id: [b'9'; ShMemId::LEN]
+                    },
+                    1024
+                )
                 .is_err()
         );
 
@@ -2268,6 +2701,7 @@ mod tests {
         let id_before = shmem.id();
         provider.release_shmem(&mut shmem);
         assert!(shmem.is_empty());
+        assert_eq!(shmem.map_size(), 0);
         assert_eq!(shmem.id(), id_before);
         provider.release_shmem(&mut shmem);
         Ok(())

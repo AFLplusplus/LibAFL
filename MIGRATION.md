@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### shmem_providers
+
+- `ShMem` adds `map_size(&self) -> usize`, `as_raw_ptr(&self) -> *const u8`, `as_raw_mut_ptr(&mut self) -> *mut u8`, and `is_sole_mapping(&self) -> bool` (with backwards-compatible defaults; implementors returning `true` must satisfy the documented synchronization contract), and `as_ptr_of`, `as_mut_ptr_of`, `description`, `write_to_env`, and `ShMemProvider::clone_ref` now use them instead of dereferencing the mapping into a slice. `SHMEM_ALIGN`, `ShMemId::LEN`, `ShMemId::try_from_str`, `ShMemDescription::{from_env, write_to_env, remove_from_env}`, and `unix_shmem::MAX_MMAP_NAME_BYTES` are now exported, `NopShMem` is aligned to `SHMEM_ALIGN` on 32-bit targets such as `i686`, and `RcShMem::drop` drops its wrapped `ShMem` after calling `release_shmem`.
+- `unix_shmem_server::ServedShMemRequest::ExistingMap` and `Deregister` now take a monotonic `NonZeroU64` map ID (instead of `ShMemDescription` and `i32`), requests and replies share one length-prefixed `postcard` framing codec, and `ServedShMem::id` returns that ID as canonical lowercase hex without the `:<client_fd>` suffix so all handles to the same segment share an ID, non-canonical aliases are rejected, and released IDs are never reused.
+- fd-backed `shmem_from_id_and_size` (`MmapShMem` with `use_fd_as_id = true`, `MemfdShMem`, and `AshmemShMem`) now duplicates the caller's file descriptor with `F_DUPFD_CLOEXEC` so every handle owns an independent descriptor and dropping a clone cannot close the caller's fd.
+- `MmapShMem::drop` now closes its owned file descriptor and unlinks fd-addressed (`use_fd_as_id = true`) segments in the creating process. Bare filename-addressed `MmapShMem` handles remain linked across `Drop` so restarting peers can reopen them, and are unlinked by `MmapShMemProvider::release_shmem` (including via `RcShMem::drop`) in the creating process. Generated `MmapShMemProvider` names now use the shorter `la_<pid_hex>_<rand_hex>` prefix (previously `libafl_<pid>_<rand>`) to preserve entropy within the `ShMemId::LEN` limit, and retry on `EEXIST`.
+- `CommonUnixShMem` now records its creating PID so forked children do not issue `IPC_RMID` on the parent's segment when dropped, and logs `shmctl`/`shmdt` errors.
+- `AshmemShMem::drop` now calls `munmap` and only calls `ASHMEM_UNPIN` (with `len = 0`, covering through the page-aligned end of the region) from the creating process.
+
 ### ll_mp
 
 - `LlmpMsg::as_slice_unsafe` and `LlmpMsg::as_slice_mut_unsafe` are replaced by raw-pointer methods `LlmpMsg::as_slice_raw` and `LlmpMsg::as_slice_mut_raw` to preserve payload provenance beyond the header.

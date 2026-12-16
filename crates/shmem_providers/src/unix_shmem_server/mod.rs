@@ -16,11 +16,13 @@ use alloc::{
 };
 use core::{
     cell::RefCell,
+    ffi::CStr,
     fmt::Debug,
     marker::PhantomData,
     mem::{self, ManuallyDrop, size_of},
+    num::NonZeroU64,
     ops::{Deref, DerefMut},
-    ptr,
+    ptr::{self, NonNull},
 };
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use std::fs;
@@ -42,9 +44,9 @@ use std::{
 #[cfg(feature = "alloc")]
 use hashbrown::HashMap;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{Error, ShMem, ShMemDescription, ShMemId, ShMemProvider};
+use crate::{Error, ShMem, ShMemAlignedWord, ShMemId, ShMemProvider};
 
 /// Default abstract socket name on Linux/Android.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -211,14 +213,108 @@ fn send_msg(stream: &UnixStream, payload: &[u8], fds: &[RawFd]) -> Result<(), Er
     Ok(())
 }
 
-fn send_request(stream: &UnixStream, request: &ServedShMemRequest) -> Result<(), Error> {
-    let body = postcard::to_allocvec(request)?;
-    let len = u32::try_from(body.len())
-        .map_err(|_| Error::illegal_argument("ServedShMemRequest exceeds u32 length"))?;
-    let mut msg = Vec::with_capacity(4 + body.len());
-    msg.extend_from_slice(&len.to_be_bytes());
-    msg.extend_from_slice(&body);
-    send_msg(stream, &msg, &[])
+/// Upper bound on serialized `postcard` frame payloads in either direction (requests and replies).
+const MAX_FRAME_LEN: u32 = 4096;
+/// Radix used to encode monotonic `NonZeroU64` map IDs inside a NUL-terminated [`ShMemId`].
+const MAP_ID_RADIX: u32 = 16;
+
+// Every `u64` formatted in `MAP_ID_RADIX` must fit in `ShMemId` with a trailing NUL byte.
+const _: () = assert!(u64::MAX.ilog(MAP_ID_RADIX as u64) as usize + 1 < ShMemId::LEN);
+
+type ClientMaps<SHM> = HashMap<NonZeroU64, Vec<Rc<RefCell<SHM>>>>;
+
+/// Wire reply sent from [`ShMemService`] to [`ServedShMemProvider`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ServedShMemReply {
+    Map(NonZeroU64),
+    ClientId(i32),
+    Ack,
+}
+
+type WireReply = Result<ServedShMemReply, String>;
+
+struct FramedMsg<T> {
+    msg: T,
+    fd: Option<OwnedFd>,
+}
+
+#[inline]
+const fn format_map_id(map_id: NonZeroU64) -> ShMemId {
+    let radix = MAP_ID_RADIX as u64;
+    let mut val = map_id.get();
+    let mut id = [0_u8; ShMemId::LEN];
+    let mut pos = val.ilog(radix) as usize + 1;
+    while pos > 0 {
+        pos -= 1;
+        let digit = (val % radix) as u32;
+        id[pos] = char::from_digit(digit, MAP_ID_RADIX).expect("digit < MAP_ID_RADIX") as u8;
+        val /= radix;
+    }
+    ShMemId { id }
+}
+
+fn parse_map_id(id: ShMemId) -> Result<NonZeroU64, Error> {
+    let cstr = CStr::from_bytes_until_nul(&id.id).map_err(|_| {
+        Error::illegal_argument(format!("Invalid non-NUL-terminated ShMemId {id:?}"))
+    })?;
+    let s = cstr
+        .to_str()
+        .map_err(|_| Error::illegal_argument(format!("Invalid UTF-8 in ShMemId {id:?}")))?;
+    let raw = u64::from_str_radix(s, MAP_ID_RADIX)
+        .map_err(|_| Error::illegal_argument(format!("Invalid served ShMemId {s:?}")))?;
+    let val = NonZeroU64::new(raw)
+        .ok_or_else(|| Error::illegal_argument(format!("Invalid zero served ShMemId {id:?}")))?;
+    // Require canonical lowercase hex (no `+`, uppercase, leading zeros, or trailing bytes)
+    // so distinct `ShMemId` byte patterns cannot alias the same served mapping.
+    if format_map_id(val) != id {
+        return Err(Error::illegal_argument(format!(
+            "Non-canonical served ShMemId {id:?}"
+        )));
+    }
+    Ok(val)
+}
+
+fn send_framed<T: Serialize>(stream: &UnixStream, msg: &T, fds: &[RawFd]) -> Result<(), Error> {
+    let mut frame = postcard::to_extend(msg, vec![0_u8; size_of::<u32>()])?;
+    let body_len = frame.len() - size_of::<u32>();
+    let len = u32::try_from(body_len).map_err(|err| {
+        Error::illegal_argument(format!("Shmem service frame length overflows u32: {err}"))
+    })?;
+    if len > MAX_FRAME_LEN {
+        return Err(Error::illegal_argument(format!(
+            "Shmem service frame length {len} exceeds max {MAX_FRAME_LEN}"
+        )));
+    }
+    frame[..size_of::<u32>()].copy_from_slice(&len.to_be_bytes());
+    send_msg(stream, &frame, fds)
+}
+
+fn send_err_reply(stream: &UnixStream, err: &Error) -> Result<(), Error> {
+    // Reserve room for postcard's `Result::Err` discriminant and worst-case LEB128 `u32` length.
+    const LEB128_BITS_PER_BYTE: usize = 7;
+    const ERR_OVERHEAD: usize =
+        size_of::<u8>() + (u32::BITS as usize).div_ceil(LEB128_BITS_PER_BYTE);
+    let mut msg = err.to_string();
+    msg.truncate(msg.floor_char_boundary(MAX_FRAME_LEN as usize - ERR_OVERHEAD));
+    send_framed(stream, &WireReply::Err(msg), &[])
+}
+
+/// Receive one length-prefixed `postcard` frame and at most one `SCM_RIGHTS` fd attached to it.
+fn recv_framed<T: DeserializeOwned>(mut stream: &UnixStream) -> Result<FramedMsg<T>, Error> {
+    let mut len_bytes = [0_u8; size_of::<u32>()];
+    let fd = recv_exact_fd(stream, &mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes);
+    if len > MAX_FRAME_LEN {
+        return Err(Error::illegal_state(format!(
+            "Refusing to allocate {len} bytes for shmem service frame (max {MAX_FRAME_LEN})"
+        )));
+    }
+    let mut body = vec![0_u8; len as usize];
+    stream.read_exact(&mut body)?;
+    Ok(FramedMsg {
+        msg: postcard::from_bytes(&body)?,
+        fd,
+    })
 }
 
 /// Receive `buf.len()` bytes and at most one `SCM_RIGHTS` fd, closing extras and any fds on `MSG_CTRUNC`.
@@ -316,10 +412,14 @@ pub struct ServedShMemProvider<SP> {
     stream: UnixStream,
     inner: SP,
     id: i32,
+    /// PID that owns `stream`; updated on `post_fork(true)` after reconnecting.
+    owner_pid: u32,
     /// A referencde to the [`ShMemService`] backing this provider.
     /// It will be started only once for all processes and providers.
     service: ShMemService<SP>,
     about_to_restart: bool,
+    /// Set if a framing or I/O error may have left `stream` desynchronized.
+    poisoned: bool,
 }
 
 /// [`ShMem`] that got served from a [`ShMemService`] via domain sockets and can now be used in this program.
@@ -327,8 +427,7 @@ pub struct ServedShMemProvider<SP> {
 #[derive(Debug, Clone)]
 pub struct ServedShMem<SHM> {
     inner: Option<ManuallyDrop<SHM>>,
-    client_id: ShMemId,
-    server_fd: i32,
+    map_id: NonZeroU64,
 }
 
 impl<SHM> Deref for ServedShMem<SHM>
@@ -364,7 +463,30 @@ where
     SHM: ShMem,
 {
     fn id(&self) -> ShMemId {
-        ShMemId::from_string(&format!("{}:{}", self.server_fd, self.client_id))
+        format_map_id(self.map_id)
+    }
+
+    fn map_size(&self) -> usize {
+        self.inner.as_ref().map_or(0, |shm| SHM::map_size(shm))
+    }
+
+    fn as_raw_ptr(&self) -> *const u8 {
+        self.inner.as_ref().map_or_else(
+            || {
+                NonNull::<ShMemAlignedWord>::dangling()
+                    .as_ptr()
+                    .cast_const()
+                    .cast()
+            },
+            |shm| SHM::as_raw_ptr(shm),
+        )
+    }
+
+    fn as_raw_mut_ptr(&mut self) -> *mut u8 {
+        self.inner.as_mut().map_or_else(
+            || NonNull::<ShMemAlignedWord>::dangling().as_ptr().cast(),
+            |shm| SHM::as_raw_mut_ptr(shm),
+        )
     }
 }
 
@@ -373,12 +495,73 @@ impl<SP> ServedShMemProvider<SP> {
     fn send_receive(
         &mut self,
         request: ServedShMemRequest,
-    ) -> Result<(i32, Option<OwnedFd>), Error> {
-        send_request(&self.stream, &request)?;
-        let mut shm_slice = [0_u8; 20];
-        let fd = recv_exact_fd(&self.stream, &mut shm_slice)?;
-        let server_fd = crate::parse_shmem_id_i32(ShMemId::from_array(&shm_slice))?;
-        Ok((server_fd, fd))
+    ) -> Result<FramedMsg<ServedShMemReply>, Error> {
+        if self.poisoned {
+            return Err(Error::illegal_state(
+                "ServedShMemProvider stream is poisoned after a prior protocol or I/O error",
+            ));
+        }
+        // Mark poisoned until a complete, valid response frame is read.
+        self.poisoned = true;
+        send_framed(&self.stream, &request, &[])?;
+        let framed: FramedMsg<WireReply> = recv_framed(&self.stream)?;
+        self.poisoned = false;
+        match framed.msg {
+            Ok(msg) => Ok(FramedMsg { msg, fd: framed.fd }),
+            Err(err_msg) => Err(Error::illegal_state(err_msg)),
+        }
+    }
+
+    fn send_receive_client_id(&mut self, request: ServedShMemRequest) -> Result<i32, Error> {
+        match self.send_receive(request)?.msg {
+            ServedShMemReply::ClientId(id) => Ok(id),
+            other => Err(Error::illegal_state(format!(
+                "Unexpected shmem server reply (expected ClientId, got {other:?})"
+            ))),
+        }
+    }
+
+    fn deregister_best_effort(&mut self, map_id: NonZeroU64) {
+        if let Err(err) = self.send_receive(ServedShMemRequest::Deregister(map_id)) {
+            log::warn!("Failed to deregister ServedShMem {map_id:x} from server: {err}");
+        }
+    }
+
+    fn attach_received_map(
+        &mut self,
+        resp: FramedMsg<ServedShMemReply>,
+        size: usize,
+        op: &str,
+    ) -> Result<ServedShMem<SP::ShMem>, Error>
+    where
+        SP: ShMemProvider,
+    {
+        let ServedShMemReply::Map(map_id) = resp.msg else {
+            return Err(Error::illegal_state(format!(
+                "Unexpected shmem server reply for {op}: {:?}",
+                resp.msg
+            )));
+        };
+        let attach_res = match resp.fd {
+            // fd-backed `ShMemProvider::shmem_from_id_and_size` duplicates the fd with
+            // `F_DUPFD_CLOEXEC`, so `client_fd` is always dropped here.
+            Some(client_fd) => self
+                .inner
+                .shmem_from_id_and_size(ShMemId::from_int(client_fd.as_raw_fd()), size),
+            None => Err(Error::illegal_state(format!(
+                "Shmem server did not send an fd for {op}"
+            ))),
+        };
+        match attach_res {
+            Ok(shm) => Ok(ServedShMem {
+                inner: Some(ManuallyDrop::new(shm)),
+                map_id,
+            }),
+            Err(err) => {
+                self.deregister_best_effort(map_id);
+                Err(err)
+            }
+        }
     }
 
     /// Tell the provider that we are about to restart and the worker should not kill the shared memory
@@ -400,6 +583,11 @@ impl<SP> Clone for ServedShMemProvider<SP>
 where
     SP: ShMemProvider,
 {
+    /// Opens a new connection (and distinct server-side client ID) to the [`ShMemService`].
+    ///
+    /// Because map registrations are tracked per client connection, a bare [`ServedShMem`] must be
+    /// released through the same [`ServedShMemProvider`] instance that created or opened it (or
+    /// wrap the provider in [`crate::RcShMemProvider`] to share one connection).
     fn clone(&self) -> Self {
         let mut cloned = Self::new().unwrap();
         cloned.service = self.service.clone();
@@ -428,53 +616,24 @@ where
             stream,
             inner: SP::new()?,
             id: -1,
+            owner_pid: std::process::id(),
             service,
             about_to_restart: false,
+            poisoned: false,
         };
-        let (id, _) = res.send_receive(ServedShMemRequest::Hello())?;
-        res.id = id;
+        res.id = res.send_receive_client_id(ServedShMemRequest::Hello())?;
         Ok(res)
     }
 
     fn new_shmem(&mut self, map_size: usize) -> Result<Self::ShMem, Error> {
-        let (server_fd, client_fd) = self.send_receive(ServedShMemRequest::NewMap(map_size))?;
-        let client_fd = client_fd
-            .ok_or_else(|| Error::illegal_state("Shmem server did not send an fd for NewMap"))?;
-        let shm = self
-            .inner
-            .shmem_from_id_and_size(ShMemId::from_int(client_fd.as_raw_fd()), map_size)?;
-        mem::forget(client_fd);
-        let client_id = shm.id();
-
-        Ok(ServedShMem {
-            inner: Some(ManuallyDrop::new(shm)),
-            client_id,
-            server_fd,
-        })
+        let resp = self.send_receive(ServedShMemRequest::NewMap(map_size))?;
+        self.attach_received_map(resp, map_size, "NewMap")
     }
 
     fn shmem_from_id_and_size(&mut self, id: ShMemId, size: usize) -> Result<Self::ShMem, Error> {
-        let id_str = core::ffi::CStr::from_bytes_until_nul(&id.id)
-            .ok()
-            .and_then(|c| c.to_str().ok())
-            .ok_or_else(|| Error::illegal_argument(format!("Invalid ShMemId {id:?}")))?;
-        let server_id_str = id_str.split(':').next().unwrap_or(id_str);
-        let (server_fd, client_fd) = self.send_receive(ServedShMemRequest::ExistingMap(
-            ShMemDescription::from_string_and_size(server_id_str, size),
-        ))?;
-        let client_fd = client_fd.ok_or_else(|| {
-            Error::illegal_state("Shmem server did not send an fd for ExistingMap")
-        })?;
-        let shm = self
-            .inner
-            .shmem_from_id_and_size(ShMemId::from_int(client_fd.as_raw_fd()), size)?;
-        mem::forget(client_fd);
-        let client_id = shm.id();
-        Ok(ServedShMem {
-            inner: Some(ManuallyDrop::new(shm)),
-            client_id,
-            server_fd,
-        })
+        let map_id = parse_map_id(id)?;
+        let resp = self.send_receive(ServedShMemRequest::ExistingMap(map_id))?;
+        self.attach_received_map(resp, size, "ExistingMap")
     }
 
     fn pre_fork(&mut self) -> Result<(), Error> {
@@ -490,8 +649,10 @@ where
             }
             // After fork, the child needs to reconnect as to not share the fds with the parent.
             self.stream = UnixStream::connect_addr(&service_addr()?)?;
-            let (id, _) = self.send_receive(ServedShMemRequest::PostForkChildHello(self.id))?;
-            self.id = id;
+            self.owner_pid = std::process::id();
+            self.poisoned = false;
+            self.id =
+                self.send_receive_client_id(ServedShMemRequest::PostForkChildHello(self.id))?;
         }
         Ok(())
     }
@@ -504,11 +665,13 @@ where
             return;
         };
 
-        let (refcount, _) = self
-            .send_receive(ServedShMemRequest::Deregister(map.server_fd))
-            .expect("Could not communicate with ServedShMem server!");
-        if refcount == 1 {
-            ManuallyDrop::into_inner(inner);
+        // Always drop this client's own local mapping and fd; the server holds the
+        // owning handle until the last client deregisters.
+        drop(ManuallyDrop::into_inner(inner));
+        // Skip deregistration in a forked child that has not reconnected via `post_fork(true)` so
+        // it cannot drop the parent's registration or desynchronize the inherited socket.
+        if self.owner_pid == std::process::id() {
+            self.deregister_best_effort(map.map_id);
         }
     }
 }
@@ -518,10 +681,10 @@ where
 pub enum ServedShMemRequest {
     /// Register a new map with a given size.
     NewMap(usize),
-    /// Another client already has a map with this description mapped.
-    ExistingMap(ShMemDescription),
-    /// A client tells us it unregisters the previously allocated map
-    Deregister(i32),
+    /// Another client already has a map with this monotonic ID mapped.
+    ExistingMap(NonZeroU64),
+    /// A client tells us it unregisters the previously allocated map by its monotonic ID.
+    Deregister(NonZeroU64),
     /// A message that tells us hello, and optionally which other client we were created from, we
     /// return a client id.
     Hello(),
@@ -537,7 +700,7 @@ pub enum ServedShMemRequest {
 #[derive(Debug)]
 struct SharedShMemClient<SHM> {
     stream: UnixStream,
-    maps: HashMap<i32, Vec<Rc<RefCell<SHM>>>>,
+    maps: ClientMaps<SHM>,
 }
 
 impl<SHM> SharedShMemClient<SHM> {
@@ -552,9 +715,12 @@ impl<SHM> SharedShMemClient<SHM> {
 /// Response from Server to Client
 #[derive(Debug)]
 enum ServedShMemResponse<SHM> {
-    Mapping(Rc<RefCell<SHM>>),
+    Mapping {
+        map_id: NonZeroU64,
+        mapping: Rc<RefCell<SHM>>,
+    },
     Id(i32),
-    RefCount(u32),
+    Deregistered,
 }
 
 /// Report the status of the [`ShMem`] background thread start status
@@ -602,7 +768,7 @@ impl Drop for ShMemServiceThread {
             if let Ok(addr) = service_addr()
                 && let Ok(stream) = UnixStream::connect_addr(&addr)
             {
-                if let Err(err) = send_request(&stream, &ServedShMemRequest::Exit) {
+                if let Err(err) = send_framed(&stream, &ServedShMemRequest::Exit, &[]) {
                     log::warn!("Failed to send bye-message to ShMemService: {err}");
                 } else {
                     match handle.join() {
@@ -703,13 +869,13 @@ where
 }
 
 /// The struct for the worker, handling incoming requests for [`ShMem`].
-#[expect(clippy::type_complexity)]
 struct ServedShMemServiceWorker<SHM, SP> {
     provider: SP,
     clients: HashMap<RawFd, SharedShMemClient<SHM>>,
     /// Maps from a pre-fork (parent) client id to its cloned maps.
-    forking_clients: HashMap<RawFd, HashMap<i32, Vec<Rc<RefCell<SHM>>>>>,
-    all_shmems: HashMap<i32, Weak<RefCell<SHM>>>,
+    forking_clients: HashMap<RawFd, ClientMaps<SHM>>,
+    all_shmems: HashMap<NonZeroU64, Weak<RefCell<SHM>>>,
+    next_map_id: NonZeroU64,
 }
 
 impl<SHM, SP> ServedShMemServiceWorker<SHM, SP>
@@ -724,167 +890,171 @@ where
             clients: HashMap::new(),
             all_shmems: HashMap::new(),
             forking_clients: HashMap::new(),
+            next_map_id: NonZeroU64::MIN,
         })
     }
 
-    fn upgrade_shmem_with_id(&mut self, description_id: i32) -> Rc<RefCell<SHM>> {
-        self.all_shmems
-            .get_mut(&description_id)
-            .unwrap()
-            .clone()
-            .upgrade()
-            .unwrap()
+    fn client_mut(&mut self, client_id: RawFd) -> Result<&mut SharedShMemClient<SHM>, Error> {
+        self.clients
+            .get_mut(&client_id)
+            .ok_or_else(|| Error::illegal_state(format!("Unknown shmem client {client_id}")))
     }
 
-    /// Read and handle the client request, send the answer over unix fd.
-    fn handle_request(&mut self, client_id: RawFd) -> Result<ServedShMemResponse<SHM>, Error> {
-        let request = self.read_request(client_id)?;
+    fn release_mapping(&mut self, map_id: NonZeroU64, mapping: Rc<RefCell<SHM>>) {
+        if let Some(cell) = Rc::into_inner(mapping) {
+            let mut shm = cell.into_inner();
+            self.provider.release_shmem(&mut shm);
+            self.all_shmems.remove(&map_id);
+        }
+    }
 
-        // log::trace!("got ashmem client: {}, request:{:?}", client_id, request);
+    fn drop_and_prune_maps(&mut self, maps: ClientMaps<SHM>) {
+        for (map_id, handles) in maps {
+            for mapping in handles {
+                self.release_mapping(map_id, mapping);
+            }
+        }
+    }
 
-        // Handle the client request
+    fn remove_client(&mut self, client_id: RawFd) {
+        if let Some(client) = self.clients.remove(&client_id) {
+            let maps = client.maps;
+            drop(client.stream);
+            self.drop_and_prune_maps(maps);
+        }
+    }
+
+    fn upgrade_shmem_with_id(&mut self, map_id: NonZeroU64) -> Option<Rc<RefCell<SHM>>> {
+        let upgraded = self.all_shmems.get(&map_id)?.upgrade();
+        if upgraded.is_none() {
+            self.all_shmems.remove(&map_id);
+        }
+        upgraded
+    }
+
+    /// Process a decoded client request.
+    fn process_request(
+        &mut self,
+        client_id: RawFd,
+        request: ServedShMemRequest,
+    ) -> Result<ServedShMemResponse<SHM>, Error> {
         match request {
             ServedShMemRequest::Hello() => Ok(ServedShMemResponse::Id(client_id)),
             ServedShMemRequest::PreFork() => {
-                // We clone the provider already, waiting for it to reconnect [`PostFork`].
-                // That wa, even if the parent dies before the child sends its `PostFork`, we should be good.
-                // See issue https://github.com/AFLplusplus/LibAFL/issues/276
-                //let forking_client = self.clients[&client_id].maps.clone();
-                self.forking_clients
-                    .insert(client_id, self.clients[&client_id].maps.clone());
-                // Technically, no need to send the client_id here but it keeps the code easier.
-
-                /*
-                // remove temporarily
-                let client = self.clients.remove(&client_id);
-                let mut forking_shmems = HashMap::new();
-                for (id, map) in client.as_ref().unwrap().maps.iter() {
-                    forking_shmems.insert(*id, map.clone());
+                // Clone the client's maps before `fork` so they stay alive even if the parent
+                // exits before the child sends `PostForkChildHello` (issue #276).
+                let cloned = self.client_mut(client_id)?.maps.clone();
+                if let Some(replaced) = self.forking_clients.insert(client_id, cloned) {
+                    self.drop_and_prune_maps(replaced);
                 }
-                self.forking_clients.insert(client_id, forking_shmems);
-                self.clients.insert(client_id, client.unwrap());
-                */
-
                 Ok(ServedShMemResponse::Id(client_id))
             }
             ServedShMemRequest::PostForkChildHello(other_id) => {
-                let client = self.clients.get_mut(&client_id).unwrap();
-                client.maps = self.forking_clients.remove(&other_id).unwrap();
+                if !self.clients.contains_key(&client_id) {
+                    return Err(Error::illegal_state(format!(
+                        "Unknown shmem client {client_id}"
+                    )));
+                }
+                let forked_maps = self.forking_clients.remove(&other_id).ok_or_else(|| {
+                    Error::illegal_state(format!(
+                        "No pending pre-fork maps found for parent client {other_id}"
+                    ))
+                })?;
+                let prev = mem::replace(&mut self.client_mut(client_id)?.maps, forked_maps);
+                self.drop_and_prune_maps(prev);
                 Ok(ServedShMemResponse::Id(client_id))
             }
             ServedShMemRequest::NewMap(map_size) => {
+                let map_id = self.next_map_id;
+                let next_id = map_id.checked_add(1).ok_or_else(|| {
+                    Error::illegal_state("ShMemService exhausted monotonic map IDs")
+                })?;
                 let new_shmem = self.provider.new_shmem(map_size)?;
-                let description = new_shmem.description();
+                self.next_map_id = next_id;
                 let new_rc = Rc::new(RefCell::new(new_shmem));
-                self.all_shmems
-                    .insert(description.id.into(), Rc::downgrade(&new_rc));
-                Ok(ServedShMemResponse::Mapping(new_rc))
+                self.all_shmems.insert(map_id, Rc::downgrade(&new_rc));
+                Ok(ServedShMemResponse::Mapping {
+                    map_id,
+                    mapping: new_rc,
+                })
             }
-            ServedShMemRequest::ExistingMap(description) => {
-                let client = self.clients.get_mut(&client_id).unwrap();
-
-                if description.id.is_empty() {
-                    return Err(Error::illegal_state(
-                        "Received empty ShMemId from unix shmem client. Are the shmem limits set correctly? Did a client crash?",
-                    ));
-                }
-
-                let description_id: i32 = description.id.into();
-
-                if !self.all_shmems.contains_key(&description_id) {
-                    // We should never get here, but it may happen if the OS ran out of shmem pages at some point//reached limits.
-                    return Err(Error::illegal_state(format!(
-                        "Client wanted to read from existing map with id {description_id}/{description:?}, but it was not allocated by this shmem server. Are the shmem limits set correctly? Did a client crash?"
-                    )));
-                }
-
-                if client.maps.contains_key(&description_id) {
-                    // Using let else here as self needs to be accessed in the else branch.
-                    #[expect(clippy::option_if_let_else)]
-                    Ok(ServedShMemResponse::Mapping(
-                        match client
-                            .maps
-                            .get_mut(&description_id)
-                            .as_mut()
-                            .unwrap()
-                            .first()
-                            .as_mut()
-                        {
-                            Some(map) => map.clone(),
-                            _ => self.upgrade_shmem_with_id(description_id),
-                        },
+            ServedShMemRequest::ExistingMap(map_id) => {
+                let mapping = self.upgrade_shmem_with_id(map_id).ok_or_else(|| {
+                    Error::illegal_state(format!(
+                        "Client requested existing map {map_id:x}, which is unknown or already released"
                     ))
-                } else {
-                    Ok(ServedShMemResponse::Mapping(
-                        self.upgrade_shmem_with_id(description_id),
-                    ))
-                }
+                })?;
+                Ok(ServedShMemResponse::Mapping { map_id, mapping })
             }
             ServedShMemRequest::Deregister(map_id) => {
-                let client = self.clients.get_mut(&client_id).unwrap();
-                let maps = client.maps.entry(map_id).or_default();
-                if maps.is_empty() {
-                    Ok(ServedShMemResponse::RefCount(0_u32))
-                } else {
-                    Ok(ServedShMemResponse::RefCount(
-                        Rc::strong_count(&maps.pop().unwrap()) as u32,
-                    ))
+                let removed = {
+                    let client = self.client_mut(client_id)?;
+                    let Some(maps) = client.maps.get_mut(&map_id) else {
+                        return Ok(ServedShMemResponse::Deregistered);
+                    };
+                    let popped = maps.pop();
+                    if maps.is_empty() {
+                        client.maps.remove(&map_id);
+                    }
+                    popped
+                };
+                if let Some(removed) = removed {
+                    self.release_mapping(map_id, removed);
                 }
+                Ok(ServedShMemResponse::Deregistered)
             }
             ServedShMemRequest::Exit => {
                 log::info!("ShMemService - Exiting");
-                // stopping the server
                 Err(Error::shutting_down())
             }
         }
-        // log::info!("send ashmem client: {}, response: {:?}", client_id, &response);
     }
 
-    fn read_request(&mut self, client_id: RawFd) -> Result<ServedShMemRequest, Error> {
-        // Maximum size, in bytes, we are willing to allocate for a single
-        // incoming request. Guards against a peer sending a bogus/huge size
-        // prefix and forcing an oversized allocation before any real data
-        // has been validated.
-        const MAX_REQUEST_LEN: u32 = 128 * 1024 * 1024;
-
-        let client = self.clients.get_mut(&client_id).unwrap();
-
-        // Always receive one be u32 of size, then the command.
-        let mut size_bytes = [0_u8; 4];
-        client.stream.read_exact(&mut size_bytes)?;
-        let size = u32::from_be_bytes(size_bytes);
-
-        if size > MAX_REQUEST_LEN {
-            return Err(Error::illegal_state(format!(
-                "Refusing to allocate {size} bytes for an incoming shmem service request (max {MAX_REQUEST_LEN})"
-            )));
-        }
-
-        let mut bytes = vec![0; size as usize];
-        client.stream.read_exact(&mut bytes)?;
-        let request: ServedShMemRequest = postcard::from_bytes(&bytes)?;
-
-        Ok(request)
-    }
     fn handle_client(&mut self, client_id: RawFd) -> Result<(), Error> {
-        let response = self.handle_request(client_id)?;
+        let request: ServedShMemRequest = recv_framed(&self.client_mut(client_id)?.stream)?.msg;
+        let response = match self.process_request(client_id, request) {
+            Ok(response) => response,
+            Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
+            Err(err) => {
+                log::debug!("ShMemService request from client {client_id} failed: {err}");
+                return send_err_reply(&self.client_mut(client_id)?.stream, &err);
+            }
+        };
 
         match response {
-            ServedShMemResponse::Mapping(mapping) => {
-                let id = mapping.as_ref().borrow().id();
-                let server_fd = crate::parse_shmem_id_i32(id)?;
-                let client = self.clients.get_mut(&client_id).unwrap();
-                send_msg(&client.stream, &id.id, &[server_fd])?;
-                client.maps.entry(server_fd).or_default().push(mapping);
+            ServedShMemResponse::Mapping { map_id, mapping } => {
+                let raw_id = mapping.as_ref().borrow().id();
+                let server_fd = match crate::parse_shmem_id_i32(raw_id) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        self.release_mapping(map_id, mapping);
+                        return send_err_reply(&self.client_mut(client_id)?.stream, &err);
+                    }
+                };
+                let client = self.client_mut(client_id)?;
+                if let Err(err) = send_framed(
+                    &client.stream,
+                    &WireReply::Ok(ServedShMemReply::Map(map_id)),
+                    &[server_fd],
+                ) {
+                    self.release_mapping(map_id, mapping);
+                    return Err(err);
+                }
+                client.maps.entry(map_id).or_default().push(mapping);
             }
             ServedShMemResponse::Id(id) => {
-                let client = self.clients.get_mut(&client_id).unwrap();
-                send_msg(&client.stream, &ShMemId::from_int(id).id, &[])?;
+                send_framed(
+                    &self.client_mut(client_id)?.stream,
+                    &WireReply::Ok(ServedShMemReply::ClientId(id)),
+                    &[],
+                )?;
             }
-            ServedShMemResponse::RefCount(refcount) => {
-                let payload = ShMemId::from_string(&refcount.to_string());
-                let client = self.clients.get_mut(&client_id).unwrap();
-                send_msg(&client.stream, &payload.id, &[])?;
+            ServedShMemResponse::Deregistered => {
+                send_framed(
+                    &self.client_mut(client_id)?.stream,
+                    &WireReply::Ok(ServedShMemReply::Ack),
+                    &[],
+                )?;
             }
         }
         Ok(())
@@ -944,17 +1114,14 @@ where
             for poll_fd in copied_poll_fds {
                 let revents = poll_fd.revents().expect("revents should not be None");
                 let raw_polled_fd = poll_fd.as_fd().as_raw_fd();
-                if revents.contains(PollFlags::POLLHUP) {
-                    poll_fds.remove(poll_fds.iter().position(|item| *item == poll_fd).unwrap());
-                    self.clients.remove(&raw_polled_fd);
+                if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+                    && self.clients.contains_key(&raw_polled_fd)
+                {
+                    poll_fds.retain(|item| item.as_fd().as_raw_fd() != raw_polled_fd);
+                    self.remove_client(raw_polled_fd);
                 } else if revents.contains(PollFlags::POLLIN) {
-                    if self.clients.contains_key(&raw_polled_fd) {
-                        match self.handle_client(raw_polled_fd) {
-                            Ok(()) => (),
-                            Err(e) => {
-                                log::info!("Ignoring failed read from client {e:?} {poll_fd:?}");
-                            }
-                        }
+                    let active_client_id = if self.clients.contains_key(&raw_polled_fd) {
+                        raw_polled_fd
                     } else {
                         let (stream, _addr) = match listener.accept() {
                             Ok(stream_val) => stream_val,
@@ -968,36 +1135,34 @@ where
                             log::error!("Error setting SO_NOSIGPIPE on client socket: {e:?}");
                             continue;
                         }
-
                         log::info!("Received connection from {_addr:?}");
-
                         let pollfd = PollFd::new(
                             // # Safety
-                            // Going through a raw fd will make `PollFd::new` ignore the lifetime of our stream.
-                            // As of nix 0.27, the `PollFd` is safer, in that it checks the lifetime of the given stream.
-                            // We did not develop this server with that new constraint in mind, but it is upheld by our code.
+                            // `stream` stays open inside `self.clients` for as long as `pollfd`
+                            // remains in `poll_fds`; both are removed together on disconnect.
                             unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) },
                             PollFlags::POLLIN | PollFlags::POLLRDNORM | PollFlags::POLLRDBAND,
                         );
-
                         let client = SharedShMemClient::new(stream);
-
-                        poll_fds.push(pollfd);
                         let client_id = client.stream.as_raw_fd();
+                        poll_fds.push(pollfd);
                         self.clients.insert(client_id, client);
-                        match self.handle_client(client_id) {
-                            Ok(()) => (),
-                            Err(Error::ShuttingDown) => {
-                                log::info!("Shutting down");
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                log::info!("Ignoring failed read from client {e:?}");
-                            }
+                        client_id
+                    };
+                    match self.handle_client(active_client_id) {
+                        Ok(()) => (),
+                        Err(Error::ShuttingDown) => {
+                            log::info!("Shutting down");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            log::info!(
+                                "Disconnecting shmem client {active_client_id} after error: {e:?}"
+                            );
+                            poll_fds.retain(|item| item.as_fd().as_raw_fd() != active_client_id);
+                            self.remove_client(active_client_id);
                         }
                     }
-                } else {
-                    //log::warn!("Unknown revents flags: {:?}", revents);
                 }
             }
         }
@@ -1005,84 +1170,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        fs::File,
-        io::{Read, Write},
-        os::{fd::AsRawFd, unix::net::UnixStream},
-    };
-
-    use nix::{
-        fcntl::{FcntlArg, FdFlag, fcntl},
-        unistd::pipe,
-    };
-
-    use super::{ShMemId, recv_exact_fd, send_msg};
-
-    #[test]
-    fn scm_rights_roundtrip_split_and_eof() {
-        let (tx, rx) = UnixStream::pair().unwrap();
-        let (pr, pw) = pipe().unwrap();
-        let id = ShMemId::from_int(42);
-        send_msg(&tx, &id.id, &[pr.as_raw_fd()]).unwrap();
-        drop(pr);
-
-        let mut buf = [0_u8; 20];
-        let fd = recv_exact_fd(&rx, &mut buf).unwrap().unwrap();
-        assert_eq!(buf, id.id);
-        let flags = FdFlag::from_bits_truncate(fcntl(&fd, FcntlArg::F_GETFD).unwrap());
-        assert!(flags.contains(FdFlag::FD_CLOEXEC));
-
-        File::from(pw).write_all(b"ok").unwrap();
-        let mut out = [0_u8; 2];
-        File::from(fd).read_exact(&mut out).unwrap();
-        assert_eq!(&out, b"ok");
-
-        let id2 = ShMemId::from_int(7);
-        send_msg(&tx, &id2.id[..5], &[]).unwrap();
-        send_msg(&tx, &id2.id[5..], &[]).unwrap();
-        assert!(recv_exact_fd(&rx, &mut buf).unwrap().is_none());
-        assert_eq!(buf, id2.id);
-
-        drop(tx);
-        assert!(recv_exact_fd(&rx, &mut buf).is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn ctrunc_does_not_leak_fds() {
-        let (tx, rx) = UnixStream::pair().unwrap();
-        let pipes = [
-            pipe().unwrap(),
-            pipe().unwrap(),
-            pipe().unwrap(),
-            pipe().unwrap(),
-        ];
-        let write_fds = pipes.each_ref().map(|(_, w)| w.as_raw_fd());
-        send_msg(&tx, &ShMemId::from_int(99).id, &write_fds).unwrap();
-        // Drop local write ends so only the in-flight SCM_RIGHTS copies keep each pipe open.
-        let reads = pipes.map(|(r, _w)| r);
-        assert!(recv_exact_fd(&rx, &mut [0_u8; 20]).is_err());
-        drop(tx);
-        drop(rx);
-        for r in reads {
-            fcntl(&r, FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK)).unwrap();
-            assert_eq!(File::from(r).read(&mut [0_u8; 1]).unwrap(), 0);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial_test::serial]
-    fn served_memfd_end_to_end() {
-        use crate::{ShMem, ShMemProvider, unix_shmem::memfd::MemfdShMemProvider};
-        let mut sp1 = super::ServedShMemProvider::<MemfdShMemProvider>::new().unwrap();
-        let mut sp2 = super::ServedShMemProvider::<MemfdShMemProvider>::new().unwrap();
-        let mut m1 = sp1.new_shmem(4096).unwrap();
-        m1[..4].copy_from_slice(b"ABXY");
-        let mut m2 = sp2.shmem_from_id_and_size(m1.id(), 4096).unwrap();
-        assert_eq!(&m2[..4], b"ABXY");
-        sp1.release_shmem(&mut m1);
-        sp2.release_shmem(&mut m2);
-    }
-}
+mod tests;
