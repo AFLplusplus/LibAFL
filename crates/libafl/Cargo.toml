@@ -196,6 +196,12 @@ name = "tui_mock"
 path = "./examples/tui_mock/main.rs"
 required-features = ["std", "tui_monitor"]
 
+[[test]]
+name = "corpus_metadata_offload_fork"
+path = "tests/corpus_metadata_offload_fork.rs"
+harness = false
+required-features = ["std"]
+
 [build-dependencies]
 rustversion = { workspace = true }
 

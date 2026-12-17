@@ -4,6 +4,8 @@
 use alloc::string::String;
 #[cfg(feature = "track_hit_feedbacks")]
 use alloc::{borrow::Cow, vec::Vec};
+#[cfg(feature = "std")]
+use core::cell::Cell;
 use core::{
     cell::{Ref, RefMut},
     time::Duration,
@@ -29,6 +31,30 @@ pub trait HasTestcase<I> {
     fn testcase_mut(&self, id: CorpusId) -> Result<RefMut<'_, Testcase<I>>, Error>;
 }
 
+/// Residency and dirty state of a [`Testcase`]'s in-memory metadata map relative to disk.
+#[cfg(feature = "std")]
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataState {
+    /// Metadata is in memory and matches disk (or has not been written yet).
+    Clean,
+    /// Metadata is in memory and may have been modified since the last save or load.
+    Dirty,
+    /// Metadata was evicted to [`Testcase::metadata_path`]; the in-memory map is empty.
+    Offloaded,
+}
+
+/// Second-chance (CLOCK) cache membership state for [`Testcase`] metadata.
+#[cfg(feature = "std")]
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataCacheFlag {
+    /// Not currently queued in a corpus metadata cache.
+    Untracked,
+    /// Queued in a corpus metadata cache without a recent hit.
+    Resident,
+    /// Queued in a corpus metadata cache and accessed since insertion or the last sweep.
+    Referenced,
+}
+
 /// An entry in the [`Testcase`] Corpus
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Testcase<I> {
@@ -44,6 +70,12 @@ pub struct Testcase<I> {
     /// Complete path to the metadata [`SerdeAnyMap`] on disk, if this [`Testcase`] is backed by a file in the filesystem
     #[cfg(feature = "std")]
     metadata_path: Option<PathBuf>,
+    /// Residency and dirty state of `metadata` when backed by an on-disk corpus
+    #[cfg(feature = "std")]
+    metadata_state: MetadataState,
+    /// CLOCK cache membership state used by `CachedOnDiskCorpus`
+    #[cfg(feature = "std")]
+    metadata_cache_flag: Cell<MetadataCacheFlag>,
     /// Time needed to execute the input
     exec_time: Option<Duration>,
     /// Cached len of the input, if any
@@ -72,12 +104,27 @@ impl<I> HasMetadata for Testcase<I> {
     /// Get all the metadata into an [`hashbrown::HashMap`]
     #[inline]
     fn metadata_map(&self) -> &SerdeAnyMap {
+        #[cfg(feature = "std")]
+        assert_ne!(
+            self.metadata_state,
+            MetadataState::Offloaded,
+            "Testcase metadata accessed while offloaded; load it through the owning Corpus first"
+        );
         &self.metadata
     }
 
     /// Get all the metadata into an [`hashbrown::HashMap`] (mutable)
     #[inline]
     fn metadata_map_mut(&mut self) -> &mut SerdeAnyMap {
+        #[cfg(feature = "std")]
+        {
+            assert_ne!(
+                self.metadata_state,
+                MetadataState::Offloaded,
+                "Testcase metadata mutated while offloaded; load it through the owning Corpus first"
+            );
+            self.metadata_state = MetadataState::Dirty;
+        }
         &mut self.metadata
     }
 }
@@ -147,6 +194,63 @@ impl<I> Testcase<I> {
     #[cfg(feature = "std")]
     pub fn metadata_path_mut(&mut self) -> &mut Option<PathBuf> {
         &mut self.metadata_path
+    }
+
+    /// Returns `true` if this testcase's metadata is currently evicted to disk.
+    #[inline]
+    #[must_use]
+    #[cfg(feature = "std")]
+    pub const fn is_metadata_offloaded(&self) -> bool {
+        matches!(self.metadata_state, MetadataState::Offloaded)
+    }
+
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) const fn is_metadata_dirty(&self) -> bool {
+        matches!(self.metadata_state, MetadataState::Dirty)
+    }
+
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn mark_metadata_clean(&mut self) {
+        self.metadata_state = MetadataState::Clean;
+    }
+
+    /// Drop the in-memory metadata map (including its backing bucket allocation).
+    /// Empty maps stay [`MetadataState::Clean`] so subsequent reads skip disk I/O.
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn offload_metadata(&mut self) {
+        debug_assert_ne!(self.metadata_state, MetadataState::Dirty);
+        if self.metadata_state == MetadataState::Offloaded {
+            return;
+        }
+        let was_empty = self.metadata.is_empty();
+        self.metadata = SerdeAnyMap::new();
+        self.metadata_state = if was_empty {
+            MetadataState::Clean
+        } else {
+            MetadataState::Offloaded
+        };
+    }
+
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn restore_metadata(&mut self, metadata: SerdeAnyMap) {
+        self.metadata = metadata;
+        self.metadata_state = MetadataState::Clean;
+    }
+
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn metadata_cache_flag(&self) -> MetadataCacheFlag {
+        self.metadata_cache_flag.get()
+    }
+
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn set_metadata_cache_flag(&self, flag: MetadataCacheFlag) {
+        self.metadata_cache_flag.set(flag);
     }
 
     /// Get the executions
@@ -260,6 +364,10 @@ impl<I> Testcase<I> {
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
+            #[cfg(feature = "std")]
+            metadata_state: MetadataState::Clean,
+            #[cfg(feature = "std")]
+            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
             exec_time: None,
             cached_len: None,
             executions: 0,
@@ -286,6 +394,10 @@ impl<I> Testcase<I> {
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
+            #[cfg(feature = "std")]
+            metadata_state: MetadataState::Clean,
+            #[cfg(feature = "std")]
+            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
             exec_time: None,
             cached_len: None,
             executions: 0,
@@ -314,6 +426,10 @@ impl<I> Testcase<I> {
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
+            #[cfg(feature = "std")]
+            metadata_state: MetadataState::Clean,
+            #[cfg(feature = "std")]
+            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
             exec_time: None,
             cached_len: None,
             executions: 0,
@@ -373,6 +489,10 @@ impl<I> Default for Testcase<I> {
             file_path: None,
             #[cfg(feature = "std")]
             metadata_path: None,
+            #[cfg(feature = "std")]
+            metadata_state: MetadataState::Clean,
+            #[cfg(feature = "std")]
+            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
             disabled: false,
             executions: 0,
             objectives_found: 0,
