@@ -36,7 +36,7 @@ use {
     crate::events::{CentralizedLlmpHook, StdLlmpEventHook, centralized::CentralizedEventManager},
     alloc::string::ToString,
     libafl_bolts::{
-        llmp::{Broker, Brokers, LlmpBroker},
+        llmp::{Broker, Brokers, LlmpBroker, PageRetention},
         os::{ForkResult, dup2, fork},
     },
     std::{fs::File, os::unix::io::AsRawFd},
@@ -980,12 +980,12 @@ where
                 #[cfg(not(feature = "multi_machine"))]
                 let centralized_hooks = tuple_list!(CentralizedLlmpHook::<I>::new()?);
 
-                // TODO switch to false after solving the bug
-                let mut broker = LlmpBroker::with_keep_pages_attach_to_tcp(
+                // TODO switch to PruneWhenDrained or UnlinkAfter after solving the bug
+                let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
                     self.shmem_provider.clone(),
                     centralized_hooks,
                     centralized_broker_port,
-                    true,
+                    PageRetention::KeepForever,
                 )?;
                 broker.set_exit_after(exit_cleanly_after);
                 broker
