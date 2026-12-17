@@ -910,12 +910,25 @@ where
     /// This will make a new connection to the broker if it ends up a client
     /// In that case this function will return its new [`ClientId`], too.
     pub fn on_port(shmem_provider: SP, port: u16) -> Result<Self, Error> {
+        Self::on_port_with_page_retention(shmem_provider, port, PageRetention::KeepForever)
+    }
+
+    #[cfg(feature = "std")]
+    /// Creates either a broker with the given [`PageRetention`] policy if the TCP port is not
+    /// bound, or a client connected to this port.
+    pub fn on_port_with_page_retention(
+        shmem_provider: SP,
+        port: u16,
+        retention: PageRetention,
+    ) -> Result<Self, Error> {
+        retention.validate_for_tcp_broker()?;
         match tcp_bind(port) {
             Ok(listener) => {
                 // We got the port. We are the broker! :)
                 log::info!("We're the broker");
 
-                let mut broker = LlmpBroker::new(shmem_provider, tuple_list!())?;
+                let mut broker =
+                    LlmpBroker::with_page_retention(shmem_provider, tuple_list!(), retention)?;
                 let listener_thread = broker
                     .inner_mut()
                     .launch_listener(Listener::Tcp(listener))?;
@@ -1141,6 +1154,24 @@ pub enum PageRetention {
     /// (`ShMem::is_sole_mapping`) may be reinitialized with a new monotonic `page_seq` for reuse.
     #[cfg(feature = "std")]
     UnlinkAfter(UnlinkPolicy),
+}
+
+#[cfg(feature = "std")]
+impl PageRetention {
+    /// Validate that this policy is safe for a broker accepting TCP client connections.
+    ///
+    /// Rejects [`PageRetention::PruneWhenDrained`] because a TCP listener advertises a single
+    /// initial entry-point map to all late-joining or restarting clients, and validates the
+    /// [`UnlinkPolicy`] bounds for [`PageRetention::UnlinkAfter`].
+    pub fn validate_for_tcp_broker(&self) -> Result<(), Error> {
+        match self {
+            Self::KeepForever => Ok(()),
+            Self::PruneWhenDrained => Err(Error::illegal_argument(
+                "TCP broker listeners cannot use PageRetention::PruneWhenDrained; use KeepForever or UnlinkAfter",
+            )),
+            Self::UnlinkAfter(policy) => policy.validate(),
+        }
+    }
 }
 
 /// Contents of the share mem pages, used by llmp internally
@@ -1483,6 +1514,16 @@ where
             retention,
             FIRST_PAGE_SEQ + 1,
         ))
+    }
+
+    /// Connect to a broker on `port` and register a sender-only channel without mapping or
+    /// joining the broker's broadcast page.
+    #[cfg(feature = "std")]
+    pub fn create_attach_to_tcp(shmem_provider: SP, port: u16) -> Result<Self, Error> {
+        let mut handshake = tcp_connect_broker(port)?;
+        let mut sender = Self::new(shmem_provider, ClientId(0), PageRetention::PruneWhenDrained)?;
+        register_sender_over_tcp(&mut handshake.stream, &mut sender)?;
+        Ok(sender)
     }
 
     /// Reattach to a vacant `out_shmem`, to with a previous sender stored the information in an env before.
@@ -4506,6 +4547,7 @@ where
         port: u16,
         retention: PageRetention,
     ) -> Result<Self, Error> {
+        retention.validate_for_tcp_broker()?;
         match tcp_bind(port) {
             Ok(listener) => {
                 let mut broker = LlmpBrokerInner::with_page_retention(shmem_provider, retention)?;
@@ -5003,6 +5045,13 @@ where
         // New clients always attach to the broker's initial entry-point map (the permanent anchor
         // page under `PageRetention::UnlinkAfter`, or the first data page otherwise).
 
+        if matches!(
+            self.llmp_out.retention,
+            RetentionState::PruneWhenDrained { .. }
+        ) {
+            PageRetention::PruneWhenDrained.validate_for_tcp_broker()?;
+        }
+
         let wake_addr = match &listener {
             Listener::Tcp(tcp) => {
                 let mut addr = tcp.local_addr()?;
@@ -5347,76 +5396,92 @@ where
     /// Create a [`LlmpClient`], getting the ID from a given port, then also tell the restarter's ID so we ask to be removed later
     /// This is called when, for the first time, the restarter attaches to this process.
     pub fn create_attach_to_tcp(mut shmem_provider: SP, port: u16) -> Result<Self, Error> {
-        let mut stream = match TcpStream::connect((IP_LOCALHOST, port)) {
-            Ok(stream) => stream,
-            Err(e) => {
-                match e.kind() {
-                    io::ErrorKind::ConnectionRefused => {
-                        //connection refused. loop till the broker is up
-                        loop {
-                            if let Ok(stream) = TcpStream::connect((IP_LOCALHOST, port)) {
-                                break stream;
-                            }
-
-                            log::debug!("Connection Refused. Retrying...");
-
-                            #[cfg(feature = "std")]
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                    _ => return Err(Error::illegal_state(e.to_string())),
-                }
-            }
-        };
-        log::info!("Connected to port {port}");
-
-        let TcpResponse::BrokerConnectHello {
-            broker_shmem_description,
-            hostname: _,
-        } = recv_tcp_msg(&mut stream)?.try_into()?
-        else {
-            return Err(Error::illegal_state(
-                "Received unexpected Broker Hello".to_string(),
-            ));
-        };
+        let mut handshake = tcp_connect_broker(port)?;
 
         // Allocate `sender` first so its `Drop` cleans up automatically if attaching to the broker
         // fails (`on_existing_shmem` handles both data pages and `UnlinkAfter` anchor pages).
-        let sender = LlmpSender::new(
+        let mut sender = LlmpSender::new(
             shmem_provider.clone(),
             ClientId(0),
             PageRetention::PruneWhenDrained,
         )?;
-        let broker_shmem = shmem_provider.shmem_from_description(broker_shmem_description)?;
+        let broker_shmem =
+            shmem_provider.shmem_from_description(handshake.broker_shmem_description)?;
         let receiver = LlmpReceiver::on_existing_shmem(shmem_provider, broker_shmem, None)?;
-        let mut ret = Self { sender, receiver };
 
-        // Now sender contains 1 shmem, that must be shared back with the broker.
-        let client_hello_req = TcpRequest::LocalClientHello {
-            shmem_description: ret.sender.initial_shmem_description(),
-        };
-        send_tcp_msg(&mut stream, &client_hello_req)?;
-
-        // The broker accepted the client, and sent back an ID.
-        let TcpResponse::LocalClientAccepted {
-            client_id: client_sender_id,
-        } = recv_tcp_msg(&mut stream)?.try_into()?
-        else {
-            return Err(Error::illegal_state(
-                "Unexpected Response from Broker".to_string(),
-            ));
-        };
-
-        // Set our ID to the one the broker sent us.
-        // This is mainly so we can filter out our own msgs later.
-        ret.sender.id = client_sender_id;
-        // Also set the sender on our initial llmp map correctly.
-        unsafe {
-            (*ret.sender.out_shmems.first_mut().unwrap().page_mut()).sender_id = client_sender_id;
-        }
-
-        Ok(ret)
+        register_sender_over_tcp(&mut handshake.stream, &mut sender)?;
+        Ok(Self { sender, receiver })
     }
+}
+
+#[cfg(feature = "std")]
+struct BrokerHandshake {
+    stream: TcpStream,
+    broker_shmem_description: ShMemDescription,
+}
+
+#[cfg(feature = "std")]
+fn tcp_connect_broker(port: u16) -> Result<BrokerHandshake, Error> {
+    const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    let mut stream = loop {
+        match TcpStream::connect((IP_LOCALHOST, port)) {
+            Ok(stream) => break stream,
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                log::debug!("Connection refused on port {port}. Retrying...");
+                thread::sleep(CONNECT_RETRY_DELAY);
+            }
+            Err(err) => return Err(Error::illegal_state(err.to_string())),
+        }
+    };
+    log::info!("Connected to port {port}");
+
+    let TcpResponse::BrokerConnectHello {
+        broker_shmem_description,
+        hostname: _,
+    } = recv_tcp_msg(&mut stream)?.try_into()?
+    else {
+        return Err(Error::illegal_state("Received unexpected Broker Hello"));
+    };
+
+    Ok(BrokerHandshake {
+        stream,
+        broker_shmem_description,
+    })
+}
+
+#[cfg(feature = "std")]
+fn register_sender_over_tcp<SHM, SP>(
+    stream: &mut TcpStream,
+    sender: &mut LlmpSender<SHM, SP>,
+) -> Result<(), Error>
+where
+    SHM: ShMem,
+    SP: ShMemProvider<ShMem = SHM>,
+{
+    let client_hello_req = TcpRequest::LocalClientHello {
+        shmem_description: sender.initial_shmem_description(),
+    };
+    send_tcp_msg(stream, &client_hello_req)?;
+
+    let TcpResponse::LocalClientAccepted {
+        client_id: client_sender_id,
+    } = recv_tcp_msg(stream)?.try_into()?
+    else {
+        return Err(Error::illegal_state("Unexpected Response from Broker"));
+    };
+
+    sender.id = client_sender_id;
+    let first_page = sender
+        .out_shmems
+        .first_mut()
+        .ok_or_else(|| Error::illegal_state("LLMP sender has no initial shared map"))?;
+    // # Safety
+    // `first_page` is a freshly allocated `LlmpPage` owned by `sender` before any messages are sent.
+    unsafe {
+        (*first_page.page_mut()).sender_id = client_sender_id;
+    }
+    Ok(())
 }
 
 impl<SHM, SP> LlmpClient<SHM, SP>
@@ -5493,6 +5558,12 @@ impl<SHM, SP> LlmpClient<SHM, SP> {
     #[must_use]
     pub fn sender_mut(&mut self) -> &mut LlmpSender<SHM, SP> {
         &mut self.sender
+    }
+
+    /// Consume this client and return only its outgoing sender, dropping the broadcast receiver.
+    #[must_use]
+    pub fn into_sender(self) -> LlmpSender<SHM, SP> {
+        self.sender
     }
 
     /// Incoming (broker) broadcast map

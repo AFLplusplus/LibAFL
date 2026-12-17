@@ -26,6 +26,7 @@ use std::process::Stdio;
 
 use libafl_bolts::{
     core_affinity::{CoreId, Cores, get_core_ids},
+    llmp::{PageRetention, UnlinkPolicy},
     os::startable_self,
     shmem::ShMemProvider,
     tuples::tuple_list,
@@ -36,7 +37,7 @@ use {
     crate::events::{CentralizedLlmpHook, StdLlmpEventHook, centralized::CentralizedEventManager},
     alloc::string::ToString,
     libafl_bolts::{
-        llmp::{Broker, Brokers, LlmpBroker, PageRetention},
+        llmp::{Broker, Brokers, LlmpBroker},
         os::{ForkResult, dup2, fork},
     },
     std::{fs::File, os::unix::io::AsRawFd},
@@ -67,6 +68,23 @@ const AFL_LAUNCHER_CLIENT: &str = "AFL_LAUNCHER_CLIENT";
 /// The env variable to set in order to enable child output
 #[cfg(unix)]
 const LIBAFL_DEBUG_OUTPUT: &str = "LIBAFL_DEBUG_OUTPUT";
+
+/// Default minimum age before a sealed broker broadcast page is eligible for unlinking.
+pub const DEFAULT_BROKER_UNLINK_TTL: Duration = Duration::from_mins(10);
+
+/// Default minimum number of sealed broker broadcast pages retained regardless of TTL.
+pub const DEFAULT_BROKER_MIN_RETAINED_PAGES: usize = 1;
+
+/// Default broadcast [`PageRetention`] policy for [`Launcher`] and `CentralizedLauncher`.
+///
+/// Retains sealed pages for at least [`DEFAULT_BROKER_UNLINK_TTL`] (and always keeps at least
+/// [`DEFAULT_BROKER_MIN_RETAINED_PAGES`] sealed page in addition to the active page) with no hard
+/// page-count cap, so slow or restarting clients have ample headroom while long-running campaigns
+/// reclaim old shared-memory pages.
+pub const DEFAULT_BROKER_PAGE_RETENTION: PageRetention = PageRetention::UnlinkAfter(
+    UnlinkPolicy::new(DEFAULT_BROKER_UNLINK_TTL)
+        .with_min_retained_pages(DEFAULT_BROKER_MIN_RETAINED_PAGES),
+);
 
 /// Information about this client from the launcher
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +189,8 @@ pub struct Launcher<'a, CF, MT, SP> {
     spawn_broker: bool,
     /// Tell the manager to serialize or not the state on restart
     serialize_state: ShouldSaveState,
+    /// Shared-memory broadcast page retention policy for the spawned broker
+    page_retention: PageRetention,
     /// If this launcher should use `fork` to spawn a new instance. Otherwise it will try to re-launch the current process with exactly the same parameters.
     #[cfg(unix)]
     fork: bool,
@@ -204,6 +224,7 @@ pub struct LauncherBuilder<'a, CF, MT, SP> {
     multi_machine_node_descriptor: Option<NodeDescriptor<SocketAddr>>,
     spawn_broker: bool,
     serialize_state: ShouldSaveState,
+    page_retention: PageRetention,
     #[cfg(unix)]
     fork: bool,
 }
@@ -232,6 +253,7 @@ impl LauncherBuilder<'_, (), (), ()> {
             ),
             spawn_broker: true,
             serialize_state: ShouldSaveState::OnRestart,
+            page_retention: DEFAULT_BROKER_PAGE_RETENTION,
             #[cfg(unix)]
             fork: true,
         }
@@ -269,6 +291,7 @@ impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
             multi_machine_node_descriptor: self.multi_machine_node_descriptor,
             spawn_broker: self.spawn_broker,
             serialize_state: self.serialize_state,
+            page_retention: self.page_retention,
             #[cfg(unix)]
             fork: self.fork,
         }
@@ -295,6 +318,7 @@ impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
             multi_machine_node_descriptor: self.multi_machine_node_descriptor,
             spawn_broker: self.spawn_broker,
             serialize_state: self.serialize_state,
+            page_retention: self.page_retention,
             #[cfg(unix)]
             fork: self.fork,
         }
@@ -328,6 +352,7 @@ impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
             multi_machine_node_descriptor: self.multi_machine_node_descriptor,
             spawn_broker: self.spawn_broker,
             serialize_state: self.serialize_state,
+            page_retention: self.page_retention,
             #[cfg(unix)]
             fork: self.fork,
         }
@@ -411,6 +436,16 @@ impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
         self
     }
 
+    /// Set the broadcast [`PageRetention`] policy for the spawned LLMP broker.
+    ///
+    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. [`PageRetention::PruneWhenDrained`] is
+    /// rejected for TCP-listening brokers.
+    #[must_use]
+    pub fn page_retention(mut self, page_retention: PageRetention) -> Self {
+        self.page_retention = page_retention;
+        self
+    }
+
     /// If this launcher should use `fork` to spawn a new instance. Otherwise it will try to re-launch the current process with exactly the same parameters.
     #[cfg(unix)]
     #[must_use]
@@ -445,6 +480,7 @@ impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
                 .expect("multi_machine_node_descriptor not set"),
             spawn_broker: self.spawn_broker,
             serialize_state: self.serialize_state,
+            page_retention: self.page_retention,
             #[cfg(unix)]
             fork: self.fork,
         }
@@ -459,6 +495,7 @@ impl<CF, MT, SP> Debug for Launcher<'_, CF, MT, SP> {
             .field("broker_port", &self.broker_port)
             .field("core", &self.cores)
             .field("spawn_broker", &self.spawn_broker)
+            .field("page_retention", &self.page_retention)
             .field("remote_broker_addr", &self.remote_broker_addr);
         #[cfg(unix)]
         {
@@ -527,6 +564,7 @@ where
             multi_machine_node_descriptor: self.multi_machine_node_descriptor,
             spawn_broker: self.spawn_broker,
             serialize_state: self.serialize_state,
+            page_retention: self.page_retention,
             #[cfg(unix)]
             fork: self.fork,
         }
@@ -556,11 +594,14 @@ where
             + HasCurrentCorpusId
             + HasCorpus<I>,
     {
+        if self.spawn_broker {
+            self.page_retention.validate_for_tcp_broker()?;
+        }
         let spawn_mgr = |launcher: &Self,
                          client_description: Option<ClientDescription>,
                          monitor: Option<MT>| {
             if let Some(client_description) = client_description {
-                crate::events::llmp::setup_restarting_mgr_llmp(
+                crate::events::llmp::setup_restarting_mgr_llmp_with_retention(
                     launcher.shmem_provider.clone(),
                     launcher.configuration,
                     None::<MT>, // monitor
@@ -569,9 +610,10 @@ where
                     None, // exit_cleanly_after
                     launcher.serialize_state,
                     hooks,
+                    launcher.page_retention,
                 )
             } else {
-                crate::events::llmp::setup_restarting_mgr_llmp(
+                crate::events::llmp::setup_restarting_mgr_llmp_with_retention(
                     launcher.shmem_provider.clone(),
                     launcher.configuration,
                     monitor,
@@ -580,6 +622,7 @@ where
                     Some(NonZeroUsize::try_from(launcher.cores.ids.len()).unwrap()),
                     launcher.serialize_state,
                     hooks,
+                    launcher.page_retention,
                 )
             }
         };
@@ -940,13 +983,31 @@ where
     /// Launch the common broker logic
     #[cfg(unix)]
     pub fn launch_common_broker<I, S>(
-        mut self,
+        self,
         handles: &[libc::pid_t],
         centralized_broker_port: Option<u16>,
     ) -> Result<(), Error>
     where
         I: Input + Send + Sync + 'static,
         S: DeserializeOwned + Serialize,
+        MT: Monitor + 'static,
+        SP: ShMemProvider + 'static,
+    {
+        let centralized = centralized_broker_port.map(|port| CentralizedBrokerConfig {
+            port,
+            page_retention: DEFAULT_BROKER_PAGE_RETENTION,
+        });
+        self.launch_common_broker_with_retention::<I>(handles, centralized)
+    }
+
+    #[cfg(unix)]
+    fn launch_common_broker_with_retention<I>(
+        mut self,
+        handles: &[libc::pid_t],
+        centralized: Option<CentralizedBrokerConfig>,
+    ) -> Result<(), Error>
+    where
+        I: Input + Send + Sync + 'static,
         MT: Monitor + 'static,
         SP: ShMemProvider + 'static,
     {
@@ -969,7 +1030,7 @@ where
         let exit_cleanly_after = NonZeroUsize::try_from(self.cores.ids.len()).unwrap();
 
         // Add centralized broker
-        if let Some(centralized_broker_port) = centralized_broker_port {
+        if let Some(centralized) = centralized {
             brokers.add(Box::new({
                 #[cfg(feature = "multi_machine")]
                 let centralized_hooks = tuple_list!(
@@ -980,12 +1041,11 @@ where
                 #[cfg(not(feature = "multi_machine"))]
                 let centralized_hooks = tuple_list!(CentralizedLlmpHook::<I>::new()?);
 
-                // TODO switch to PruneWhenDrained or UnlinkAfter after solving the bug
                 let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
                     self.shmem_provider.clone(),
                     centralized_hooks,
-                    centralized_broker_port,
-                    PageRetention::KeepForever,
+                    centralized.port,
+                    centralized.page_retention,
                 )?;
                 broker.set_exit_after(exit_cleanly_after);
                 broker
@@ -1019,10 +1079,11 @@ where
                 multi_machine_sender_hook,
             );
 
-            let mut broker = LlmpBroker::create_attach_to_tcp(
+            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
                 self.shmem_provider.clone(),
                 llmp_hook,
                 self.broker_port,
+                self.page_retention,
             )?;
 
             if let Some(remote_broker_addr) = self.remote_broker_addr {
@@ -1063,12 +1124,20 @@ where
 #[cfg(unix)]
 pub type StdCentralizedInnerMgr<I, S, SHM, SP> = LlmpRestartingEventManager<(), I, S, SHM, SP>;
 
+#[cfg(unix)]
+#[derive(Debug, Copy, Clone)]
+struct CentralizedBrokerConfig {
+    port: u16,
+    page_retention: PageRetention,
+}
+
 /// A launcher for centralized fuzzing
 #[cfg(unix)]
 pub struct CentralizedLauncher<'a, CF, MF, MT, SP> {
     launcher: Launcher<'a, CF, MT, SP>,
     main_run_client: Option<MF>,
     centralized_broker_port: u16,
+    centralized_page_retention: PageRetention,
 }
 
 #[cfg(unix)]
@@ -1077,6 +1146,10 @@ impl<CF, MF, MT, SP> Debug for CentralizedLauncher<'_, CF, MF, MT, SP> {
         f.debug_struct("CentralizedLauncher")
             .field("launcher", &self.launcher)
             .field("centralized_broker_port", &self.centralized_broker_port)
+            .field(
+                "centralized_page_retention",
+                &self.centralized_page_retention,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1194,6 +1267,10 @@ where
                 "CentralizedLauncher only supports fork-based spawning.",
             ));
         }
+        if self.launcher.spawn_broker {
+            self.launcher.page_retention.validate_for_tcp_broker()?;
+            self.centralized_page_retention.validate_for_tcp_broker()?;
+        }
 
         let mut main_inner_mgr_builder = Some(main_inner_mgr_builder);
         let mut secondary_inner_mgr_builder = Some(secondary_inner_mgr_builder);
@@ -1249,6 +1326,7 @@ where
                 multi_machine_node_descriptor: launcher.multi_machine_node_descriptor.clone(),
                 spawn_broker: launcher.spawn_broker,
                 serialize_state: launcher.serialize_state,
+                page_retention: launcher.page_retention,
                 #[cfg(unix)]
                 fork: launcher.fork,
             };
@@ -1289,9 +1367,13 @@ where
                 }
             } else {
                 // We are the broker
-                old_launcher.launch_common_broker::<I, S>(
+                let centralized = CentralizedBrokerConfig {
+                    port: self.centralized_broker_port,
+                    page_retention: self.centralized_page_retention,
+                };
+                old_launcher.launch_common_broker_with_retention::<I>(
                     &[], // The launcher will clean up the handles
-                    Some(self.centralized_broker_port),
+                    Some(centralized),
                 )?;
                 Err(Error::shutting_down())
             }
@@ -1313,6 +1395,7 @@ pub struct CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
     builder: LauncherBuilder<'a, CF, MT, SP>,
     main_run_client: Option<MF>,
     centralized_broker_port: u16,
+    centralized_page_retention: PageRetention,
 }
 
 #[cfg(unix)]
@@ -1324,6 +1407,7 @@ impl CentralizedLauncherBuilder<'_, (), (), (), ()> {
             builder: LauncherBuilder::new(),
             main_run_client: None,
             centralized_broker_port: 1338,
+            centralized_page_retention: DEFAULT_BROKER_PAGE_RETENTION,
         }
     }
 }
@@ -1347,6 +1431,7 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
             builder: self.builder.shmem_provider(shmem_provider),
             main_run_client: self.main_run_client,
             centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
         }
     }
 
@@ -1360,17 +1445,15 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
             builder: self.builder.monitor(monitor),
             main_run_client: self.main_run_client,
             centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
         }
     }
 
     /// The configuration
     #[must_use]
-    pub fn configuration(self, configuration: EventConfig) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.configuration(configuration),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn configuration(mut self, configuration: EventConfig) -> Self {
+        self.builder = self.builder.configuration(configuration);
+        self
     }
 
     /// The 'main' function to run for each client forked. This probably shouldn't return
@@ -1383,6 +1466,7 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
             builder: self.builder.run_client(run_client),
             main_run_client: self.main_run_client,
             centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
         }
     }
 
@@ -1405,17 +1489,15 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
             builder: self.builder,
             main_run_client: Some(main_run_client),
             centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
         }
     }
 
     /// The broker port to use
     #[must_use]
-    pub fn broker_port(self, broker_port: u16) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.broker_port(broker_port),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn broker_port(mut self, broker_port: u16) -> Self {
+        self.builder = self.builder.broker_port(broker_port);
+        self
     }
 
     /// The centralized broker port to use
@@ -1425,110 +1507,102 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
         self
     }
 
+    /// Set the broadcast [`PageRetention`] policy for the main LLMP broker.
+    ///
+    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. [`PageRetention::PruneWhenDrained`] is
+    /// rejected for TCP-listening brokers.
+    #[must_use]
+    pub fn page_retention(mut self, page_retention: PageRetention) -> Self {
+        self.builder = self.builder.page_retention(page_retention);
+        self
+    }
+
+    /// Set the broadcast [`PageRetention`] policy for the centralized LLMP broker.
+    ///
+    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. Pass [`PageRetention::KeepForever`] if
+    /// forwarded testcases and stop events must never be skipped even when the main evaluator
+    /// stalls past the TTL. [`PageRetention::PruneWhenDrained`] is rejected for TCP-listening
+    /// brokers.
+    #[must_use]
+    pub fn centralized_page_retention(mut self, page_retention: PageRetention) -> Self {
+        self.centralized_page_retention = page_retention;
+        self
+    }
+
     /// The list of cores to run on
     #[must_use]
-    pub fn cores(self, cores: &'a Cores) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.cores(cores),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn cores(mut self, cores: &'a Cores) -> Self {
+        self.builder = self.builder.cores(cores);
+        self
     }
 
     /// The number of clients to spawn on each core
     #[must_use]
-    pub fn overcommit(self, overcommit: usize) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.overcommit(overcommit),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn overcommit(mut self, overcommit: usize) -> Self {
+        self.builder = self.builder.overcommit(overcommit);
+        self
     }
 
     /// A file name to write all client output to
     #[must_use]
-    pub fn stdout_file(self, stdout_file: Option<&'a str>) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.stdout_file(stdout_file),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn stdout_file(mut self, stdout_file: Option<&'a str>) -> Self {
+        self.builder = self.builder.stdout_file(stdout_file);
+        self
     }
 
     /// The time in milliseconds to delay between child launches
     #[must_use]
-    pub fn launch_delay(self, launch_delay: u64) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.launch_delay(launch_delay),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn launch_delay(mut self, launch_delay: u64) -> Self {
+        self.builder = self.builder.launch_delay(launch_delay);
+        self
     }
 
     /// A file name to write all client stderr output to
     #[must_use]
-    pub fn stderr_file(self, stderr_file: Option<&'a str>) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.stderr_file(stderr_file),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn stderr_file(mut self, stderr_file: Option<&'a str>) -> Self {
+        self.builder = self.builder.stderr_file(stderr_file);
+        self
     }
 
     /// The `ip:port` address of another broker to connect our new broker to for multi-machine
     #[must_use]
-    pub fn remote_broker_addr(self, remote_broker_addr: Option<SocketAddr>) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.remote_broker_addr(remote_broker_addr),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn remote_broker_addr(mut self, remote_broker_addr: Option<SocketAddr>) -> Self {
+        self.builder = self.builder.remote_broker_addr(remote_broker_addr);
+        self
     }
 
     /// The node descriptor for multi-machine clusters
     #[cfg(feature = "multi_machine")]
     #[must_use]
     pub fn multi_machine_node_descriptor(
-        self,
+        mut self,
         multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
     ) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self
-                .builder
-                .multi_machine_node_descriptor(multi_machine_node_descriptor),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+        self.builder = self
+            .builder
+            .multi_machine_node_descriptor(multi_machine_node_descriptor);
+        self
     }
 
     /// If this launcher should spawn a new `broker`
     #[must_use]
-    pub fn spawn_broker(self, spawn_broker: bool) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.spawn_broker(spawn_broker),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn spawn_broker(mut self, spawn_broker: bool) -> Self {
+        self.builder = self.builder.spawn_broker(spawn_broker);
+        self
     }
 
     /// Tell the manager to serialize or not the state on restart
     #[must_use]
-    pub fn serialize_state(self, serialize_state: ShouldSaveState) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.serialize_state(serialize_state),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn serialize_state(mut self, serialize_state: ShouldSaveState) -> Self {
+        self.builder = self.builder.serialize_state(serialize_state);
+        self
     }
 
     /// If this launcher should use `fork` to spawn a new instance.
     #[must_use]
-    pub fn fork(self, fork: bool) -> Self {
-        CentralizedLauncherBuilder {
-            builder: self.builder.fork(fork),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-        }
+    pub fn fork(mut self, fork: bool) -> Self {
+        self.builder = self.builder.fork(fork);
+        self
     }
 
     /// Build the launcher
@@ -1537,6 +1611,7 @@ impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
             launcher: self.builder.build(),
             main_run_client: self.main_run_client,
             centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
         }
     }
 }
@@ -1587,5 +1662,144 @@ mod tests {
                 Ok((Some(state), mgr))
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_launcher_page_retention_validation_and_defaults() {
+        use core::time::Duration;
+
+        use libafl_bolts::{
+            llmp::{PageRetention, UnlinkPolicy},
+            rands::StdRand,
+        };
+
+        use crate::{
+            corpus::InMemoryCorpus,
+            events::{EventConfig, launcher::DEFAULT_BROKER_PAGE_RETENTION},
+            monitors::NopMonitor,
+            state::StdState,
+        };
+
+        type TestState =
+            StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
+
+        let sp = StdShMemProvider::new().unwrap();
+        let cores = Cores::from(vec![0]);
+        let valid_unlink = PageRetention::UnlinkAfter(
+            UnlinkPolicy::new(Duration::from_secs(60)).with_max_retained_pages(Some(2)),
+        );
+        let invalid_unlink = PageRetention::UnlinkAfter(
+            UnlinkPolicy::new(Duration::from_secs(60))
+                .with_min_retained_pages(3)
+                .with_max_retained_pages(Some(1)),
+        );
+
+        let default_launcher = Launcher::builder()
+            .shmem_provider(sp.clone())
+            .configuration(EventConfig::AlwaysUnique)
+            .monitor(NopMonitor::new())
+            .cores(&cores)
+            .build();
+        assert!(
+            DEFAULT_BROKER_PAGE_RETENTION
+                .validate_for_tcp_broker()
+                .is_ok()
+        );
+        assert_eq!(
+            default_launcher.page_retention,
+            DEFAULT_BROKER_PAGE_RETENTION
+        );
+
+        let configured_launcher = Launcher::builder()
+            .shmem_provider(sp.clone())
+            .configuration(EventConfig::AlwaysUnique)
+            .monitor(NopMonitor::new())
+            .cores(&cores)
+            .page_retention(valid_unlink)
+            .build();
+        assert_eq!(configured_launcher.page_retention, valid_unlink);
+
+        for bad in [PageRetention::PruneWhenDrained, invalid_unlink] {
+            let res = Launcher::builder()
+                .shmem_provider(sp.clone())
+                .configuration(EventConfig::AlwaysUnique)
+                .monitor(NopMonitor::new())
+                .run_client(|_state: Option<TestState>, _mgr, _desc| {
+                    panic!("client must not spawn when page_retention is invalid")
+                })
+                .cores(&cores)
+                .page_retention(bad)
+                .build()
+                .launch();
+            assert!(res.is_err());
+        }
+
+        #[cfg(unix)]
+        {
+            use crate::events::launcher::CentralizedLauncher;
+
+            let default_centralized = CentralizedLauncher::builder()
+                .shmem_provider(sp.clone())
+                .configuration(EventConfig::AlwaysUnique)
+                .monitor(NopMonitor::new())
+                .cores(&cores)
+                .build();
+            assert_eq!(
+                default_centralized.launcher.page_retention,
+                DEFAULT_BROKER_PAGE_RETENTION
+            );
+            assert_eq!(
+                default_centralized.centralized_page_retention,
+                DEFAULT_BROKER_PAGE_RETENTION
+            );
+
+            let configured_centralized = CentralizedLauncher::builder()
+                .shmem_provider(sp.clone())
+                .configuration(EventConfig::AlwaysUnique)
+                .monitor(NopMonitor::new())
+                .cores(&cores)
+                .page_retention(valid_unlink)
+                .centralized_page_retention(valid_unlink)
+                .build();
+            assert_eq!(configured_centralized.launcher.page_retention, valid_unlink);
+            assert_eq!(
+                configured_centralized.centralized_page_retention,
+                valid_unlink
+            );
+
+            for bad in [PageRetention::PruneWhenDrained, invalid_unlink] {
+                let res = CentralizedLauncher::builder()
+                    .shmem_provider(sp.clone())
+                    .configuration(EventConfig::AlwaysUnique)
+                    .monitor(NopMonitor::new())
+                    .run_client(|_state: Option<TestState>, _mgr, _desc| {
+                        panic!("secondary must not spawn when retention is invalid")
+                    })
+                    .main_run_client(|_state: Option<TestState>, _mgr, _desc| {
+                        panic!("main must not spawn when retention is invalid")
+                    })
+                    .cores(&cores)
+                    .centralized_page_retention(bad)
+                    .build()
+                    .launch_centralized();
+                assert!(res.is_err());
+
+                let res_main = CentralizedLauncher::builder()
+                    .shmem_provider(sp.clone())
+                    .configuration(EventConfig::AlwaysUnique)
+                    .monitor(NopMonitor::new())
+                    .run_client(|_state: Option<TestState>, _mgr, _desc| {
+                        panic!("secondary must not spawn when retention is invalid")
+                    })
+                    .main_run_client(|_state: Option<TestState>, _mgr, _desc| {
+                        panic!("main must not spawn when retention is invalid")
+                    })
+                    .cores(&cores)
+                    .page_retention(bad)
+                    .build()
+                    .launch_centralized();
+                assert!(res_main.is_err());
+            }
+        }
     }
 }
