@@ -5,29 +5,34 @@
 //! which only stores a certain number of [`Testcase`]s and removes additional ones in a FIFO manner.
 
 use alloc::string::{String, ToString};
-use core::cell::{Ref, RefCell, RefMut};
+use core::{
+    cell::{Ref, RefCell, RefMut},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use std::{
     fs,
     fs::{File, OpenOptions},
     io,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
 };
 
 use fs2::FileExt;
-#[cfg(feature = "gzip")]
-use libafl_bolts::compress::GzipCompressor;
 use serde::{Deserialize, Serialize};
 
 use super::{
     EnableDisableCorpus, HasTestcase,
     ondisk::{OnDiskMetadata, OnDiskMetadataFormat},
+    testcase::MetadataCacheFlag,
 };
 use crate::{
     Error, HasMetadata,
     corpus::{Corpus, CorpusId, InMemoryCorpus, Testcase},
     inputs::Input,
 };
+
+/// Monotonic per-process counter ensuring concurrent metadata temp files never collide.
+static METADATA_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Creates the given `path` and returns an error if it fails.
 /// If the create succeeds, it will return the file.
@@ -88,30 +93,57 @@ where
     /// Add an enabled testcase to the corpus and return its index
     #[inline]
     fn add(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
+        Self::ensure_metadata_resident(&testcase)?;
+        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         let id = self.inner.add(testcase)?;
-        let testcase = &mut self.get(id).unwrap().borrow_mut();
-        self.save_testcase(testcase, Some(id))?;
-        *testcase.input_mut() = None;
+        let save_res = {
+            let mut testcase = self.get(id)?.borrow_mut();
+            self.save_testcase(&mut testcase, Some(id))
+                .map(|()| *testcase.input_mut() = None)
+        };
+        if let Err(err) = save_res {
+            if let Err(rm_err) = self.inner.remove(id) {
+                log::warn!("Failed to roll back unsaved testcase {id:?}: {rm_err}");
+            }
+            return Err(err);
+        }
         Ok(id)
     }
 
     /// Add a disabled testcase to the corpus and return its index
     #[inline]
     fn add_disabled(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
+        Self::ensure_metadata_resident(&testcase)?;
+        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         let id = self.inner.add_disabled(testcase)?;
-        let testcase = &mut self.get_from_all(id).unwrap().borrow_mut();
-        self.save_testcase(testcase, Some(id))?;
-        *testcase.input_mut() = None;
+        let save_res = {
+            let mut testcase = self.get_from_all(id)?.borrow_mut();
+            self.save_testcase(&mut testcase, Some(id))
+                .map(|()| *testcase.input_mut() = None)
+        };
+        if let Err(err) = save_res {
+            if let Err(rm_err) = self.inner.remove(id) {
+                log::warn!("Failed to roll back unsaved disabled testcase {id:?}: {rm_err}");
+            }
+            return Err(err);
+        }
         Ok(id)
     }
 
     /// Replaces the testcase at the given idx
     #[inline]
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
+        Self::ensure_metadata_resident(&testcase)?;
+        {
+            let mut existing = self.inner.get(id)?.borrow_mut();
+            self.load_metadata_into(&mut existing)?;
+        }
+        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         let entry = self.inner.replace(id, testcase)?;
         self.remove_testcase(&entry)?;
-        let testcase = &mut self.get(id).unwrap().borrow_mut();
-        self.save_testcase(testcase, Some(id))?;
+        entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+        let mut testcase = self.get(id)?.borrow_mut();
+        self.save_testcase(&mut testcase, Some(id))?;
         *testcase.input_mut() = None;
         Ok(entry)
     }
@@ -119,8 +151,13 @@ where
     /// Removes an entry from the corpus, returning it if it was present; considers both enabled and disabled corpus
     #[inline]
     fn remove(&mut self, id: CorpusId) -> Result<Testcase<I>, Error> {
+        {
+            let mut existing = self.inner.get_from_all(id)?.borrow_mut();
+            self.load_metadata_into(&mut existing)?;
+        }
         let entry = self.inner.remove(id)?;
         self.remove_testcase(&entry)?;
+        entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         Ok(entry)
     }
 
@@ -221,19 +258,15 @@ where
     #[inline]
     fn disable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.disable(id)?;
-        // Ensure testcase is saved to disk correctly with its new status
-        let testcase_cell = &mut self.get_from_all(id).unwrap().borrow_mut();
-        self.save_testcase(testcase_cell, Some(id))?;
-        Ok(())
+        let mut testcase = self.get_from_all(id)?.borrow_mut();
+        self.flush_metadata_if_dirty(&mut testcase)
     }
 
     #[inline]
     fn enable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.enable(id)?;
-        // Ensure testcase is saved to disk correctly with its new status
-        let testcase_cell = &mut self.get_from_all(id).unwrap().borrow_mut();
-        self.save_testcase(testcase_cell, Some(id))?;
-        Ok(())
+        let mut testcase = self.get_from_all(id)?.borrow_mut();
+        self.flush_metadata_if_dirty(&mut testcase)
     }
 }
 
@@ -321,14 +354,15 @@ impl<I> InMemoryOnDiskCorpus<I> {
         prefix: Option<String>,
         locking: bool,
     ) -> Result<Self, Error> {
-        match fs::create_dir_all(dir_path) {
+        let dir_path = path::absolute(dir_path)?;
+        match fs::create_dir_all(&dir_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
         Ok(InMemoryOnDiskCorpus {
             inner: InMemoryCorpus::new(),
-            dir_path: dir_path.into(),
+            dir_path,
             meta_format,
             prefix,
             locking,
@@ -363,6 +397,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             }
 
             let new_file_path = self.dir_path.join(&new_filename);
+            self.load_metadata_into(testcase)?;
             self.remove_testcase(testcase)?;
             *testcase.filename_mut() = Some(new_filename);
             self.save_testcase(testcase, id)?;
@@ -376,10 +411,57 @@ impl<I> InMemoryOnDiskCorpus<I> {
         }
     }
 
+    #[inline]
+    fn ensure_metadata_resident(testcase: &Testcase<I>) -> Result<(), Error> {
+        if testcase.is_metadata_offloaded() {
+            return Err(Error::illegal_state(
+                "Cannot save a testcase whose metadata is currently offloaded",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Opens (creating if absent) and exclusively locks `lockfile_path`, retrying if a concurrent
+    /// `remove_testcase` unlinked the file before the lock was acquired.
+    fn open_and_lock_exclusive(lockfile_path: &Path) -> Result<File, io::Error> {
+        loop {
+            let lockfile = match try_create_new(lockfile_path)? {
+                Some(file) => file,
+                None => match OpenOptions::new()
+                    .write(true)
+                    .read(true)
+                    .open(lockfile_path)
+                {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                },
+            };
+            lockfile.lock_exclusive()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fd_meta = lockfile.metadata()?;
+                match fs::metadata(lockfile_path) {
+                    Ok(path_meta)
+                        if fd_meta.nlink() > 0
+                            && fd_meta.dev() == path_meta.dev()
+                            && fd_meta.ino() == path_meta.ino() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(lockfile);
+        }
+    }
+
     fn save_testcase(&self, testcase: &mut Testcase<I>, id: Option<CorpusId>) -> Result<(), Error>
     where
         I: Input,
     {
+        Self::ensure_metadata_resident(testcase)?;
+
         let base = testcase.filename_mut().take().unwrap_or_else(|| {
             // TODO walk entry metadata to ask for pieces of filename (e.g. :havoc in AFL)
             testcase.input().as_ref().unwrap().generate_name(id)
@@ -390,75 +472,56 @@ impl<I> InMemoryOnDiskCorpus<I> {
             None => base,
         };
 
-        let mut ctr = 1;
-        if self.locking {
+        let mut ctr = 1u32;
+        // Keep the lockfile open until both metadata and input files are written.
+        let _lockfile = if self.locking {
             let lockfile_name = format!(".{file_name}");
             let lockfile_path = self.dir_path.join(lockfile_name);
 
-            let mut lockfile = try_create_new(&lockfile_path)?.unwrap_or(
-                OpenOptions::new()
-                    .write(true)
-                    .read(true)
-                    .open(&lockfile_path)?,
-            );
-            lockfile.lock_exclusive()?;
+            let mut lockfile = Self::open_and_lock_exclusive(&lockfile_path)?;
 
             let mut old_ctr = String::new();
             lockfile.read_to_string(&mut old_ctr)?;
-            if !old_ctr.is_empty() {
-                ctr = old_ctr.trim().parse::<u32>()? + 1;
+            let trimmed = old_ctr.trim();
+            if !trimmed.is_empty() {
+                ctr = trimmed
+                    .parse::<u32>()?
+                    .checked_add(1)
+                    .ok_or_else(|| Error::illegal_state("Testcase lockfile counter overflow"))?;
             }
 
+            lockfile.set_len(0)?;
             lockfile.seek(SeekFrom::Start(0))?;
             lockfile.write_all(ctr.to_string().as_bytes())?;
-        }
+            Some(lockfile)
+        } else {
+            None
+        };
 
         if testcase.file_path().is_none() {
             *testcase.file_path_mut() = Some(self.dir_path.join(&file_name));
         }
-        *testcase.filename_mut() = Some(file_name);
 
-        if let Some(meta_format) = &self.meta_format {
-            let metafile_name = if self.locking {
-                format!(
-                    ".{}_{}.metadata",
-                    testcase.filename().as_ref().unwrap(),
-                    ctr
-                )
+        if let Some(meta_format) = self.meta_format {
+            let metafile_path = if self.locking {
+                let mut slot = ctr;
+                loop {
+                    let candidate = self.dir_path.join(format!(".{file_name}_{slot}.metadata"));
+                    if !candidate.exists() {
+                        break candidate;
+                    }
+                    slot = slot.checked_add(1).ok_or_else(|| {
+                        Error::illegal_state("Testcase metadata slot counter overflow")
+                    })?;
+                }
             } else {
-                format!(".{}.metadata", testcase.filename().as_ref().unwrap())
+                self.dir_path.join(format!(".{file_name}.metadata"))
             };
-            let metafile_path = self.dir_path.join(&metafile_name);
-            let mut tmpfile_path = metafile_path.clone();
-            tmpfile_path.set_file_name(format!(".{metafile_name}.tmp"));
-
-            let ondisk_meta = OnDiskMetadata {
-                metadata: testcase.metadata_map(),
-                exec_time: testcase.exec_time(),
-                executions: testcase.executions(),
-            };
-
-            let mut tmpfile = File::create(&tmpfile_path)?;
-
-            let json_error =
-                |err| Error::serialize(format!("Failed to json-ify metadata: {err:?}"));
-
-            let serialized = match meta_format {
-                OnDiskMetadataFormat::Postcard => postcard::to_allocvec(&ondisk_meta)?,
-                OnDiskMetadataFormat::Json => {
-                    serde_json::to_vec(&ondisk_meta).map_err(json_error)?
-                }
-                OnDiskMetadataFormat::JsonPretty => {
-                    serde_json::to_vec_pretty(&ondisk_meta).map_err(json_error)?
-                }
-                #[cfg(feature = "gzip")]
-                OnDiskMetadataFormat::JsonGzip => GzipCompressor::new()
-                    .compress(&serde_json::to_vec_pretty(&ondisk_meta).map_err(json_error)?),
-            };
-            tmpfile.write_all(&serialized)?;
-            fs::rename(&tmpfile_path, &metafile_path)?;
+            Self::write_metadata_file(meta_format, &metafile_path, testcase)?;
+            testcase.mark_metadata_clean();
             *testcase.metadata_path_mut() = Some(metafile_path);
         }
+        *testcase.filename_mut() = Some(file_name);
 
         // Only try to write the data if the counter is 1.
         // Otherwise we already have a file with this name, and
@@ -470,6 +533,136 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 return Err(err);
             }
             log::error!("An error occurred when trying to write a testcase without locking: {err}");
+        }
+        Ok(())
+    }
+
+    fn write_metadata_file(
+        meta_format: OnDiskMetadataFormat,
+        metafile_path: &Path,
+        testcase: &Testcase<I>,
+    ) -> Result<(), Error> {
+        let metafile_name = metafile_path
+            .file_name()
+            .ok_or_else(|| Error::illegal_argument("Metadata path has no file name"))?
+            .to_string_lossy();
+        let seq = METADATA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmpfile_path = metafile_path
+            .with_file_name(format!("{metafile_name}.{}.{seq}.tmp", std::process::id()));
+        let ondisk_meta = OnDiskMetadata {
+            metadata: testcase.metadata_map(),
+            exec_time: testcase.exec_time(),
+            executions: testcase.executions(),
+        };
+        let res = meta_format
+            .write_to_path(&tmpfile_path, &ondisk_meta)
+            .and_then(|()| fs::rename(&tmpfile_path, metafile_path).map_err(Error::from));
+        if let Err(err) = res {
+            if let Err(rm_err) = fs::remove_file(&tmpfile_path)
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Failed to remove temporary metadata file {}: {rm_err}",
+                    tmpfile_path.display()
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_metadata_if_dirty(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
+        if !testcase.is_metadata_dirty() {
+            return Ok(());
+        }
+        let Some(meta_format) = self.meta_format else {
+            return Ok(());
+        };
+        let metafile_path = testcase
+            .metadata_path()
+            .as_deref()
+            .ok_or_else(|| Error::illegal_argument("No metadata path set for testcase"))?;
+        Self::write_metadata_file(meta_format, metafile_path, testcase)?;
+        testcase.mark_metadata_clean();
+        Ok(())
+    }
+
+    pub(crate) fn flush_cell_if_dirty(
+        &self,
+        id: CorpusId,
+        cell: &RefCell<Testcase<I>>,
+    ) -> Result<(), Error> {
+        {
+            let tc = cell.try_borrow().map_err(|err| {
+                Error::illegal_state(format!(
+                    "Cannot flush metadata for mutably borrowed testcase {id:?}: {err}"
+                ))
+            })?;
+            if !tc.is_metadata_dirty() {
+                return Ok(());
+            }
+        }
+        let mut tc = cell.try_borrow_mut().map_err(|err| {
+            Error::illegal_state(format!(
+                "Cannot flush dirty metadata for borrowed testcase {id:?}: {err}"
+            ))
+        })?;
+        self.flush_metadata_if_dirty(&mut tc)
+    }
+
+    pub(crate) fn flush_all_dirty_metadata(&self) -> Result<(), Error> {
+        if self.meta_format.is_none() {
+            return Ok(());
+        }
+        let count = self.inner.count_all();
+        for idx in 0..count {
+            let id = self.inner.nth_from_all(idx);
+            let cell = self.inner.get_from_all(id)?;
+            self.flush_cell_if_dirty(id, cell)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_metadata_into(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
+        if !testcase.is_metadata_offloaded() {
+            return Ok(());
+        }
+        let meta_format = self.meta_format.ok_or_else(|| {
+            Error::illegal_state("Cannot reload offloaded metadata without a metadata format")
+        })?;
+        let metafile_path = testcase
+            .metadata_path()
+            .as_ref()
+            .ok_or_else(|| Error::illegal_argument("No metadata path set for testcase"))?;
+        let metadata = meta_format.read_metadata_from_path(metafile_path)?;
+        testcase.restore_metadata(metadata);
+        Ok(())
+    }
+
+    pub(crate) fn evict_metadata_from(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
+        if self.meta_format.is_none() || testcase.is_metadata_offloaded() {
+            return Ok(());
+        }
+        self.flush_metadata_if_dirty(testcase)?;
+        testcase.offload_metadata();
+        Ok(())
+    }
+
+    fn remove_metadata_file(
+        &self,
+        testcase: &Testcase<I>,
+        filename: &str,
+        ctr: &str,
+    ) -> Result<(), Error> {
+        if self.meta_format.is_none() {
+            return Ok(());
+        }
+        if let Some(meta_path) = testcase.metadata_path() {
+            fs::remove_file(meta_path)?;
+        } else if self.locking {
+            fs::remove_file(self.dir_path.join(format!(".{filename}_{ctr}.metadata")))?;
+        } else {
+            fs::remove_file(self.dir_path.join(format!(".{filename}.metadata")))?;
         }
         Ok(())
     }
@@ -489,25 +682,77 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 ctr = ctr.trim().to_string();
 
                 if ctr == "1" {
-                    FileExt::unlock(&lockfile)?;
-                    drop(fs::remove_file(lockfile_path));
-                } else {
-                    lockfile.seek(SeekFrom::Start(0))?;
-                    lockfile.write_all((ctr.parse::<u32>()? - 1).to_string().as_bytes())?;
+                    fs::remove_file(self.dir_path.join(filename))?;
+                    self.remove_metadata_file(testcase, filename, &ctr)?;
+                    #[cfg(unix)]
+                    {
+                        // Unlink while still holding the exclusive lock so waiters detect the
+                        // unlinked inode via `fstat`/`stat` and retry on a fresh lockfile.
+                        if let Err(err) = fs::remove_file(&lockfile_path)
+                            && err.kind() != io::ErrorKind::NotFound
+                        {
+                            log::warn!(
+                                "Failed to remove lockfile {}: {err}",
+                                lockfile_path.display()
+                            );
+                        }
+                        FileExt::unlock(&lockfile)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        FileExt::unlock(&lockfile)?;
+                        drop(lockfile);
+                        if let Err(err) = fs::remove_file(&lockfile_path)
+                            && err.kind() != io::ErrorKind::NotFound
+                        {
+                            log::warn!(
+                                "Failed to remove lockfile {}: {err}",
+                                lockfile_path.display()
+                            );
+                        }
+                    }
                     return Ok(());
                 }
+                let next_ctr = ctr
+                    .parse::<u32>()?
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::illegal_state("Testcase lockfile counter underflow"))?
+                    .to_string();
+                lockfile.set_len(0)?;
+                lockfile.seek(SeekFrom::Start(0))?;
+                lockfile.write_all(next_ctr.as_bytes())?;
+                self.remove_metadata_file(testcase, filename, &ctr)?;
+                return Ok(());
             }
 
             fs::remove_file(self.dir_path.join(filename))?;
-            if self.meta_format.is_some() {
-                if self.locking {
-                    fs::remove_file(self.dir_path.join(format!(".{filename}_{ctr}.metadata")))?;
-                } else {
-                    fs::remove_file(self.dir_path.join(format!(".{filename}.metadata")))?;
-                }
-            }
+            self.remove_metadata_file(testcase, filename, &ctr)?;
         }
         Ok(())
+    }
+
+    /// The configured on-disk metadata format, if metadata persistence is enabled.
+    #[must_use]
+    #[inline]
+    pub const fn meta_format(&self) -> Option<OnDiskMetadataFormat> {
+        self.meta_format
+    }
+
+    /// Whether per-filename file locking and unique per-entry metadata slots are enabled.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn locking(&self) -> bool {
+        self.locking
+    }
+
+    #[inline]
+    pub(crate) fn has_entries(&self) -> bool {
+        self.inner.count_all() != 0
+    }
+
+    #[inline]
+    pub(crate) fn get_from_all_raw(&self, id: CorpusId) -> Result<&RefCell<Testcase<I>>, Error> {
+        self.inner.get_from_all(id)
     }
 
     /// Path to the corpus directory associated with this corpus

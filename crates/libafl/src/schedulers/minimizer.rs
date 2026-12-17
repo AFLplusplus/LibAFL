@@ -357,7 +357,9 @@ where
                             acc.insert(*elem);
                         }
 
-                        entry.add_metadata(IsFavoredMetadata {});
+                        if !entry.has_metadata::<IsFavoredMetadata>() {
+                            entry.add_metadata(IsFavoredMetadata {});
+                        }
                     }
                     Err(Error::KeyNotFound(_, _)) => {
                         // Fallback for disabled and removed testcases.
