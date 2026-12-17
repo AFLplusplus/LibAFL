@@ -166,7 +166,7 @@ strum_macros = "0.28.0"
 tinyinst = "0.1.1"
 toml = "1.2.3" # For parsing the injections toml file
 tuple_list = { version = "0.1.3" }
-typed-builder = "0.23.2" # Implement the builder pattern at compiletime
+typed-builder = "0.24.0" # Implement the builder pattern at compiletime
 typeid = "1.0.3" # Safe type_eq that doesn't rely on std specialization
 unicorn-engine = "2.1.5" # Used in libafl_unicorn
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
