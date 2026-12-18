@@ -7,7 +7,7 @@ use std::{env, path::PathBuf};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{tcp::TcpBackend, EventConfig, EventRestarter},
+    events::{tcp::TcpEventManager, EventConfig, EventRestarter},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -65,11 +65,10 @@ pub extern "C" fn libafl_main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1337);
 
-    let (state, mut restarting_mgr) = match TcpBackend::builder()
+    let (state, mut restarting_mgr) = match TcpEventManager::builder()
         .configuration(EventConfig::AlwaysUnique)
         .monitor(monitor)
         .broker_port(broker_port)
-        .build()
         .restarting(StdShMemProvider::new().expect("Failed to init shared memory"))
         .launch()
     {

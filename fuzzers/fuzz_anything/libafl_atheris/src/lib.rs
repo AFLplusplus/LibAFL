@@ -13,7 +13,7 @@ use std::{
 use clap::{Arg, ArgAction, Command};
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, EventConfig, LlmpBackend},
+    events::{launcher::Launcher, EventConfig, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind, ShadowExecutor},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -257,13 +257,12 @@ pub extern "C" fn LLVMFuzzerRunDriver(
         Ok(())
     };
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
         .broker_port(broker_port)
         .remote_broker_addr(remote_broker_addr)
-        .build()
         .restarting();
 
     // Let's go. Python fuzzing ftw!

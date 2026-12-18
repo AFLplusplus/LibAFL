@@ -23,6 +23,7 @@ use crate::{
     },
     fuzzer::EvaluatorObservers,
     inputs::{Input, InputConverter, NopInput},
+    monitors::NopMonitor,
     state::{
         HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported, HasLastReportTime,
         HasSolutions, MaybeHasClientPerfMonitor, NopState, Stoppable,
@@ -523,60 +524,124 @@ where
     }
 }
 
-/// Builder for `LlmpEventManager`
-#[derive(Debug)]
-pub struct LlmpEventManagerBuilder<EMH> {
-    throttle: Option<Duration>,
-    hooks: EMH,
+impl LlmpEventManager<(), (), (), (), ()> {
+    /// Create a builder for [`LlmpEventManager`].
+    #[must_use]
+    pub fn builder() -> LlmpEventManagerBuilder {
+        LlmpEventManagerBuilder::new()
+    }
 }
 
-impl Default for LlmpEventManagerBuilder<()> {
+/// Builder for [`LlmpEventManager`].
+///
+/// Use [`Self::build_from_client`] (or the `std` connection helpers) to construct a manager
+/// directly, or under `std` pass the configured builder to [`crate::events::Launcher::launch`]
+/// (optionally calling [`Self::restarting`] for crash and timeout recovery).
+#[derive(Debug)]
+pub struct LlmpEventManagerBuilder<EMH = (), SP = (), MT = NopMonitor> {
+    pub(crate) throttle: Option<Duration>,
+    pub(crate) hooks: EMH,
+    pub(crate) shmem_provider: SP,
+    pub(crate) configuration: EventConfig,
+    pub(crate) monitor: Option<MT>,
+    #[cfg(feature = "std")]
+    pub(crate) broker: LlmpBrokerOptions,
+}
+
+impl Default for LlmpEventManagerBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LlmpEventManagerBuilder<()> {
-    /// Create a new `LlmpEventManagerBuilder`
+impl LlmpEventManagerBuilder {
+    /// Create a new [`LlmpEventManagerBuilder`].
     #[must_use]
     pub fn new() -> Self {
         Self {
             throttle: None,
             hooks: (),
+            shmem_provider: (),
+            configuration: EventConfig::AlwaysUnique,
+            monitor: None,
+            #[cfg(feature = "std")]
+            broker: LlmpBrokerOptions::default(),
         }
     }
 }
 
-impl LlmpEventManagerBuilder<()> {
-    /// Add hooks to it
-    pub fn hooks<EMH>(self, hooks: EMH) -> LlmpEventManagerBuilder<EMH> {
+impl<EMH, SP, MT> LlmpEventManagerBuilder<EMH, SP, MT> {
+    /// Attach event manager hooks to each built client.
+    #[must_use]
+    pub fn hooks<NewEMH>(self, hooks: NewEMH) -> LlmpEventManagerBuilder<NewEMH, SP, MT> {
         LlmpEventManagerBuilder {
             throttle: self.throttle,
             hooks,
+            shmem_provider: self.shmem_provider,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            #[cfg(feature = "std")]
+            broker: self.broker,
         }
     }
-}
 
-impl<EMH> LlmpEventManagerBuilder<EMH> {
-    /// Change the sampling rate
+    /// Set the shared-memory provider used by LLMP pages and clients.
     #[must_use]
-    pub fn throttle(mut self, throttle: Duration) -> Self {
+    pub fn shmem_provider<NewSP>(
+        self,
+        shmem_provider: NewSP,
+    ) -> LlmpEventManagerBuilder<EMH, NewSP, MT> {
+        LlmpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            shmem_provider,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            #[cfg(feature = "std")]
+            broker: self.broker,
+        }
+    }
+
+    /// Set the monitor used when this builder spawns a broker.
+    #[must_use]
+    pub fn monitor<NewMT>(self, monitor: NewMT) -> LlmpEventManagerBuilder<EMH, SP, NewMT> {
+        LlmpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            shmem_provider: self.shmem_provider,
+            configuration: self.configuration,
+            monitor: Some(monitor),
+            #[cfg(feature = "std")]
+            broker: self.broker,
+        }
+    }
+
+    /// Set the fuzzer configuration tag used to match compatible nodes.
+    #[must_use]
+    pub const fn configuration(mut self, configuration: EventConfig) -> Self {
+        self.configuration = configuration;
+        self
+    }
+
+    /// Change the minimum interval between outgoing events.
+    #[must_use]
+    pub const fn throttle(mut self, throttle: Duration) -> Self {
         self.throttle = Some(throttle);
         self
     }
 
-    /// Create a manager from a raw LLMP client
-    pub fn build_from_client<I, S, SHM, SP>(
+    /// Create a manager from a raw LLMP client.
+    pub fn build_from_client<I, S, SHM, CSP>(
         self,
-        llmp: LlmpClient<SHM, SP>,
+        llmp: LlmpClient<SHM, CSP>,
         configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
         let mut mgr = LlmpEventManager::new(llmp, self.hooks, configuration)?;
         mgr.throttle = self.throttle;
@@ -586,59 +651,59 @@ impl<EMH> LlmpEventManagerBuilder<EMH> {
     /// Create an LLMP event manager on a port.
     /// It expects a broker to exist on this port.
     #[cfg(feature = "std")]
-    pub fn build_on_port<I, S, SHM, SP>(
+    pub fn build_on_port<I, S, SHM, CSP>(
         self,
-        shmem_provider: SP,
+        shmem_provider: CSP,
         port: u16,
         configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
         let llmp = LlmpClient::create_attach_to_tcp(shmem_provider, port)?;
-        Self::build_from_client(self, llmp, configuration)
+        self.build_from_client(llmp, configuration)
     }
 
     /// If a client respawns, it may reuse the existing connection, previously
     /// stored by [`LlmpClient::to_env()`].
     #[cfg(feature = "std")]
-    pub fn build_existing_client_from_env<I, S, SHM, SP>(
+    pub fn build_existing_client_from_env<I, S, SHM, CSP>(
         self,
-        shmem_provider: SP,
+        shmem_provider: CSP,
         env_name: &str,
         configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
         let llmp = LlmpClient::on_existing_from_env(shmem_provider, env_name)?;
-        Self::build_from_client(self, llmp, configuration)
+        self.build_from_client(llmp, configuration)
     }
 
-    /// Create an existing client from description
-    pub fn build_existing_client_from_description<I, S, SHM, SP>(
+    /// Create an existing client from description.
+    pub fn build_existing_client_from_description<I, S, SHM, CSP>(
         self,
-        shmem_provider: SP,
+        shmem_provider: CSP,
         description: &LlmpClientDescription,
         configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
         let llmp = LlmpClient::existing_client_from_description(shmem_provider, description)?;
-        Self::build_from_client(self, llmp, configuration)
+        self.build_from_client(llmp, configuration)
     }
 }
 

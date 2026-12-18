@@ -7,7 +7,7 @@ use std::{env, path::PathBuf};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{EventConfig, EventRestarter, LlmpBackend},
+    events::{EventConfig, EventRestarter, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -65,12 +65,11 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
     let monitor = MultiMonitor::new(|s| println!("{s}"));
 
     // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-    let (state, mut restarting_mgr) = match LlmpBackend::builder()
+    let (state, mut restarting_mgr) = match LlmpEventManager::builder()
         .shmem_provider(StdShMemProvider::new()?)
         .configuration(EventConfig::AlwaysUnique)
         .monitor(monitor)
         .broker_port(broker_port)
-        .build()
         .restarting()
         .launch()
     {

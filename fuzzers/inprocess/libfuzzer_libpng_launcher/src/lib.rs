@@ -7,7 +7,7 @@ use std::{env, net::SocketAddr, path::PathBuf};
 
 use clap::{self, Parser};
 #[cfg(feature = "tcp_manager")]
-use libafl::events::tcp::TcpBackend;
+use libafl::events::tcp::TcpEventManager;
 #[cfg(unix)]
 use libafl::events::SpawnMode;
 #[cfg(feature = "statsd")]
@@ -18,7 +18,7 @@ use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
     events::{
         launcher::Launcher, ClientDescription, EventConfig, EventFirer, EventReceiver,
-        EventRestarter, EventWithStats, HasEventManagerId, LlmpBackend, ProgressReporter,
+        EventRestarter, EventWithStats, HasEventManagerId, LlmpEventManager, ProgressReporter,
         SendExiting,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
@@ -418,11 +418,10 @@ pub extern "C" fn libafl_main() {
     #[cfg(feature = "tcp_manager")]
     if opt.tcp {
         println!("Running in TCP mode");
-        let backend = TcpBackend::builder()
+        let backend = TcpEventManager::builder()
             .configuration(EventConfig::from_name("default"))
             .monitor(monitor)
             .broker_port(broker_port)
-            .build()
             .restarting(shmem_provider);
 
         let builder = Launcher::builder().cores(&cores).overcommit(opt.overcommit);
@@ -437,13 +436,12 @@ pub extern "C" fn libafl_main() {
         return;
     }
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
-        .build()
         .restarting();
 
     let builder = Launcher::builder().cores(&cores).overcommit(opt.overcommit);

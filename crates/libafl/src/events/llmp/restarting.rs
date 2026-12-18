@@ -1,4 +1,5 @@
-//! LLMP restarting event manager alias and launchable [`LlmpBackend`].
+//! LLMP restarting event manager alias and [`crate::events::LaunchableEventManager`] support for
+//! [`LlmpEventManagerBuilder`].
 
 use alloc::string::ToString;
 use core::{net::SocketAddr, num::NonZeroUsize, time::Duration};
@@ -14,18 +15,17 @@ use libafl_bolts::{
 };
 use libafl_core::IP_LOCALHOST;
 use serde::de::DeserializeOwned;
-use typed_builder::TypedBuilder;
 
 use super::{LlmpEventManager, LlmpEventManagerBuilder};
 use crate::{
     Error, HasMetadata,
     events::{
-        EventConfig, EventManagerHooksTuple, RestartableBackend, RestartingEventManager,
-        RestartingMgr, StdLlmpEventHook,
+        EventManagerHooksTuple, RestartableEventManager, RestartingEventManager, RestartingMgr,
+        StdLlmpEventHook,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
     },
     inputs::Input,
-    monitors::{Monitor, NopMonitor},
+    monitors::Monitor,
     state::{HasCurrentTestcase, HasExecutions, HasImported, HasSolutions},
 };
 
@@ -86,90 +86,75 @@ where
     }
 }
 
-/// Launchable and restartable backend for LLMP-based fuzzing.
-///
-/// Pass directly to [`crate::events::Launcher::launch`] for non-restarting clients, or call
-/// [`Self::restarting`] to wrap it in a [`RestartingMgr`] for standalone or multi-core restarting
-/// runs.
-#[derive(Debug, TypedBuilder)]
-#[builder(builder_method(vis = "", name = raw_builder))]
-pub struct LlmpBackend<SP, MT = NopMonitor, EMH = ()> {
-    /// Shared-memory provider used by LLMP pages and clients.
-    pub(crate) shmem_provider: SP,
-    /// Fuzzer configuration tag used to match compatible nodes.
-    pub(crate) configuration: EventConfig,
-    /// Monitor used when this backend spawns a broker.
-    #[builder(default, setter(strip_option))]
-    pub(crate) monitor: Option<MT>,
-    /// TCP port on which the LLMP broker listens for initial handshakes.
-    #[builder(default = DEFAULT_BROKER_PORT)]
+/// Non-generic broker settings carried by [`LlmpEventManagerBuilder`] under `std`.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct LlmpBrokerOptions {
     pub(crate) broker_port: u16,
-    /// Broadcast page retention policy for the spawned broker.
-    #[builder(default = DEFAULT_BROKER_PAGE_RETENTION)]
     pub(crate) page_retention: PageRetention,
-    /// Optional remote broker address for broker-to-broker forwarding.
-    #[builder(default)]
     pub(crate) remote_broker_addr: Option<SocketAddr>,
-    /// Whether this backend should spawn a broker when launched by [`crate::events::Launcher`].
-    #[builder(default = true)]
     pub(crate) spawn_broker: bool,
-    /// Optional minimum interval between outgoing events.
-    #[builder(default)]
-    pub(crate) throttle: Option<Duration>,
-    /// Optional client count after which a standalone broker exits cleanly.
-    #[builder(default)]
     pub(crate) exit_cleanly_after: Option<NonZeroUsize>,
-    /// Event manager hooks attached to each client.
-    pub(crate) hooks: EMH,
 }
 
-/// Builder returned by [`LlmpBackend::builder`] with default empty hooks already set.
-type DefaultLlmpBackendBuilder<SP, MT> =
-    LlmpBackendBuilder<SP, MT, (), ((), (), (), (), (), (), (), (), (), ((),))>;
-
-impl<SP, MT> LlmpBackend<SP, MT, ()> {
-    /// Create a builder for an [`LlmpBackend`] with default empty hooks.
-    pub fn builder() -> DefaultLlmpBackendBuilder<SP, MT> {
-        Self::raw_builder().hooks(())
-    }
-
-    /// Attach custom event manager hooks to this backend.
-    #[must_use]
-    pub fn with_hooks<EMH>(self, hooks: EMH) -> LlmpBackend<SP, MT, EMH> {
-        LlmpBackend {
-            shmem_provider: self.shmem_provider,
-            configuration: self.configuration,
-            monitor: self.monitor,
-            broker_port: self.broker_port,
-            page_retention: self.page_retention,
-            remote_broker_addr: self.remote_broker_addr,
-            spawn_broker: self.spawn_broker,
-            throttle: self.throttle,
-            exit_cleanly_after: self.exit_cleanly_after,
-            hooks,
+impl Default for LlmpBrokerOptions {
+    fn default() -> Self {
+        Self {
+            broker_port: DEFAULT_BROKER_PORT,
+            page_retention: DEFAULT_BROKER_PAGE_RETENTION,
+            remote_broker_addr: None,
+            spawn_broker: true,
+            exit_cleanly_after: None,
         }
     }
 }
 
-impl<SP> LlmpBackend<SP, NopMonitor, ()> {
-    /// Create a builder for a client-only [`LlmpBackend`] that does not require a monitor type.
-    pub fn client_builder() -> DefaultLlmpBackendBuilder<SP, NopMonitor> {
-        Self::raw_builder().hooks(())
+impl<EMH, SP, MT> LlmpEventManagerBuilder<EMH, SP, MT> {
+    /// Set the TCP port on which the LLMP broker listens for initial handshakes.
+    #[must_use]
+    pub const fn broker_port(mut self, broker_port: u16) -> Self {
+        self.broker.broker_port = broker_port;
+        self
     }
-}
 
-impl<SP, MT, EMH> LlmpBackend<SP, MT, EMH> {
+    /// Set the broadcast page retention policy for the spawned broker.
+    #[must_use]
+    pub const fn page_retention(mut self, page_retention: PageRetention) -> Self {
+        self.broker.page_retention = page_retention;
+        self
+    }
+
     /// Return the configured broker broadcast page retention policy.
     #[must_use]
-    pub const fn page_retention(&self) -> PageRetention {
-        self.page_retention
+    pub const fn broker_page_retention(&self) -> PageRetention {
+        self.broker.page_retention
     }
 
-    /// Wrap this backend in a [`RestartingMgr`] sharing the same shared-memory provider.
+    /// Set an optional remote broker address for broker-to-broker forwarding.
+    #[must_use]
+    pub const fn remote_broker_addr(mut self, addr: Option<SocketAddr>) -> Self {
+        self.broker.remote_broker_addr = addr;
+        self
+    }
+
+    /// Set whether this builder spawns a broker when launched.
+    #[must_use]
+    pub const fn spawn_broker(mut self, spawn_broker: bool) -> Self {
+        self.broker.spawn_broker = spawn_broker;
+        self
+    }
+
+    /// Set an optional client count after which a standalone broker exits cleanly.
+    #[must_use]
+    pub const fn exit_cleanly_after(mut self, count: Option<NonZeroUsize>) -> Self {
+        self.broker.exit_cleanly_after = count;
+        self
+    }
+
+    /// Wrap this builder in a [`RestartingMgr`] sharing the same shared-memory provider.
     #[must_use]
     pub fn restarting(self) -> RestartingMgr<Self, SP>
     where
-        SP: Clone,
+        SP: ShMemProvider,
     {
         let shmem_provider = self.shmem_provider.clone();
         RestartingMgr::builder()
@@ -199,20 +184,9 @@ impl<SP, MT, EMH> LlmpBackend<SP, MT, EMH> {
         log::info!("The last client quit. Exiting.");
         Err(Error::shutting_down())
     }
-
-    fn client_builder_from_parts(
-        hooks: EMH,
-        throttle: Option<Duration>,
-    ) -> LlmpEventManagerBuilder<EMH> {
-        let mut builder = LlmpEventManagerBuilder::new().hooks(hooks);
-        if let Some(throttle) = throttle {
-            builder = builder.throttle(throttle);
-        }
-        builder
-    }
 }
 
-impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S> for LlmpBackend<SP, MT, EMH>
+impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S> for LlmpEventManagerBuilder<EMH, SP, MT>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: DeserializeOwned + Input,
@@ -223,8 +197,8 @@ where
     type Manager = LlmpEventManager<EMH, I, S, SP::ShMem, SP>;
 
     fn validate(&self) -> Result<(), Error> {
-        if self.spawn_broker {
-            self.page_retention.validate_for_tcp_broker()?;
+        if self.broker.spawn_broker {
+            self.broker.page_retention.validate_for_tcp_broker()?;
             if self.monitor.is_none() {
                 return Err(Error::illegal_argument(
                     "Monitor must be provided when spawning an LLMP broker",
@@ -235,7 +209,7 @@ where
     }
 
     fn spawns_broker(&self) -> bool {
-        self.spawn_broker
+        self.broker.spawn_broker
     }
 
     fn pre_fork(&mut self) -> Result<(), Error> {
@@ -251,12 +225,10 @@ where
         _client: &ClientDescription,
         _spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        let mgr = Self::client_builder_from_parts(self.hooks, self.throttle).build_on_port(
-            self.shmem_provider,
-            self.broker_port,
-            self.configuration,
-        )?;
-        Ok((None, mgr))
+        let sp = self.shmem_provider.clone();
+        let port = self.broker.broker_port;
+        let cfg = self.configuration;
+        Ok((None, self.build_on_port(sp, port, cfg)?))
     }
 
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
@@ -267,18 +239,18 @@ where
         let broker = LlmpBroker::with_page_retention_attach_to_tcp(
             self.shmem_provider,
             tuple_list!(llmp_hook),
-            self.broker_port,
-            self.page_retention,
+            self.broker.broker_port,
+            self.broker.page_retention,
         )?;
         Self::run_broker_loop(
             broker,
-            self.remote_broker_addr,
-            self.exit_cleanly_after.or(Some(expected_clients)),
+            self.broker.remote_broker_addr,
+            self.broker.exit_cleanly_after.or(Some(expected_clients)),
         )
     }
 }
 
-impl<EMH, I, MT, S, SP> RestartableBackend<I, S> for LlmpBackend<SP, MT, EMH>
+impl<EMH, I, MT, S, SP> RestartableEventManager<I, S> for LlmpEventManagerBuilder<EMH, SP, MT>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: DeserializeOwned + Input,
@@ -290,27 +262,25 @@ where
         self,
         restart_state: Option<LlmpClientDescription>,
     ) -> Result<Self::Manager, Error> {
-        let builder = Self::client_builder_from_parts(self.hooks, self.throttle);
+        let sp = self.shmem_provider.clone();
+        let cfg = self.configuration;
         if let Some(desc) = restart_state {
-            builder.build_existing_client_from_description(
-                self.shmem_provider,
-                &desc,
-                self.configuration,
-            )
+            self.build_existing_client_from_description(sp, &desc, cfg)
         } else {
-            builder.build_on_port(self.shmem_provider, self.broker_port, self.configuration)
+            let port = self.broker.broker_port;
+            self.build_on_port(sp, port, cfg)
         }
     }
 
     fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {
-        if !self.spawn_broker {
+        if !self.broker.spawn_broker {
             return Ok(Some(self));
         }
         match LlmpBroker::with_page_retention_attach_to_tcp(
             self.shmem_provider.clone(),
             tuple_list!(),
-            self.broker_port,
-            self.page_retention,
+            self.broker.broker_port,
+            self.broker.page_retention,
         ) {
             Ok(broker) => {
                 let monitor = self.monitor.ok_or_else(|| {
@@ -322,15 +292,15 @@ where
                 );
                 Self::run_broker_loop(
                     broker.add_hooks(tuple_list!(llmp_hook)),
-                    self.remote_broker_addr,
-                    self.exit_cleanly_after,
+                    self.broker.remote_broker_addr,
+                    self.broker.exit_cleanly_after,
                 )?;
                 Ok(None)
             }
             Err(Error::OsError(err, ..)) if err.kind() == io::ErrorKind::AddrInUse => {
                 log::info!(
                     "Broker port {} already bound; launching as client.",
-                    self.broker_port
+                    self.broker.broker_port
                 );
                 Ok(Some(self))
             }
@@ -357,7 +327,7 @@ mod tests {
     };
     use serial_test::serial;
 
-    use super::{DEFAULT_BROKER_PAGE_RETENTION, LlmpBackend};
+    use super::{DEFAULT_BROKER_PAGE_RETENTION, LlmpEventManager};
     use crate::{
         StdFuzzer,
         corpus::{Corpus, InMemoryCorpus, Testcase},
@@ -492,34 +462,31 @@ mod tests {
                 .is_ok()
         );
 
-        let default_backend = LlmpBackend::builder()
+        let default_builder = LlmpEventManager::builder()
             .shmem_provider(sp.clone())
             .configuration(EventConfig::AlwaysUnique)
-            .monitor(NopMonitor::new())
-            .build();
+            .monitor(NopMonitor::new());
         assert_eq!(
-            default_backend.page_retention(),
+            default_builder.broker_page_retention(),
             DEFAULT_BROKER_PAGE_RETENTION
         );
 
-        let configured = LlmpBackend::builder()
+        let configured = LlmpEventManager::builder()
             .shmem_provider(sp.clone())
             .configuration(EventConfig::AlwaysUnique)
             .monitor(NopMonitor::new())
-            .page_retention(valid_unlink)
-            .build();
-        assert_eq!(configured.page_retention(), valid_unlink);
+            .page_retention(valid_unlink);
+        assert_eq!(configured.broker_page_retention(), valid_unlink);
 
         for bad in [PageRetention::PruneWhenDrained, invalid_unlink] {
-            let backend = LlmpBackend::builder()
+            let mgr = LlmpEventManager::builder()
                 .shmem_provider(sp.clone())
                 .configuration(EventConfig::AlwaysUnique)
                 .monitor(NopMonitor::new())
                 .page_retention(bad)
-                .build()
                 .restarting();
             let res = Launcher::builder().cores(&cores).build().launch(
-                backend,
+                mgr,
                 |_state: Option<TestState>, _mgr, _desc| {
                     panic!("client must not spawn when page_retention is invalid")
                 },

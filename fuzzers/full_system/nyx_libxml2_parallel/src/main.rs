@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use libafl::{
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus, Testcase},
-    events::{launcher::Launcher, ClientDescription, EventConfig, LlmpBackend},
+    events::{launcher::Launcher, ClientDescription, EventConfig, LlmpEventManager},
     feedbacks::{CrashFeedback, MaxMapFeedback},
     inputs::BytesInput,
     monitors::MultiMonitor,
@@ -74,12 +74,11 @@ fn main() {
         Ok(())
     };
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
         .broker_port(broker_port)
-        .build()
         .restarting();
 
     match Launcher::builder()

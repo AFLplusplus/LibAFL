@@ -26,7 +26,7 @@ use crate::{
 #[cfg(feature = "std")]
 use crate::{
     events::{
-        RestartableBackend, RestartingMgr, Restorable,
+        RestartableEventManager, RestartingMgr, Restorable,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
     },
     monitors::{SimplePrintingMonitor, stats::ClientStats},
@@ -295,22 +295,9 @@ impl<I, MT, S> Restorable for SimpleEventManager<I, MT, S> {
     }
 }
 
-/// Brokerless backend that creates a [`SimpleEventManager`] for each client process.
 #[cfg(feature = "std")]
-#[derive(Debug)]
-pub struct SimpleBackend<MT> {
-    monitor: MT,
-}
-
-#[cfg(feature = "std")]
-impl<MT> SimpleBackend<MT> {
-    /// Create a new [`SimpleBackend`] backed by `monitor`.
-    #[must_use]
-    pub const fn new(monitor: MT) -> Self {
-        Self { monitor }
-    }
-
-    /// Wrap this backend in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+impl<I, MT, S> SimpleEventManager<I, MT, S> {
+    /// Wrap this event manager in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
     #[must_use]
     pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
         RestartingMgr::builder()
@@ -321,42 +308,30 @@ impl<MT> SimpleBackend<MT> {
 }
 
 #[cfg(feature = "std")]
-impl<I, MT, S> LaunchableEventManager<I, S> for SimpleBackend<MT>
-where
-    I: Debug,
-    MT: Monitor,
-    S: Stoppable,
-{
-    type Manager = SimpleEventManager<I, MT, S>;
+impl<I, MT, S> LaunchableEventManager<I, S> for SimpleEventManager<I, MT, S> {
+    type Manager = Self;
 
     fn build_client(
         self,
         _client: &ClientDescription,
         _spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        Ok((None, SimpleEventManager::new(self.monitor)))
+        Ok((None, self))
     }
 }
 
 #[cfg(feature = "std")]
-impl<I, MT, S> RestartableBackend<I, S> for SimpleBackend<MT>
-where
-    I: Debug,
-    MT: Monitor,
-    S: Stoppable,
-{
+impl<I, MT, S> RestartableEventManager<I, S> for SimpleEventManager<I, MT, S> {
     fn build_restarting_client(
-        self,
+        mut self,
         restart_state: Option<SimpleRestartState>,
     ) -> Result<Self::Manager, Error> {
-        let mut inner = SimpleEventManager::new(self.monitor);
         if let Some(saved) = restart_state {
-            inner.client_stats_manager.set_start_time(saved.start_time);
-            inner
-                .client_stats_manager
+            self.client_stats_manager.set_start_time(saved.start_time);
+            self.client_stats_manager
                 .update_all_client_stats(saved.client_stats);
         }
-        Ok(inner)
+        Ok(self)
     }
 }
 
@@ -387,7 +362,7 @@ where
         #[cfg(not(unix))]
         let spawn_mode = SpawnMode::Spawn;
 
-        SimpleBackend::new(monitor)
+        SimpleEventManager::new(monitor)
             .restarting(shmem_provider.clone())
             .spawn_mode(spawn_mode)
             .launch()

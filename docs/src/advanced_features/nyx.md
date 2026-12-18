@@ -105,12 +105,11 @@ let mut executor = NyxExecutor::new(&mut helper, tuple_list!(observer)).unwrap()
 Finally, open a `Launcher` as usual to start fuzzing:
 
 ```rust,ignore
-let backend = LlmpBackend::builder()
+let backend = LlmpEventManager::builder()
     .shmem_provider(shmem_provider)
     .configuration(EventConfig::from_name("default"))
     .monitor(monitor)
     .broker_port(broker_port)
-    .build()
     .restarting();
 
 match Launcher::builder()

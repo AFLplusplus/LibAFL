@@ -9,7 +9,7 @@ use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 use clap::Parser;
 use libafl::{
     corpus::{InMemoryCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, llmp::LlmpEventConverter, EventConfig, LlmpBackend},
+    events::{launcher::Launcher, llmp::LlmpEventConverter, EventConfig, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback, NautilusChunksMetadata, NautilusFeedback},
@@ -263,13 +263,12 @@ pub extern "C" fn libafl_main() {
         Ok(())
     };
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("nautilus"))
         .monitor(monitor)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
-        .build()
         .restarting();
 
     match Launcher::builder()

@@ -8,7 +8,7 @@ use std::{
 
 use clap::Parser;
 use libafl::{
-    events::{ClientDescription, EventConfig, Launcher, LlmpBackend, SimpleEventManager},
+    events::{ClientDescription, EventConfig, Launcher, LlmpEventManager, SimpleEventManager},
     monitors::{tui::TuiMonitor, Monitor, MultiMonitor},
     Error,
 };
@@ -106,12 +106,11 @@ impl Fuzzer {
         // Build and run a Launcher
         #[cfg(not(feature = "simplemgr"))]
         {
-            let backend = LlmpBackend::builder()
+            let backend = LlmpEventManager::builder()
                 .shmem_provider(shmem_provider)
                 .broker_port(self.options.port)
                 .configuration(EventConfig::from_build_id())
                 .monitor(monitor)
-                .build()
                 .restarting();
 
             let launcher = Launcher::builder().cores(&self.options.cores);

@@ -19,7 +19,6 @@ use tokio::{
     sync::{broadcast, broadcast::error::RecvError, mpsc},
     task::{JoinHandle, spawn},
 };
-use typed_builder::TypedBuilder;
 
 use super::{AwaitRestartSafe, SendExiting, std_maybe_report_progress, std_report_progress};
 use crate::{
@@ -27,7 +26,7 @@ use crate::{
     events::{
         BrokerEventResult, DEFAULT_BROKER_PORT, Event, EventConfig, EventFirer,
         EventManagerHooksTuple, EventManagerId, EventReceiver, EventRestarter, EventWithStats,
-        HasEventManagerId, ProgressReporter, RestartableBackend, RestartingEventManager,
+        HasEventManagerId, ProgressReporter, RestartableEventManager, RestartingEventManager,
         RestartingMgr, Restorable,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
         std_on_restart,
@@ -465,60 +464,126 @@ pub struct TcpEventManager<EMH, I, S> {
     phantom: PhantomData<(I, S)>,
 }
 
-impl<I, S> TcpEventManager<(), I, S> {
-    /// Create a builder for [`TcpEventManager`]
+impl TcpEventManager<(), (), ()> {
+    /// Create a builder for [`TcpEventManager`].
     #[must_use]
-    pub fn builder() -> TcpEventManagerBuilder<(), I, S> {
+    pub fn builder() -> TcpEventManagerBuilder {
         TcpEventManagerBuilder::new()
     }
 }
 
-/// Builder for `TcpEventManager`
+/// Builder for [`TcpEventManager`].
+///
+/// Call [`Self::build_on_port`] / [`Self::build_from_client`] directly, or pass the builder to
+/// [`crate::events::Launcher::launch`] (optionally wrapped via [`Self::restarting`]).
 #[derive(Debug, Copy, Clone)]
-pub struct TcpEventManagerBuilder<EMH, I, S> {
+pub struct TcpEventManagerBuilder<EMH = (), MT = NopMonitor> {
     throttle: Option<Duration>,
     hooks: EMH,
-    phantom: PhantomData<(I, S)>,
+    configuration: EventConfig,
+    monitor: Option<MT>,
+    broker_port: u16,
+    spawn_broker: bool,
+    exit_cleanly_after: Option<NonZeroUsize>,
 }
 
-impl<I, S> Default for TcpEventManagerBuilder<(), I, S> {
+impl Default for TcpEventManagerBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<I, S> TcpEventManagerBuilder<(), I, S> {
-    /// Set the constructor
+impl TcpEventManagerBuilder {
+    /// Create a new [`TcpEventManagerBuilder`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             throttle: None,
             hooks: (),
-            phantom: PhantomData,
-        }
-    }
-
-    /// Set the hooks
-    #[must_use]
-    pub fn hooks<EMH>(self, hooks: EMH) -> TcpEventManagerBuilder<EMH, I, S> {
-        TcpEventManagerBuilder {
-            throttle: self.throttle,
-            hooks,
-            phantom: PhantomData,
+            configuration: EventConfig::AlwaysUnique,
+            monitor: None,
+            broker_port: DEFAULT_BROKER_PORT,
+            spawn_broker: true,
+            exit_cleanly_after: None,
         }
     }
 }
 
-impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
-    /// Set the throttle
+impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
+    /// Attach event manager hooks to each built client.
     #[must_use]
-    pub fn throttle(mut self, throttle: Duration) -> Self {
+    pub fn hooks<NewEMH>(self, hooks: NewEMH) -> TcpEventManagerBuilder<NewEMH, MT> {
+        TcpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            broker_port: self.broker_port,
+            spawn_broker: self.spawn_broker,
+            exit_cleanly_after: self.exit_cleanly_after,
+        }
+    }
+
+    /// Set the monitor used when this builder spawns a broker.
+    #[must_use]
+    pub fn monitor<NewMT>(self, monitor: NewMT) -> TcpEventManagerBuilder<EMH, NewMT> {
+        TcpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            configuration: self.configuration,
+            monitor: Some(monitor),
+            broker_port: self.broker_port,
+            spawn_broker: self.spawn_broker,
+            exit_cleanly_after: self.exit_cleanly_after,
+        }
+    }
+
+    /// Set the fuzzer configuration tag used to match compatible nodes.
+    #[must_use]
+    pub const fn configuration(mut self, configuration: EventConfig) -> Self {
+        self.configuration = configuration;
+        self
+    }
+
+    /// Set the TCP port on which the broker listens.
+    #[must_use]
+    pub const fn broker_port(mut self, broker_port: u16) -> Self {
+        self.broker_port = broker_port;
+        self
+    }
+
+    /// Set whether this builder spawns a broker when launched.
+    #[must_use]
+    pub const fn spawn_broker(mut self, spawn_broker: bool) -> Self {
+        self.spawn_broker = spawn_broker;
+        self
+    }
+
+    /// Set an optional client count after which a standalone broker exits cleanly.
+    #[must_use]
+    pub const fn exit_cleanly_after(mut self, count: Option<NonZeroUsize>) -> Self {
+        self.exit_cleanly_after = count;
+        self
+    }
+
+    /// Set the minimum interval between outgoing events.
+    #[must_use]
+    pub const fn throttle(mut self, throttle: Duration) -> Self {
         self.throttle = Some(throttle);
         self
     }
 
-    /// Create a manager from a raw TCP client with hooks
-    pub fn build_from_client<A: ToSocketAddrs>(
+    /// Wrap this builder in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+    #[must_use]
+    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+        RestartingMgr::builder()
+            .inner(self)
+            .shmem_provider(shmem_provider)
+            .build()
+    }
+
+    /// Create a manager connected to `addr` with the given `client_id`.
+    pub fn build_from_client<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         client_id: ClientId,
@@ -550,31 +615,25 @@ impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
         Ok(mgr)
     }
 
-    /// Create an TCP event manager on a port specifying the client id with hooks
-    ///
-    /// If the port is not yet bound, it will act as a broker; otherwise, it
-    /// will act as a client.
-    pub fn build_on_port(
+    /// Create a TCP event manager connected to localhost on `port`.
+    pub fn build_on_port<I, S>(
         self,
         port: u16,
         client_id: ClientId,
         configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        Self::build_from_client(self, &("127.0.0.1", port), client_id, configuration)
+        self.build_from_client(&(IP_LOCALHOST, port), client_id, configuration)
     }
 
-    /// Create an TCP event manager on a port specifying the client id from env with hooks
-    ///
-    /// If the port is not yet bound, it will act as a broker; otherwise, it
-    /// will act as a client.
-    pub fn build_existing_from_env<A: ToSocketAddrs>(
+    /// Create a TCP event manager reading its previous `ClientId` from `env_name`.
+    pub fn build_existing_from_env<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         env_name: &str,
         configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
         let this_id = ClientId(str::parse::<u32>(&env::var(env_name)?)?);
-        Self::build_from_client(self, addr, this_id, configuration)
+        self.build_from_client(addr, this_id, configuration)
     }
 }
 
@@ -860,89 +919,7 @@ fn connect_with_retry<A: ToSocketAddrs>(addr: &A) -> Result<TcpStream, io::Error
 pub type TcpRestartingEventManager<EMH, I, S, SP> =
     RestartingEventManager<TcpEventManager<EMH, I, S>, SP>;
 
-/// Launchable and restartable backend for TCP-based multi-process fuzzing.
-///
-/// Pass directly to [`crate::events::Launcher::launch`] for non-restarting clients, or call
-/// [`Self::restarting`] to wrap it in a [`RestartingMgr`] for standalone or multi-core restarting
-/// runs.
-#[derive(Debug, TypedBuilder)]
-#[builder(builder_method(vis = "", name = raw_builder))]
-pub struct TcpBackend<MT = NopMonitor, EMH = ()> {
-    /// Fuzzer configuration tag used to match compatible nodes.
-    configuration: EventConfig,
-    /// Monitor used when this backend spawns a broker.
-    #[builder(default, setter(strip_option))]
-    monitor: Option<MT>,
-    /// TCP port on which the broker listens.
-    #[builder(default = DEFAULT_BROKER_PORT)]
-    broker_port: u16,
-    /// Whether this backend should spawn a broker when launched by [`crate::events::Launcher`].
-    #[builder(default = true)]
-    spawn_broker: bool,
-    /// Optional minimum interval between outgoing events.
-    #[builder(default)]
-    throttle: Option<Duration>,
-    /// Optional client count after which a standalone broker exits cleanly.
-    #[builder(default)]
-    exit_cleanly_after: Option<NonZeroUsize>,
-    /// Event manager hooks attached to each client.
-    hooks: EMH,
-}
-
-/// Builder returned by [`TcpBackend::builder`] with default empty hooks already set.
-type DefaultTcpBackendBuilder<MT> = TcpBackendBuilder<MT, (), ((), (), (), (), (), (), ((),))>;
-
-impl<MT> TcpBackend<MT, ()> {
-    /// Create a builder for a [`TcpBackend`] with default empty hooks.
-    pub fn builder() -> DefaultTcpBackendBuilder<MT> {
-        Self::raw_builder().hooks(())
-    }
-
-    /// Attach custom event manager hooks to this backend.
-    #[must_use]
-    pub fn with_hooks<EMH>(self, hooks: EMH) -> TcpBackend<MT, EMH> {
-        TcpBackend {
-            configuration: self.configuration,
-            monitor: self.monitor,
-            broker_port: self.broker_port,
-            spawn_broker: self.spawn_broker,
-            throttle: self.throttle,
-            exit_cleanly_after: self.exit_cleanly_after,
-            hooks,
-        }
-    }
-}
-
-impl TcpBackend<NopMonitor, ()> {
-    /// Create a builder for a client-only [`TcpBackend`] that does not require a monitor type.
-    pub fn client_builder() -> DefaultTcpBackendBuilder<NopMonitor> {
-        Self::raw_builder().hooks(())
-    }
-}
-
-impl<MT, EMH> TcpBackend<MT, EMH> {
-    /// Wrap this backend in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
-    #[must_use]
-    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
-        RestartingMgr::builder()
-            .inner(self)
-            .shmem_provider(shmem_provider)
-            .build()
-    }
-
-    fn connect_client<I, S>(
-        self,
-        client_id: ClientId,
-    ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        let mut builder = TcpEventManagerBuilder::new().hooks(self.hooks);
-        if let Some(throttle) = self.throttle {
-            builder = builder.throttle(throttle);
-        }
-        builder.build_on_port(self.broker_port, client_id, self.configuration)
-    }
-}
-
-impl<EMH, I, MT, S> LaunchableEventManager<I, S> for TcpBackend<MT, EMH>
+impl<EMH, I, MT, S> LaunchableEventManager<I, S> for TcpEventManagerBuilder<EMH, MT>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: Input,
@@ -968,7 +945,9 @@ where
         _client: &ClientDescription,
         _spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        Ok((None, self.connect_client(UNDEFINED_CLIENT_ID)?))
+        let port = self.broker_port;
+        let cfg = self.configuration;
+        Ok((None, self.build_on_port(port, UNDEFINED_CLIENT_ID, cfg)?))
     }
 
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
@@ -982,7 +961,7 @@ where
     }
 }
 
-impl<EMH, I, MT, S> RestartableBackend<I, S> for TcpBackend<MT, EMH>
+impl<EMH, I, MT, S> RestartableEventManager<I, S> for TcpEventManagerBuilder<EMH, MT>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: Input,
@@ -992,7 +971,9 @@ where
         self,
         restart_state: Option<ClientId>,
     ) -> Result<Self::Manager, Error> {
-        self.connect_client(restart_state.unwrap_or(UNDEFINED_CLIENT_ID))
+        let port = self.broker_port;
+        let cfg = self.configuration;
+        self.build_on_port(port, restart_state.unwrap_or(UNDEFINED_CLIENT_ID), cfg)
     }
 
     fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {

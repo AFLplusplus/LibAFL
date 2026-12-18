@@ -84,7 +84,9 @@ use nix::sys::signal::Signal;
 use {
     corpus::remove_main_node_file,
     libafl::{
-        events::{CentralizedLlmpBackend, ClientDescription, EventConfig, Launcher, LlmpBackend},
+        events::{
+            CentralizedEventManager, ClientDescription, EventConfig, Launcher, LlmpEventManager,
+        },
         monitors::MultiMonitor,
     },
     libafl_bolts::shmem::{ShMemProvider, StdShMemProvider},
@@ -137,14 +139,13 @@ fn main() {
     #[cfg(not(feature = "fuzzbench"))]
     let res = {
         let cores = opt.cores.clone().expect("invariant; should never occur");
-        let llmp = LlmpBackend::builder()
+        let llmp = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(EventConfig::from_name("default"))
             .monitor(monitor)
             .broker_port(opt.broker_port.unwrap_or(1337))
-            .build()
             .restarting();
-        let backend = CentralizedLlmpBackend::builder().inner(llmp).build();
+        let backend = CentralizedEventManager::builder().inner(llmp);
         Launcher::builder().cores(&cores).build().launch(
             backend,
             |state: Option<_>, mgr: _, client_description: ClientDescription| {

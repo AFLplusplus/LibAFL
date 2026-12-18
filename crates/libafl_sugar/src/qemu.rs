@@ -10,7 +10,8 @@ use libafl::{
     HasMetadata,
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
     events::{
-        EventConfig, EventRestarter, LlmpBackend, LlmpRestartingEventManager, launcher::Launcher,
+        EventConfig, EventRestarter, LlmpEventManager, LlmpRestartingEventManager,
+        launcher::Launcher,
     },
     executors::{ExitKind, ShadowExecutor},
     feedback_and_fast, feedback_or, feedback_or_fast,
@@ -510,13 +511,12 @@ where
             Ok(())
         };
 
-        let backend = LlmpBackend::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(conf)
             .monitor(monitor)
             .broker_port(self.broker_port)
             .remote_broker_addr(self.remote_broker_addr)
-            .build()
             .restarting();
         let launcher = Launcher::builder().cores(self.cores);
 

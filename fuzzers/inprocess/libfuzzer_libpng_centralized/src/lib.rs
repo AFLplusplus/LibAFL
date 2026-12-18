@@ -8,10 +8,7 @@ use std::{env, net::SocketAddr, path::PathBuf};
 use clap::{self, Parser};
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{
-        centralized::CentralizedEventManager, CentralizedLlmpBackend, ClientDescription,
-        EventConfig, Launcher, LlmpBackend,
-    },
+    events::{CentralizedEventManager, ClientDescription, EventConfig, Launcher, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -249,18 +246,16 @@ pub extern "C" fn libafl_main() {
         Ok(())
     };
 
-    let llmp = LlmpBackend::builder()
+    let llmp = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
         .broker_port(broker_port)
-        .build()
         .restarting();
 
-    let backend = CentralizedLlmpBackend::builder()
+    let backend = CentralizedEventManager::builder()
         .inner(llmp)
-        .centralized_broker_port(1340)
-        .build();
+        .centralized_broker_port(1340);
 
     match Launcher::builder()
         .cores(&cores)

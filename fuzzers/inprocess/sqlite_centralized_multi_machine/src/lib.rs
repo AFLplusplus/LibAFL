@@ -9,8 +9,8 @@ use clap::{self, Parser};
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
     events::{
-        centralized::CentralizedEventManager, multi_machine::NodeDescriptor,
-        CentralizedLlmpBackend, ClientDescription, EventConfig, Launcher, LlmpBackend,
+        multi_machine::NodeDescriptor, CentralizedEventManager, ClientDescription, EventConfig,
+        Launcher, LlmpEventManager,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
@@ -273,20 +273,18 @@ pub extern "C" fn libafl_main() {
         node_description.node_listening_port = opt.node_listening_port;
     }
 
-    let llmp = LlmpBackend::builder()
+    let llmp = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
-        .build()
         .restarting();
 
-    let backend = CentralizedLlmpBackend::builder()
+    let backend = CentralizedEventManager::builder()
         .inner(llmp)
         .centralized_broker_port(broker_port + 1)
-        .multi_machine_node_descriptor(node_description)
-        .build();
+        .multi_machine_node_descriptor(node_description);
 
     match Launcher::builder()
         .cores(&cores)

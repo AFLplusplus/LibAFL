@@ -20,9 +20,9 @@ mod unix_suite {
         Error,
         corpus::{Corpus, InMemoryCorpus, Testcase},
         events::{
-            AwaitRestartSafe, CentralizedLlmpBackend, EventConfig, EventFirer, EventReceiver,
-            EventRestarter, HasEventManagerId, Launcher, LlmpBackend, NopEventManager,
-            ProgressReporter, SendExiting, ShouldSaveState, SimpleBackend, SpawnMode,
+            AwaitRestartSafe, CentralizedEventManager, EventConfig, EventFirer, EventReceiver,
+            EventRestarter, HasEventManagerId, Launcher, LlmpEventManager, NopEventManager,
+            ProgressReporter, SendExiting, ShouldSaveState, SimpleEventManager, SpawnMode,
         },
         executors::{ExitKind, ForkserverExecutor, InProcessExecutor, forkserver::FORKSRV_FD},
         feedbacks::{ConstFeedback, CrashFeedback, MaxMapFeedback, TimeoutFeedback},
@@ -321,7 +321,7 @@ mod unix_suite {
         let mon_log = dir.join("monitor.log");
         let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
         let sp = StdShMemProvider::new().expect("shmem provider");
-        match SimpleBackend::new(mon)
+        match SimpleEventManager::new(mon)
             .restarting(sp)
             .state_restorer_size(TEST_RESTORER_BYTES)
             .launch()
@@ -344,12 +344,11 @@ mod unix_suite {
         expect_saved_state: bool,
     ) {
         let dir = read_env_path();
-        let backend = LlmpBackend::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(StdShMemProvider::new().expect("shmem provider"))
             .configuration(EventConfig::AlwaysUnique)
             .monitor(monitor)
             .broker_port(read_env_port(PORT_ENV))
-            .build()
             .restarting()
             .save_state(save_state)
             .state_restorer_size(TEST_RESTORER_BYTES);
@@ -376,13 +375,12 @@ mod unix_suite {
         let mon_log = dir.join("monitor.log");
         let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
         let sp = StdShMemProvider::new().expect("shmem provider");
-        let res = LlmpBackend::builder()
+        let res = LlmpEventManager::builder()
             .shmem_provider(sp)
             .configuration(EventConfig::from_name("standalone"))
             .monitor(mon)
             .broker_port(port)
             .exit_cleanly_after(Some(NonZeroUsize::MIN))
-            .build()
             .restarting()
             .state_restorer_size(TEST_RESTORER_BYTES)
             .launch();
@@ -403,18 +401,16 @@ mod unix_suite {
         let mon_log = dir.join("monitor.log");
         let mon = MultiMonitor::new(move |msg| append_line(&mon_log, msg));
         let sp = StdShMemProvider::new().expect("shmem provider");
-        let llmp = LlmpBackend::builder()
+        let llmp = LlmpEventManager::builder()
             .shmem_provider(sp)
             .configuration(EventConfig::from_name("centralized"))
             .monitor(mon)
             .broker_port(port)
-            .build()
             .restarting()
             .state_restorer_size(TEST_RESTORER_BYTES);
-        let backend = CentralizedLlmpBackend::builder()
+        let backend = CentralizedEventManager::builder()
             .inner(llmp)
-            .centralized_broker_port(cport)
-            .build();
+            .centralized_broker_port(cport);
 
         let (cores, overcommit) = two_cores_or_overcommit();
         let res = Launcher::builder()
@@ -505,13 +501,12 @@ mod unix_suite {
         let mon_log = dir.join("monitor.log");
         let mon = MultiMonitor::new(move |msg| append_line(&mon_log, msg));
         let sp = StdShMemProvider::new().expect("shmem provider");
-        // Non-restarting LlmpBackend: forkserver targets crash out-of-process so no StateRestorer is needed.
-        let backend = LlmpBackend::builder()
+        // Non-restarting LlmpEventManager: forkserver targets crash out-of-process so no StateRestorer is needed.
+        let backend = LlmpEventManager::builder()
             .shmem_provider(sp)
             .configuration(EventConfig::AlwaysUnique)
             .monitor(mon)
-            .broker_port(port)
-            .build();
+            .broker_port(port);
 
         let exe = env::current_exe().expect("current_exe");
         let (cores, overcommit) = two_cores_or_overcommit();
@@ -576,7 +571,7 @@ mod unix_suite {
 
     #[cfg(feature = "tcp_manager")]
     fn scenario_tcp_standalone(role: &str) {
-        use libafl::events::tcp::TcpBackend;
+        use libafl::events::tcp::TcpEventManager;
 
         let dir = read_env_path();
         let port = read_env_port(PORT_ENV);
@@ -584,12 +579,11 @@ mod unix_suite {
         let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
         let sp = StdShMemProvider::new().expect("shmem provider");
         let spawn_broker = role == "broker";
-        let res = TcpBackend::builder()
+        let res = TcpEventManager::builder()
             .configuration(EventConfig::from_name("tcp"))
             .monitor(mon)
             .broker_port(port)
             .spawn_broker(spawn_broker)
-            .build()
             .restarting(sp)
             .state_restorer_size(TEST_RESTORER_BYTES)
             .launch();
@@ -803,7 +797,7 @@ mod unix_suite {
             println!("ok: {}", case.name);
         }
 
-        // Standalone LlmpBackend broker (outside RestartingMgr) + standalone crashing client.
+        // Standalone LlmpEventManager broker (outside RestartingMgr) + standalone crashing client.
         let d = TempDirGuard::new("llmp_standalone");
         let port = free_port();
         let mut broker = spawn_scenario("llmp_standalone", d.path(), Some(port), None);
@@ -818,7 +812,7 @@ mod unix_suite {
         assert_non_empty(&d.path().join("monitor.log"));
         println!("ok: llmp_standalone");
 
-        // 10. TcpBackend + SimpleMonitor in-process crash recovery + ClientId preservation.
+        // 10. TcpEventManager + SimpleMonitor in-process crash recovery + ClientId preservation.
         #[cfg(feature = "tcp_manager")]
         {
             let d = TempDirGuard::new("tcp_crash");

@@ -7,7 +7,7 @@ use libafl::{
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
     events::{
         launcher::Launcher, llmp::LlmpRestartingEventManager, ClientDescription, EventConfig,
-        LlmpBackend,
+        LlmpEventManager,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
@@ -217,13 +217,12 @@ fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
         Ok(())
     };
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .configuration(EventConfig::AlwaysUnique)
         .shmem_provider(shmem_provider)
         .monitor(monitor)
         .broker_port(options.broker_port)
         .remote_broker_addr(options.remote_broker_addr)
-        .build()
         .restarting();
 
     let launcher = Launcher::builder().cores(&options.cores);

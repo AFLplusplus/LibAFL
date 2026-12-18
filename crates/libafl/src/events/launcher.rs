@@ -135,7 +135,7 @@ impl ClientDescription {
 ///
 /// Implement this trait for any event manager transport to plug it into [`Launcher::launch`].
 /// Backends that also support crash/timeout recovery implement
-/// [`crate::events::RestartableBackend`] so they can be wrapped in
+/// [`crate::events::RestartableEventManager`] so they can be wrapped in
 /// [`crate::events::RestartingMgr`].
 pub trait LaunchableEventManager<I, S>: Sized {
     /// Event manager instance handed to each client callback.

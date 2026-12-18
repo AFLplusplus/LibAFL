@@ -2,7 +2,7 @@
 //!
 //! [`RestartingEventManager`] wraps any [`Restorable`] event manager to persist the fuzzer state
 //! and the transport's compact reconnection handle across process crashes and timeouts.
-//! [`RestartingMgr`] wraps any [`RestartableBackend`] so it can be launched standalone via
+//! [`RestartingMgr`] wraps any [`RestartableEventManager`] so it can be launched standalone via
 //! [`RestartingMgr::launch`] or across multiple cores via [`crate::events::Launcher`].
 
 use core::{fmt::Debug, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
@@ -64,7 +64,7 @@ pub trait Restorable {
 }
 
 /// A [`LaunchableEventManager`] backend whose client instances can reattach after a restart.
-pub trait RestartableBackend<I, S>: LaunchableEventManager<I, S>
+pub trait RestartableEventManager<I, S>: LaunchableEventManager<I, S>
 where
     Self::Manager: Restorable,
 {
@@ -237,7 +237,7 @@ where
     }
 }
 
-/// Generic process-respawning wrapper for any [`RestartableBackend`].
+/// Generic process-respawning wrapper for any [`RestartableEventManager`].
 ///
 /// Use [`Self::launch`] for standalone (single-process or manual multi-process) runs, or pass a
 /// [`RestartingMgr`] directly to [`crate::events::Launcher::launch`]. Brokers always execute
@@ -315,7 +315,7 @@ where
     /// process supervises and respawns the fuzzing child on crashes and timeouts.
     pub fn launch<I, S>(self) -> RestartLaunchResult<S, B::Manager, SP>
     where
-        B: RestartableBackend<I, S>,
+        B: RestartableEventManager<I, S>,
         B::Manager: Restorable,
         S: Serialize + DeserializeOwned,
     {
@@ -349,7 +349,7 @@ where
 
 impl<B, I, S, SP> LaunchableEventManager<I, S> for RestartingMgr<B, SP>
 where
-    B: RestartableBackend<I, S>,
+    B: RestartableEventManager<I, S>,
     B::Manager: Restorable,
     S: Serialize + DeserializeOwned,
     SP: ShMemProvider,
@@ -403,7 +403,7 @@ fn run_restarting_client<B, I, S, SP>(
     spawn_mode: SpawnMode,
 ) -> RestartLaunchResult<S, B::Manager, SP>
 where
-    B: RestartableBackend<I, S>,
+    B: RestartableEventManager<I, S>,
     B::Manager: Restorable,
     S: Serialize + DeserializeOwned,
     SP: ShMemProvider,
@@ -584,7 +584,7 @@ impl<I, S> LaunchableEventManager<I, S> for NopEventManager {
     }
 }
 
-impl<I, S> RestartableBackend<I, S> for NopEventManager {
+impl<I, S> RestartableEventManager<I, S> for NopEventManager {
     fn build_restarting_client(self, _restart_state: Option<()>) -> Result<Self::Manager, Error> {
         Ok(self)
     }

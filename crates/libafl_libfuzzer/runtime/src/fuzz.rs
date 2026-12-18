@@ -22,7 +22,7 @@ use libafl::{
 };
 #[cfg(unix)]
 use libafl::{
-    events::{EventConfig, LlmpBackend, SimpleRestartingEventManager, launcher::Launcher},
+    events::{EventConfig, LlmpEventManager, SimpleRestartingEventManager, launcher::Launcher},
     monitors::Monitor,
 };
 #[cfg(unix)]
@@ -189,12 +189,11 @@ where
     fuzz_with!(options, harness, do_fuzz, |run_client| {
         let cores = Cores::from((0..forks).collect::<Vec<_>>());
 
-        let backend = LlmpBackend::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(EventConfig::from_name(options.fuzzer_name()))
             .monitor(monitor)
             .broker_port(broker_port)
-            .build()
             .restarting();
         match Launcher::builder()
             .cores(&cores)

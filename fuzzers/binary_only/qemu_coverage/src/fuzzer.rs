@@ -8,7 +8,7 @@ use clap::{builder::Str, Parser};
 use libafl::{
     corpus::{Corpus, InMemoryCorpus},
     events::{
-        launcher::Launcher, ClientDescription, EventConfig, LlmpBackend,
+        launcher::Launcher, ClientDescription, EventConfig, LlmpEventManager,
         LlmpRestartingEventManager, SendExiting,
     },
     executors::ExitKind,
@@ -282,12 +282,11 @@ pub fn fuzz() {
         Err(Error::ShuttingDown)?
     };
 
-    let backend = LlmpBackend::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(StdShMemProvider::new().expect("Failed to init shared memory"))
         .broker_port(options.port)
         .configuration(EventConfig::from_build_id())
         .monitor(MultiMonitor::new(|s| println!("{s}")))
-        .build()
         .restarting();
 
     match Launcher::builder()
