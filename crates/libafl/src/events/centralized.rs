@@ -13,7 +13,7 @@ use std::process;
 
 use libafl_bolts::{
     ClientId,
-    llmp::{LlmpClient, LlmpClientDescription, Tag},
+    llmp::{LlmpClient, LlmpClientDescription, LlmpSender, Tag},
     shmem::{ShMem, ShMemProvider},
 };
 #[cfg(feature = "llmp_compression")]
@@ -39,15 +39,47 @@ use crate::{
 
 pub(crate) const LLMP_TAG_TO_MAIN: Tag = Tag(0x3453453);
 
+/// Role-specific LLMP connection to the centralized broker.
+///
+/// Secondary workers only forward candidate events to the centralized broker and never read its
+/// broadcast channel, so they hold a sender-only handle to avoid mapping or pinning broadcast pages.
+#[derive(Debug)]
+enum CentralizedLink<SHM, SP> {
+    Main(LlmpClient<SHM, SP>),
+    Secondary(LlmpSender<SHM, SP>),
+}
+
+impl<SHM, SP> CentralizedLink<SHM, SP> {
+    #[inline]
+    fn sender(&self) -> &LlmpSender<SHM, SP> {
+        match self {
+            Self::Main(client) => client.sender(),
+            Self::Secondary(sender) => sender,
+        }
+    }
+
+    #[inline]
+    fn sender_mut(&mut self) -> &mut LlmpSender<SHM, SP> {
+        match self {
+            Self::Main(client) => client.sender_mut(),
+            Self::Secondary(sender) => sender,
+        }
+    }
+
+    #[inline]
+    const fn is_main(&self) -> bool {
+        matches!(self, Self::Main(_))
+    }
+}
+
 /// A wrapper manager to implement a main-secondary architecture with another broker
 #[derive(Debug)]
 pub struct CentralizedEventManager<EM, I, S, SHM, SP> {
     inner: EM,
-    /// The centralized LLMP client for inter process communication
-    client: LlmpClient<SHM, SP>,
+    /// The centralized LLMP connection for inter-process communication
+    link: CentralizedLink<SHM, SP>,
     #[cfg(feature = "llmp_compression")]
     compressor: GzipCompressor,
-    is_main: bool,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -84,6 +116,19 @@ impl CentralizedEventManagerBuilder {
         Self { is_main }
     }
 
+    fn build_from_link<EM, I, S, SHM, SP>(
+        inner: EM,
+        link: CentralizedLink<SHM, SP>,
+    ) -> CentralizedEventManager<EM, I, S, SHM, SP> {
+        CentralizedEventManager {
+            inner,
+            link,
+            #[cfg(feature = "llmp_compression")]
+            compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
+            phantom: PhantomData,
+        }
+    }
+
     /// Creates a new [`CentralizedEventManager`].
     pub fn build_from_client<EM, I, S, SP>(
         self,
@@ -93,20 +138,18 @@ impl CentralizedEventManagerBuilder {
     where
         SP: ShMemProvider,
     {
-        Ok(CentralizedEventManager {
-            inner,
-            client,
-            #[cfg(feature = "llmp_compression")]
-            compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
-            is_main: self.is_main,
-            phantom: PhantomData,
-        })
+        let link = if self.is_main {
+            CentralizedLink::Main(client)
+        } else {
+            CentralizedLink::Secondary(client.into_sender())
+        };
+        Ok(Self::build_from_link(inner, link))
     }
 
-    /// Create a centralized event manager on a port
+    /// Create a centralized event manager connected to the centralized broker on `port`.
     ///
-    /// If the port is not yet bound, it will act as a broker; otherwise, it
-    /// will act as a client.
+    /// Main evaluator nodes attach a full bidirectional client, while secondary nodes attach a
+    /// sender-only channel so they never map or pin the centralized broker's broadcast pages.
     pub fn build_on_port<EM, I, S, SHM, SP>(
         self,
         inner: EM,
@@ -117,12 +160,16 @@ impl CentralizedEventManagerBuilder {
         SHM: ShMem,
         SP: ShMemProvider<ShMem = SHM>,
     {
-        let client = LlmpClient::create_attach_to_tcp(shmem_provider, port)?;
-        Self::build_from_client(self, inner, client)
+        let link = if self.is_main {
+            CentralizedLink::Main(LlmpClient::create_attach_to_tcp(shmem_provider, port)?)
+        } else {
+            CentralizedLink::Secondary(LlmpSender::create_attach_to_tcp(shmem_provider, port)?)
+        };
+        Ok(Self::build_from_link(inner, link))
     }
 
     /// If a client respawns, it may reuse the existing connection, previously
-    /// stored by [`LlmpClient::to_env()`].
+    /// stored by [`CentralizedEventManager::to_env()`].
     pub fn build_existing_client_from_env<EM, I, S, SHM, SP>(
         self,
         inner: EM,
@@ -133,8 +180,12 @@ impl CentralizedEventManagerBuilder {
         SHM: ShMem,
         SP: ShMemProvider<ShMem = SHM>,
     {
-        let client = LlmpClient::on_existing_from_env(shmem_provider, env_name)?;
-        Self::build_from_client(self, inner, client)
+        let link = if self.is_main {
+            CentralizedLink::Main(LlmpClient::on_existing_from_env(shmem_provider, env_name)?)
+        } else {
+            CentralizedLink::Secondary(LlmpSender::on_existing_from_env(shmem_provider, env_name)?)
+        };
+        Ok(Self::build_from_link(inner, link))
     }
 
     /// Create an existing client from description
@@ -167,7 +218,7 @@ where
 
     #[expect(clippy::match_same_arms)]
     fn fire(&mut self, state: &mut S, mut event: EventWithStats<I>) -> Result<(), Error> {
-        if !self.is_main {
+        if !self.link.is_main() {
             // secondary node
             let mut is_tc = false;
             // Forward to main only if new tc, heartbeat, or optionally, a new objective
@@ -221,7 +272,7 @@ where
 {
     #[inline]
     fn on_restart(&mut self, state: &mut S) -> Result<(), Error> {
-        self.client.await_safe_to_unmap_blocking();
+        self.link.sender().await_safe_to_unmap_blocking();
         self.inner.on_restart(state)?;
         Ok(())
     }
@@ -234,13 +285,13 @@ where
     SP: ShMemProvider<ShMem = SHM>,
 {
     fn send_exiting(&mut self) -> Result<(), Error> {
-        self.client.sender_mut().send_exiting()?;
+        self.link.sender_mut().send_exiting()?;
         self.inner.send_exiting()
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
         self.inner.on_shutdown()?;
-        self.client.sender_mut().send_exiting()
+        self.link.sender_mut().send_exiting()
     }
 }
 
@@ -251,7 +302,7 @@ where
 {
     #[inline]
     fn await_restart_safe(&mut self) {
-        self.client.await_safe_to_unmap_blocking();
+        self.link.sender().await_safe_to_unmap_blocking();
         self.inner.await_restart_safe();
     }
 }
@@ -265,13 +316,16 @@ where
     SP: ShMemProvider<ShMem = SHM>,
 {
     fn try_receive(&mut self, state: &mut S) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
-        if self.is_main {
-            // main node
-            self.receive_from_secondary(state)
-            // self.inner.process(fuzzer, state, executor)
-        } else {
-            // The main node does not process incoming events from the broker ATM
-            self.inner.try_receive(state)
+        let config = self.inner.configuration();
+        match &mut self.link {
+            CentralizedLink::Main(client) => Self::receive_from_secondary(
+                client,
+                #[cfg(feature = "llmp_compression")]
+                &self.compressor,
+                &config,
+                state,
+            ),
+            CentralizedLink::Secondary(_) => self.inner.try_receive(state),
         }
     }
 
@@ -315,9 +369,16 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    /// Describe the client event manager's LLMP parts in a restorable fashion
+    /// Describe a main node's LLMP client in a restorable fashion.
+    ///
+    /// Returns an error on secondary nodes, which hold a sender-only connection.
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
-        self.client.describe()
+        match &self.link {
+            CentralizedLink::Main(client) => client.describe(),
+            CentralizedLink::Secondary(_) => Err(Error::illegal_state(
+                "Secondary CentralizedEventManager is sender-only and has no receiver to describe",
+            )),
+        }
     }
 
     /// Write the config for a client `EventManager` to env vars, a new
@@ -327,13 +388,29 @@ where
     /// Writes to env variables and may only be done single-threaded.
     pub unsafe fn to_env(&self, env_name: &str) {
         unsafe {
-            self.client.to_env(env_name).unwrap();
+            match &self.link {
+                CentralizedLink::Main(client) => client.to_env(env_name).unwrap(),
+                CentralizedLink::Secondary(sender) => sender.to_env(env_name).unwrap(),
+            }
         }
     }
 
     /// Know if this instance is main or secondary
-    pub fn is_main(&self) -> bool {
-        self.is_main
+    #[must_use]
+    pub const fn is_main(&self) -> bool {
+        self.link.is_main()
+    }
+
+    /// Total number of evicted centralized broadcast pages skipped by this manager.
+    ///
+    /// Always returns `0` for secondary nodes because they do not read the centralized broadcast.
+    #[must_use]
+    #[inline]
+    pub const fn skipped_pages(&self) -> u64 {
+        match &self.link {
+            CentralizedLink::Main(client) => client.skipped_pages(),
+            CentralizedLink::Secondary(_) => 0,
+        }
     }
 }
 
@@ -352,14 +429,16 @@ where
 
         match self.compressor.maybe_compress(&serialized) {
             Some(comp_buf) => {
-                self.client.send_buf_with_flags(
+                self.link.sender_mut().send_buf_with_flags(
                     LLMP_TAG_TO_MAIN,
                     flags | LLMP_FLAG_COMPRESSED,
                     &comp_buf,
                 )?;
             }
             None => {
-                self.client.send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
+                self.link
+                    .sender_mut()
+                    .send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
             }
         }
         Ok(())
@@ -368,17 +447,21 @@ where
     #[cfg(not(feature = "llmp_compression"))]
     fn forward_to_main(&mut self, event: &EventWithStats<I>) -> Result<(), Error> {
         let serialized = postcard::to_allocvec(event)?;
-        self.client.send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
+        self.link
+            .sender_mut()
+            .send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
         Ok(())
     }
 
     fn receive_from_secondary(
-        &mut self,
+        client: &mut LlmpClient<SHM, SP>,
+        #[cfg(feature = "llmp_compression")] compressor: &GzipCompressor,
+        config: &EventConfig,
         state: &mut S,
     ) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
         // TODO: Get around local event copy by moving handle_in_client
-        let self_id = self.client.sender().id();
-        while let Some((client_id, tag, _flags, msg)) = self.client.recv_buf_with_flags()? {
+        let self_id = client.sender().id();
+        while let Some((client_id, tag, _flags, msg)) = client.recv_buf_with_flags()? {
             assert!(
                 tag == LLMP_TAG_TO_MAIN,
                 "Only _LLMP_TAG_TO_MAIN parcel should have arrived in the main node!"
@@ -393,7 +476,7 @@ where
             let compressed;
             #[cfg(feature = "llmp_compression")]
             let event_bytes = if _flags & LLMP_FLAG_COMPRESSED == LLMP_FLAG_COMPRESSED {
-                compressed = self.compressor.decompress(msg)?;
+                compressed = compressor.decompress(msg)?;
                 &compressed
             } else {
                 msg
@@ -423,7 +506,7 @@ where
                         event_name
                     );
 
-                    if client_config.match_with(&self.configuration()) && observers_buf.is_some() {
+                    if client_config.match_with(config) && observers_buf.is_some() {
                         return Ok(Some((event, true)));
                     }
                     return Ok(Some((event, false)));
@@ -440,5 +523,271 @@ where
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{sync::atomic::Ordering, time::Duration};
+    use std::{net::TcpListener, thread};
+
+    use libafl_bolts::{
+        llmp::{LlmpBroker, LlmpClient, LlmpPage, PageRetention, UnlinkPolicy},
+        shmem::{ShMem, ShMemProvider, StdShMemProvider},
+        tuples::tuple_list,
+    };
+    use serial_test::serial;
+
+    use crate::{
+        events::{
+            CentralizedEventManager, CentralizedLlmpHook, Event, EventConfig, EventFirer,
+            EventReceiver, EventWithStats, NopEventManager, SendExiting,
+        },
+        inputs::BytesInput,
+        state::{NopState, Stoppable},
+    };
+
+    const TEST_TTL: Duration = Duration::from_secs(60);
+
+    fn free_local_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore)]
+    fn centralized_secondary_is_sender_only_and_forwards_with_unlink_after() {
+        let sp = StdShMemProvider::new().unwrap();
+        let port = free_local_port();
+        let retention = PageRetention::UnlinkAfter(
+            UnlinkPolicy::new(TEST_TTL).with_max_retained_pages(Some(1)),
+        );
+        let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+            sp.clone(),
+            tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
+            port,
+            retention,
+        )
+        .unwrap();
+
+        let mut main_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
+            CentralizedEventManager::builder()
+                .is_main(true)
+                .build_on_port(NopEventManager::new(), sp.clone(), port)
+                .unwrap();
+        let mut sec_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
+            CentralizedEventManager::builder()
+                .build_on_port(NopEventManager::new(), sp, port)
+                .unwrap();
+
+        assert!(main_mgr.is_main());
+        assert!(!sec_mgr.is_main());
+        assert!(sec_mgr.describe().is_err());
+        assert_eq!(sec_mgr.skipped_pages(), 0);
+        assert_eq!(main_mgr.skipped_pages(), 0);
+
+        let mut state: NopState<BytesInput> = NopState::new();
+        // Heartbeat is consumed by CentralizedLlmpHook; NewTestcase is forwarded to main.
+        sec_mgr
+            .fire(
+                &mut state,
+                EventWithStats::with_current_time(Event::Heartbeat, 1),
+            )
+            .unwrap();
+        let expected_input = BytesInput::new(b"hello-centralized".to_vec());
+        sec_mgr
+            .fire(
+                &mut state,
+                EventWithStats::with_current_time(
+                    Event::NewTestcase {
+                        input: expected_input.clone(),
+                        observers_buf: None,
+                        exit_kind: crate::executors::ExitKind::Ok,
+                        corpus_size: 1,
+                        client_config: EventConfig::AlwaysUnique,
+                        forward_id: None,
+                        #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+                        node_id: None,
+                    },
+                    2,
+                ),
+            )
+            .unwrap();
+
+        let mut received = None;
+        while received.is_none() {
+            broker.broker_once().unwrap();
+            received = main_mgr.try_receive(&mut state).unwrap();
+            thread::yield_now();
+        }
+        let (event, _matched) = received.unwrap();
+        match event.event() {
+            Event::NewTestcase {
+                input, forward_id, ..
+            } => {
+                assert_eq!(input, &expected_input);
+                assert!(forward_id.is_some());
+            }
+            other => panic!("unexpected event: {:?}", other.name()),
+        }
+
+        // Secondary never drains centralized broadcast; Stop event reaches main and requests stop.
+        sec_mgr
+            .fire(
+                &mut state,
+                EventWithStats::with_current_time(Event::Stop, 3),
+            )
+            .unwrap();
+        while !state.stop_requested() {
+            broker.broker_once().unwrap();
+            assert!(main_mgr.try_receive(&mut state).unwrap().is_none());
+            thread::yield_now();
+        }
+        assert_eq!(main_mgr.skipped_pages(), 0);
+
+        sec_mgr.send_exiting().unwrap();
+        main_mgr.send_exiting().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore)]
+    fn centralized_secondary_build_from_client_drops_broadcast_receiver() {
+        let mut sp = StdShMemProvider::new().unwrap();
+        let port = free_local_port();
+        let broker = LlmpBroker::with_page_retention_attach_to_tcp(
+            sp.clone(),
+            tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
+            port,
+            PageRetention::KeepForever,
+        )
+        .unwrap();
+        let bcast_desc = broker.inner().initial_shmem_description();
+        let mut probe = sp.shmem_from_description(bcast_desc).unwrap();
+        let page = probe.as_mut_ptr_of::<LlmpPage>().unwrap();
+
+        // Direct secondary `build_on_port` never joins the broadcast page.
+        let _sec_direct: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManager::builder()
+            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .unwrap();
+        // SAFETY: `page` points to the live initialized broadcast `LlmpPage` owned by `broker`.
+        unsafe {
+            assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 0);
+            assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 0);
+        }
+
+        // `build_from_client` on a secondary immediately drops the unused receiver.
+        let full_client = LlmpClient::create_attach_to_tcp(sp.clone(), port).unwrap();
+        let _sec_from_client: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManager::builder()
+            .build_from_client(NopEventManager::new(), full_client)
+            .unwrap();
+        // SAFETY: `page` points to the live initialized broadcast `LlmpPage` owned by `broker`.
+        unsafe {
+            assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 1);
+            assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 1);
+        }
+
+        sp.release_shmem(&mut probe);
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore)]
+    fn centralized_secondary_to_env_roundtrip_subprocess() {
+        const CHILD_ENV: &str = "LIBAFL_CENTRALIZED_SEC_ENV_CHILD";
+        const PREFIX: &str = "LIBAFL_CENTRALIZED_SEC_TEST";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "events::centralized::tests::centralized_secondary_to_env_roundtrip_subprocess",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let sp = StdShMemProvider::new().unwrap();
+        let port = free_local_port();
+        let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+            sp.clone(),
+            tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
+            port,
+            PageRetention::UnlinkAfter(
+                UnlinkPolicy::new(TEST_TTL).with_max_retained_pages(Some(1)),
+            ),
+        )
+        .unwrap();
+
+        let mut main_mgr: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManager::builder()
+            .is_main(true)
+            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .unwrap();
+        let sec_mgr: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManager::builder()
+            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .unwrap();
+
+        // Wait for the broker to register the secondary's outgoing map before handing it off.
+        while !sec_mgr.link.sender().safe_to_unmap() {
+            broker.broker_once().unwrap();
+            thread::yield_now();
+        }
+        // SAFETY: Dedicated single-test child process; no other thread accesses env vars.
+        unsafe { sec_mgr.to_env(PREFIX) };
+        drop(sec_mgr);
+
+        let mut restored: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManager::builder()
+            .build_existing_client_from_env(NopEventManager::new(), sp, PREFIX)
+            .unwrap();
+        assert!(!restored.is_main());
+
+        let mut state: NopState<BytesInput> = NopState::new();
+        restored
+            .fire(
+                &mut state,
+                EventWithStats::with_current_time(Event::Stop, 1),
+            )
+            .unwrap();
+        while !state.stop_requested() {
+            broker.broker_once().unwrap();
+            assert!(main_mgr.try_receive(&mut state).unwrap().is_none());
+            thread::yield_now();
+        }
+        restored.send_exiting().unwrap();
+        main_mgr.send_exiting().unwrap();
     }
 }
