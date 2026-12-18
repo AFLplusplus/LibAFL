@@ -17,6 +17,7 @@ use libafl::{
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
     events::{
         launcher::Launcher, llmp::LlmpRestartingEventManager, ClientDescription, EventConfig,
+        LlmpEventManager,
     },
     executors::{inprocess::InProcessExecutor, ExitKind, ShadowExecutor},
     feedback_and_fast, feedback_or, feedback_or_fast,
@@ -501,23 +502,18 @@ unsafe fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
         }
     };
 
-    let builder = Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .configuration(EventConfig::AlwaysUnique)
         .shmem_provider(shmem_provider)
         .monitor(monitor)
-        .launch_delay(100)
-        .run_client(&mut run_client)
-        .cores(&options.cores)
         .broker_port(options.broker_port)
-        .remote_broker_addr(options.remote_broker_addr);
+        .remote_broker_addr(options.remote_broker_addr)
+        .restarting();
+
+    let launcher = Launcher::builder().cores(&options.cores).launch_delay(100);
 
     #[cfg(all(unix, feature = "std"))]
-    {
-        builder.stdout_file(Some(&options.stdout)).build().launch()
-    }
+    let launcher = launcher.stdout_file(Some(&options.stdout));
 
-    #[cfg(not(all(unix, feature = "std")))]
-    {
-        builder.build().launch()
-    }
+    launcher.build().launch(backend, &mut run_client)
 }

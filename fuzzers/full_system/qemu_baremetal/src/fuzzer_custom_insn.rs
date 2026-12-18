@@ -4,7 +4,7 @@ use std::{env, path::PathBuf, process};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, EventConfig},
+    events::{launcher::Launcher, EventConfig, LlmpEventManager},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
@@ -170,16 +170,18 @@ pub fn fuzz() {
     // The stats reporter for the broker
     let monitor = MultiMonitor::new(|s| println!("{s}"));
 
-    // Build and run a Launcher
-    match Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .broker_port(broker_port)
         .configuration(EventConfig::from_build_id())
         .monitor(monitor)
-        .run_client(&mut run_client)
+        .restarting();
+
+    // Build and run a Launcher
+    match Launcher::builder()
         .cores(&cores)
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

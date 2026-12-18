@@ -6,6 +6,10 @@ use core::time::Duration;
 use std::{env, net::SocketAddr, path::PathBuf};
 
 use clap::{self, Parser};
+#[cfg(feature = "tcp_manager")]
+use libafl::events::tcp::TcpEventManager;
+#[cfg(unix)]
+use libafl::events::SpawnMode;
 #[cfg(feature = "statsd")]
 use libafl::monitors::statsd::StatsdMonitorTagFlavor;
 #[cfg(feature = "tui")]
@@ -14,7 +18,8 @@ use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
     events::{
         launcher::Launcher, ClientDescription, EventConfig, EventFirer, EventReceiver,
-        EventRestarter, EventWithStats, HasEventManagerId, ProgressReporter, SendExiting,
+        EventRestarter, EventWithStats, HasEventManagerId, LlmpEventManager, ProgressReporter,
+        SendExiting,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
@@ -413,40 +418,41 @@ pub extern "C" fn libafl_main() {
     #[cfg(feature = "tcp_manager")]
     if opt.tcp {
         println!("Running in TCP mode");
-        let builder = Launcher::builder()
-            .shmem_provider(shmem_provider)
+        let backend = TcpEventManager::builder()
             .configuration(EventConfig::from_name("default"))
             .monitor(monitor)
-            .run_client(|s, m, c| run_client(s, m, c, &opt))
-            .cores(&cores)
-            .overcommit(opt.overcommit)
             .broker_port(broker_port)
-            .remote_broker_addr(opt.remote_broker_addr);
+            .restarting(shmem_provider);
+
+        let builder = Launcher::builder().cores(&cores).overcommit(opt.overcommit);
 
         #[cfg(unix)]
-        let builder = builder.fork(opt.fork);
+        let builder = builder.spawn_mode(SpawnMode::from_fork(opt.fork));
 
         builder
             .build()
-            .launch_tcp(tuple_list!())
+            .launch(backend, |s, m, c| run_client(s, m, c, &opt))
             .expect("Failed to launch TCP manager");
         return;
     }
 
-    let builder = Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
-        .run_client(|s, m, c| run_client(s, m, c, &opt))
-        .cores(&cores)
-        .overcommit(opt.overcommit)
         .broker_port(broker_port)
-        .remote_broker_addr(opt.remote_broker_addr);
+        .remote_broker_addr(opt.remote_broker_addr)
+        .restarting();
+
+    let builder = Launcher::builder().cores(&cores).overcommit(opt.overcommit);
 
     #[cfg(unix)]
-    let builder = builder.fork(opt.fork);
+    let builder = builder.spawn_mode(SpawnMode::from_fork(opt.fork));
 
-    match builder.build().launch() {
+    match builder
+        .build()
+        .launch(backend, |s, m, c| run_client(s, m, c, &opt))
+    {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),
         Err(err) => panic!("Failed to run launcher: {err:?}"),

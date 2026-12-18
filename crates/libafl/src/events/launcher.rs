@@ -1,93 +1,67 @@
-//! The [`Launcher`] launches multiple fuzzer instances in parallel.
-//! Thanks to it, we won't need a `for` loop in a shell script...
+//! The [`Launcher`] spawns and supervises multiple fuzzer instances in parallel across CPU cores.
 //!
-//! It will hide child output, unless the settings indicate otherwise, or the `LIBAFL_DEBUG_OUTPUT` env variable is set.
+//! It is transport-agnostic: pass any [`LaunchableEventManager`] backend to [`Launcher::launch`],
+//! such as an LLMP, TCP, simple, or custom backend, optionally wrapped in a
+//! [`crate::events::RestartingMgr`].
 //!
-//! To use multiple [`Launcher`]`s` for individual configurations,
-//! we can set `spawn_broker` to `false` on all but one.
-//!
-//! To connect multiple nodes together via TCP, we can use the `remote_broker_addr`.
-//! (this requires the `llmp_bind_public` compile-time feature for `LibAFL`).
-//!
-//! On `Unix` systems, the [`Launcher`] will use `fork` if the `fork` feature is used for `LibAFL`.
-//! Else, it will start subsequent nodes with the same commandline, and will set special `env` variables accordingly.
+//! Child output is suppressed or redirected according to the configured files unless the
+//! `LIBAFL_DEBUG_OUTPUT` environment variable is set.
+
+use alloc::string::String;
+use core::{num::NonZeroUsize, time::Duration};
+#[cfg(unix)]
+use std::{fs::File, os::unix::io::AsRawFd};
+use std::{
+    process::{Child, Stdio},
+    thread,
+};
 
 #[cfg(unix)]
-use alloc::boxed::Box;
-use alloc::string::String;
-use core::{
-    fmt,
-    fmt::{Debug, Formatter},
-    net::SocketAddr,
-    num::NonZeroUsize,
-    time::Duration,
-};
-use std::process::Stdio;
-
+use libafl_bolts::os::{CTRL_C_EXIT, ForkResult, dup2, fork, waitpid_with_signals};
 use libafl_bolts::{
     core_affinity::{CoreId, Cores, get_core_ids},
-    llmp::{PageRetention, UnlinkPolicy},
     os::startable_self,
-    shmem::ShMemProvider,
-    tuples::tuple_list,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-#[cfg(unix)]
-use {
-    crate::events::{CentralizedLlmpHook, StdLlmpEventHook, centralized::CentralizedEventManager},
-    alloc::string::ToString,
-    libafl_bolts::{
-        llmp::{Broker, Brokers, LlmpBroker},
-        os::{ForkResult, dup2, fork},
-    },
-    std::{fs::File, os::unix::io::AsRawFd},
-};
+use serde::{Deserialize, Serialize};
+use typed_builder::TypedBuilder;
 
-#[cfg(all(unix, feature = "multi_machine"))]
-use crate::events::multi_machine::NodeDescriptor;
-#[cfg(all(unix, feature = "multi_machine"))]
-use crate::events::multi_machine::TcpMultiMachineHooks;
-use crate::{
-    Error, HasMetadata,
-    corpus::HasCurrentCorpusId,
-    events::{
-        EventConfig, EventManagerHooksTuple, LlmpRestartingEventManager, ManagerKind,
-        ShouldSaveState,
-    },
-    inputs::Input,
-    monitors::Monitor,
-    state::{
-        HasCorpus, HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported,
-        HasLastReportTime, HasSolutions, MaybeHasClientPerfMonitor, Stoppable,
-    },
-};
+use crate::Error;
 
-/// The (internal) `env` that indicates we're running as client.
+/// Internal environment variable indicating a spawned process is running as a client.
 const AFL_LAUNCHER_CLIENT: &str = "AFL_LAUNCHER_CLIENT";
 
-/// The env variable to set in order to enable child output
-#[cfg(unix)]
+/// Environment variable that keeps child stdout and stderr attached for debugging.
 const LIBAFL_DEBUG_OUTPUT: &str = "LIBAFL_DEBUG_OUTPUT";
 
-/// Default minimum age before a sealed broker broadcast page is eligible for unlinking.
-pub const DEFAULT_BROKER_UNLINK_TTL: Duration = Duration::from_mins(10);
+/// Default delay in milliseconds between spawning consecutive clients.
+pub const DEFAULT_LAUNCH_DELAY_MS: u64 = 10;
 
-/// Default minimum number of sealed broker broadcast pages retained regardless of TTL.
-pub const DEFAULT_BROKER_MIN_RETAINED_PAGES: usize = 1;
+/// Default number of clients spawned per configured core.
+const DEFAULT_OVERCOMMIT: usize = 1;
 
-/// Default broadcast [`PageRetention`] policy for [`Launcher`] and `CentralizedLauncher`.
-///
-/// Retains sealed pages for at least [`DEFAULT_BROKER_UNLINK_TTL`] (and always keeps at least
-/// [`DEFAULT_BROKER_MIN_RETAINED_PAGES`] sealed page in addition to the active page) with no hard
-/// page-count cap, so slow or restarting clients have ample headroom while long-running campaigns
-/// reclaim old shared-memory pages.
-pub const DEFAULT_BROKER_PAGE_RETENTION: PageRetention = PageRetention::UnlinkAfter(
-    UnlinkPolicy::new(DEFAULT_BROKER_UNLINK_TTL)
-        .with_min_retained_pages(DEFAULT_BROKER_MIN_RETAINED_PAGES),
-);
+/// Strategy used to start child processes.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum SpawnMode {
+    /// Fork the current process.
+    #[cfg(unix)]
+    #[default]
+    Fork,
+    /// Re-execute the current binary with the same command-line arguments.
+    #[cfg_attr(not(unix), default)]
+    Spawn,
+}
 
-/// Information about this client from the launcher
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl SpawnMode {
+    /// Select [`SpawnMode::Fork`] when `use_fork` is `true`, otherwise [`SpawnMode::Spawn`].
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn from_fork(use_fork: bool) -> Self {
+        if use_fork { Self::Fork } else { Self::Spawn }
+    }
+}
+
+/// Identity and core assignment for a client launched by [`Launcher`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDescription {
     id: usize,
     overcommit_id: usize,
@@ -95,9 +69,9 @@ pub struct ClientDescription {
 }
 
 impl ClientDescription {
-    /// Create a [`ClientDescription`]
+    /// Create a [`ClientDescription`].
     #[must_use]
-    pub fn new(id: usize, overcommit_id: usize, core_id: CoreId) -> Self {
+    pub const fn new(id: usize, overcommit_id: usize, core_id: CoreId) -> Self {
         Self {
             id,
             overcommit_id,
@@ -105,1701 +79,435 @@ impl ClientDescription {
         }
     }
 
-    /// Id unique to all clients spawned by this launcher
+    /// Unique 1-based identifier among all clients spawned by this launcher.
     #[must_use]
-    pub fn id(&self) -> usize {
+    pub const fn id(&self) -> usize {
         self.id
     }
 
-    /// [`CoreId`] this client is bound to
+    /// [`CoreId`] this client is bound to.
     #[must_use]
-    pub fn core_id(&self) -> CoreId {
+    pub const fn core_id(&self) -> CoreId {
         self.core_id
     }
 
-    /// Incremental id unique for all clients on the same core
+    /// Incremental 0-based identifier among clients sharing the same core.
     #[must_use]
-    pub fn overcommit_id(&self) -> usize {
+    pub const fn overcommit_id(&self) -> usize {
         self.overcommit_id
     }
 
-    /// Create a string representation safe for environment variables
+    /// Encode this description into an environment-variable-safe string.
     #[must_use]
     pub fn to_safe_string(&self) -> String {
         format!("{}_{}_{}", self.id, self.overcommit_id, self.core_id.0)
     }
 
-    /// Parse the string created by [`Self::to_safe_string`].
-    #[must_use]
-    pub fn from_safe_string(input: &str) -> Self {
-        let mut iter = input.split('_');
-        let id = iter.next().unwrap().parse().unwrap();
-        let overcommit_id = iter.next().unwrap().parse().unwrap();
-        let core_id = iter.next().unwrap().parse::<usize>().unwrap().into();
-        Self {
+    /// Parse a string produced by [`Self::to_safe_string`].
+    pub fn try_from_safe_string(input: &str) -> Result<Self, Error> {
+        let mut parts = input.split('_');
+        let parse_next = |part: Option<&str>| -> Result<usize, Error> {
+            part.ok_or_else(|| {
+                Error::illegal_argument(format!("Malformed client description: {input}"))
+            })?
+            .parse::<usize>()
+            .map_err(|err| {
+                Error::illegal_argument(format!("Invalid client description `{input}`: {err}"))
+            })
+        };
+        let id = parse_next(parts.next())?;
+        let overcommit_id = parse_next(parts.next())?;
+        let core_id = CoreId(parse_next(parts.next())?);
+        if parts.next().is_some() {
+            return Err(Error::illegal_argument(format!(
+                "Unexpected trailing fields in client description: {input}"
+            )));
+        }
+        Ok(Self {
             id,
             overcommit_id,
             core_id,
-        }
+        })
     }
 }
 
-/// Provides a [`Launcher`], which can be used to launch a fuzzing run on a specified list of cores
+/// Transport backend that [`Launcher`] can supervise across multiple client processes.
 ///
-/// Will hide child output, unless the settings indicate otherwise, or the `LIBAFL_DEBUG_OUTPUT` env variable is set.
-pub struct Launcher<'a, CF, MT, SP> {
-    /// The `ShmemProvider` to use
-    shmem_provider: SP,
-    /// The monitor instance to use
-    monitor: Option<MT>,
-    /// The configuration
-    configuration: EventConfig,
-    /// The 'main' function to run for each client forked. This probably shouldn't return
-    run_client: Option<CF>,
-    /// The broker port to use (or to attach to, in case [`Self::spawn_broker`] is `false`)
-    broker_port: u16,
-    /// The list of cores to run on
-    cores: &'a Cores,
-    /// The number of clients to spawn on each core
-    overcommit: usize,
-    /// A file name to write all client output to
-    #[cfg(unix)]
-    stdout_file: Option<&'a str>,
-    /// The time in milliseconds to delay between child launches
-    launch_delay: u64,
-    /// The actual, opened, `stdout_file` - so that we keep it open until the end
-    #[cfg(unix)]
-    opened_stdout_file: Option<File>,
-    /// A file name to write all client stderr output to. If not specified, output is sent to
-    /// `stdout_file`.
-    #[cfg(unix)]
-    stderr_file: Option<&'a str>,
-    /// The actual, opened, `stdout_file` - so that we keep it open until the end
-    #[cfg(unix)]
-    opened_stderr_file: Option<File>,
-    /// The `ip:port` address of another broker to connect our new broker to for multi-machine
-    /// clusters.
-    remote_broker_addr: Option<SocketAddr>,
-    #[cfg(all(unix, feature = "multi_machine"))]
-    multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
-    /// If this launcher should spawn a new `broker` on `[Self::broker_port]` (default).
-    /// The reason you may not want this is, if you already have a [`Launcher`]
-    /// with a different configuration (for the same target) running on this machine.
-    /// Then, clients launched by this [`Launcher`] can connect to the original `broker`.
-    spawn_broker: bool,
-    /// Tell the manager to serialize or not the state on restart
-    serialize_state: ShouldSaveState,
-    /// Shared-memory broadcast page retention policy for the spawned broker
-    page_retention: PageRetention,
-    /// If this launcher should use `fork` to spawn a new instance. Otherwise it will try to re-launch the current process with exactly the same parameters.
-    #[cfg(unix)]
-    fork: bool,
-}
+/// Implement this trait for any event manager transport to plug it into [`Launcher::launch`].
+/// Backends that also support crash/timeout recovery implement
+/// [`crate::events::RestartableEventManager`] so they can be wrapped in
+/// [`crate::events::RestartingMgr`].
+pub trait LaunchableEventManager<I, S>: Sized {
+    /// Event manager instance handed to each client callback.
+    type Manager;
 
-impl<'a> Launcher<'a, (), (), ()> {
-    /// The builder for the launcher
-    #[must_use]
-    pub fn builder() -> LauncherBuilder<'a, (), (), ()> {
-        LauncherBuilder::new()
-    }
-}
-
-/// The builder for the launcher
-#[derive(Debug)]
-pub struct LauncherBuilder<'a, CF, MT, SP> {
-    shmem_provider: Option<SP>,
-    monitor: Option<MT>,
-    configuration: Option<EventConfig>,
-    run_client: Option<CF>,
-    broker_port: u16,
-    cores: Option<&'a Cores>,
-    overcommit: usize,
-    #[cfg(unix)]
-    stdout_file: Option<&'a str>,
-    launch_delay: u64,
-    #[cfg(unix)]
-    stderr_file: Option<&'a str>,
-    remote_broker_addr: Option<SocketAddr>,
-    #[cfg(all(unix, feature = "multi_machine"))]
-    multi_machine_node_descriptor: Option<NodeDescriptor<SocketAddr>>,
-    spawn_broker: bool,
-    serialize_state: ShouldSaveState,
-    page_retention: PageRetention,
-    #[cfg(unix)]
-    fork: bool,
-}
-
-impl LauncherBuilder<'_, (), (), ()> {
-    /// Create a new builder
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            shmem_provider: None,
-            monitor: None,
-            configuration: None,
-            run_client: None,
-            broker_port: 1337,
-            cores: None,
-            overcommit: 1,
-            #[cfg(unix)]
-            stdout_file: None,
-            launch_delay: 10,
-            #[cfg(unix)]
-            stderr_file: None,
-            remote_broker_addr: None,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: Some(
-                NodeDescriptor::builder().parent_addr(None).build(),
-            ),
-            spawn_broker: true,
-            serialize_state: ShouldSaveState::OnRestart,
-            page_retention: DEFAULT_BROKER_PAGE_RETENTION,
-            #[cfg(unix)]
-            fork: true,
-        }
-    }
-}
-
-impl Default for LauncherBuilder<'_, (), (), ()> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a, CF, MT, SP> LauncherBuilder<'a, CF, MT, SP> {
-    /// The `ShmemProvider` to use
-    #[must_use]
-    pub fn shmem_provider<NewSP>(
-        self,
-        shmem_provider: NewSP,
-    ) -> LauncherBuilder<'a, CF, MT, NewSP> {
-        LauncherBuilder {
-            shmem_provider: Some(shmem_provider),
-            monitor: self.monitor,
-            configuration: self.configuration,
-            run_client: self.run_client,
-            broker_port: self.broker_port,
-            cores: self.cores,
-            overcommit: self.overcommit,
-            #[cfg(unix)]
-            stdout_file: self.stdout_file,
-            launch_delay: self.launch_delay,
-            #[cfg(unix)]
-            stderr_file: self.stderr_file,
-            remote_broker_addr: self.remote_broker_addr,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: self.multi_machine_node_descriptor,
-            spawn_broker: self.spawn_broker,
-            serialize_state: self.serialize_state,
-            page_retention: self.page_retention,
-            #[cfg(unix)]
-            fork: self.fork,
-        }
+    /// Validate backend configuration before any child processes are started.
+    fn validate(&self) -> Result<(), Error> {
+        Ok(())
     }
 
-    /// The monitor instance to use
-    #[must_use]
-    pub fn monitor<NewMT>(self, monitor: NewMT) -> LauncherBuilder<'a, CF, NewMT, SP> {
-        LauncherBuilder {
-            shmem_provider: self.shmem_provider,
-            monitor: Some(monitor),
-            configuration: self.configuration,
-            run_client: self.run_client,
-            broker_port: self.broker_port,
-            cores: self.cores,
-            overcommit: self.overcommit,
-            #[cfg(unix)]
-            stdout_file: self.stdout_file,
-            launch_delay: self.launch_delay,
-            #[cfg(unix)]
-            stderr_file: self.stderr_file,
-            remote_broker_addr: self.remote_broker_addr,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: self.multi_machine_node_descriptor,
-            spawn_broker: self.spawn_broker,
-            serialize_state: self.serialize_state,
-            page_retention: self.page_retention,
-            #[cfg(unix)]
-            fork: self.fork,
-        }
-    }
-
-    /// The configuration
-    #[must_use]
-    pub fn configuration(mut self, configuration: EventConfig) -> Self {
-        self.configuration = Some(configuration);
-        self
-    }
-
-    /// The 'main' function to run for each client forked. This probably shouldn't return
-    #[must_use]
-    pub fn run_client<CF2>(self, run_client: CF2) -> LauncherBuilder<'a, CF2, MT, SP> {
-        LauncherBuilder {
-            shmem_provider: self.shmem_provider,
-            monitor: self.monitor,
-            configuration: self.configuration,
-            run_client: Some(run_client),
-            broker_port: self.broker_port,
-            cores: self.cores,
-            overcommit: self.overcommit,
-            #[cfg(unix)]
-            stdout_file: self.stdout_file,
-            launch_delay: self.launch_delay,
-            #[cfg(unix)]
-            stderr_file: self.stderr_file,
-            remote_broker_addr: self.remote_broker_addr,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: self.multi_machine_node_descriptor,
-            spawn_broker: self.spawn_broker,
-            serialize_state: self.serialize_state,
-            page_retention: self.page_retention,
-            #[cfg(unix)]
-            fork: self.fork,
-        }
-    }
-
-    /// The broker port to use (or to attach to, in case [`Self::spawn_broker`] is `false`)
-    #[must_use]
-    pub fn broker_port(mut self, broker_port: u16) -> Self {
-        self.broker_port = broker_port;
-        self
-    }
-
-    /// The list of cores to run on
-    #[must_use]
-    pub fn cores(mut self, cores: &'a Cores) -> Self {
-        self.cores = Some(cores);
-        self
-    }
-
-    /// The number of clients to spawn on each core
-    #[must_use]
-    pub fn overcommit(mut self, overcommit: usize) -> Self {
-        self.overcommit = overcommit;
-        self
-    }
-
-    /// A file name to write all client output to
-    #[cfg(unix)]
-    #[must_use]
-    pub fn stdout_file(mut self, stdout_file: Option<&'a str>) -> Self {
-        self.stdout_file = stdout_file;
-        self
-    }
-
-    /// The time in milliseconds to delay between child launches
-    #[must_use]
-    pub fn launch_delay(mut self, launch_delay: u64) -> Self {
-        self.launch_delay = launch_delay;
-        self
-    }
-
-    /// A file name to write all client stderr output to. If not specified, output is sent to
-    /// `stdout_file`.
-    #[cfg(unix)]
-    #[must_use]
-    pub fn stderr_file(mut self, stderr_file: Option<&'a str>) -> Self {
-        self.stderr_file = stderr_file;
-        self
-    }
-
-    /// The `ip:port` address of another broker to connect our new broker to for multi-machine
-    /// clusters.
-    #[must_use]
-    pub fn remote_broker_addr(mut self, remote_broker_addr: Option<SocketAddr>) -> Self {
-        self.remote_broker_addr = remote_broker_addr;
-        self
-    }
-
-    /// The node descriptor for multi-machine clusters
-    #[cfg(all(unix, feature = "multi_machine"))]
-    #[must_use]
-    pub fn multi_machine_node_descriptor(
-        mut self,
-        multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
-    ) -> Self {
-        self.multi_machine_node_descriptor = Some(multi_machine_node_descriptor);
-        self
-    }
-
-    /// If this launcher should spawn a new `broker` on `[Self::broker_port]` (default).
-    #[must_use]
-    pub fn spawn_broker(mut self, spawn_broker: bool) -> Self {
-        self.spawn_broker = spawn_broker;
-        self
-    }
-
-    /// Tell the manager to serialize or not the state on restart
-    #[must_use]
-    pub fn serialize_state(mut self, serialize_state: ShouldSaveState) -> Self {
-        self.serialize_state = serialize_state;
-        self
-    }
-
-    /// Set the broadcast [`PageRetention`] policy for the spawned LLMP broker.
+    /// Whether the launcher parent process should run [`Self::run_broker`] after spawning clients.
     ///
-    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. [`PageRetention::PruneWhenDrained`] is
-    /// rejected for TCP-listening brokers.
-    #[must_use]
-    pub fn page_retention(mut self, page_retention: PageRetention) -> Self {
-        self.page_retention = page_retention;
-        self
+    /// When `false`, the launcher waits for all client processes to finish on their own.
+    fn spawns_broker(&self) -> bool {
+        false
     }
 
-    /// If this launcher should use `fork` to spawn a new instance. Otherwise it will try to re-launch the current process with exactly the same parameters.
+    /// Prepare shared resources in the parent process immediately before spawning the first child.
+    fn prepare_launch(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Hook called in the parent immediately before each `fork()`.
+    fn pre_fork(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Hook called in both parent and child immediately after each `fork()`.
+    fn post_fork(&mut self, _is_child: bool) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Construct the client event manager and optional restored state inside a client process.
+    fn build_client(
+        self,
+        client: &ClientDescription,
+        spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error>;
+
+    /// Run the broker loop in the parent process for `expected_clients` clients.
+    fn run_broker(self, _expected_clients: NonZeroUsize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Process supervisor that launches a fuzzer client per configured core and optionally runs a
+/// backend broker in the parent process.
+#[derive(Debug, TypedBuilder)]
+pub struct Launcher<'a> {
+    /// CPU cores to spawn clients on.
+    cores: &'a Cores,
+    /// Number of clients to spawn on each selected core.
+    #[builder(default = DEFAULT_OVERCOMMIT)]
+    overcommit: usize,
+    /// Delay in milliseconds between consecutive client launches.
+    #[builder(default = DEFAULT_LAUNCH_DELAY_MS)]
+    launch_delay: u64,
+    /// Optional path to redirect client stdout to on Unix.
     #[cfg(unix)]
-    #[must_use]
-    pub fn fork(mut self, fork: bool) -> Self {
-        self.fork = fork;
-        self
-    }
-
-    /// Build the launcher
-    pub fn build(self) -> Launcher<'a, CF, MT, SP> {
-        Launcher::<CF, MT, SP> {
-            shmem_provider: self.shmem_provider.expect("shmem_provider not set"),
-            monitor: self.monitor,
-            configuration: self.configuration.expect("configuration not set"),
-            run_client: self.run_client,
-            broker_port: self.broker_port,
-            cores: self.cores.expect("cores not set"),
-            overcommit: self.overcommit,
-            #[cfg(unix)]
-            stdout_file: self.stdout_file,
-            launch_delay: self.launch_delay,
-            #[cfg(unix)]
-            opened_stdout_file: None,
-            #[cfg(unix)]
-            stderr_file: self.stderr_file,
-            #[cfg(unix)]
-            opened_stderr_file: None,
-            remote_broker_addr: self.remote_broker_addr,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: self
-                .multi_machine_node_descriptor
-                .expect("multi_machine_node_descriptor not set"),
-            spawn_broker: self.spawn_broker,
-            serialize_state: self.serialize_state,
-            page_retention: self.page_retention,
-            #[cfg(unix)]
-            fork: self.fork,
-        }
-    }
+    #[builder(default)]
+    stdout_file: Option<&'a str>,
+    /// Optional path to redirect client stderr to on Unix. Falls back to `stdout_file` when unset.
+    #[cfg(unix)]
+    #[builder(default)]
+    stderr_file: Option<&'a str>,
+    /// How child processes are started.
+    #[builder(default)]
+    spawn_mode: SpawnMode,
 }
 
-impl<CF, MT, SP> Debug for Launcher<'_, CF, MT, SP> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut dbg_struct = f.debug_struct("Launcher");
-        dbg_struct
-            .field("configuration", &self.configuration)
-            .field("broker_port", &self.broker_port)
-            .field("core", &self.cores)
-            .field("spawn_broker", &self.spawn_broker)
-            .field("page_retention", &self.page_retention)
-            .field("remote_broker_addr", &self.remote_broker_addr);
-        #[cfg(unix)]
-        {
-            dbg_struct
-                .field("stdout_file", &self.stdout_file)
-                .field("stderr_file", &self.stderr_file);
-        }
-
-        dbg_struct.finish_non_exhaustive()
-    }
-}
-
-impl<'a, CF, MT, SP> Launcher<'a, CF, MT, SP>
-where
-    MT: Monitor,
-    SP: ShMemProvider,
-{
-    /// Launch the broker and the clients and fuzz
-    pub fn launch<I, S>(self) -> Result<(), Error>
+impl Launcher<'_> {
+    /// Launch all configured clients using `backend` and run the broker when requested.
+    pub fn launch<B, CF, I, S>(self, backend: B, run_client: CF) -> Result<(), Error>
     where
-        CF: FnOnce(
-            Option<S>,
-            LlmpRestartingEventManager<(), I, S, SP::ShMem, SP>,
-            ClientDescription,
-        ) -> Result<(), Error>,
-        I: DeserializeOwned + Input,
-        S: DeserializeOwned
-            + Serialize
-            + HasCurrentStageId
-            + HasImported
-            + HasCurrentTestcase<I>
-            + HasSolutions<I>
-            + Stoppable
-            + HasMetadata
-            + HasExecutions
-            + HasLastReportTime
-            + MaybeHasClientPerfMonitor
-            + HasCurrentCorpusId
-            + HasCorpus<I>,
-        MT: Monitor,
+        B: LaunchableEventManager<I, S>,
+        CF: FnOnce(Option<S>, B::Manager, ClientDescription) -> Result<(), Error>,
     {
-        self.launch_with_hooks(tuple_list!())
-    }
-
-    /// Set the `run_client` callback
-    pub fn run_client<CF2>(self, run_client: CF2) -> Launcher<'a, CF2, MT, SP> {
-        Launcher {
-            shmem_provider: self.shmem_provider,
-            monitor: self.monitor,
-            configuration: self.configuration,
-            run_client: Some(run_client),
-            broker_port: self.broker_port,
-            cores: self.cores,
-            overcommit: self.overcommit,
+        match self.spawn_mode {
             #[cfg(unix)]
-            stdout_file: self.stdout_file,
-            launch_delay: self.launch_delay,
-            #[cfg(unix)]
-            opened_stdout_file: self.opened_stdout_file,
-            #[cfg(unix)]
-            stderr_file: self.stderr_file,
-            #[cfg(unix)]
-            opened_stderr_file: self.opened_stderr_file,
-            remote_broker_addr: self.remote_broker_addr,
-            #[cfg(all(unix, feature = "multi_machine"))]
-            multi_machine_node_descriptor: self.multi_machine_node_descriptor,
-            spawn_broker: self.spawn_broker,
-            serialize_state: self.serialize_state,
-            page_retention: self.page_retention,
-            #[cfg(unix)]
-            fork: self.fork,
+            SpawnMode::Fork => self.launch_fork(backend, run_client),
+            SpawnMode::Spawn => self.launch_spawn(backend, run_client),
         }
     }
 
-    /// Launch the broker and the clients and fuzz with a user-supplied hook
-    pub fn launch_with_hooks<EMH, I, S>(self, hooks: EMH) -> Result<(), Error>
+    fn validate_common<B, I, S>(&self, backend: &B) -> Result<(), Error>
     where
-        CF: FnOnce(
-            Option<S>,
-            LlmpRestartingEventManager<EMH, I, S, SP::ShMem, SP>,
-            ClientDescription,
-        ) -> Result<(), Error>,
-        EMH: EventManagerHooksTuple<I, S> + Clone + Copy,
-        I: DeserializeOwned + Input,
-        S: DeserializeOwned
-            + Serialize
-            + HasCurrentStageId
-            + HasImported
-            + HasCurrentTestcase<I>
-            + HasSolutions<I>
-            + Stoppable
-            + HasMetadata
-            + HasExecutions
-            + HasLastReportTime
-            + MaybeHasClientPerfMonitor
-            + HasCurrentCorpusId
-            + HasCorpus<I>,
+        B: LaunchableEventManager<I, S>,
     {
-        if self.spawn_broker {
-            self.page_retention.validate_for_tcp_broker()?;
-        }
-        let spawn_mgr = |launcher: &Self,
-                         client_description: Option<ClientDescription>,
-                         monitor: Option<MT>| {
-            if let Some(client_description) = client_description {
-                crate::events::llmp::setup_restarting_mgr_llmp_with_retention(
-                    launcher.shmem_provider.clone(),
-                    launcher.configuration,
-                    None::<MT>, // monitor
-                    launcher.broker_port,
-                    ManagerKind::Client { client_description },
-                    None, // exit_cleanly_after
-                    launcher.serialize_state,
-                    hooks,
-                    launcher.page_retention,
-                )
-            } else {
-                crate::events::llmp::setup_restarting_mgr_llmp_with_retention(
-                    launcher.shmem_provider.clone(),
-                    launcher.configuration,
-                    monitor,
-                    launcher.broker_port,
-                    ManagerKind::Broker,
-                    Some(NonZeroUsize::try_from(launcher.cores.ids.len()).unwrap()),
-                    launcher.serialize_state,
-                    hooks,
-                    launcher.page_retention,
-                )
-            }
-        };
-
-        self.launch_with_manager(spawn_mgr)
-    }
-
-    /// Launch the broker and the clients and fuzz with a user-supplied hook
-    #[cfg(feature = "tcp_manager")]
-    pub fn launch_tcp<EMH, I, S>(self, hooks: EMH) -> Result<(), Error>
-    where
-        CF: FnOnce(
-            Option<S>,
-            crate::events::tcp::TcpRestartingEventManager<EMH, I, S, SP>,
-            ClientDescription,
-        ) -> Result<(), Error>,
-        EMH: EventManagerHooksTuple<I, S> + Clone + Copy,
-        I: Input,
-        S: DeserializeOwned
-            + Serialize
-            + HasExecutions
-            + HasMetadata
-            + HasImported
-            + HasSolutions<I>
-            + HasCurrentTestcase<I>
-            + Stoppable
-            + HasLastReportTime
-            + MaybeHasClientPerfMonitor
-            + HasCorpus<I>
-            + HasCurrentStageId,
-        MT: Monitor,
-    {
-        let spawn_mgr = |launcher: &Self,
-                         client_description: Option<ClientDescription>,
-                         monitor: Option<MT>| {
-            if let Some(client_description) = client_description {
-                crate::events::tcp::setup_restarting_mgr_tcp_internal(
-                    launcher.shmem_provider.clone(),
-                    launcher.configuration,
-                    None::<MT>, // monitor
-                    launcher.broker_port,
-                    crate::events::tcp::TcpManagerKind::Client {
-                        cpu_core: Some(client_description.core_id()),
-                    },
-                    None, // exit_cleanly_after
-                    launcher.serialize_state.on_restart(),
-                    hooks,
-                )
-            } else {
-                crate::events::tcp::setup_restarting_mgr_tcp_internal(
-                    launcher.shmem_provider.clone(),
-                    launcher.configuration,
-                    monitor,
-                    launcher.broker_port,
-                    crate::events::tcp::TcpManagerKind::Broker,
-                    Some(NonZeroUsize::try_from(launcher.cores.ids.len()).unwrap()),
-                    launcher.serialize_state.on_restart(),
-                    hooks,
-                )
-            }
-        };
-
-        self.launch_with_manager(spawn_mgr)
-    }
-
-    /// Launch the broker and the clients and fuzz with a user-supplied manager creator
-    #[expect(clippy::too_many_lines, clippy::match_wild_err_arm)]
-    pub fn launch_with_manager<EM, F, S>(mut self, mut spawn_mgr: F) -> Result<(), Error>
-    where
-        F: FnMut(&Self, Option<ClientDescription>, Option<MT>) -> Result<(Option<S>, EM), Error>,
-        CF: FnOnce(Option<S>, EM, ClientDescription) -> Result<(), Error>,
-    {
-        #[cfg(unix)]
-        if self.fork {
-            if self.cores.ids.is_empty() {
-                return Err(Error::illegal_argument(
-                    "No cores to spawn on given, cannot launch anything.",
-                ));
-            }
-
-            if self.run_client.is_none() {
-                return Err(Error::illegal_argument(
-                    "No client callback provided".to_string(),
-                ));
-            }
-
-            let core_ids = get_core_ids()?;
-            let mut handles = vec![];
-
-            log::info!("spawning on cores: {:?}", self.cores);
-
-            self.opened_stdout_file = self
-                .stdout_file
-                .map(|filename| File::create(filename).unwrap());
-            self.opened_stderr_file = self
-                .stderr_file
-                .map(|filename| File::create(filename).unwrap());
-
-            let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
-
-            // Spawn clients
-            let mut index = 0_usize;
-            for bind_to in core_ids {
-                if self.cores.ids.contains(&bind_to) {
-                    for overcommit_id in 0..self.overcommit {
-                        index += 1;
-                        self.shmem_provider.pre_fork()?;
-                        // # Safety
-                        // Fork is safe in general, apart from potential side effects to the OS and other threads
-                        match unsafe { fork() }? {
-                            ForkResult::Parent(child) => {
-                                self.shmem_provider.post_fork(false)?;
-                                handles.push(child.pid);
-                                log::info!(
-                                    "child spawned with id {index} and bound to core {bind_to:?}"
-                                );
-                            }
-                            ForkResult::Child => {
-                                // # Safety
-                                // A call to `getpid` is safe.
-                                log::info!("{:?} PostFork", unsafe { libc::getpid() });
-                                self.shmem_provider.post_fork(true)?;
-
-                                std::thread::sleep(Duration::from_millis(
-                                    index as u64 * self.launch_delay,
-                                ));
-
-                                bind_to.set_affinity()?;
-
-                                if !debug_output && let Some(file) = &self.opened_stdout_file {
-                                    // # Safety
-                                    // We assume the file descriptors are valid here
-                                    unsafe {
-                                        dup2(file.as_raw_fd(), libc::STDOUT_FILENO)?;
-                                        match &self.opened_stderr_file {
-                                            Some(stderr) => {
-                                                dup2(stderr.as_raw_fd(), libc::STDERR_FILENO)?;
-                                            }
-                                            _ => {
-                                                dup2(file.as_raw_fd(), libc::STDERR_FILENO)?;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let client_description =
-                                    ClientDescription::new(index, overcommit_id, bind_to);
-
-                                let (state, mgr) =
-                                    spawn_mgr(&self, Some(client_description.clone()), None)?;
-
-                                return (self.run_client.take().unwrap())(
-                                    state,
-                                    mgr,
-                                    client_description,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            if self.spawn_broker {
-                log::info!("I am broker!!.");
-                let monitor = self.monitor.take();
-                match spawn_mgr(&self, None, monitor) {
-                    Ok(_) => {}
-                    Err(Error::ShuttingDown) => {
-                        log::info!("Broker shutting down");
-                    }
-                    Err(e) => {
-                        log::error!("Broker exited with error: {e:?}");
-                    }
-                }
-            }
-
-            Self::wait_for_pids(&handles, self.spawn_broker);
-            return Ok(());
-        }
-
-        // spawn logic
-        let is_client = std::env::var(AFL_LAUNCHER_CLIENT);
-
-        let mut handles = match is_client {
-            Ok(core_conf) => {
-                let client_description = ClientDescription::from_safe_string(&core_conf);
-                // the actual client. do the fuzzing
-
-                client_description.core_id.set_affinity()?;
-
-                let (state, mgr) = spawn_mgr(&self, Some(client_description.clone()), None)?;
-
-                return (self.run_client.take().unwrap())(state, mgr, client_description);
-            }
-            Err(std::env::VarError::NotPresent) => {
-                // I am a broker
-                // before going to the broker loop, spawn n clients
-
-                if std::env::var(crate::events::restarting::ENV_FUZZER_SENDER).is_ok() {
-                    // We are the child of a restarting manager (e.g. the Broker child)
-                    // We should not spawn clients again, but just run the broker logic
-                    if self.spawn_broker {
-                        let monitor = self.monitor.take();
-                        match spawn_mgr(&self, None, monitor) {
-                            Ok(_) => {}
-                            Err(Error::ShuttingDown) => {
-                                log::info!("Broker shutting down");
-                            }
-                            Err(e) => {
-                                log::error!("Broker exited with error: {e:?}");
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-
-                let core_ids = get_core_ids().unwrap();
-                let mut handles = vec![];
-
-                log::info!("spawning on cores: {:?}", self.cores);
-
-                let debug_output = std::env::var("LIBAFL_DEBUG_OUTPUT").is_ok();
-                #[cfg(unix)]
-                {
-                    // Set own stdout and stderr as set by the user
-                    if !debug_output {
-                        let opened_stdout_file = self
-                            .stdout_file
-                            .map(|filename| File::create(filename).unwrap());
-                        let opened_stderr_file = self
-                            .stderr_file
-                            .map(|filename| File::create(filename).unwrap());
-                        if let Some(file) = opened_stdout_file {
-                            // # Safety
-                            // We assume the file descriptors are valid here
-                            unsafe {
-                                dup2(file.as_raw_fd(), libc::STDOUT_FILENO)?;
-                                if let Some(stderr) = opened_stderr_file {
-                                    dup2(stderr.as_raw_fd(), libc::STDERR_FILENO)?;
-                                } else {
-                                    dup2(file.as_raw_fd(), libc::STDERR_FILENO)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                //spawn clients
-                let mut index = 0;
-                for core_id in core_ids {
-                    if self.cores.ids.contains(&core_id) {
-                        for overcommit_i in 0..self.overcommit {
-                            index += 1;
-                            // Forward own stdio to child processes, if requested by user
-                            #[allow(unused_mut)] // mut only on certain cfgs
-                            let (mut stdout, mut stderr) = (Stdio::null(), Stdio::null());
-                            #[cfg(unix)]
-                            {
-                                if self.stdout_file.is_some() || self.stderr_file.is_some() {
-                                    stdout = Stdio::inherit();
-                                    stderr = Stdio::inherit();
-                                }
-                            }
-
-                            std::thread::sleep(Duration::from_millis(
-                                core_id.0 as u64 * self.launch_delay,
-                            ));
-
-                            let client_description =
-                                ClientDescription::new(index, overcommit_i, core_id);
-                            let mut child = startable_self()?;
-                            child.env(AFL_LAUNCHER_CLIENT, client_description.to_safe_string());
-                            let child = (if debug_output {
-                                &mut child
-                            } else {
-                                child.stdout(stdout);
-                                child.stderr(stderr)
-                            })
-                            .spawn()?;
-                            handles.push(child);
-                        }
-                    }
-                }
-                handles
-            }
-            Err(_) => panic!("Env variables are broken, received non-unicode!"),
-        };
-
-        // It's fine to check this after the client spawn loop - since we won't have spawned any clients...
-        // Doing it later means one less check in each spawned process.
         if self.cores.ids.is_empty() {
             return Err(Error::illegal_argument(
                 "No cores to spawn on given, cannot launch anything.",
             ));
         }
-
-        if self.spawn_broker {
-            log::info!("I am broker!!.");
-            let monitor = self.monitor.take();
-            spawn_mgr(&self, None, monitor)?;
+        if self.overcommit == 0 {
+            return Err(Error::illegal_argument(
+                "Overcommit count must be at least 1.",
+            ));
         }
+        backend.validate()
+    }
 
-        Self::wait_for_child_processes(&mut handles, self.spawn_broker);
-        Ok(())
+    fn selected_clients(&self) -> Result<alloc::vec::Vec<ClientDescription>, Error> {
+        let available = get_core_ids()?;
+        let mut clients = alloc::vec::Vec::new();
+        let mut index = 0_usize;
+        for core_id in available {
+            if self.cores.ids.contains(&core_id) {
+                for overcommit_id in 0..self.overcommit {
+                    index += 1;
+                    clients.push(ClientDescription::new(index, overcommit_id, core_id));
+                }
+            }
+        }
+        if clients.is_empty() {
+            return Err(Error::illegal_argument(
+                "None of the requested cores are available on this host.",
+            ));
+        }
+        Ok(clients)
     }
 
     #[cfg(unix)]
-    fn wait_for_pids(handles: &[i32], spawn_broker: bool) {
-        if spawn_broker {
-            // Broker exited. kill all clients and wait for them to avoid zombies.
-            for handle in handles {
-                // # Safety
-                // Normal libc call, no dereferences whatsoever
-                unsafe {
-                    libc::kill(*handle, libc::SIGINT);
+    fn open_output_files(&self) -> Result<(Option<File>, Option<File>), Error> {
+        let stdout = self.stdout_file.map(File::create).transpose()?;
+        let stderr = self.stderr_file.map(File::create).transpose()?;
+        Ok((stdout, stderr))
+    }
+
+    #[cfg(unix)]
+    fn redirect_stdio(stdout: Option<&File>, stderr: Option<&File>) -> Result<(), Error> {
+        if let Some(out) = stdout {
+            // SAFETY: `out` and optional `stderr` are open, valid file descriptors.
+            unsafe {
+                dup2(out.as_raw_fd(), libc::STDOUT_FILENO)?;
+                let err_fd = stderr.map_or(out.as_raw_fd(), AsRawFd::as_raw_fd);
+                dup2(err_fd, libc::STDERR_FILENO)?;
+            }
+        } else if let Some(err) = stderr {
+            // SAFETY: `err` is an open, valid file descriptor.
+            unsafe {
+                dup2(err.as_raw_fd(), libc::STDERR_FILENO)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_broker_and_log<B, I, S>(backend: B, expected_clients: NonZeroUsize) -> Result<(), Error>
+    where
+        B: LaunchableEventManager<I, S>,
+    {
+        log::info!("Running broker for {expected_clients} client(s).");
+        match backend.run_broker(expected_clients) {
+            Ok(()) => Ok(()),
+            Err(Error::ShuttingDown) => {
+                log::info!("Broker shutting down");
+                Ok(())
+            }
+            Err(err) => {
+                log::error!("Broker exited with error: {err:?}");
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn launch_fork<B, CF, I, S>(self, mut backend: B, run_client: CF) -> Result<(), Error>
+    where
+        B: LaunchableEventManager<I, S>,
+        CF: FnOnce(Option<S>, B::Manager, ClientDescription) -> Result<(), Error>,
+    {
+        self.validate_common(&backend)?;
+        let clients = self.selected_clients()?;
+        let expected_clients = NonZeroUsize::try_from(clients.len())
+            .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
+        let (opened_stdout, opened_stderr) = self.open_output_files()?;
+        let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
+        let spawn_broker = backend.spawns_broker();
+
+        log::info!(
+            "Spawning {expected_clients} client(s) on cores: {:?}",
+            self.cores
+        );
+        backend.prepare_launch()?;
+
+        let mut handles = alloc::vec::Vec::with_capacity(clients.len());
+        for client_description in clients {
+            backend.pre_fork()?;
+            // SAFETY: Callers invoke `Launcher::launch` before spawning worker threads, and
+            // `backend.pre_fork`/`post_fork` coordinate shared-memory state across the fork.
+            match unsafe { fork() }? {
+                ForkResult::Parent(child) => {
+                    backend.post_fork(false)?;
+                    handles.push(child.pid);
+                    log::info!(
+                        "Child spawned with id {} on core {:?}",
+                        client_description.id(),
+                        client_description.core_id()
+                    );
+                }
+                ForkResult::Child => {
+                    backend.post_fork(true)?;
+                    thread::sleep(Duration::from_millis(
+                        client_description.id() as u64 * self.launch_delay,
+                    ));
+                    client_description.core_id().set_affinity()?;
+                    if !debug_output {
+                        Self::redirect_stdio(opened_stdout.as_ref(), opened_stderr.as_ref())?;
+                    }
+                    let (state, mgr) =
+                        backend.build_client(&client_description, SpawnMode::Fork)?;
+                    return run_client(state, mgr, client_description);
                 }
             }
-            // Wait for all children to avoid zombie processes
-            for handle in handles {
+        }
+
+        let broker_res = if spawn_broker {
+            Self::run_broker_and_log(backend, expected_clients)
+        } else {
+            Ok(())
+        };
+        Self::wait_for_pids(&handles, spawn_broker);
+        broker_res
+    }
+
+    fn launch_spawn<B, CF, I, S>(self, mut backend: B, run_client: CF) -> Result<(), Error>
+    where
+        B: LaunchableEventManager<I, S>,
+        CF: FnOnce(Option<S>, B::Manager, ClientDescription) -> Result<(), Error>,
+    {
+        match std::env::var(AFL_LAUNCHER_CLIENT) {
+            Ok(core_conf) => {
+                let client_description = ClientDescription::try_from_safe_string(&core_conf)?;
+                client_description.core_id().set_affinity()?;
+                let (state, mgr) = backend.build_client(&client_description, SpawnMode::Spawn)?;
+                return run_client(state, mgr, client_description);
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(err) => {
+                return Err(Error::illegal_state(format!(
+                    "Failed to read {AFL_LAUNCHER_CLIENT}: {err}"
+                )));
+            }
+        }
+
+        self.validate_common(&backend)?;
+        let clients = self.selected_clients()?;
+        let expected_clients = NonZeroUsize::try_from(clients.len())
+            .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
+        let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
+        let spawn_broker = backend.spawns_broker();
+
+        log::info!(
+            "Spawning {expected_clients} client(s) on cores: {:?}",
+            self.cores
+        );
+        #[cfg(unix)]
+        let (opened_stdout, opened_stderr) = if debug_output {
+            (None, None)
+        } else {
+            self.open_output_files()?
+        };
+
+        backend.prepare_launch()?;
+
+        let mut handles = alloc::vec::Vec::with_capacity(clients.len());
+        for client_description in clients {
+            thread::sleep(Duration::from_millis(
+                client_description.id() as u64 * self.launch_delay,
+            ));
+            let mut cmd = startable_self()?;
+            cmd.env(AFL_LAUNCHER_CLIENT, client_description.to_safe_string());
+            if !debug_output {
+                #[cfg(unix)]
+                {
+                    let out = match &opened_stdout {
+                        Some(f) => Stdio::from(f.try_clone()?),
+                        None => Stdio::null(),
+                    };
+                    let err = match opened_stderr.as_ref().or(opened_stdout.as_ref()) {
+                        Some(f) => Stdio::from(f.try_clone()?),
+                        None => Stdio::null(),
+                    };
+                    cmd.stdout(out).stderr(err);
+                }
+                #[cfg(not(unix))]
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            handles.push(cmd.spawn()?);
+        }
+
+        let broker_res = if spawn_broker {
+            Self::run_broker_and_log(backend, expected_clients)
+        } else {
+            Ok(())
+        };
+        Self::wait_for_child_processes(&mut handles, spawn_broker);
+        broker_res
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pids(handles: &[libc::pid_t], kill_children: bool) {
+        if kill_children {
+            for &pid in handles {
+                // SAFETY: `pid` is a direct child process spawned by this launcher.
                 unsafe {
-                    libc::waitpid(*handle, core::ptr::null_mut(), 0);
+                    libc::kill(pid, libc::SIGINT);
+                }
+            }
+            for &pid in handles {
+                let status = waitpid_with_signals(pid);
+                if status != 0 && status != CTRL_C_EXIT {
+                    log::debug!("Client with pid {pid} exited with status {status}");
                 }
             }
         } else {
-            for handle in handles {
-                log::info!(
-                    "Not spawning broker (spawn_broker is false). Waiting for fuzzer children to exit..."
-                );
-                let status = libafl_bolts::os::waitpid_with_signals(*handle);
+            for &pid in handles {
+                log::info!("Waiting for client with pid {pid} to exit...");
+                let status = waitpid_with_signals(pid);
                 if status != 0 {
-                    if status == libafl_bolts::os::CTRL_C_EXIT {
-                        log::info!(
-                            "Client with pid {handle} exited with SIGINT/SIGTERM (graceful shutdown)"
-                        );
+                    if status == CTRL_C_EXIT {
+                        log::info!("Client with pid {pid} exited with SIGINT/SIGTERM");
                     } else {
-                        log::info!("Client with pid {handle} exited with status {status}");
+                        log::info!("Client with pid {pid} exited with status {status}");
                     }
                 }
             }
         }
     }
 
-    fn wait_for_child_processes(handles: &mut [std::process::Child], spawn_broker: bool) {
-        if spawn_broker {
+    fn wait_for_child_processes(handles: &mut [Child], kill_children: bool) {
+        if kill_children {
             for handle in &mut *handles {
-                let _ = handle.kill();
-                let _ = handle.wait();
+                if let Err(err) = handle.kill() {
+                    log::debug!("Failed to kill child process {}: {err}", handle.id());
+                }
+                if let Err(err) = handle.wait() {
+                    log::debug!("Failed to wait on child process {}: {err}", handle.id());
+                }
             }
         } else {
             for handle in &mut *handles {
-                let ecode = handle.wait();
-                if ecode.as_ref().is_ok_and(|e| !e.success()) {
-                    log::info!("Client with handle {handle:?} exited with {ecode:?}");
+                match handle.wait() {
+                    Ok(status) if !status.success() => {
+                        log::info!("Client with pid {} exited with {status}", handle.id());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("Failed to wait on child process {}: {err}", handle.id());
+                    }
                 }
             }
-        }
-    }
-
-    /// Launch the common broker logic
-    #[cfg(unix)]
-    pub fn launch_common_broker<I, S>(
-        self,
-        handles: &[libc::pid_t],
-        centralized_broker_port: Option<u16>,
-    ) -> Result<(), Error>
-    where
-        I: Input + Send + Sync + 'static,
-        S: DeserializeOwned + Serialize,
-        MT: Monitor + 'static,
-        SP: ShMemProvider + 'static,
-    {
-        let centralized = centralized_broker_port.map(|port| CentralizedBrokerConfig {
-            port,
-            page_retention: DEFAULT_BROKER_PAGE_RETENTION,
-        });
-        self.launch_common_broker_with_retention::<I>(handles, centralized)
-    }
-
-    #[cfg(unix)]
-    fn launch_common_broker_with_retention<I>(
-        mut self,
-        handles: &[libc::pid_t],
-        centralized: Option<CentralizedBrokerConfig>,
-    ) -> Result<(), Error>
-    where
-        I: Input + Send + Sync + 'static,
-        MT: Monitor + 'static,
-        SP: ShMemProvider + 'static,
-    {
-        // Create this after forks, to avoid problems with tokio runtime
-
-        // # Safety
-        // The `multi_machine_receiver_hook` needs messages to outlive the receiver.
-        // The underlying memory region for incoming messages lives longer than the async thread processing them.
-        #[cfg(feature = "multi_machine")]
-        let TcpMultiMachineHooks {
-            sender: multi_machine_sender_hook,
-            receiver: multi_machine_receiver_hook,
-        } = unsafe {
-            TcpMultiMachineHooks::builder()
-                .node_descriptor(self.multi_machine_node_descriptor.clone())
-                .build::<I>()?
-        };
-
-        let mut brokers = Brokers::new();
-        let exit_cleanly_after = NonZeroUsize::try_from(self.cores.ids.len()).unwrap();
-
-        // Add centralized broker
-        if let Some(centralized) = centralized {
-            brokers.add(Box::new({
-                #[cfg(feature = "multi_machine")]
-                let centralized_hooks = tuple_list!(
-                    CentralizedLlmpHook::<I>::new()?,
-                    multi_machine_receiver_hook,
-                );
-
-                #[cfg(not(feature = "multi_machine"))]
-                let centralized_hooks = tuple_list!(CentralizedLlmpHook::<I>::new()?);
-
-                let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
-                    self.shmem_provider.clone(),
-                    centralized_hooks,
-                    centralized.port,
-                    centralized.page_retention,
-                )?;
-                broker.set_exit_after(exit_cleanly_after);
-                broker
-            }));
-        }
-
-        #[cfg(feature = "multi_machine")]
-        assert!(
-            self.spawn_broker,
-            "Multi machine is not compatible with externally spawned brokers for now."
-        );
-
-        // If we should add another broker, add it to other brokers.
-        if self.spawn_broker {
-            log::info!("I am broker!!.");
-
-            #[cfg(not(feature = "multi_machine"))]
-            let llmp_hook = tuple_list!(StdLlmpEventHook::<I, MT>::new(
-                self.monitor
-                    .take()
-                    .expect("Monitor must be provided when spawning a broker")
-            )?);
-
-            #[cfg(feature = "multi_machine")]
-            let llmp_hook = tuple_list!(
-                StdLlmpEventHook::<I, MT>::new(
-                    self.monitor
-                        .take()
-                        .expect("Monitor must be provided when spawning a broker")
-                )?,
-                multi_machine_sender_hook,
-            );
-
-            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
-                self.shmem_provider.clone(),
-                llmp_hook,
-                self.broker_port,
-                self.page_retention,
-            )?;
-
-            if let Some(remote_broker_addr) = self.remote_broker_addr {
-                log::info!("B2b: Connecting to {remote_broker_addr:?}");
-                broker.inner_mut().connect_b2b(remote_broker_addr)?;
-            }
-
-            broker.set_exit_after(exit_cleanly_after);
-
-            brokers.add(Box::new(broker));
-        }
-        log::debug!("Broker has been initialized; pid {}.", std::process::id());
-
-        // Loop over all the brokers that should be polled
-        brokers.loop_with_timeouts(Duration::from_secs(30), Some(Duration::from_millis(5)));
-
-        #[cfg(feature = "llmp_debug")]
-        log::info!("The last client quit. Exiting.");
-
-        // Brokers exited. kill all clients and wait for them to avoid zombies.
-        for handle in handles {
-            unsafe {
-                libc::kill(*handle, libc::SIGINT);
-            }
-        }
-        // Wait for all children to avoid zombie processes
-        for handle in handles {
-            unsafe {
-                libc::waitpid(*handle, core::ptr::null_mut(), 0);
-            }
-        }
-
-        Err(Error::shutting_down())
-    }
-}
-
-/// The standard inner manager of centralized
-#[cfg(unix)]
-pub type StdCentralizedInnerMgr<I, S, SHM, SP> = LlmpRestartingEventManager<(), I, S, SHM, SP>;
-
-#[cfg(unix)]
-#[derive(Debug, Copy, Clone)]
-struct CentralizedBrokerConfig {
-    port: u16,
-    page_retention: PageRetention,
-}
-
-/// A launcher for centralized fuzzing
-#[cfg(unix)]
-pub struct CentralizedLauncher<'a, CF, MF, MT, SP> {
-    launcher: Launcher<'a, CF, MT, SP>,
-    main_run_client: Option<MF>,
-    centralized_broker_port: u16,
-    centralized_page_retention: PageRetention,
-}
-
-#[cfg(unix)]
-impl<CF, MF, MT, SP> Debug for CentralizedLauncher<'_, CF, MF, MT, SP> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CentralizedLauncher")
-            .field("launcher", &self.launcher)
-            .field("centralized_broker_port", &self.centralized_broker_port)
-            .field(
-                "centralized_page_retention",
-                &self.centralized_page_retention,
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(unix)]
-impl<'a> CentralizedLauncher<'a, (), (), (), ()> {
-    /// Create a builder for [`CentralizedLauncher`]
-    #[must_use]
-    pub fn builder() -> CentralizedLauncherBuilder<'a, (), (), (), ()> {
-        CentralizedLauncherBuilder::new()
-    }
-}
-
-#[cfg(unix)]
-impl<'a, CF, MF, MT, SP> CentralizedLauncher<'a, CF, MF, MT, SP>
-where
-    MT: Monitor + 'static,
-    SP: ShMemProvider + 'static,
-{
-    /// Launch a Centralized-based fuzzer
-    pub fn launch_centralized<I, S>(self) -> Result<(), Error>
-    where
-        I: Input + Send + Sync + 'static,
-        S: DeserializeOwned
-            + Serialize
-            + HasCurrentStageId
-            + HasImported
-            + HasCurrentTestcase<I>
-            + HasSolutions<I>
-            + Stoppable
-            + HasMetadata
-            + HasExecutions
-            + HasLastReportTime
-            + MaybeHasClientPerfMonitor
-            + HasCurrentCorpusId
-            + HasCorpus<I>,
-        CF: FnOnce(
-            Option<S>,
-            CentralizedEventManager<
-                StdCentralizedInnerMgr<I, S, SP::ShMem, SP>,
-                I,
-                S,
-                SP::ShMem,
-                SP,
-            >,
-            ClientDescription,
-        ) -> Result<(), Error>,
-        MF: FnOnce(
-            Option<S>,
-            CentralizedEventManager<
-                StdCentralizedInnerMgr<I, S, SP::ShMem, SP>,
-                I,
-                S,
-                SP::ShMem,
-                SP,
-            >,
-            ClientDescription,
-        ) -> Result<(), Error>,
-    {
-        let restarting_mgr_builder =
-            |launcher: &Launcher<'a, CF, MT, SP>, client_description: ClientDescription| {
-                // Fuzzer client. keeps retrying the connection to broker till the broker starts
-                crate::events::llmp::setup_restarting_mgr_llmp(
-                    launcher.shmem_provider.clone(),
-                    launcher.configuration,
-                    None::<MT>, // monitor
-                    launcher.broker_port,
-                    ManagerKind::Client { client_description },
-                    None, // exit_cleanly_after
-                    launcher.serialize_state,
-                    tuple_list!(),
-                )
-            };
-
-        self.launch_centralized_custom(restarting_mgr_builder, restarting_mgr_builder)
-    }
-
-    /// Launch a Centralized-based fuzzer.
-    /// - `main_inner_mgr_builder` will be called to build the inner manager of the main node.
-    /// - `secondary_inner_mgr_builder` will be called to build the inner manager of the secondary nodes.
-    pub fn launch_centralized_custom<EM, EMB, I, S>(
-        mut self,
-        main_inner_mgr_builder: EMB,
-        secondary_inner_mgr_builder: EMB,
-    ) -> Result<(), Error>
-    where
-        I: Input + Send + Sync + 'static,
-        S: DeserializeOwned
-            + Serialize
-            + HasCurrentStageId
-            + HasImported
-            + HasCurrentTestcase<I>
-            + HasSolutions<I>
-            + Stoppable
-            + HasMetadata
-            + HasExecutions
-            + HasLastReportTime
-            + MaybeHasClientPerfMonitor
-            + HasCurrentCorpusId
-            + HasCorpus<I>,
-        CF: FnOnce(
-            Option<S>,
-            CentralizedEventManager<EM, I, S, SP::ShMem, SP>,
-            ClientDescription,
-        ) -> Result<(), Error>,
-        EMB: FnOnce(&Launcher<'a, CF, MT, SP>, ClientDescription) -> Result<(Option<S>, EM), Error>,
-        MF: FnOnce(
-            Option<S>,
-            CentralizedEventManager<EM, I, S, SP::ShMem, SP>, // No broker_hooks for centralized EM
-            ClientDescription,
-        ) -> Result<(), Error>,
-    {
-        if !self.launcher.fork {
-            return Err(Error::illegal_argument(
-                "CentralizedLauncher only supports fork-based spawning.",
-            ));
-        }
-        if self.launcher.spawn_broker {
-            self.launcher.page_retention.validate_for_tcp_broker()?;
-            self.centralized_page_retention.validate_for_tcp_broker()?;
-        }
-
-        let mut main_inner_mgr_builder = Some(main_inner_mgr_builder);
-        let mut secondary_inner_mgr_builder = Some(secondary_inner_mgr_builder);
-
-        // We need to wrap the run_client to handle the different types of clients (main vs secondary)
-        let main_run_client = self.main_run_client.take().unwrap();
-        let secondary_run_client = self.launcher.run_client.take().unwrap();
-
-        let unified_run_client = move |state: Option<S>,
-                                       mgr: CentralizedEventManager<EM, I, S, SP::ShMem, SP>,
-                                       client_description: ClientDescription|
-              -> Result<(), Error> {
-            if client_description.id() == 1 {
-                main_run_client(state, mgr, client_description)
-            } else {
-                secondary_run_client(state, mgr, client_description)
-            }
-        };
-
-        let launcher = self.launcher.run_client(unified_run_client);
-
-        let spawn_mgr = |launcher: &Launcher<'a, _, MT, SP>,
-                         client_description: Option<ClientDescription>,
-                         monitor: Option<MT>| {
-            // Reconstruct the launcher with the original CF type to satisfy the builder signature
-            // This is safe because we are in the same module and have access to private fields.
-            // We set run_client to None as it was taken out earlier.
-            let old_launcher: Launcher<'a, CF, MT, SP> = Launcher {
-                shmem_provider: launcher.shmem_provider.clone(),
-                monitor,
-                configuration: launcher.configuration,
-                run_client: None::<CF>,
-                broker_port: launcher.broker_port,
-                cores: launcher.cores,
-                overcommit: launcher.overcommit,
-                #[cfg(unix)]
-                stdout_file: launcher.stdout_file,
-                launch_delay: launcher.launch_delay,
-                #[cfg(unix)]
-                opened_stdout_file: launcher
-                    .opened_stdout_file
-                    .as_ref()
-                    .map(|f| f.try_clone().unwrap()),
-                #[cfg(unix)]
-                stderr_file: launcher.stderr_file,
-                #[cfg(unix)]
-                opened_stderr_file: launcher
-                    .opened_stderr_file
-                    .as_ref()
-                    .map(|f| f.try_clone().unwrap()),
-                remote_broker_addr: launcher.remote_broker_addr,
-                #[cfg(all(unix, feature = "multi_machine"))]
-                multi_machine_node_descriptor: launcher.multi_machine_node_descriptor.clone(),
-                spawn_broker: launcher.spawn_broker,
-                serialize_state: launcher.serialize_state,
-                page_retention: launcher.page_retention,
-                #[cfg(unix)]
-                fork: launcher.fork,
-            };
-
-            if let Some(client_description) = client_description {
-                if client_description.id() == 1 {
-                    let (state, mgr) = main_inner_mgr_builder.take().unwrap()(
-                        &old_launcher,
-                        client_description.clone(),
-                    )?;
-
-                    let mut centralized_event_manager_builder = CentralizedEventManager::builder();
-                    centralized_event_manager_builder =
-                        centralized_event_manager_builder.is_main(true);
-
-                    let c_mgr = centralized_event_manager_builder.build_on_port(
-                        mgr,
-                        launcher.shmem_provider.clone(),
-                        self.centralized_broker_port,
-                    )?;
-
-                    Ok((state, c_mgr))
-                } else {
-                    let (state, mgr) = secondary_inner_mgr_builder.take().unwrap()(
-                        &old_launcher,
-                        client_description.clone(),
-                    )?;
-
-                    let centralized_builder = CentralizedEventManager::builder();
-
-                    let c_mgr = centralized_builder.build_on_port(
-                        mgr,
-                        launcher.shmem_provider.clone(),
-                        self.centralized_broker_port,
-                    )?;
-
-                    Ok((state, c_mgr))
-                }
-            } else {
-                // We are the broker
-                let centralized = CentralizedBrokerConfig {
-                    port: self.centralized_broker_port,
-                    page_retention: self.centralized_page_retention,
-                };
-                old_launcher.launch_common_broker_with_retention::<I>(
-                    &[], // The launcher will clean up the handles
-                    Some(centralized),
-                )?;
-                Err(Error::shutting_down())
-            }
-        };
-
-        // Force shmem server startup in the parent process before forking
-        // This prevents a race condition where multiple children try to start the server.
-        // We keep the shmem alive to ensure the server stays running.
-        let _dummy_shmem = launcher.shmem_provider.clone().new_shmem(4096)?;
-
-        launcher.launch_with_manager(spawn_mgr)
-    }
-}
-
-/// The builder for [`CentralizedLauncher`]
-#[cfg(unix)]
-#[derive(Debug)]
-pub struct CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
-    builder: LauncherBuilder<'a, CF, MT, SP>,
-    main_run_client: Option<MF>,
-    centralized_broker_port: u16,
-    centralized_page_retention: PageRetention,
-}
-
-#[cfg(unix)]
-impl CentralizedLauncherBuilder<'_, (), (), (), ()> {
-    /// Create a new builder
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            builder: LauncherBuilder::new(),
-            main_run_client: None,
-            centralized_broker_port: 1338,
-            centralized_page_retention: DEFAULT_BROKER_PAGE_RETENTION,
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Default for CentralizedLauncherBuilder<'_, (), (), (), ()> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(unix)]
-impl<'a, CF, MF, MT, SP> CentralizedLauncherBuilder<'a, CF, MF, MT, SP> {
-    /// The `ShmemProvider` to use
-    #[must_use]
-    pub fn shmem_provider<NewSP>(
-        self,
-        shmem_provider: NewSP,
-    ) -> CentralizedLauncherBuilder<'a, CF, MF, MT, NewSP> {
-        CentralizedLauncherBuilder {
-            builder: self.builder.shmem_provider(shmem_provider),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-            centralized_page_retention: self.centralized_page_retention,
-        }
-    }
-
-    /// The monitor instance to use
-    #[must_use]
-    pub fn monitor<NewMT>(
-        self,
-        monitor: NewMT,
-    ) -> CentralizedLauncherBuilder<'a, CF, MF, NewMT, SP> {
-        CentralizedLauncherBuilder {
-            builder: self.builder.monitor(monitor),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-            centralized_page_retention: self.centralized_page_retention,
-        }
-    }
-
-    /// The configuration
-    #[must_use]
-    pub fn configuration(mut self, configuration: EventConfig) -> Self {
-        self.builder = self.builder.configuration(configuration);
-        self
-    }
-
-    /// The 'main' function to run for each client forked. This probably shouldn't return
-    #[must_use]
-    pub fn run_client<CF2>(
-        self,
-        run_client: CF2,
-    ) -> CentralizedLauncherBuilder<'a, CF2, MF, MT, SP> {
-        CentralizedLauncherBuilder {
-            builder: self.builder.run_client(run_client),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-            centralized_page_retention: self.centralized_page_retention,
-        }
-    }
-
-    /// The 'main' function to run for each client forked. This should not return.
-    #[must_use]
-    pub fn secondary_run_client<CF2>(
-        self,
-        run_client: CF2,
-    ) -> CentralizedLauncherBuilder<'a, CF2, MF, MT, SP> {
-        self.run_client(run_client)
-    }
-
-    /// The 'main' function to run for the main evaluator node.
-    #[must_use]
-    pub fn main_run_client<NewMF>(
-        self,
-        main_run_client: NewMF,
-    ) -> CentralizedLauncherBuilder<'a, CF, NewMF, MT, SP> {
-        CentralizedLauncherBuilder {
-            builder: self.builder,
-            main_run_client: Some(main_run_client),
-            centralized_broker_port: self.centralized_broker_port,
-            centralized_page_retention: self.centralized_page_retention,
-        }
-    }
-
-    /// The broker port to use
-    #[must_use]
-    pub fn broker_port(mut self, broker_port: u16) -> Self {
-        self.builder = self.builder.broker_port(broker_port);
-        self
-    }
-
-    /// The centralized broker port to use
-    #[must_use]
-    pub fn centralized_broker_port(mut self, centralized_broker_port: u16) -> Self {
-        self.centralized_broker_port = centralized_broker_port;
-        self
-    }
-
-    /// Set the broadcast [`PageRetention`] policy for the main LLMP broker.
-    ///
-    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. [`PageRetention::PruneWhenDrained`] is
-    /// rejected for TCP-listening brokers.
-    #[must_use]
-    pub fn page_retention(mut self, page_retention: PageRetention) -> Self {
-        self.builder = self.builder.page_retention(page_retention);
-        self
-    }
-
-    /// Set the broadcast [`PageRetention`] policy for the centralized LLMP broker.
-    ///
-    /// Defaults to [`DEFAULT_BROKER_PAGE_RETENTION`]. Pass [`PageRetention::KeepForever`] if
-    /// forwarded testcases and stop events must never be skipped even when the main evaluator
-    /// stalls past the TTL. [`PageRetention::PruneWhenDrained`] is rejected for TCP-listening
-    /// brokers.
-    #[must_use]
-    pub fn centralized_page_retention(mut self, page_retention: PageRetention) -> Self {
-        self.centralized_page_retention = page_retention;
-        self
-    }
-
-    /// The list of cores to run on
-    #[must_use]
-    pub fn cores(mut self, cores: &'a Cores) -> Self {
-        self.builder = self.builder.cores(cores);
-        self
-    }
-
-    /// The number of clients to spawn on each core
-    #[must_use]
-    pub fn overcommit(mut self, overcommit: usize) -> Self {
-        self.builder = self.builder.overcommit(overcommit);
-        self
-    }
-
-    /// A file name to write all client output to
-    #[must_use]
-    pub fn stdout_file(mut self, stdout_file: Option<&'a str>) -> Self {
-        self.builder = self.builder.stdout_file(stdout_file);
-        self
-    }
-
-    /// The time in milliseconds to delay between child launches
-    #[must_use]
-    pub fn launch_delay(mut self, launch_delay: u64) -> Self {
-        self.builder = self.builder.launch_delay(launch_delay);
-        self
-    }
-
-    /// A file name to write all client stderr output to
-    #[must_use]
-    pub fn stderr_file(mut self, stderr_file: Option<&'a str>) -> Self {
-        self.builder = self.builder.stderr_file(stderr_file);
-        self
-    }
-
-    /// The `ip:port` address of another broker to connect our new broker to for multi-machine
-    #[must_use]
-    pub fn remote_broker_addr(mut self, remote_broker_addr: Option<SocketAddr>) -> Self {
-        self.builder = self.builder.remote_broker_addr(remote_broker_addr);
-        self
-    }
-
-    /// The node descriptor for multi-machine clusters
-    #[cfg(feature = "multi_machine")]
-    #[must_use]
-    pub fn multi_machine_node_descriptor(
-        mut self,
-        multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
-    ) -> Self {
-        self.builder = self
-            .builder
-            .multi_machine_node_descriptor(multi_machine_node_descriptor);
-        self
-    }
-
-    /// If this launcher should spawn a new `broker`
-    #[must_use]
-    pub fn spawn_broker(mut self, spawn_broker: bool) -> Self {
-        self.builder = self.builder.spawn_broker(spawn_broker);
-        self
-    }
-
-    /// Tell the manager to serialize or not the state on restart
-    #[must_use]
-    pub fn serialize_state(mut self, serialize_state: ShouldSaveState) -> Self {
-        self.builder = self.builder.serialize_state(serialize_state);
-        self
-    }
-
-    /// If this launcher should use `fork` to spawn a new instance.
-    #[must_use]
-    pub fn fork(mut self, fork: bool) -> Self {
-        self.builder = self.builder.fork(fork);
-        self
-    }
-
-    /// Build the launcher
-    pub fn build(self) -> CentralizedLauncher<'a, CF, MF, MT, SP> {
-        CentralizedLauncher {
-            launcher: self.builder.build(),
-            main_run_client: self.main_run_client,
-            centralized_broker_port: self.centralized_broker_port,
-            centralized_page_retention: self.centralized_page_retention,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use libafl_bolts::{
-        core_affinity::Cores,
-        shmem::{ShMemProvider, StdShMemProvider},
-    };
+    use libafl_bolts::core_affinity::CoreId;
 
-    use crate::{
-        events::{NopEventManager, SendExiting, launcher::Launcher},
-        inputs::BytesInput,
-        state::NopState,
-    };
+    use super::ClientDescription;
 
     #[test]
-    fn test_launch_with_manager() {
-        let shmem_provider = StdShMemProvider::new().unwrap();
-        let mon = crate::monitors::SimpleMonitor::new(|s| println!("{s}"));
-        let cores = Cores::from(vec![0]);
-
-        let launcher = Launcher::builder()
-            .shmem_provider(shmem_provider)
-            .configuration(crate::events::EventConfig::AlwaysUnique)
-            .monitor(mon)
-            .run_client(
-                |_state: Option<NopState<BytesInput>>, mut mgr: NopEventManager, _client_id| {
-                    println!("I am a client");
-                    mgr.send_exiting()?;
-                    Ok(())
-                },
-            )
-            .cores(&cores)
-            .broker_port(1337);
-
-        #[cfg(unix)]
-        let launcher = launcher.stdout_file(Some("/dev/null"));
-
-        let launcher = launcher.build();
-
-        launcher
-            .launch_with_manager(|_launcher, _desc, _monitor| {
-                println!("Manager creator called");
-                let mgr = NopEventManager::new();
-                let state: NopState<BytesInput> = NopState::new();
-                Ok((Some(state), mgr))
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn test_launcher_page_retention_validation_and_defaults() {
-        use core::time::Duration;
-
-        use libafl_bolts::{
-            llmp::{PageRetention, UnlinkPolicy},
-            rands::StdRand,
-        };
-
-        use crate::{
-            corpus::InMemoryCorpus,
-            events::{EventConfig, launcher::DEFAULT_BROKER_PAGE_RETENTION},
-            monitors::NopMonitor,
-            state::StdState,
-        };
-
-        type TestState =
-            StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
-
-        let sp = StdShMemProvider::new().unwrap();
-        let cores = Cores::from(vec![0]);
-        let valid_unlink = PageRetention::UnlinkAfter(
-            UnlinkPolicy::new(Duration::from_secs(60)).with_max_retained_pages(Some(2)),
-        );
-        let invalid_unlink = PageRetention::UnlinkAfter(
-            UnlinkPolicy::new(Duration::from_secs(60))
-                .with_min_retained_pages(3)
-                .with_max_retained_pages(Some(1)),
-        );
-
-        let default_launcher = Launcher::builder()
-            .shmem_provider(sp.clone())
-            .configuration(EventConfig::AlwaysUnique)
-            .monitor(NopMonitor::new())
-            .cores(&cores)
-            .build();
-        assert!(
-            DEFAULT_BROKER_PAGE_RETENTION
-                .validate_for_tcp_broker()
-                .is_ok()
-        );
+    fn client_description_roundtrip_and_validation() {
+        let desc = ClientDescription::new(3, 1, CoreId(7));
+        let encoded = desc.to_safe_string();
+        assert_eq!(encoded, "3_1_7");
         assert_eq!(
-            default_launcher.page_retention,
-            DEFAULT_BROKER_PAGE_RETENTION
+            ClientDescription::try_from_safe_string(&encoded).unwrap(),
+            desc
         );
-
-        let configured_launcher = Launcher::builder()
-            .shmem_provider(sp.clone())
-            .configuration(EventConfig::AlwaysUnique)
-            .monitor(NopMonitor::new())
-            .cores(&cores)
-            .page_retention(valid_unlink)
-            .build();
-        assert_eq!(configured_launcher.page_retention, valid_unlink);
-
-        for bad in [PageRetention::PruneWhenDrained, invalid_unlink] {
-            let res = Launcher::builder()
-                .shmem_provider(sp.clone())
-                .configuration(EventConfig::AlwaysUnique)
-                .monitor(NopMonitor::new())
-                .run_client(|_state: Option<TestState>, _mgr, _desc| {
-                    panic!("client must not spawn when page_retention is invalid")
-                })
-                .cores(&cores)
-                .page_retention(bad)
-                .build()
-                .launch();
-            assert!(res.is_err());
-        }
-
-        #[cfg(unix)]
-        {
-            use crate::events::launcher::CentralizedLauncher;
-
-            let default_centralized = CentralizedLauncher::builder()
-                .shmem_provider(sp.clone())
-                .configuration(EventConfig::AlwaysUnique)
-                .monitor(NopMonitor::new())
-                .cores(&cores)
-                .build();
-            assert_eq!(
-                default_centralized.launcher.page_retention,
-                DEFAULT_BROKER_PAGE_RETENTION
-            );
-            assert_eq!(
-                default_centralized.centralized_page_retention,
-                DEFAULT_BROKER_PAGE_RETENTION
-            );
-
-            let configured_centralized = CentralizedLauncher::builder()
-                .shmem_provider(sp.clone())
-                .configuration(EventConfig::AlwaysUnique)
-                .monitor(NopMonitor::new())
-                .cores(&cores)
-                .page_retention(valid_unlink)
-                .centralized_page_retention(valid_unlink)
-                .build();
-            assert_eq!(configured_centralized.launcher.page_retention, valid_unlink);
-            assert_eq!(
-                configured_centralized.centralized_page_retention,
-                valid_unlink
-            );
-
-            for bad in [PageRetention::PruneWhenDrained, invalid_unlink] {
-                let res = CentralizedLauncher::builder()
-                    .shmem_provider(sp.clone())
-                    .configuration(EventConfig::AlwaysUnique)
-                    .monitor(NopMonitor::new())
-                    .run_client(|_state: Option<TestState>, _mgr, _desc| {
-                        panic!("secondary must not spawn when retention is invalid")
-                    })
-                    .main_run_client(|_state: Option<TestState>, _mgr, _desc| {
-                        panic!("main must not spawn when retention is invalid")
-                    })
-                    .cores(&cores)
-                    .centralized_page_retention(bad)
-                    .build()
-                    .launch_centralized();
-                assert!(res.is_err());
-
-                let res_main = CentralizedLauncher::builder()
-                    .shmem_provider(sp.clone())
-                    .configuration(EventConfig::AlwaysUnique)
-                    .monitor(NopMonitor::new())
-                    .run_client(|_state: Option<TestState>, _mgr, _desc| {
-                        panic!("secondary must not spawn when retention is invalid")
-                    })
-                    .main_run_client(|_state: Option<TestState>, _mgr, _desc| {
-                        panic!("main must not spawn when retention is invalid")
-                    })
-                    .cores(&cores)
-                    .page_retention(bad)
-                    .build()
-                    .launch_centralized();
-                assert!(res_main.is_err());
-            }
-        }
+        assert!(ClientDescription::try_from_safe_string("3_1").is_err());
+        assert!(ClientDescription::try_from_safe_string("3_1_7_9").is_err());
+        assert!(ClientDescription::try_from_safe_string("3_x_7").is_err());
     }
 }

@@ -9,9 +9,7 @@ use libafl_bolts::ClientId;
 #[cfg(feature = "std")]
 use libafl_bolts::shmem::ShMemProvider;
 #[cfg(feature = "std")]
-use serde::Serialize;
-#[cfg(feature = "std")]
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{AwaitRestartSafe, EventWithStats, ProgressReporter, std_on_restart};
 use crate::{
@@ -27,16 +25,13 @@ use crate::{
 };
 #[cfg(feature = "std")]
 use crate::{
-    events::RestartingMgr,
+    events::{
+        RestartableEventManager, RestartingMgr, Restorable,
+        launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
+    },
     monitors::{SimplePrintingMonitor, stats::ClientStats},
     state::HasSolutions,
 };
-
-/// The llmp connection from the actual fuzzer to the process supervising it
-const _ENV_FUZZER_SENDER: &str = "_AFL_ENV_FUZZER_SENDER";
-const _ENV_FUZZER_RECEIVER: &str = "_AFL_ENV_FUZZER_RECEIVER";
-/// The llmp (2 way) connection from a fuzzer to the broker (broadcasting all other fuzzer messages)
-const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT";
 
 /// A simple, single-threaded event manager that just logs
 pub struct SimpleEventManager<I, MT, S> {
@@ -280,25 +275,63 @@ where
 pub type SimpleRestartingEventManager<I, MT, S, SP> =
     crate::events::RestartingEventManager<SimpleEventManager<I, MT, S>, SP>;
 
+/// Saved monitor statistics needed to keep [`SimpleEventManager`] timings continuous across restarts.
 #[cfg(feature = "std")]
-impl<I, MT, S, SP> crate::events::Restorable<S, SP> for SimpleEventManager<I, MT, S>
-where
-    I: Debug,
-    MT: Monitor,
-    S: HasCurrentStageId + Serialize,
-    SP: ShMemProvider,
-{
-    type RestartState = (Duration, HashMap<ClientId, ClientStats>);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimpleRestartState {
+    start_time: Duration,
+    client_stats: HashMap<ClientId, ClientStats>,
+}
 
-    fn on_restart(&mut self, state: &mut S) -> Result<(bool, Self::RestartState), Error> {
-        state.on_restart()?;
+#[cfg(feature = "std")]
+impl<I, MT, S> Restorable for SimpleEventManager<I, MT, S> {
+    type RestartState = SimpleRestartState;
 
-        let inner_state = (
-            self.client_stats_manager.start_time(),
-            self.client_stats_manager.client_stats().clone(),
-        );
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        Ok(SimpleRestartState {
+            start_time: self.client_stats_manager.start_time(),
+            client_stats: self.client_stats_manager.client_stats().clone(),
+        })
+    }
+}
 
-        Ok((true, inner_state))
+#[cfg(feature = "std")]
+impl<I, MT, S> SimpleEventManager<I, MT, S> {
+    /// Wrap this event manager in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+    #[must_use]
+    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+        RestartingMgr::builder()
+            .inner(self)
+            .shmem_provider(shmem_provider)
+            .build()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<I, MT, S> LaunchableEventManager<I, S> for SimpleEventManager<I, MT, S> {
+    type Manager = Self;
+
+    fn build_client(
+        self,
+        _client: &ClientDescription,
+        _spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error> {
+        Ok((None, self))
+    }
+}
+
+#[cfg(feature = "std")]
+impl<I, MT, S> RestartableEventManager<I, S> for SimpleEventManager<I, MT, S> {
+    fn build_restarting_client(
+        mut self,
+        restart_state: Option<SimpleRestartState>,
+    ) -> Result<Self::Manager, Error> {
+        if let Some(saved) = restart_state {
+            self.client_stats_manager.set_start_time(saved.start_time);
+            self.client_stats_manager
+                .update_all_client_stats(saved.client_stats);
+        }
+        Ok(self)
     }
 }
 
@@ -311,66 +344,27 @@ where
     SP: ShMemProvider,
 {
     /// Launch the simple restarting manager.
-    /// This `EventManager` is simple and single threaded,
-    /// but can still used shared maps to recover from crashes and timeouts.
     ///
-    /// # Arguments
-    ///
-    /// * `monitor` - The monitor to use for the event manager.
-    /// * `shmem_provider` - The shared memory provider to use for the event manager.
-    /// * `use_fork` - Whether to use fork to spawn child processes (on Unix only)
-    ///   or to spawn the binary again with the same parameters.
+    /// This [`SimpleEventManager`] wrapper is single-threaded and uses shared memory to recover
+    /// from crashes and timeouts.
     pub fn launch(
         monitor: MT,
         shmem_provider: &mut SP,
-        _use_fork: bool,
+        #[cfg(unix)] use_fork: bool,
+        #[cfg(not(unix))] _use_fork: bool,
     ) -> Result<(Option<S>, Self), Error>
     where
         S: DeserializeOwned + Serialize + HasSolutions<I> + HasCurrentStageId,
         MT: Debug,
     {
-        // We start ourself as child process to actually fuzz
-        let mut restarting_mgr = RestartingMgr::new(shmem_provider.clone());
         #[cfg(unix)]
-        restarting_mgr.fork(_use_fork);
+        let spawn_mode = SpawnMode::from_fork(use_fork);
+        #[cfg(not(unix))]
+        let spawn_mode = SpawnMode::Spawn;
 
-        restarting_mgr.launch(|mut staterestorer, _new_shmem_provider, _core_id| {
-            // If we're restarting, deserialize the old state.
-            let (state, mgr) = match staterestorer
-                .restore::<(Option<S>, (Duration, HashMap<ClientId, ClientStats>))>()?
-            {
-                None => {
-                    log::info!("First run. Let's set it all up");
-                    // Mgr to send and receive msgs from/to all other fuzzer instances
-                    (
-                        None::<S>,
-                        SimpleRestartingEventManager::new(
-                            SimpleEventManager::<I, MT, S>::new(monitor),
-                            staterestorer,
-                        ),
-                    )
-                }
-                // Restoring from a previous run, deserialize state and corpus.
-                Some((state_opt, (start_time, clients_stats))) => {
-                    log::info!("Subsequent run. Loaded previous state.");
-                    // We reset the staterestorer, the next staterestorer and receiver (after crash) will reuse the page from the initial message.
-                    staterestorer.reset();
-
-                    // reload the state of the monitor to display the correct stats after restarts
-                    let mut inner = SimpleEventManager::<I, MT, S>::new(monitor);
-                    inner.client_stats_manager.set_start_time(start_time);
-                    inner
-                        .client_stats_manager
-                        .update_all_client_stats(clients_stats);
-
-                    (
-                        state_opt,
-                        SimpleRestartingEventManager::new(inner, staterestorer),
-                    )
-                }
-            };
-
-            Ok((state, mgr))
-        })
+        SimpleEventManager::new(monitor)
+            .restarting(shmem_provider.clone())
+            .spawn_mode(spawn_mode)
+            .launch()
     }
 }

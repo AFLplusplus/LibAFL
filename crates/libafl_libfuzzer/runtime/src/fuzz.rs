@@ -22,7 +22,7 @@ use libafl::{
 };
 #[cfg(unix)]
 use libafl::{
-    events::{EventConfig, SimpleRestartingEventManager, launcher::Launcher},
+    events::{EventConfig, LlmpEventManager, SimpleRestartingEventManager, launcher::Launcher},
     monitors::Monitor,
 };
 #[cfg(unix)]
@@ -186,20 +186,20 @@ where
                 port
             })
         })?;
-    fuzz_with!(options, harness, do_fuzz, |mut run_client| {
+    fuzz_with!(options, harness, do_fuzz, |run_client| {
         let cores = Cores::from((0..forks).collect::<Vec<_>>());
 
-        match Launcher::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(EventConfig::from_name(options.fuzzer_name()))
             .monitor(monitor)
-            .run_client(&mut run_client)
-            .cores(&cores)
             .broker_port(broker_port)
-            // TODO .remote_broker_addr(opt.remote_broker_addr)
+            .restarting();
+        match Launcher::builder()
+            .cores(&cores)
             .stdout_file(Some("/dev/null"))
             .build()
-            .launch()
+            .launch(backend, run_client)
         {
             Ok(()) => (),
             Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),
