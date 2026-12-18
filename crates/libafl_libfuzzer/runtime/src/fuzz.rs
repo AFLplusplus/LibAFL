@@ -186,7 +186,7 @@ where
                 port
             })
         })?;
-    fuzz_with!(options, harness, do_fuzz, |mut run_client| {
+    fuzz_with!(options, harness, do_fuzz, |run_client| {
         let cores = Cores::from((0..forks).collect::<Vec<_>>());
 
         let backend = LlmpBackend::builder()
@@ -200,7 +200,7 @@ where
             .cores(&cores)
             .stdout_file(Some("/dev/null"))
             .build()
-            .launch(backend, &mut run_client)
+            .launch(backend, run_client)
         {
             Ok(()) => (),
             Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

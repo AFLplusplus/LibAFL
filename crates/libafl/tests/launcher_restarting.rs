@@ -611,12 +611,21 @@ mod unix_suite {
     ) -> std::process::Child {
         let exe = env::current_exe().expect("current_exe");
         let mut cmd = Command::new(exe);
+        let open_log = |ext: &str| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{name}.{ext}")))
+                .expect("open log")
+        };
+        let out_file = open_log("stdout");
+        let err_file = open_log("stderr");
         cmd.current_dir(dir)
             .env(SCENARIO_ENV, name)
             .env(DIR_ENV, dir)
             .env("LIBAFL_DEBUG_OUTPUT", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
         if let Some(p) = port {
             cmd.env(PORT_ENV, p.to_string());
         }
@@ -628,23 +637,16 @@ mod unix_suite {
 
     fn run_and_wait(name: &str, dir: &Path, port: Option<u16>, port2: Option<u16>) {
         let mut child = spawn_scenario(name, dir, port, port2);
+        let read_logs = || {
+            let out = fs::read_to_string(dir.join(format!("{name}.stdout"))).unwrap_or_default();
+            let err = fs::read_to_string(dir.join(format!("{name}.stderr"))).unwrap_or_default();
+            (out, err)
+        };
         if let Some(status) = child.wait_timeout(SCENARIO_TIMEOUT).expect("wait_timeout") {
-            let mut out = String::new();
-            let mut err = String::new();
-            if let Some(mut s) = child.stdout.take()
-                && let Err(e) = s.read_to_string(&mut out)
-            {
-                eprintln!("failed to read stdout for `{name}`: {e}");
+            if !status.success() {
+                let (out, err) = read_logs();
+                panic!("scenario `{name}` failed with {status}\nstdout:\n{out}\nstderr:\n{err}");
             }
-            if let Some(mut s) = child.stderr.take()
-                && let Err(e) = s.read_to_string(&mut err)
-            {
-                eprintln!("failed to read stderr for `{name}`: {e}");
-            }
-            assert!(
-                status.success(),
-                "scenario `{name}` failed with {status}\nstdout:\n{out}\nstderr:\n{err}"
-            );
         } else {
             if let Err(e) = child.kill() {
                 eprintln!("failed to kill `{name}`: {e}");
@@ -652,7 +654,10 @@ mod unix_suite {
             if let Err(e) = child.wait() {
                 eprintln!("failed to wait on `{name}`: {e}");
             }
-            panic!("scenario `{name}` timed out after {SCENARIO_TIMEOUT:?}");
+            let (out, err) = read_logs();
+            panic!(
+                "scenario `{name}` timed out after {SCENARIO_TIMEOUT:?}\nstdout:\n{out}\nstderr:\n{err}"
+            );
         }
     }
 

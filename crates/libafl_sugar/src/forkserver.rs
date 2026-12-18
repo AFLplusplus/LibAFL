@@ -119,9 +119,9 @@ impl ForkserverBytesCoverageSugar<'_> {
         // Create an observation channel to keep track of the execution time
         let time_observer = TimeObserver::new("time");
 
-        let mut run_client = |state: Option<_>,
-                              mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
-                              _core_id| {
+        let run_client = |state: Option<_>,
+                          mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
+                          _core_id| {
             let time_observer = time_observer.clone();
 
             // Create an empty set of tokens, first populated by the target program
@@ -340,7 +340,7 @@ impl ForkserverBytesCoverageSugar<'_> {
 
         #[cfg(unix)]
         let launcher = launcher.stdout_file(Some("/dev/null"));
-        match launcher.build().launch(backend, &mut run_client) {
+        match launcher.build().launch(backend, run_client) {
             Ok(()) => (),
             Err(Error::ShuttingDown) => log::info!("\nFuzzing stopped by user. Good Bye."),
             Err(err) => panic!("Fuzzingg failed {err:?}"),

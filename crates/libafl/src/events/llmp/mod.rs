@@ -397,6 +397,9 @@ where
     }
 
     fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        // Wait until the broker has mapped the current sender page so an abrupt SIGKILL cannot
+        // cause a served shared-memory provider (e.g. macOS) to reclaim the page before reattach.
+        self.llmp.await_safe_to_unmap_blocking();
         Ok(Some(self.llmp.describe()?))
     }
 }

@@ -165,9 +165,9 @@ where
         // Create an observation channel to keep track of the execution time
         let time_observer = TimeObserver::new("time");
 
-        let mut run_client = |state: Option<_>,
-                              mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
-                              _core_id| {
+        let run_client = |state: Option<_>,
+                          mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
+                          _core_id| {
             let time_observer = time_observer.clone();
 
             // Create an observation channel using the coverage map
@@ -526,7 +526,7 @@ where
 
         launcher
             .build()
-            .launch(backend, &mut run_client)
+            .launch(backend, run_client)
             .expect("Launcher failed");
     }
 }
