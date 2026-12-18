@@ -13,7 +13,7 @@ use std::{
 use clap::{Arg, ArgAction, Command};
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, EventConfig},
+    events::{launcher::Launcher, EventConfig, LlmpBackend},
     executors::{inprocess::InProcessExecutor, ExitKind, ShadowExecutor},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -257,19 +257,22 @@ pub extern "C" fn LLVMFuzzerRunDriver(
         Ok(())
     };
 
-    // Let's go. Python fuzzing ftw!
-    match Launcher::builder()
+    let backend = LlmpBackend::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
-        .run_client(&mut run_client)
-        .cores(&cores)
         .broker_port(broker_port)
         .remote_broker_addr(remote_broker_addr)
+        .build()
+        .restarting();
+
+    // Let's go. Python fuzzing ftw!
+    match Launcher::builder()
+        .cores(&cores)
         // remove this comment to silence the target.
         // .stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(_) | Err(Error::ShuttingDown) => (),
         Err(e) => panic!("Error in fuzzer: {e}"),

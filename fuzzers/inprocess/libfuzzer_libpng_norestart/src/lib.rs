@@ -10,8 +10,8 @@ use clap::Parser;
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
     events::{
-        ClientDescription, EventConfig, EventRestarter, Launcher, LlmpRestartingEventManager,
-        ShouldSaveState,
+        ClientDescription, EventConfig, EventRestarter, Launcher, LlmpBackend,
+        LlmpRestartingEventManager, ShouldSaveState,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
@@ -282,22 +282,25 @@ pub extern "C" fn libafl_main() {
         Ok(())
     };
 
-    match Launcher::builder()
+    let backend = LlmpBackend::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
-        .run_client(&mut run_client)
-        .cores(&cores)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
-        .stdout_file(Some("/dev/null"))
-        .serialize_state(if opt.reload_corpus {
+        .build()
+        .restarting()
+        .save_state(if opt.reload_corpus {
             ShouldSaveState::OOMSafeNever
         } else {
             ShouldSaveState::OOMSafeOnRestart
-        })
+        });
+
+    match Launcher::builder()
+        .cores(&cores)
+        .stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

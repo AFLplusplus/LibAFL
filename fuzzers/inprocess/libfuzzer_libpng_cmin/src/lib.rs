@@ -8,8 +8,8 @@ use std::{env, path::PathBuf};
 use libafl::{
     corpus::{minimizer::StdCorpusMinimizer, Corpus, InMemoryCorpus, OnDiskCorpus},
     events::{
-        setup_restarting_mgr_std, EventConfig, EventFirer, EventRestarter,
-        LlmpRestartingEventManager, LogSeverity,
+        EventConfig, EventFirer, EventRestarter, LlmpBackend, LlmpRestartingEventManager,
+        LogSeverity,
     },
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
@@ -32,6 +32,7 @@ use libafl::{
 };
 use libafl_bolts::{
     rands::StdRand,
+    shmem::{ShMemProvider, StdShMemProvider},
     tuples::{tuple_list, Merge},
 };
 use libafl_targets::{libfuzzer_initialize, libfuzzer_test_one_input, std_edges_map_observer};
@@ -68,18 +69,25 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
     let monitor = MultiMonitor::new(|s| println!("{s}"));
 
     // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-    let (state, mut restarting_mgr) =
-        match setup_restarting_mgr_std(monitor, broker_port, EventConfig::AlwaysUnique) {
-            Ok(res) => res,
-            Err(err) => match err {
-                Error::ShuttingDown => {
-                    return Ok(());
-                }
-                _ => {
-                    panic!("Failed to setup the restarter: {err}");
-                }
-            },
-        };
+    let (state, mut restarting_mgr) = match LlmpBackend::builder()
+        .shmem_provider(StdShMemProvider::new()?)
+        .configuration(EventConfig::AlwaysUnique)
+        .monitor(monitor)
+        .broker_port(broker_port)
+        .build()
+        .restarting()
+        .launch()
+    {
+        Ok(res) => res,
+        Err(err) => match err {
+            Error::ShuttingDown => {
+                return Ok(());
+            }
+            _ => {
+                panic!("Failed to setup the restarter: {err}");
+            }
+        },
+    };
 
     // Create an observation channel using the coverage map
     let edges_observer =

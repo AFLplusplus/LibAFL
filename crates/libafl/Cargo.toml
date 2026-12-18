@@ -196,6 +196,12 @@ name = "tui_mock"
 path = "./examples/tui_mock/main.rs"
 required-features = ["std", "tui_monitor"]
 
+[[test]]
+name = "launcher_restarting"
+path = "tests/launcher_restarting.rs"
+harness = false
+required-features = ["std"]
+
 [build-dependencies]
 rustversion = { workspace = true }
 

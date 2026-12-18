@@ -8,7 +8,7 @@ use std::{env, net::SocketAddr, path::PathBuf};
 use clap::Parser;
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{EventConfig, Launcher},
+    events::{EventConfig, Launcher, LlmpBackend},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -248,17 +248,20 @@ pub extern "C" fn libafl_main() {
         Ok(())
     };
 
-    match Launcher::builder()
+    let backend = LlmpBackend::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
-        .run_client(&mut run_client)
-        .cores(&cores)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
+        .build()
+        .restarting();
+
+    match Launcher::builder()
+        .cores(&cores)
         //.stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

@@ -11,7 +11,9 @@ use std::{fs, path::PathBuf};
 use libafl::{
     Error, HasMetadata,
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
-    events::{EventConfig, EventRestarter, LlmpRestartingEventManager, launcher::Launcher},
+    events::{
+        EventConfig, EventRestarter, LlmpBackend, LlmpRestartingEventManager, launcher::Launcher,
+    },
     executors::{ExitKind, ShadowExecutor, inprocess::InProcessExecutor},
     feedback_and_fast, feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -359,18 +361,19 @@ where
             Ok(())
         };
 
-        let launcher = Launcher::builder()
+        let backend = LlmpBackend::builder()
             .shmem_provider(shmem_provider)
             .configuration(conf)
             .monitor(monitor)
-            .run_client(&mut run_client)
-            .cores(self.cores)
             .broker_port(self.broker_port)
-            .remote_broker_addr(self.remote_broker_addr);
+            .remote_broker_addr(self.remote_broker_addr)
+            .build()
+            .restarting();
+        let launcher = Launcher::builder().cores(self.cores);
 
         #[cfg(unix)]
         let launcher = launcher.stdout_file(Some("/dev/null"));
-        match launcher.build().launch() {
+        match launcher.build().launch(backend, &mut run_client) {
             Ok(()) => (),
             Err(Error::ShuttingDown) => log::info!("\nFuzzing stopped by user. Good Bye."),
             Err(err) => panic!("Fuzzingg failed {err:?}"),

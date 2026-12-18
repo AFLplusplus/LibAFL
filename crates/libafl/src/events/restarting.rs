@@ -1,9 +1,12 @@
-//! A restarting event manager is for fuzzers that restart their process.
-//! Keeps the fuzzing state alive across restarts using a persistent broker.
-use core::{fmt::Debug, sync::atomic::Ordering, time::Duration};
+//! Generic restarting event manager and respawn supervisor.
+//!
+//! [`RestartingEventManager`] wraps any [`Restorable`] event manager to persist the fuzzer state
+//! and the transport's compact reconnection handle across process crashes and timeouts.
+//! [`RestartingMgr`] wraps any [`RestartableBackend`] so it can be launched standalone via
+//! [`RestartingMgr::launch`] or across multiple cores via [`crate::events::Launcher`].
 
-#[cfg(feature = "std")]
-use libafl_bolts::core_affinity::CoreId;
+use core::{fmt::Debug, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+
 #[cfg(all(unix, not(miri)))]
 use libafl_bolts::os::unix_signals::setup_signal_handler;
 #[cfg(unix)]
@@ -13,7 +16,8 @@ use libafl_bolts::{
     shmem::ShMemProvider,
     staterestore::StateRestorer,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use typed_builder::TypedBuilder;
 
 #[cfg(all(unix, not(miri)))]
 use crate::events::EVENTMGR_SIGHANDLER_STATE;
@@ -21,63 +25,105 @@ use crate::{
     Error,
     events::{
         AwaitRestartSafe, EventFirer, EventManagerId, EventReceiver, EventRestarter,
-        EventWithStats, HasEventManagerId, ProgressReporter, SendExiting,
+        EventWithStats, HasEventManagerId, NopEventManager, ProgressReporter, SendExiting,
+        ShouldSaveState,
+        launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
     },
+    state::HasCurrentStageId,
 };
 
-/// The llmp connection from the actual fuzzer to the process supervising it
+/// Environment variable storing the [`StateRestorer`] shared-memory descriptor across spawns.
 pub const ENV_FUZZER_SENDER: &str = "_AFL_ENV_FUZZER_SENDER";
-/// Deprecated alias for [`ENV_FUZZER_SENDER`].
-#[deprecated(since = "0.16.2", note = "Use ENV_FUZZER_SENDER instead")]
-pub const _ENV_FUZZER_SENDER: &str = ENV_FUZZER_SENDER;
 
-/// A trait for event managers that can be restored from a state restorer
-pub trait Restorable<S, SP>
-where
-    SP: ShMemProvider,
-{
-    /// The state to be saved
+/// Default size in bytes of the shared-memory buffer allocated for [`StateRestorer`].
+pub const DEFAULT_STATE_RESTORER_SIZE: usize = 256 * 1024 * 1024;
+
+/// Payload stored inside [`StateRestorer`] across a client restart.
+#[derive(Debug, Serialize, Deserialize)]
+struct RestartEnvelope<S, R> {
+    state: Option<S>,
+    restart_state: R,
+}
+
+/// Transport-specific reconnection state saved alongside the fuzzer state on restart.
+///
+/// All fuzzer state lives in the fuzzer's `S` type; `RestartState` carries only the minimal
+/// handle needed to reattach the transport (such as a client ID or shared-memory descriptor),
+/// including when `S` itself is omitted under [`ShouldSaveState::Never`] or OOM recovery.
+pub trait Restorable {
+    /// Serializable transport handle used to reattach after a restart.
     type RestartState: Serialize + DeserializeOwned;
 
-    /// Called when the event manager is restarted
-    /// Returns a tuple: (`should_save_state`, `inner_state`)
-    fn on_restart(&mut self, state: &mut S) -> Result<(bool, Self::RestartState), Error>;
+    /// Capture the transport's reconnection handle before exiting for a restart.
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error>;
 
-    /// Called when the event manager fires an event
-    fn on_fire(&mut self, staterestorer: &mut StateRestorer<SP::ShMem, SP>) -> Result<(), Error> {
-        let _ = staterestorer;
-        Ok(())
+    /// Capture a reconnection handle after firing an event when an OOM-safe policy is enabled.
+    fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        Ok(None)
     }
 }
 
-/// The generic restarting event manager
+/// A [`LaunchableEventManager`] backend whose client instances can reattach after a restart.
+pub trait RestartableBackend<I, S>: LaunchableEventManager<I, S>
+where
+    Self::Manager: Restorable,
+{
+    /// Connect a fresh client when `restart_state` is `None`, or reattach using the saved handle.
+    fn build_restarting_client(
+        self,
+        restart_state: Option<<Self::Manager as Restorable>::RestartState>,
+    ) -> Result<Self::Manager, Error>;
+
+    /// Attempt to claim and run the broker role directly during a standalone launch.
+    ///
+    /// Running the broker before entering the restart loop avoids allocating a [`StateRestorer`]
+    /// map or spawning a wrapper process for the broker. Returns `Ok(Some(self))` if this process
+    /// should proceed as a restarting client, or `Ok(None)` if the broker ran to completion.
+    fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {
+        Ok(Some(self))
+    }
+}
+
+/// Wrapper around an event manager that saves fuzzer and transport state across restarts.
 #[derive(Debug)]
 pub struct RestartingEventManager<EM, SP>
 where
     SP: ShMemProvider,
 {
-    /// The actual event manager
+    /// Underlying transport event manager.
     pub inner: EM,
-    /// The state restorer
+    /// Shared-memory state restorer used to hand state to the respawned client.
     pub staterestorer: StateRestorer<SP::ShMem, SP>,
+    save_state: ShouldSaveState,
 }
 
 impl<EM, SP> RestartingEventManager<EM, SP>
 where
     SP: ShMemProvider,
 {
-    /// Creates a new [`RestartingEventManager`]
-    pub fn new(inner: EM, staterestorer: StateRestorer<SP::ShMem, SP>) -> Self {
+    /// Create a new [`RestartingEventManager`] with the given state-saving policy.
+    pub const fn new(
+        inner: EM,
+        staterestorer: StateRestorer<SP::ShMem, SP>,
+        save_state: ShouldSaveState,
+    ) -> Self {
         Self {
             inner,
             staterestorer,
+            save_state,
         }
+    }
+
+    /// Return the configured state-saving policy.
+    #[must_use]
+    pub const fn save_state(&self) -> ShouldSaveState {
+        self.save_state
     }
 }
 
 impl<EM, I, S, SP> EventFirer<I, S> for RestartingEventManager<EM, SP>
 where
-    EM: EventFirer<I, S> + Restorable<S, SP>,
+    EM: EventFirer<I, S> + Restorable,
     SP: ShMemProvider,
 {
     fn should_send(&self) -> bool {
@@ -86,24 +132,35 @@ where
 
     fn fire(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
         self.inner.fire(state, event)?;
-        self.inner.on_fire(&mut self.staterestorer)?;
+        if self.save_state.oom_safe()
+            && let Some(token) = self.inner.oom_restart_state()?
+        {
+            save_oom_token(&mut self.staterestorer, &token)?;
+        }
         Ok(())
+    }
+
+    fn configuration(&self) -> crate::events::EventConfig {
+        self.inner.configuration()
     }
 }
 
 impl<EM, S, SP> EventRestarter<S> for RestartingEventManager<EM, SP>
 where
-    EM: Restorable<S, SP> + AwaitRestartSafe,
+    EM: Restorable + AwaitRestartSafe,
     SP: ShMemProvider,
-    S: Serialize,
+    S: HasCurrentStageId + Serialize,
 {
     fn on_restart(&mut self, state: &mut S) -> Result<(), Error> {
-        let (should_save, inner_state) = self.inner.on_restart(state)?;
+        state.on_restart()?;
+        let inner_state = self.inner.restart_state()?;
+        let envelope = RestartEnvelope {
+            state: self.save_state.on_restart().then_some(&*state),
+            restart_state: inner_state,
+        };
 
-        // First, reset the page to 0 so the next iteration can read from the beginning of this page
         self.staterestorer.reset();
-        self.staterestorer
-            .save(&(if should_save { Some(state) } else { None }, inner_state))?;
+        self.staterestorer.save(&envelope)?;
 
         self.inner.await_restart_safe();
         Ok(())
@@ -116,7 +173,6 @@ where
     SP: ShMemProvider,
 {
     fn try_receive(&mut self, state: &mut S) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
-        // log::info!("RestartingEventManager::try_receive inner addr: {:p}", &self.inner);
         self.inner.try_receive(state)
     }
 
@@ -181,194 +237,355 @@ where
     }
 }
 
-/// The manager that handles restarting logic
-#[derive(Debug)]
-pub struct RestartingMgr<SP> {
+/// Generic process-respawning wrapper for any [`RestartableBackend`].
+///
+/// Use [`Self::launch`] for standalone (single-process or manual multi-process) runs, or pass a
+/// [`RestartingMgr`] directly to [`crate::events::Launcher::launch`]. Brokers always execute
+/// outside the respawn loop so they do not allocate a [`StateRestorer`] or fork an extra wrapper.
+#[derive(Debug, TypedBuilder)]
+pub struct RestartingMgr<B, SP> {
+    /// Transport backend used to construct or reattach client event managers.
+    inner: B,
+    /// Shared-memory provider backing the [`StateRestorer`].
     shmem_provider: SP,
-    #[cfg(unix)]
-    fork: bool,
+    /// Whether and how the fuzzer state is persisted across restarts.
+    #[builder(default = ShouldSaveState::OnRestart)]
+    save_state: ShouldSaveState,
+    /// Size in bytes of the shared-memory region allocated for [`StateRestorer`].
+    #[builder(default = DEFAULT_STATE_RESTORER_SIZE)]
+    state_restorer_size: usize,
+    /// Process creation mode used for standalone [`Self::launch`].
+    #[builder(default)]
+    spawn_mode: SpawnMode,
 }
 
-impl<SP> RestartingMgr<SP>
-where
-    SP: ShMemProvider,
-{
-    /// Creates a new [`RestartingMgr`]
-    pub fn new(shmem_provider: SP) -> Self {
-        Self {
-            shmem_provider,
-            #[cfg(unix)]
-            fork: true,
-        }
-    }
-
-    /// Sets if we should use fork or not (on Unix)
-    #[cfg(unix)]
-    pub fn fork(&mut self, fork: bool) -> &mut Self {
-        self.fork = fork;
+impl<B, SP> RestartingMgr<B, SP> {
+    /// Override the state-saving policy.
+    #[must_use]
+    pub const fn save_state(mut self, save_state: ShouldSaveState) -> Self {
+        self.save_state = save_state;
         self
     }
 
-    /// Launch the restarting manager
-    pub fn launch<F, R>(&mut self, do_in_child: F) -> Result<R, Error>
-    where
-        F: FnOnce(StateRestorer<SP::ShMem, SP>, SP, Option<CoreId>) -> Result<R, Error>,
-    {
-        // We start ourselves as child process to actually fuzz
-        let (staterestorer, new_shmem_provider, core_id) = if std::env::var(ENV_FUZZER_SENDER)
-            .is_err()
-        {
-            // First, create a channel from the current fuzzer to the next to store state between restarts.
-            let staterestorer: StateRestorer<SP::ShMem, SP> =
-                StateRestorer::new(self.shmem_provider.new_shmem(256 * 1024 * 1024)?);
+    /// Override the [`StateRestorer`] shared-memory buffer size in bytes.
+    #[must_use]
+    pub const fn state_restorer_size(mut self, size: usize) -> Self {
+        self.state_restorer_size = size;
+        self
+    }
 
-            // Store the information to a map.
-            // # Safety
-            // Very likely single threaded here.
-            unsafe {
-                staterestorer.write_to_env(ENV_FUZZER_SENDER)?;
-            }
+    /// Override the child process spawning strategy for standalone [`Self::launch`].
+    #[must_use]
+    pub const fn spawn_mode(mut self, spawn_mode: SpawnMode) -> Self {
+        self.spawn_mode = spawn_mode;
+        self
+    }
 
-            let mut ctr: u64 = 0;
-            // Client->parent loop
-            loop {
-                log::info!("Spawning next client (id {ctr})");
-                // On Unix, we fork
-                #[cfg(unix)]
-                let child_status = if self.fork {
-                    self.shmem_provider.pre_fork()?;
-                    match unsafe { fork() }? {
-                        ForkResult::Parent(handle) => {
-                            unsafe {
-                                libc::signal(libc::SIGINT, libc::SIG_IGN);
-                            }
-                            self.shmem_provider.post_fork(false)?;
-                            handle.status()
-                        }
-                        ForkResult::Child => {
-                            self.shmem_provider.post_fork(true)?;
-                            // We need to return the staterestorer from the child
-                            // But we don't have it in a variable here (it's in mgr)
-                            // Actually we can just break and let the code below handle it
-                            // But we need to make sure we don't drop mgr or staterestorer incorrectly
-                            break (staterestorer, self.shmem_provider.clone(), None::<CoreId>);
-                        }
-                    }
-                } else {
-                    unsafe {
-                        libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    }
-                    {
-                        let mut cmd = startable_self()?;
-                        let status = cmd.status()?;
-                        status.code().unwrap_or_default()
-                    }
-                };
+    /// Borrow the wrapped backend.
+    #[must_use]
+    pub const fn inner(&self) -> &B {
+        &self.inner
+    }
 
-                #[cfg(not(unix))]
-                let child_status = startable_self()?.status()?.code().unwrap_or_default();
+    /// Consume this wrapper and return the underlying backend.
+    #[must_use]
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
 
-                core::sync::atomic::compiler_fence(Ordering::SeqCst);
-
-                if child_status == CTRL_C_EXIT || staterestorer.wants_to_exit() {
-                    return Err(Error::shutting_down());
-                }
-
-                #[cfg(all(unix, feature = "std", not(miri)))]
-                if child_status == libafl_bolts::os::SIGNAL_RECURSION_EXIT {
-                    return Err(Error::illegal_state(
-                        "The fuzzer crashed inside a crash handler, this is likely a bug in fuzzer or libafl.",
-                    ));
-                }
-
-                #[expect(clippy::manual_assert)]
-                if !staterestorer.has_content() {
-                    #[cfg(unix)]
-                    if child_status == 9 {
-                        panic!(
-                            "Target received SIGKILL!. This could indicate the target crashed due to OOM, user sent SIGKILL, or the target was in an unrecoverable situation and could not save state to restart"
-                        );
-                    }
-                    // Storing state in the last round did not work
-                    panic!(
-                        "Fuzzer-respawner: Storing state in crashed fuzzer instance did not work, no point to spawn the next client! This can happen if the child calls `exit()`, in that case make sure it uses `abort()`, if it got killed unrecoverable (OOM), or if there is a bug in the fuzzer itself. (Child exited with: {child_status})"
-                    );
-                }
-
-                ctr = ctr.wrapping_add(1);
-            }
-        } else {
-            // We are the newly started fuzzing instance (i.e. on Windows), first, connect to our own restore map.
-            // We get here *only on Windows*, if we were started by a restarting fuzzer.
-            // A staterestorer and a receiver for single communication
-            (
-                StateRestorer::from_env(&mut self.shmem_provider, ENV_FUZZER_SENDER)?,
-                self.shmem_provider.clone(),
-                None,
-            )
-        };
-
-        // At this point we are the fuzzer *NOT* the restarter.
-        // We setup signal handlers to clean up shmem segments used by state restorer
-        #[cfg(all(unix, not(miri)))]
-        if let Err(_e) = unsafe { setup_signal_handler(&raw mut EVENTMGR_SIGHANDLER_STATE) } {
-            // We can live without a proper ctrl+c signal handler. Print and ignore.
-            log::error!("Failed to setup signal handlers: {_e}");
-        }
-
-        do_in_child(staterestorer, new_shmem_provider, core_id)
+    /// Borrow the shared-memory provider.
+    #[must_use]
+    pub const fn shmem_provider(&self) -> &SP {
+        &self.shmem_provider
     }
 }
 
-/// Sets up a restarting fuzzer, using the [`ShMemProvider`], and standard features.
-///
-/// The [`RestartingEventManager`] is a combination of restarter and runner, that can be used on systems with and without `fork` support.
-/// The restarter will spawn a new process each time the child crashes or timeouts.
-pub fn setup_generic_restarting_mgr<EM, F, I, S, SP>(
-    mut restarting_mgr: RestartingMgr<SP>,
-    mgr_constructor: F,
-) -> Result<(Option<S>, RestartingEventManager<EM, SP>), Error>
+/// Result returned when starting or restoring a client through [`RestartingMgr`].
+pub type RestartLaunchResult<S, EM, SP> =
+    Result<(Option<S>, RestartingEventManager<EM, SP>), Error>;
+
+impl<B, SP> RestartingMgr<B, SP>
 where
-    EM: Restorable<S, SP> + EventFirer<I, S> + EventReceiver<I, S> + ProgressReporter<S>,
-    F: FnOnce(Option<EM::RestartState>) -> Result<EM, Error>,
+    SP: ShMemProvider,
+{
+    /// Launch a standalone restarting fuzzer process.
+    ///
+    /// If the backend supports a broker and no broker is listening yet, this process runs the
+    /// broker directly and returns [`Error::ShuttingDown`] when the broker exits. Otherwise, this
+    /// process supervises and respawns the fuzzing child on crashes and timeouts.
+    pub fn launch<I, S>(self) -> RestartLaunchResult<S, B::Manager, SP>
+    where
+        B: RestartableBackend<I, S>,
+        B::Manager: Restorable,
+        S: Serialize + DeserializeOwned,
+    {
+        let Self {
+            inner,
+            shmem_provider,
+            save_state,
+            state_restorer_size,
+            spawn_mode,
+        } = self;
+
+        let inner = if std::env::var(ENV_FUZZER_SENDER).is_err() {
+            inner.validate()?;
+            match inner.try_run_broker_or_client()? {
+                Some(client_backend) => client_backend,
+                None => return Err(Error::shutting_down()),
+            }
+        } else {
+            inner
+        };
+
+        run_restarting_client(
+            inner,
+            shmem_provider,
+            save_state,
+            state_restorer_size,
+            spawn_mode,
+        )
+    }
+}
+
+impl<B, I, S, SP> LaunchableEventManager<I, S> for RestartingMgr<B, SP>
+where
+    B: RestartableBackend<I, S>,
+    B::Manager: Restorable,
     S: Serialize + DeserializeOwned,
     SP: ShMemProvider,
 {
-    restarting_mgr.launch(
-        |mut staterestorer: StateRestorer<SP::ShMem, SP>, _new_shmem_provider, _core_id| {
-            // If we're restarting, deserialize the old state.
-            let (state, mgr) = match staterestorer.restore::<(Option<S>, EM::RestartState)>()? {
-                None => {
-                    log::info!("First run. Let's set it all up");
-                    // Mgr to send and receive msgs from/to all other fuzzer instances
-                    match mgr_constructor(None) {
-                        Ok(mgr) => (None::<S>, mgr),
-                        Err(Error::ShuttingDown) => {
-                            staterestorer.send_exiting();
-                            return Err(Error::shutting_down());
+    type Manager = RestartingEventManager<B::Manager, SP>;
+
+    fn validate(&self) -> Result<(), Error> {
+        self.inner.validate()
+    }
+
+    fn spawns_broker(&self) -> bool {
+        self.inner.spawns_broker()
+    }
+
+    fn prepare_launch(&mut self) -> Result<(), Error> {
+        self.inner.prepare_launch()
+    }
+
+    fn pre_fork(&mut self) -> Result<(), Error> {
+        self.shmem_provider.pre_fork()
+    }
+
+    fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
+        self.shmem_provider.post_fork(is_child)
+    }
+
+    fn build_client(
+        self,
+        _client: &ClientDescription,
+        spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error> {
+        run_restarting_client(
+            self.inner,
+            self.shmem_provider,
+            self.save_state,
+            self.state_restorer_size,
+            spawn_mode,
+        )
+    }
+
+    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
+        self.inner.run_broker(expected_clients)
+    }
+}
+
+fn run_restarting_client<B, I, S, SP>(
+    backend: B,
+    mut shmem_provider: SP,
+    save_state: ShouldSaveState,
+    state_restorer_size: usize,
+    spawn_mode: SpawnMode,
+) -> RestartLaunchResult<S, B::Manager, SP>
+where
+    B: RestartableBackend<I, S>,
+    B::Manager: Restorable,
+    S: Serialize + DeserializeOwned,
+    SP: ShMemProvider,
+{
+    let mut staterestorer: StateRestorer<SP::ShMem, SP> =
+        if std::env::var(ENV_FUZZER_SENDER).is_err() {
+            let staterestorer = StateRestorer::new(shmem_provider.new_shmem(state_restorer_size)?);
+            // SAFETY: Called before spawning/forking the restarting client child.
+            unsafe {
+                staterestorer.write_to_env(ENV_FUZZER_SENDER)?;
+            }
+            respawn_loop(
+                #[cfg(unix)]
+                &mut shmem_provider,
+                &staterestorer,
+                spawn_mode,
+            )?;
+            staterestorer
+        } else {
+            StateRestorer::from_env(&mut shmem_provider, ENV_FUZZER_SENDER)?
+        };
+
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: Installs the process-wide signal handler for the fuzzing child.
+    if let Err(err) = unsafe { setup_signal_handler(&raw mut EVENTMGR_SIGHANDLER_STATE) } {
+        log::error!("Failed to setup signal handlers: {err}");
+    }
+
+    let restored =
+        staterestorer.restore::<RestartEnvelope<S, <B::Manager as Restorable>::RestartState>>()?;
+    let (state, restart_state) = match restored {
+        None => {
+            log::info!("First run. Setting up event manager.");
+            (None, None)
+        }
+        Some(envelope) => {
+            log::info!("Subsequent run. Loaded previous state.");
+            (envelope.state, Some(envelope.restart_state))
+        }
+    };
+
+    let mut mgr = match backend.build_restarting_client(restart_state) {
+        Ok(mgr) => mgr,
+        Err(Error::ShuttingDown) => {
+            staterestorer.send_exiting();
+            return Err(Error::shutting_down());
+        }
+        Err(err) => return Err(err),
+    };
+
+    staterestorer.reset();
+    if save_state.oom_safe()
+        && let Some(token) = mgr.oom_restart_state()?
+    {
+        // Seed the reconnect handle immediately so an abrupt SIGKILL/OOM before the first event
+        // still allows the respawned client to reattach with `state = None`.
+        save_oom_token(&mut staterestorer, &token)?;
+    }
+    Ok((
+        state,
+        RestartingEventManager::new(mgr, staterestorer, save_state),
+    ))
+}
+
+fn save_oom_token<R, SP>(
+    staterestorer: &mut StateRestorer<SP::ShMem, SP>,
+    token: &R,
+) -> Result<(), Error>
+where
+    R: Serialize,
+    SP: ShMemProvider,
+{
+    staterestorer.reset();
+    // `None::<()>` encodes identically to `Option::<S>::None` in serde/postcard.
+    staterestorer.save(&RestartEnvelope {
+        state: None::<()>,
+        restart_state: token,
+    })
+}
+
+fn respawn_loop<SP>(
+    #[cfg(unix)] shmem_provider: &mut SP,
+    staterestorer: &StateRestorer<SP::ShMem, SP>,
+    spawn_mode: SpawnMode,
+) -> Result<(), Error>
+where
+    SP: ShMemProvider,
+{
+    let mut ctr: u64 = 0;
+    loop {
+        log::info!("Spawning next client (id {ctr})");
+        let child_status = match spawn_mode {
+            #[cfg(unix)]
+            SpawnMode::Fork => {
+                shmem_provider.pre_fork()?;
+                // SAFETY: `pre_fork`/`post_fork` synchronize shared-memory state around the fork.
+                match unsafe { fork() }? {
+                    ForkResult::Parent(handle) => {
+                        // SAFETY: Ignoring SIGINT in the supervisor lets the child handle shutdown.
+                        unsafe {
+                            libc::signal(libc::SIGINT, libc::SIG_IGN);
                         }
-                        Err(e) => return Err(e),
+                        shmem_provider.post_fork(false)?;
+                        handle.status()
+                    }
+                    ForkResult::Child => {
+                        shmem_provider.post_fork(true)?;
+                        return Ok(());
                     }
                 }
-                // Restoring from a previous run, deserialize state and corpus.
-                Some((state, inner_state)) => {
-                    log::info!("Subsequent run. Loaded previous state.");
-                    // We reset the staterestorer, the next staterestorer and receiver (after crash) will reuse the page from the initial message.
-
-                    match mgr_constructor(Some(inner_state)) {
-                        Ok(mgr) => (state, mgr),
-                        Err(Error::ShuttingDown) => {
-                            staterestorer.send_exiting();
-                            return Err(Error::shutting_down());
-                        }
-                        Err(e) => return Err(e),
-                    }
+            }
+            SpawnMode::Spawn => {
+                #[cfg(unix)]
+                // SAFETY: Ignoring SIGINT in the supervisor lets the child handle shutdown.
+                unsafe {
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
                 }
-            };
+                let mut cmd = startable_self()?;
+                let status = cmd.status()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    status.code().or_else(|| status.signal()).unwrap_or(1)
+                }
+                #[cfg(not(unix))]
+                {
+                    status.code().unwrap_or(1)
+                }
+            }
+        };
 
-            staterestorer.reset();
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
 
-            Ok((state, RestartingEventManager::new(mgr, staterestorer)))
-        },
-    )
+        if child_status == CTRL_C_EXIT || staterestorer.wants_to_exit() {
+            return Err(Error::shutting_down());
+        }
+
+        #[cfg(all(unix, feature = "std", not(miri)))]
+        if child_status == libafl_bolts::os::SIGNAL_RECURSION_EXIT {
+            return Err(Error::illegal_state(
+                "The fuzzer crashed inside a crash handler; this is likely a bug in the fuzzer or libafl.",
+            ));
+        }
+
+        if !staterestorer.has_content() {
+            #[cfg(unix)]
+            if child_status == libc::SIGKILL {
+                return Err(Error::illegal_state(
+                    "Target received SIGKILL and could not save state to restart (possible OOM or external kill).",
+                ));
+            }
+            return Err(Error::illegal_state(format!(
+                "Fuzzer-respawner: storing state in crashed fuzzer instance did not work (child exited with: {child_status})."
+            )));
+        }
+
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
+impl Restorable for NopEventManager {
+    type RestartState = ();
+
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        Ok(())
+    }
+}
+
+impl<I, S> LaunchableEventManager<I, S> for NopEventManager {
+    type Manager = Self;
+
+    fn build_client(
+        self,
+        _client: &ClientDescription,
+        _spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error> {
+        Ok((None, self))
+    }
+}
+
+impl<I, S> RestartableBackend<I, S> for NopEventManager {
+    fn build_restarting_client(self, _restart_state: Option<()>) -> Result<Self::Manager, Error> {
+        Ok(self)
+    }
 }

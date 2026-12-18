@@ -47,7 +47,6 @@ pub(crate) const _LLMP_TAG_NO_RESTART: Tag = Tag(0x57A7EE71);
 /// The minimum buffer size at which to compress LLMP IPC messages.
 #[cfg(feature = "llmp_compression")]
 pub const COMPRESS_THRESHOLD: usize = 1024;
-use crate::events::ShouldSaveState;
 
 /// A manager-like llmp client that converts between input types
 pub struct LlmpEventConverter<I, IC, ICB, S, SHM, SP> {
@@ -237,8 +236,6 @@ pub struct LlmpEventManager<EMH, I, S, SHM, SP> {
     /// from nodes with other configurations.
     configuration: EventConfig,
     event_buffer: Vec<u8>,
-    /// Decide if the state restorer must save the serialized state
-    save_state: ShouldSaveState,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -255,7 +252,6 @@ where
         llmp: LlmpClient<SHM, SP>,
         hooks: EMH,
         configuration: EventConfig,
-        save_state: ShouldSaveState,
     ) -> Result<Self, Error> {
         Ok(Self {
             throttle: None,
@@ -266,36 +262,19 @@ where
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
             event_buffer: Vec::with_capacity(1024),
-            save_state,
             phantom: PhantomData,
         })
     }
 
-    /// Create a new [`LlmpEventManager`] from a `LlmpClient`
+    /// Create a new [`LlmpEventManager`] from an [`LlmpClient`].
     pub fn with_client(
         llmp: LlmpClient<SHM, SP>,
         hooks: EMH,
         configuration: EventConfig,
-        save_state: ShouldSaveState,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            throttle: None,
-            last_sent: Duration::from_secs(0),
-            hooks,
-            llmp,
-            #[cfg(feature = "llmp_compression")]
-            compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
-            configuration,
-            event_buffer: Vec::with_capacity(1024),
-            save_state,
-            phantom: PhantomData,
-        })
+        Self::new(llmp, hooks, configuration)
     }
 
-    /// Check if we should save the state
-    pub fn save_state(&self) -> ShouldSaveState {
-        self.save_state
-    }
     /// Describe the client event mgr's llmp parts in a restorable fashion
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
         self.llmp.describe()
@@ -406,34 +385,19 @@ where
 }
 
 #[cfg(feature = "std")]
-impl<EMH, I, S, SHM, SP> crate::events::Restorable<S, SP> for LlmpEventManager<EMH, I, S, SHM, SP>
+impl<EMH, I, S, SHM, SP> crate::events::Restorable for LlmpEventManager<EMH, I, S, SHM, SP>
 where
-    S: Serialize + HasCurrentStageId,
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
     type RestartState = LlmpClientDescription;
 
-    fn on_restart(&mut self, state: &mut S) -> Result<(bool, Self::RestartState), Error> {
-        state.on_restart()?;
-
-        let should_save = self.save_state.on_restart();
-        let desc = self.llmp.describe()?;
-
-        log::info!("Waiting for broker...");
-
-        Ok((should_save, desc))
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        self.llmp.describe()
     }
 
-    fn on_fire(
-        &mut self,
-        staterestorer: &mut libafl_bolts::staterestore::StateRestorer<SHM, SP>,
-    ) -> Result<(), Error> {
-        if self.save_state.oom_safe() {
-            staterestorer.reset();
-            staterestorer.save(&(None::<S>, &self.llmp.describe()?))?;
-        }
-        Ok(())
+    fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        Ok(Some(self.llmp.describe()?))
     }
 }
 
@@ -560,7 +524,6 @@ where
 #[derive(Debug)]
 pub struct LlmpEventManagerBuilder<EMH> {
     throttle: Option<Duration>,
-    save_state: ShouldSaveState,
     hooks: EMH,
 }
 
@@ -576,7 +539,6 @@ impl LlmpEventManagerBuilder<()> {
     pub fn new() -> Self {
         Self {
             throttle: None,
-            save_state: ShouldSaveState::OnRestart,
             hooks: (),
         }
     }
@@ -587,7 +549,6 @@ impl LlmpEventManagerBuilder<()> {
     pub fn hooks<EMH>(self, hooks: EMH) -> LlmpEventManagerBuilder<EMH> {
         LlmpEventManagerBuilder {
             throttle: self.throttle,
-            save_state: self.save_state,
             hooks,
         }
     }
@@ -598,13 +559,6 @@ impl<EMH> LlmpEventManagerBuilder<EMH> {
     #[must_use]
     pub fn throttle(mut self, throttle: Duration) -> Self {
         self.throttle = Some(throttle);
-        self
-    }
-
-    /// Change save state policy
-    #[must_use]
-    pub fn save_state(mut self, save_state: ShouldSaveState) -> Self {
-        self.save_state = save_state;
         self
     }
 
@@ -621,7 +575,9 @@ impl<EMH> LlmpEventManagerBuilder<EMH> {
         SHM: ShMem,
         SP: ShMemProvider<ShMem = SHM>,
     {
-        LlmpEventManager::new(llmp, self.hooks, configuration, self.save_state)
+        let mut mgr = LlmpEventManager::new(llmp, self.hooks, configuration)?;
+        mgr.throttle = self.throttle;
+        Ok(mgr)
     }
 
     /// Create an LLMP event manager on a port.

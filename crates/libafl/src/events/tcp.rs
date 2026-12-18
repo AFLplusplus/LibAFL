@@ -1,58 +1,50 @@
 //! TCP-backed event manager for scalable multi-processed fuzzing
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{marker::PhantomData, net::SocketAddr, num::NonZeroUsize, time::Duration};
+use core::{marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::{
     env,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
+    thread,
 };
 
+use libafl_bolts::ClientId;
 #[cfg(feature = "tcp_compression")]
 use libafl_bolts::compress::GzipCompressor;
-use libafl_bolts::{
-    ClientId,
-    core_affinity::CoreId,
-    shmem::{ShMemProvider, StdShMemProvider},
-    tuples::tuple_list,
-};
+use libafl_core::IP_LOCALHOST;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{broadcast, broadcast::error::RecvError, mpsc},
     task::{JoinHandle, spawn},
 };
+use typed_builder::TypedBuilder;
 
 use super::{AwaitRestartSafe, SendExiting, std_maybe_report_progress, std_report_progress};
-
-/// The env var that tells the client that it is the initial client
-pub const ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT_INITIAL";
-/// Deprecated alias for [`ENV_FUZZER_BROKER_CLIENT_INITIAL`].
-#[deprecated(
-    since = "0.16.2",
-    note = "Use ENV_FUZZER_BROKER_CLIENT_INITIAL instead"
-)]
-pub const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = ENV_FUZZER_BROKER_CLIENT_INITIAL;
-/// The env var that tells the client that it is a sender
-pub const ENV_FUZZER_SENDER: &str = super::restarting::ENV_FUZZER_SENDER;
-/// Deprecated alias for [`ENV_FUZZER_SENDER`].
-#[deprecated(since = "0.16.2", note = "Use ENV_FUZZER_SENDER instead")]
-pub const _ENV_FUZZER_SENDER: &str = ENV_FUZZER_SENDER;
-
 use crate::{
     Error, HasMetadata,
     events::{
-        BrokerEventResult, Event, EventConfig, EventFirer, EventManagerHooksTuple, EventManagerId,
-        EventReceiver, EventRestarter, EventWithStats, HasEventManagerId, ProgressReporter,
+        BrokerEventResult, DEFAULT_BROKER_PORT, Event, EventConfig, EventFirer,
+        EventManagerHooksTuple, EventManagerId, EventReceiver, EventRestarter, EventWithStats,
+        HasEventManagerId, ProgressReporter, RestartableBackend, RestartingEventManager,
+        RestartingMgr, Restorable,
+        launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
         std_on_restart,
     },
     inputs::Input,
-    monitors::{Monitor, stats::ClientStatsManager},
+    monitors::{Monitor, NopMonitor, stats::ClientStatsManager},
     state::{
-        HasCorpus, HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported,
-        HasLastReportTime, HasSolutions, MaybeHasClientPerfMonitor, Stoppable,
+        HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported, HasLastReportTime,
+        HasSolutions, MaybeHasClientPerfMonitor, Stoppable,
     },
 };
+
+/// Maximum number of connection attempts while waiting for a TCP broker to start listening.
+const TCP_CONNECT_MAX_RETRIES: usize = 200;
+
+/// Delay between TCP broker connection retries.
+const TCP_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Maximum size, in bytes, we are willing to allocate for a single incoming
 /// framed TCP message. Guards against a peer sending a bogus/huge size
@@ -470,8 +462,6 @@ pub struct TcpEventManager<EMH, I, S> {
     /// A node will not re-use the observer values sent over TCP
     /// from nodes with other configurations.
     configuration: EventConfig,
-    /// If the state should be saved on restart
-    save_state: bool,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -488,7 +478,6 @@ impl<I, S> TcpEventManager<(), I, S> {
 pub struct TcpEventManagerBuilder<EMH, I, S> {
     throttle: Option<Duration>,
     hooks: EMH,
-    save_state: bool,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -505,7 +494,6 @@ impl<I, S> TcpEventManagerBuilder<(), I, S> {
         Self {
             throttle: None,
             hooks: (),
-            save_state: false,
             phantom: PhantomData,
         }
     }
@@ -516,7 +504,6 @@ impl<I, S> TcpEventManagerBuilder<(), I, S> {
         TcpEventManagerBuilder {
             throttle: self.throttle,
             hooks,
-            save_state: self.save_state,
             phantom: PhantomData,
         }
     }
@@ -530,13 +517,6 @@ impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
         self
     }
 
-    /// Set if the state must be saved on restart
-    #[must_use]
-    pub fn save_state(mut self, save_state: bool) -> Self {
-        self.save_state = save_state;
-        self
-    }
-
     /// Create a manager from a raw TCP client with hooks
     pub fn build_from_client<A: ToSocketAddrs>(
         self,
@@ -544,14 +524,11 @@ impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
         client_id: ClientId,
         configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        let mut tcp = TcpStream::connect(addr)?;
+        let mut tcp = connect_with_retry(addr)?;
 
         let mut our_client_id_buf = client_id.0.to_le_bytes();
-        tcp.write_all(&our_client_id_buf)
-            .expect("Cannot write to the broker");
-
-        tcp.read_exact(&mut our_client_id_buf)
-            .expect("Cannot read from the broker");
+        tcp.write_all(&our_client_id_buf)?;
+        tcp.read_exact(&mut our_client_id_buf)?;
         let client_id = ClientId(u32::from_le_bytes(our_client_id_buf));
 
         if client_id.0 == 0xffffffff {
@@ -567,7 +544,6 @@ impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
             #[cfg(feature = "tcp_compression")]
             compressor: GzipCompressor::new(),
             configuration,
-            save_state: self.save_state,
             phantom: PhantomData,
         };
 
@@ -639,19 +615,15 @@ where
     }
 }
 
-impl<EMH, I, S, SP> crate::events::Restorable<S, SP> for TcpEventManager<EMH, I, S>
-where
-    EMH: EventManagerHooksTuple<I, S>,
-    S: HasExecutions + HasCurrentStageId + Serialize,
-    SP: ShMemProvider,
-{
-    type RestartState = Option<ClientId>;
+impl<EMH, I, S> Restorable for TcpEventManager<EMH, I, S> {
+    type RestartState = ClientId;
 
-    fn on_restart(&mut self, _state: &mut S) -> Result<(bool, Self::RestartState), Error> {
-        let should_save = self.save_state;
-        let inner_state = Some(self.client_id);
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        Ok(self.client_id)
+    }
 
-        Ok((should_save, inner_state))
+    fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        Ok(Some(self.client_id))
     }
 }
 
@@ -802,7 +774,7 @@ where
                     }
                 }
                 #[allow(clippy::std_instead_of_core)]
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // no new data on the socket
                     break;
                 }
@@ -867,316 +839,189 @@ impl<EMH, I, S> HasEventManagerId for TcpEventManager<EMH, I, S> {
     }
 }
 
-/// A manager that can restart on the fly, storing states in-between (in `on_restart`)
+fn connect_with_retry<A: ToSocketAddrs>(addr: &A) -> Result<TcpStream, io::Error> {
+    let mut attempts = 0_usize;
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if err.kind() == io::ErrorKind::ConnectionRefused
+                    && attempts < TCP_CONNECT_MAX_RETRIES =>
+            {
+                attempts += 1;
+                thread::sleep(TCP_CONNECT_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// A [`TcpEventManager`] wrapped in [`RestartingEventManager`] for crash and timeout recovery.
 pub type TcpRestartingEventManager<EMH, I, S, SP> =
-    crate::events::RestartingEventManager<TcpEventManager<EMH, I, S>, SP>;
+    RestartingEventManager<TcpEventManager<EMH, I, S>, SP>;
 
-/// The kind of manager we're creating right now
-#[derive(Debug, Copy, Clone)]
-pub enum TcpManagerKind {
-    /// Any kind will do
-    Any,
-    /// A client, getting messages from a local broker.
-    Client {
-        /// The CPU core ID of this client
-        cpu_core: Option<CoreId>,
-    },
-    /// A broker, forwarding all packets of local clients via TCP.
-    Broker,
-}
-
-/// Sets up a restarting fuzzer, using the [`StdShMemProvider`], and standard features.
+/// Launchable and restartable backend for TCP-based multi-process fuzzing.
 ///
-/// The [`TcpRestartingEventManager`] is a combination of restarter and runner, that can be used on systems with and without `fork` support.
-/// The restarter will spawn a new process each time the child crashes or timeouts.
-#[allow(clippy::type_complexity)]
-pub fn setup_restarting_mgr_tcp<I, MT, S>(
-    monitor: MT,
-    broker_port: u16,
+/// Pass directly to [`crate::events::Launcher::launch`] for non-restarting clients, or call
+/// [`Self::restarting`] to wrap it in a [`RestartingMgr`] for standalone or multi-core restarting
+/// runs.
+#[derive(Debug, TypedBuilder)]
+#[builder(builder_method(vis = "", name = raw_builder))]
+pub struct TcpBackend<MT = NopMonitor, EMH = ()> {
+    /// Fuzzer configuration tag used to match compatible nodes.
     configuration: EventConfig,
-) -> Result<
-    (
-        Option<S>,
-        TcpRestartingEventManager<(), I, S, StdShMemProvider>,
-    ),
-    Error,
->
-where
-    MT: Monitor,
-    S: HasExecutions
-        + HasMetadata
-        + HasImported
-        + HasSolutions<I>
-        + HasCurrentTestcase<I>
-        + DeserializeOwned
-        + Serialize
-        + Stoppable
-        + HasLastReportTime
-        + MaybeHasClientPerfMonitor
-        + HasCorpus<I>
-        + HasCurrentStageId,
-    I: Input,
-{
-    let shmem_provider = StdShMemProvider::new().expect("Failed to init shared memory");
-
-    setup_restarting_mgr_tcp_internal(
-        shmem_provider,
-        configuration,
-        Some(monitor),
-        broker_port,
-        TcpManagerKind::Any,
-        None,
-        true,
-        tuple_list!(),
-    )
+    /// Monitor used when this backend spawns a broker.
+    #[builder(default, setter(strip_option))]
+    monitor: Option<MT>,
+    /// TCP port on which the broker listens.
+    #[builder(default = DEFAULT_BROKER_PORT)]
+    broker_port: u16,
+    /// Whether this backend should spawn a broker when launched by [`crate::events::Launcher`].
+    #[builder(default = true)]
+    spawn_broker: bool,
+    /// Optional minimum interval between outgoing events.
+    #[builder(default)]
+    throttle: Option<Duration>,
+    /// Optional client count after which a standalone broker exits cleanly.
+    #[builder(default)]
+    exit_cleanly_after: Option<NonZeroUsize>,
+    /// Event manager hooks attached to each client.
+    hooks: EMH,
 }
 
-/// Sets up a restarting fuzzer, using the [`StdShMemProvider`], and standard features.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::type_complexity)]
-#[allow(clippy::needless_pass_by_value)]
-pub fn setup_restarting_mgr_tcp_internal<EMH, I, MT, S, SP>(
-    shmem_provider: SP,
-    configuration: EventConfig,
-    mut monitor: Option<MT>,
-    broker_port: u16,
-    kind: TcpManagerKind,
-    exit_cleanly_after: Option<NonZeroUsize>,
-    serialize_state: bool,
-    hooks: EMH,
-) -> Result<(Option<S>, TcpRestartingEventManager<EMH, I, S, SP>), Error>
+/// Builder returned by [`TcpBackend::builder`] with default empty hooks already set.
+type DefaultTcpBackendBuilder<MT> = TcpBackendBuilder<MT, (), ((), (), (), (), (), (), ((),))>;
+
+impl<MT> TcpBackend<MT, ()> {
+    /// Create a builder for a [`TcpBackend`] with default empty hooks.
+    pub fn builder() -> DefaultTcpBackendBuilder<MT> {
+        Self::raw_builder().hooks(())
+    }
+
+    /// Attach custom event manager hooks to this backend.
+    #[must_use]
+    pub fn with_hooks<EMH>(self, hooks: EMH) -> TcpBackend<MT, EMH> {
+        TcpBackend {
+            configuration: self.configuration,
+            monitor: self.monitor,
+            broker_port: self.broker_port,
+            spawn_broker: self.spawn_broker,
+            throttle: self.throttle,
+            exit_cleanly_after: self.exit_cleanly_after,
+            hooks,
+        }
+    }
+}
+
+impl TcpBackend<NopMonitor, ()> {
+    /// Create a builder for a client-only [`TcpBackend`] that does not require a monitor type.
+    pub fn client_builder() -> DefaultTcpBackendBuilder<NopMonitor> {
+        Self::raw_builder().hooks(())
+    }
+}
+
+impl<MT, EMH> TcpBackend<MT, EMH> {
+    /// Wrap this backend in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+    #[must_use]
+    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+        RestartingMgr::builder()
+            .inner(self)
+            .shmem_provider(shmem_provider)
+            .build()
+    }
+
+    fn connect_client<I, S>(
+        self,
+        client_id: ClientId,
+    ) -> Result<TcpEventManager<EMH, I, S>, Error> {
+        let mut builder = TcpEventManagerBuilder::new().hooks(self.hooks);
+        if let Some(throttle) = self.throttle {
+            builder = builder.throttle(throttle);
+        }
+        builder.build_on_port(self.broker_port, client_id, self.configuration)
+    }
+}
+
+impl<EMH, I, MT, S> LaunchableEventManager<I, S> for TcpBackend<MT, EMH>
 where
-    EMH: EventManagerHooksTuple<I, S> + Copy + Clone,
+    EMH: EventManagerHooksTuple<I, S>,
     I: Input,
     MT: Monitor,
-    S: HasExecutions
-        + HasMetadata
-        + HasImported
-        + HasSolutions<I>
-        + HasCurrentTestcase<I>
-        + DeserializeOwned
-        + Serialize
-        + Stoppable
-        + HasLastReportTime
-        + MaybeHasClientPerfMonitor
-        + HasCorpus<I>
-        + HasCurrentStageId,
-    SP: ShMemProvider,
 {
-    // We start ourself as child process to actually fuzz
-    let (_mgr, _core_id) = if env::var(ENV_FUZZER_SENDER).is_err() {
-        let broker_things = |mut broker: TcpEventBroker<I, MT>,
-                             _remote_broker_addr: Option<SocketAddr>| {
-            if let Some(exit_cleanly_after) = exit_cleanly_after {
-                broker.set_exit_cleanly_after(exit_cleanly_after);
-            }
-            broker.broker_loop()
-        };
+    type Manager = TcpEventManager<EMH, I, S>;
 
-        // We get here if we are on Unix, or we are a broker on Windows (or without forks).
-        let (_mgr, _core_id) = match kind {
-            TcpManagerKind::Any => {
-                let connection = create_nonblocking_listener(("127.0.0.1", broker_port));
-                match connection {
-                    Ok(listener) => {
-                        let event_broker = TcpEventBroker::<I, MT>::with_listener(
-                            listener,
-                            monitor.take().unwrap(),
-                        );
+    fn validate(&self) -> Result<(), Error> {
+        if self.spawn_broker && self.monitor.is_none() {
+            return Err(Error::illegal_argument(
+                "Monitor must be provided when spawning a TCP broker",
+            ));
+        }
+        Ok(())
+    }
 
-                        // Yep, broker. Just loop here.
-                        log::info!(
-                            "Doing broker things. Run this tool again to start fuzzing in a client."
-                        );
+    fn spawns_broker(&self) -> bool {
+        self.spawn_broker
+    }
 
-                        broker_things(event_broker, None)?;
+    fn build_client(
+        self,
+        _client: &ClientDescription,
+        _spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error> {
+        Ok((None, self.connect_client(UNDEFINED_CLIENT_ID)?))
+    }
 
-                        return Err(Error::shutting_down());
-                    }
-                    Err(Error::OsError(..)) => {
-                        // port was likely already bound
-                        let mgr = TcpEventManagerBuilder::new()
-                            .hooks(hooks)
-                            .build_from_client(
-                                &("127.0.0.1", broker_port),
-                                UNDEFINED_CLIENT_ID,
-                                configuration,
-                            )?;
-                        (mgr, None)
-                    }
-                    Err(e) => {
-                        return Err(e);
-                    }
+    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
+        let monitor = self.monitor.ok_or_else(|| {
+            Error::illegal_argument("Monitor must be provided when spawning a TCP broker")
+        })?;
+        let mut broker = TcpEventBroker::<I, MT>::new((IP_LOCALHOST, self.broker_port), monitor)?;
+        broker.set_exit_cleanly_after(self.exit_cleanly_after.unwrap_or(expected_clients));
+        broker.broker_loop()?;
+        Err(Error::shutting_down())
+    }
+}
+
+impl<EMH, I, MT, S> RestartableBackend<I, S> for TcpBackend<MT, EMH>
+where
+    EMH: EventManagerHooksTuple<I, S>,
+    I: Input,
+    MT: Monitor,
+{
+    fn build_restarting_client(
+        self,
+        restart_state: Option<ClientId>,
+    ) -> Result<Self::Manager, Error> {
+        self.connect_client(restart_state.unwrap_or(UNDEFINED_CLIENT_ID))
+    }
+
+    fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {
+        if !self.spawn_broker {
+            return Ok(Some(self));
+        }
+        match create_nonblocking_listener((IP_LOCALHOST, self.broker_port)) {
+            Ok(listener) => {
+                let monitor = self.monitor.ok_or_else(|| {
+                    Error::illegal_argument("Monitor must be provided when spawning a TCP broker")
+                })?;
+                let mut broker = TcpEventBroker::<I, MT>::with_listener(listener, monitor);
+                if let Some(count) = self.exit_cleanly_after {
+                    broker.set_exit_cleanly_after(count);
                 }
-            }
-            TcpManagerKind::Broker => {
-                let event_broker = TcpEventBroker::<I, MT>::new(
-                    format!("127.0.0.1:{broker_port}"),
-                    monitor.take().unwrap(),
-                )?;
-
-                broker_things(event_broker, None)?;
-                unreachable!(
-                    "The broker may never return normally, only on errors or when shutting down."
+                log::info!(
+                    "Doing broker things. Run this tool again to start fuzzing in a client."
                 );
+                broker.broker_loop()?;
+                Ok(None)
             }
-            TcpManagerKind::Client { cpu_core } => {
-                // We are a client
-                let mgr = TcpEventManagerBuilder::new().hooks(hooks).build_on_port(
-                    broker_port,
-                    UNDEFINED_CLIENT_ID,
-                    configuration,
-                )?;
-
-                (mgr, cpu_core)
+            Err(Error::OsError(err, ..)) if err.kind() == io::ErrorKind::AddrInUse => {
+                log::info!(
+                    "Broker port {} already bound; launching as client.",
+                    self.broker_port
+                );
+                Ok(Some(self))
             }
-        };
-
-        if let Some(core_id) = _core_id {
-            let core_id: CoreId = core_id;
-            log::info!("Setting core affinity to {core_id:?}");
-            core_id.set_affinity()?;
+            Err(err) => Err(err),
         }
-
-        // We are the fuzzer respawner in a tcp client
-        // # Safety
-        // There should only ever be one thread doing launcher things.
-        unsafe {
-            _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
-        }
-
-        (_mgr, _core_id)
-    } else {
-        // We are the newly started fuzzing instance (i.e. on Windows), first, connect to our own restore map.
-        // We get here *only on Windows*, if we were started by a restarting fuzzer.
-        // A staterestorer and a receiver for single communication
-        let _mgr = TcpEventManagerBuilder::new()
-            .hooks(hooks)
-            .build_existing_from_env(
-                &("127.0.0.1", broker_port),
-                ENV_FUZZER_BROKER_CLIENT_INITIAL,
-                configuration,
-            )?;
-
-        (_mgr, None)
-    };
-
-    // We start ourself as child process to actually fuzz
-    let restarting_mgr = crate::events::RestartingMgr::new(shmem_provider.clone());
-    #[cfg(unix)]
-    let mut restarting_mgr = restarting_mgr;
-    #[cfg(unix)]
-    restarting_mgr.fork(true);
-
-    crate::events::restarting::setup_generic_restarting_mgr(
-        restarting_mgr,
-        |state: Option<Option<ClientId>>| {
-            let this_id = state.flatten().unwrap_or(UNDEFINED_CLIENT_ID);
-
-            let (_mgr, _core_id) = if env::var(ENV_FUZZER_SENDER).is_err() {
-                let broker_things =
-                    |mut broker: TcpEventBroker<I, MT>, _remote_broker_addr: Option<SocketAddr>| {
-                        if let Some(exit_cleanly_after) = exit_cleanly_after {
-                            broker.set_exit_cleanly_after(exit_cleanly_after);
-                        }
-                        broker.broker_loop()
-                    };
-
-                // We get here if we are on Unix, or we are a broker on Windows (or without forks).
-                let (_mgr, _core_id) = match kind {
-                    TcpManagerKind::Any => {
-                        let connection = create_nonblocking_listener(("127.0.0.1", broker_port));
-                        match connection {
-                            Ok(listener) => {
-                                let event_broker = TcpEventBroker::<I, MT>::with_listener(
-                                    listener,
-                                    monitor.take().unwrap(),
-                                );
-
-                                // Yep, broker. Just loop here.
-                                log::info!(
-                                    "Doing broker things. Run this tool again to start fuzzing in a client."
-                                );
-
-                                broker_things(event_broker, None)?;
-
-                                return Err(Error::shutting_down());
-                            }
-                            Err(Error::OsError(..)) => {
-                                // port was likely already bound
-                                let mgr = TcpEventManagerBuilder::new()
-                                    .hooks(hooks)
-                                    .save_state(serialize_state)
-                                    .build_from_client(
-                                        &("127.0.0.1", broker_port),
-                                        this_id,
-                                        configuration,
-                                    )?;
-
-                                (mgr, None)
-                            }
-                            Err(e) => {
-                                return Err(e);
-                            }
-                        }
-                    }
-                    TcpManagerKind::Broker => {
-                        let event_broker = TcpEventBroker::<I, MT>::new(
-                            format!("127.0.0.1:{broker_port}"),
-                            monitor.take().unwrap(),
-                        )?;
-
-                        broker_things(event_broker, None)?;
-                        unreachable!(
-                            "The broker may never return normally, only on errors or when shutting down."
-                        );
-                    }
-                    TcpManagerKind::Client { cpu_core } => {
-                        // We are a client
-                        let mgr = TcpEventManagerBuilder::new()
-                            .hooks(hooks)
-                            .save_state(serialize_state)
-                            .build_on_port(broker_port, this_id, configuration)?;
-
-                        (mgr, cpu_core)
-                    }
-                };
-
-                if let Some(core_id) = _core_id {
-                    let core_id: CoreId = core_id;
-                    log::info!("Setting core affinity to {core_id:?}");
-                    core_id.set_affinity()?;
-                }
-
-                // We are the fuzzer respawner in a tcp client
-                // # Safety
-                // There should only ever be one thread doing launcher things.
-                unsafe {
-                    _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
-                }
-
-                (_mgr, _core_id)
-            } else {
-                // We are the newly started fuzzing instance (i.e. on Windows), first, connect to our own restore map.
-                // We get here *only on Windows*, if we were started by a restarting fuzzer.
-                // A staterestorer and a receiver for single communication
-                let mut _mgr = TcpEventManagerBuilder::new()
-                    .hooks(hooks)
-                    .save_state(serialize_state)
-                    .build_existing_from_env(
-                        &("127.0.0.1", broker_port),
-                        ENV_FUZZER_BROKER_CLIENT_INITIAL,
-                        configuration,
-                    )?;
-
-                if this_id.0 != 0 {
-                    _mgr.client_id = ClientId(this_id.0);
-                }
-
-                (_mgr, None)
-            };
-
-            Ok(_mgr)
-        },
-    )
+    }
 }
