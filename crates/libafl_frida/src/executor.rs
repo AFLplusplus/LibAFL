@@ -40,6 +40,9 @@ pub struct FridaInProcessExecutor<'a, EM, H, I, OT, RT, S, Z> {
     /// User provided callback for instrumentation
     helper: Rc<RefCell<FridaInstrumentationHelper<'a, RT>>>,
     followed: bool,
+    /// Code address at which Stalker starts honouring its exclusions, see
+    /// [`FridaInProcessExecutor::with_activation_target`]
+    activation_target: Option<usize>,
     phantom: PhantomData<&'a u8>,
 }
 
@@ -98,8 +101,9 @@ where
             // so that Stalker knows to pick it despite the module being excluded
             let harness_fn_ref: &H = self.base.harness();
             let ptr: *const H = ptr::from_ref::<H>(harness_fn_ref);
-            log::info!("Activating Stalker for {ptr:p}");
-            self.stalker.activate(NativePointer(ptr as *mut c_void));
+            let target = self.activation_target.unwrap_or(ptr as usize);
+            log::info!("Activating Stalker for {target:#x}");
+            self.stalker.activate(NativePointer(target as *mut c_void));
         }
         let res = self.base.run_target(fuzzer, state, mgr, input);
         if self.helper.borrow_mut().stalker_enabled() {
@@ -222,8 +226,23 @@ where
             stalker,
             helper,
             followed: false,
+            activation_target: None,
             phantom: PhantomData,
         }
+    }
+
+    /// Sets the code address at which Stalker starts honouring its exclusions.
+    ///
+    /// The executor excludes the fuzzer module and every range that is not instrumented,
+    /// then activates Stalker before calling the harness. Stalker ignores exclusions until
+    /// execution reaches the activation target, so this should be the first instrumented
+    /// code the harness calls, such as the target function. By default the address of the
+    /// harness object is used, which is never executed, so the exclusions never apply and
+    /// Stalker also follows the runtime hooks, the fuzzer and system libraries.
+    #[must_use]
+    pub fn with_activation_target(mut self, target: *const c_void) -> Self {
+        self.activation_target = Some(target as usize);
+        self
     }
 }
 
