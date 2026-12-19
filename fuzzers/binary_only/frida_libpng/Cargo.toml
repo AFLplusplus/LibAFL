@@ -37,10 +37,10 @@ libafl_frida = { path = "../../../crates/libafl_frida", features = ["cmplog"] }
 libafl_targets = { path = "../../../crates/libafl_targets", features = [
   "sancov_cmplog",
 ] }
-libloading = "0.9.0"
-log = { version = "0.4.33", features = ["release_max_level_trace"] }
+libloading = "0.9.1"
+log = { version = "0.4.35", features = ["release_max_level_trace"] }
 mimalloc = { version = "0.1.52", default-features = true, features = [
   "local_dynamic_tls",
 ] }
-color-backtrace = { version = "0.7.2", features = ["resolve-modules"] }
-env_logger = "0.11.11"
+color-backtrace = { version = "0.7.4", features = ["resolve-modules"] }
+env_logger = "0.11.13"

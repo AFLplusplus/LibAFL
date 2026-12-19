@@ -104,6 +104,14 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(all(feature = "std", not(target_has_atomic = "32")))]
+compile_error!("ll_mp `std` requires 32-bit atomics");
+
+#[cfg(feature = "std")]
+mod anchor;
+#[cfg(all(test, feature = "std"))]
+mod unlink_tests;
+
 #[cfg(feature = "std")]
 use alloc::boxed::Box;
 #[cfg(feature = "std")]
@@ -112,12 +120,16 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::{string::String, vec, vec::Vec};
 #[cfg(feature = "std")]
-use core::net::SocketAddr;
-#[cfg(any(unix, all(windows, feature = "std")))]
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(any(unix, feature = "std"))]
 use core::sync::atomic::AtomicBool;
-#[cfg(any(feature = "std", not(target_pointer_width = "64")))]
+#[cfg(any(
+    feature = "std",
+    not(target_pointer_width = "64"),
+    not(target_has_atomic = "64")
+))]
 use core::sync::atomic::AtomicU32;
-#[cfg(target_pointer_width = "64")]
+#[cfg(any(target_pointer_width = "64", target_has_atomic = "64"))]
 use core::sync::atomic::AtomicU64;
 use core::{
     cell::Cell,
@@ -125,7 +137,7 @@ use core::{
     fmt::Debug,
     hint,
     mem::size_of,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     ops::{BitAnd, BitOr, Not},
     ptr, slice,
     sync::atomic::{AtomicU16, Ordering, fence},
@@ -137,11 +149,18 @@ use std::backtrace::Backtrace;
 use std::{
     env,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc::channel,
+    net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc::channel},
     thread,
 };
 
+#[cfg(feature = "std")]
+pub use anchor::UnlinkPolicy;
+#[cfg(feature = "std")]
+use anchor::{
+    AnchorDescription, LlmpAnchorMap, OpenedAnchor, PruneTiming, UnlinkSenderState,
+    generate_channel_id,
+};
 #[cfg(all(unix, feature = "alloc"))]
 use exceptional::unix_signals::SignalHandler;
 #[cfg(all(unix, feature = "alloc", not(miri)))]
@@ -159,7 +178,7 @@ use nix::sys::socket;
 #[cfg(feature = "std")]
 use no_std_time::current_time;
 use serde::{Deserialize, Serialize};
-use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
+use shmem_providers::{SHMEM_ALIGN, ShMem, ShMemDescription, ShMemId, ShMemProvider};
 #[cfg(feature = "std")]
 use tuple_list::tuple_list;
 
@@ -225,9 +244,11 @@ const PAGE_INITIALIZED_MAGIC: u64 = 0x1A1A1A1A1A1A1AF1;
 /// Magic indicating that a got deinitialized correctly, after use
 const PAGE_DEINITIALIZED_MAGIC: u64 = 0xDEADC0FEAF1BEEF1;
 
+/// First monotonic data-page sequence number assigned by [`LlmpSender::new`].
+const FIRST_PAGE_SEQ: u64 = 1;
+
 /// Size of a new page message, header, payload, and alignment
-const EOP_MSG_SIZE: usize =
-    llmp_align(size_of::<LlmpMsg>() + size_of::<LlmpPayloadSharedMapInfo>());
+const EOP_MSG_SIZE: usize = llmp_align(size_of::<LlmpMsg>() + size_of::<LlmpPageLink>());
 /// The header length of a llmp page in a shared map (until messages start)
 const LLMP_PAGE_HEADER_LEN: usize = size_of::<LlmpPage>();
 
@@ -466,18 +487,18 @@ impl Listener {
     }
 }
 
-/// Get sharedmem from a page, verifying minimum size and [`LlmpPage`] alignment.
+/// Get sharedmem from a page, verifying minimum size and [`LlmpPage`] alignment
+/// without forming a `&[u8]` or `&mut [u8]` slice over the mapping.
 #[inline]
-#[expect(clippy::cast_ptr_alignment)]
 unsafe fn shmem2page_mut<SHM: ShMem>(afl_shmem: &mut SHM) -> *mut LlmpPage {
-    let map_size = afl_shmem.len();
-    let ptr = afl_shmem.as_mut_ptr();
+    let map_size = afl_shmem.map_size();
     assert!(
-        map_size >= LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE
-            && ptr.addr().is_multiple_of(align_of::<LlmpPage>()),
-        "Invalid LLMP ShMem size ({map_size}) or alignment ({ptr:p})"
+        map_size >= LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE,
+        "Invalid LLMP ShMem size ({map_size})"
     );
-    ptr as *mut LlmpPage
+    afl_shmem
+        .as_mut_ptr_of::<LlmpPage>()
+        .expect("Invalid LLMP ShMem alignment")
 }
 
 #[inline]
@@ -637,29 +658,47 @@ fn next_shmem_size(max_alloc: usize) -> usize {
         .expect("next_shmem_size overflowed usize")
 }
 
+/// Whether [`llmp_page_init`] requires an uninitialized/deinitialized page or permits resetting
+/// an already-initialized page in place.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PageInitMode {
+    Fresh,
+    Reinit,
+}
+
 /// Initialize a new `llmp_page`. The size should be relative to
 /// `llmp_page->messages`
 ///
 /// # Safety
 /// Will write to the raw SHM page header, should be safe for correct [`ShMem`] implementations
-unsafe fn llmp_page_init<SHM: ShMem>(
+pub(crate) unsafe fn llmp_page_init<SHM: ShMem>(
     shmem: &mut SHM,
     sender_id: ClientId,
-    allow_reinit: bool,
+    channel_id: Option<NonZeroU64>,
+    page_seq: u64,
+    mode: PageInitMode,
 ) -> *mut LlmpPage {
     unsafe {
         #[cfg(feature = "llmp_debug")]
         log::trace!("llmp_page_init: shmem {shmem:?}");
-        let map_size = shmem.len();
+        let map_size = shmem.map_size();
         let page = shmem2page_mut(shmem);
-        if !allow_reinit {
+        if mode == PageInitMode::Fresh {
             assert!(
-                (*page).magic != PAGE_INITIALIZED_MAGIC,
+                (*page).magic.load_acquire() != PAGE_INITIALIZED_MAGIC,
                 "Tried to initialize page {page:?} twice (for shmem {shmem:?})"
             );
         }
 
-        (*page).magic = PAGE_INITIALIZED_MAGIC;
+        // On targets without 64-bit atomics, order any prior `PAGE_DEINITIALIZED_MAGIC` store
+        // before overwriting `channel_id`/`page_seq`, pairing with `try_existing_matching`'s
+        // `Acquire` fence.
+        #[cfg(not(target_has_atomic = "64"))]
+        fence(Ordering::Release);
+        (*page)
+            .channel_id
+            .store_relaxed(channel_id.map_or(0, NonZeroU64::get));
+        (*page).page_seq.store_relaxed(page_seq);
         (*page).sender_id = sender_id;
         (*page).current_msg_id.store(0, Ordering::Relaxed);
         (*page).max_alloc_size = 0;
@@ -670,7 +709,10 @@ unsafe fn llmp_page_init<SHM: ShMem>(
         (*first_msg).message_id = MessageId(0);
         (*first_msg).tag = LLMP_TAG_UNSET;
         (*page).receivers_left_count.store(0, Ordering::Relaxed);
-        (*page).receivers_joined_count.store(0, Ordering::Release);
+        (*page).receivers_joined_count.store(0, Ordering::Relaxed);
+        // Publish `magic` last with `Release` so readers probing a freshly allocated or
+        // reused segment with `load_acquire` observe all header fields initialized.
+        (*page).magic.store_release(PAGE_INITIALIZED_MAGIC);
         page
     }
 }
@@ -720,6 +762,9 @@ pub struct LlmpDescription {
     shmem: ShMemDescription,
     /// The last message sent or received, depnding on page type
     last_message_offset: Option<u64>,
+    /// Anchor page and expected page identity for [`PageRetention::UnlinkAfter`] receivers.
+    #[cfg(feature = "std")]
+    anchor: Option<AnchorDescription>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -865,15 +910,29 @@ where
     /// This will make a new connection to the broker if it ends up a client
     /// In that case this function will return its new [`ClientId`], too.
     pub fn on_port(shmem_provider: SP, port: u16) -> Result<Self, Error> {
+        Self::on_port_with_page_retention(shmem_provider, port, PageRetention::KeepForever)
+    }
+
+    #[cfg(feature = "std")]
+    /// Creates either a broker with the given [`PageRetention`] policy if the TCP port is not
+    /// bound, or a client connected to this port.
+    pub fn on_port_with_page_retention(
+        shmem_provider: SP,
+        port: u16,
+        retention: PageRetention,
+    ) -> Result<Self, Error> {
+        retention.validate_for_tcp_broker()?;
         match tcp_bind(port) {
             Ok(listener) => {
                 // We got the port. We are the broker! :)
                 log::info!("We're the broker");
 
-                let mut broker = LlmpBroker::new(shmem_provider, tuple_list!())?;
-                let _listener_thread = broker
+                let mut broker =
+                    LlmpBroker::with_page_retention(shmem_provider, tuple_list!(), retention)?;
+                let listener_thread = broker
                     .inner_mut()
                     .launch_listener(Listener::Tcp(listener))?;
+                broker.inner_mut().listener_threads.push(listener_thread);
                 Ok(LlmpConnection::IsBroker { broker })
             }
             Err(Error::OsError(e, ..)) if e.kind() == io::ErrorKind::AddrInUse => {
@@ -952,12 +1011,179 @@ where
     }
 }
 
+#[cfg(any(not(target_has_atomic = "64"), feature = "std"))]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct U64Halves {
+    pub(crate) lo: u32,
+    pub(crate) hi: u32,
+}
+
+#[cfg(any(not(target_has_atomic = "64"), feature = "std"))]
+#[inline]
+pub(crate) const fn split_u64(val: u64) -> U64Halves {
+    let b = val.to_le_bytes();
+    U64Halves {
+        lo: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        hi: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+#[inline]
+pub(crate) const fn join_u64(halves: U64Halves) -> u64 {
+    let lo = halves.lo.to_le_bytes();
+    let hi = halves.hi.to_le_bytes();
+    u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
+}
+
+/// A 64-bit atomic word in shared memory.
+///
+/// Uses a single `AtomicU64` when the target provides 64-bit atomics, and falls back to
+/// two little-endian `AtomicU32` halves (load/store only, no CAS required) on targets
+/// without 64-bit atomics such as 32-bit ARM Cortex-M.
+#[derive(Debug)]
+#[repr(C)]
+pub struct AtomicPageU64 {
+    #[cfg(target_has_atomic = "64")]
+    inner: AtomicU64,
+    #[cfg(not(target_has_atomic = "64"))]
+    lo: AtomicU32,
+    #[cfg(not(target_has_atomic = "64"))]
+    hi: AtomicU32,
+}
+
+impl AtomicPageU64 {
+    /// Load with `Acquire` ordering (loading the high half first on 32-bit-only targets to
+    /// pair with release stores that write the high half last).
+    #[inline]
+    #[must_use]
+    pub fn load_acquire(&self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.load(Ordering::Acquire)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let hi = self.hi.load(Ordering::Acquire);
+            let lo = self.lo.load(Ordering::Acquire);
+            join_u64(U64Halves { lo, hi })
+        }
+    }
+
+    /// Load with `Relaxed` ordering.
+    #[inline]
+    #[must_use]
+    pub fn load_relaxed(&self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let lo = self.lo.load(Ordering::Relaxed);
+            let hi = self.hi.load(Ordering::Relaxed);
+            join_u64(U64Halves { lo, hi })
+        }
+    }
+
+    /// Store with `Relaxed` ordering.
+    #[inline]
+    pub(crate) fn store_relaxed(&self, val: u64) {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.store(val, Ordering::Relaxed);
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let halves = split_u64(val);
+            self.lo.store(halves.lo, Ordering::Relaxed);
+            self.hi.store(halves.hi, Ordering::Relaxed);
+        }
+    }
+
+    /// Publish `val` with `Release` ordering (storing the high half last on 32-bit-only targets).
+    #[inline]
+    pub(crate) fn store_release(&self, val: u64) {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.store(val, Ordering::Release);
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let halves = split_u64(val);
+            self.lo.store(halves.lo, Ordering::Relaxed);
+            self.hi.store(halves.hi, Ordering::Release);
+        }
+    }
+
+    /// Overwrite `val` when invalidating a published word (storing the high half first on
+    /// 32-bit-only targets so concurrent [`Self::load_acquire`] callers observe invalidation
+    /// immediately).
+    #[inline]
+    pub(crate) fn store_clear_release(&self, val: u64) {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner.store(val, Ordering::Release);
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let halves = split_u64(val);
+            self.hi.store(halves.hi, Ordering::Release);
+            self.lo.store(halves.lo, Ordering::Release);
+        }
+    }
+}
+
+/// Controls how an [`LlmpSender`] or [`LlmpBroker`] retains sealed shared-memory pages.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PageRetention {
+    /// Never drop or unlink sealed pages so late-joining receivers can replay the full history.
+    KeepForever,
+    /// Prune and recycle sealed pages into an internal cache once every joined receiver has left.
+    ///
+    /// Intended for 1-to-1 channels (such as client-to-broker) where no new receivers attach to
+    /// older pages.
+    PruneWhenDrained,
+    /// Unlink and drop sealed 1-to-many broadcast pages according to [`UnlinkPolicy`],
+    /// publishing the oldest remaining live page through a small permanent anchor page.
+    ///
+    /// Evicted pages with any attached reader stay intact in the OS until that reader detaches,
+    /// while slow or restarting receivers whose target page is gone jump forward to the anchor's
+    /// oldest live page. Standard-size pages confirmed by the OS to have zero external mappings
+    /// (`ShMem::is_sole_mapping`) may be reinitialized with a new monotonic `page_seq` for reuse.
+    #[cfg(feature = "std")]
+    UnlinkAfter(UnlinkPolicy),
+}
+
+#[cfg(feature = "std")]
+impl PageRetention {
+    /// Validate that this policy is safe for a broker accepting TCP client connections.
+    ///
+    /// Rejects [`PageRetention::PruneWhenDrained`] because a TCP listener advertises a single
+    /// initial entry-point map to all late-joining or restarting clients, and validates the
+    /// [`UnlinkPolicy`] bounds for [`PageRetention::UnlinkAfter`].
+    pub fn validate_for_tcp_broker(&self) -> Result<(), Error> {
+        match self {
+            Self::KeepForever => Ok(()),
+            Self::PruneWhenDrained => Err(Error::illegal_argument(
+                "TCP broker listeners cannot use PageRetention::PruneWhenDrained; use KeepForever or UnlinkAfter",
+            )),
+            Self::UnlinkAfter(policy) => policy.validate(),
+        }
+    }
+}
+
 /// Contents of the share mem pages, used by llmp internally
 #[derive(Debug)]
 #[repr(C)]
 pub struct LlmpPage {
-    /// to check if this page got initialized properly
-    pub magic: u64,
+    /// to check if this page got initialized properly (published last with `Release`)
+    pub magic: AtomicPageU64,
+    /// Unique non-zero channel identifier for `PageRetention::UnlinkAfter` ABA checks (`0` otherwise)
+    pub channel_id: AtomicPageU64,
+    /// Monotonic page sequence number within the channel for ABA checks and skip accounting
+    pub page_seq: AtomicPageU64,
     /// The id of the sender
     pub sender_id: ClientId,
     /// Set to != 1 by the receiver, once it got mapped.
@@ -984,6 +1210,8 @@ pub struct LlmpPage {
     /// Pointer to the messages, from here on.
     pub messages: [LlmpMsg; 0],
 }
+
+const _: () = assert!(align_of::<LlmpPage>() <= SHMEM_ALIGN);
 
 impl LlmpPage {
     #[inline]
@@ -1024,15 +1252,84 @@ impl LlmpPage {
     }
 }
 
-/// Message payload when a client got added */
+/// Message payload describing a shared map (used for new-client notices and inside [`LlmpPageLink`]).
 /// This is an internal message!
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(C)]
-struct LlmpPayloadSharedMapInfo {
+pub(crate) struct LlmpPayloadSharedMapInfo {
     /// The map size
     pub map_size: usize,
-    /// The id of this map, as 0-terminated c string of at most 19 chars
-    pub shm_str: [u8; 20],
+    /// The id of this map, as a NUL-terminated C string
+    pub shm_str: [u8; ShMemId::LEN],
+}
+
+impl LlmpPayloadSharedMapInfo {
+    #[inline]
+    #[must_use]
+    const fn from_description(desc: ShMemDescription) -> Self {
+        Self {
+            map_size: desc.size,
+            shm_str: *desc.id.as_array(),
+        }
+    }
+}
+
+/// Sequenced link to a data page (used for EOP messages and anchor slots).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct LlmpPageLink {
+    /// Monotonic sequence number of this page within its channel.
+    pub page_seq: u64,
+    /// Target shared-memory descriptor.
+    pub map: LlmpPayloadSharedMapInfo,
+}
+
+impl LlmpPageLink {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_description(page_seq: u64, desc: ShMemDescription) -> Self {
+        Self {
+            page_seq,
+            map: LlmpPayloadSharedMapInfo::from_description(desc),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_description(self) -> ShMemDescription {
+        ShMemDescription {
+            id: ShMemId::from_array(&self.map.shm_str),
+            size: self.map.map_size,
+        }
+    }
+}
+
+/// Expected page identity checked by [`LlmpSharedMap::try_existing_matching`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ExpectedPage {
+    /// Standard non-anchored page (`channel_id == 0`).
+    Unanchored,
+    /// Specific page belonging to a [`PageRetention::UnlinkAfter`] channel.
+    #[cfg(feature = "std")]
+    Anchored {
+        channel_id: NonZeroU64,
+        page_seq: u64,
+    },
+}
+
+/// A rejected [`ShMem`] returned alongside the error so callers can release it cleanly.
+pub(crate) struct RejectedShMem<SHM> {
+    pub(crate) shmem: SHM,
+    pub(crate) err: Error,
+}
+
+impl<SHM> RejectedShMem<SHM> {
+    #[inline]
+    pub(crate) fn release_into<SP: ShMemProvider<ShMem = SHM>>(mut self, sp: &mut SP) -> Error {
+        sp.release_shmem(&mut self.shmem);
+        self.err
+    }
 }
 
 /// Message payload when a client got added
@@ -1055,6 +1352,19 @@ struct LlmpClientExitInfo {
     pub client_id: u32,
 }
 
+/// Per-policy runtime state owned by [`LlmpSender`].
+#[derive(Debug)]
+enum RetentionState<SHM> {
+    KeepForever,
+    /// Pages that all receivers have left, kept for reuse when still large enough so the OS does
+    /// not have to zero and tear down pages on every rollover.
+    PruneWhenDrained {
+        unused_shmem_cache: Vec<LlmpSharedMap<SHM>>,
+    },
+    #[cfg(feature = "std")]
+    UnlinkAfter(UnlinkSenderState<SHM>),
+}
+
 /// Sending end on a (unidirectional) sharedmap channel
 #[derive(Debug)]
 pub struct LlmpSender<SHM, SP> {
@@ -1065,21 +1375,45 @@ pub struct LlmpSender<SHM, SP> {
     last_msg_sent: *const LlmpMsg,
     /// A vec of page wrappers, each containing an initialized [`ShMem`]
     out_shmems: Vec<LlmpSharedMap<SHM>>,
-    /// A vec of pages that we previously used, but that have served its purpose
-    /// (no potential receivers are left).
-    /// Instead of freeing them, we keep them around to potentially reuse them later,
-    /// if they are still large enough.
-    /// This way, the OS doesn't have to spend time zeroing pages, and getting rid of our old pages
-    unused_shmem_cache: Vec<LlmpSharedMap<SHM>>,
-    /// If true, pages will never be pruned.
-    /// The broker uses this feature.
-    /// By keeping the message history around,
-    /// new clients may join at any time in the future.
-    keep_pages_forever: bool,
+    /// Policy and associated state controlling how sealed pages are retained, recycled, or unlinked.
+    retention: RetentionState<SHM>,
+    /// Sequence number assigned to the next allocated data page.
+    next_page_seq: u64,
     /// True, if we allocatd a message, but didn't call [`Self::send()`] yet
     has_unsent_message: bool,
+    /// Set when the current active page was exported via `to_env` or [`Self::describe`] for restart.
+    handed_off: Cell<bool>,
+    /// Type-erased `SP::release_shmem` hook so [`Drop`] needs no trait bounds on `LlmpSender`.
+    release_fn: fn(&mut SP, &mut SHM),
     /// The sharedmem provider to get new sharaed maps if we're full
     shmem_provider: SP,
+}
+
+impl<SHM, SP> Drop for LlmpSender<SHM, SP> {
+    fn drop(&mut self) {
+        // Release active/sealed data pages before retention metadata so an anchor outlives them.
+        if !self.handed_off.get() {
+            for mut map in self.out_shmems.drain(..) {
+                (self.release_fn)(&mut self.shmem_provider, &mut map.shmem);
+            }
+        }
+        match &mut self.retention {
+            RetentionState::KeepForever => {}
+            RetentionState::PruneWhenDrained { unused_shmem_cache } => {
+                for mut map in unused_shmem_cache.drain(..) {
+                    (self.release_fn)(&mut self.shmem_provider, &mut map.shmem);
+                }
+            }
+            #[cfg(feature = "std")]
+            RetentionState::UnlinkAfter(state) => {
+                debug_assert!(!self.handed_off.get());
+                if let Some(mut cached) = state.reusable_page.take() {
+                    (self.release_fn)(&mut self.shmem_provider, &mut cached.shmem);
+                }
+                (self.release_fn)(&mut self.shmem_provider, &mut state.anchor.shmem);
+            }
+        }
+    }
 }
 
 /// An actor on the sending part of the shared map
@@ -1088,45 +1422,118 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    /// Create a new [`LlmpSender`] using a given [`ShMemProvider`], and `id`.
-    /// If `keep_pages_forever` is `true`, `ShMem` will never be freed.
-    /// If it is `false`, the pages will be unmapped once they are full, and have been mapped by at least one `LlmpReceiver`.
+    fn from_parts(
+        id: ClientId,
+        shmem_provider: SP,
+        first_map: LlmpSharedMap<SHM>,
+        retention: RetentionState<SHM>,
+        next_page_seq: u64,
+    ) -> Self {
+        Self {
+            id,
+            last_msg_sent: ptr::null_mut(),
+            out_shmems: vec![first_map],
+            retention,
+            next_page_seq,
+            has_unsent_message: false,
+            handed_off: Cell::new(false),
+            release_fn: SP::release_shmem,
+            shmem_provider,
+        }
+    }
+
+    /// Create a new [`LlmpSender`] using a given [`ShMemProvider`], `id`, and [`PageRetention`].
     pub fn new(
         mut shmem_provider: SP,
         id: ClientId,
-        keep_pages_forever: bool,
+        retention: PageRetention,
     ) -> Result<Self, Error> {
+        enum RetentionPlan {
+            KeepForever,
+            PruneWhenDrained,
+            #[cfg(feature = "std")]
+            UnlinkAfter {
+                policy: UnlinkPolicy,
+                channel_id: NonZeroU64,
+            },
+        }
+
         #[cfg(feature = "llmp_debug")]
         log::info!(
             "PID: {:#?} Initializing LlmpSender {:#?}",
             std::process::id(),
             id
         );
-        Ok(Self {
+        let plan = match retention {
+            PageRetention::KeepForever => RetentionPlan::KeepForever,
+            PageRetention::PruneWhenDrained => RetentionPlan::PruneWhenDrained,
+            #[cfg(feature = "std")]
+            PageRetention::UnlinkAfter(policy) => {
+                policy.validate()?;
+                RetentionPlan::UnlinkAfter {
+                    policy,
+                    channel_id: generate_channel_id(),
+                }
+            }
+        };
+        let channel_id = match &plan {
+            #[cfg(feature = "std")]
+            RetentionPlan::UnlinkAfter { channel_id, .. } => Some(*channel_id),
+            RetentionPlan::KeepForever | RetentionPlan::PruneWhenDrained => None,
+        };
+        let first_map = LlmpSharedMap::new_with_identity(
             id,
-            last_msg_sent: ptr::null_mut(),
-            out_shmems: vec![LlmpSharedMap::new(
-                id,
-                shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?,
-            )],
-            // drop pages to the broker if it already read them
-            keep_pages_forever,
-            has_unsent_message: false,
+            channel_id,
+            FIRST_PAGE_SEQ,
+            shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?,
+        );
+        let (first_map, retention) = match plan {
+            RetentionPlan::KeepForever => (first_map, RetentionState::KeepForever),
+            RetentionPlan::PruneWhenDrained => (
+                first_map,
+                RetentionState::PruneWhenDrained {
+                    unused_shmem_cache: Vec::new(),
+                },
+            ),
+            #[cfg(feature = "std")]
+            RetentionPlan::UnlinkAfter { policy, channel_id } => {
+                let mut first_map = first_map;
+                let initial_link =
+                    LlmpPageLink::from_description(FIRST_PAGE_SEQ, first_map.description());
+                let state =
+                    UnlinkSenderState::new(&mut shmem_provider, policy, channel_id, initial_link)
+                        .inspect_err(|_| shmem_provider.release_shmem(&mut first_map.shmem))?;
+                (first_map, RetentionState::UnlinkAfter(state))
+            }
+        };
+
+        Ok(Self::from_parts(
+            id,
             shmem_provider,
-            unused_shmem_cache: vec![],
-        })
+            first_map,
+            retention,
+            FIRST_PAGE_SEQ + 1,
+        ))
+    }
+
+    /// Connect to a broker on `port` and register a sender-only channel without mapping or
+    /// joining the broker's broadcast page.
+    #[cfg(feature = "std")]
+    pub fn create_attach_to_tcp(shmem_provider: SP, port: u16) -> Result<Self, Error> {
+        let mut handshake = tcp_connect_broker(port)?;
+        let mut sender = Self::new(shmem_provider, ClientId(0), PageRetention::PruneWhenDrained)?;
+        register_sender_over_tcp(&mut handshake.stream, &mut sender)?;
+        Ok(sender)
     }
 
     /// Reattach to a vacant `out_shmem`, to with a previous sender stored the information in an env before.
     #[cfg(feature = "std")]
     pub fn on_existing_from_env(mut shmem_provider: SP, env_name: &str) -> Result<Self, Error> {
         let msg_sent_offset = msg_offset_from_env(env_name)?;
-        let mut ret = Self::on_existing_shmem(
-            shmem_provider.clone(),
-            shmem_provider.existing_from_env(env_name)?,
-            msg_sent_offset,
-        )?;
-        ret.id = Self::client_id_from_env(env_name)?.unwrap_or_default();
+        let client_id = Self::client_id_from_env(env_name)?.unwrap_or_default();
+        let existing = shmem_provider.existing_from_env(env_name)?;
+        let mut ret = Self::on_existing_shmem(shmem_provider, existing, msg_sent_offset)?;
+        ret.id = client_id;
         #[cfg(feature = "llmp_debug")]
         log::info!(
             "PID: {:#?} Initializing LlmpSender from on_existing_from_env {:#?}",
@@ -1140,25 +1547,57 @@ where
     /// It is essential, that the receiver (or someone else) keeps a pointer to this map
     /// else reattach will get a new, empty page, from the OS, or fail.
     pub fn on_existing_shmem(
-        shmem_provider: SP,
+        mut shmem_provider: SP,
         current_out_shmem: SHM,
         last_msg_sent_offset: Option<u64>,
     ) -> Result<Self, Error> {
-        let mut out_shmem = LlmpSharedMap::existing(current_out_shmem);
-        let expected_size_total = out_shmem.map_size - LLMP_PAGE_HEADER_LEN;
-        let (size_used, client_id) = unsafe {
-            let page = out_shmem.page();
-            ((*page).size_used, (*page).sender_id)
+        #[cfg(feature = "std")]
+        let current_out_shmem = match LlmpAnchorMap::try_open(current_out_shmem) {
+            Ok(OpenedAnchor::Anchor(mut anchor)) => {
+                shmem_provider.release_shmem(&mut anchor.shmem);
+                return Err(Error::illegal_argument(
+                    "Cannot attach LlmpSender to an LLMP anchor page",
+                ));
+            }
+            Ok(OpenedAnchor::NotAnchor(shm)) => shm,
+            Err(rejected) => return Err(rejected.release_into(&mut shmem_provider)),
         };
+        let out_shmem =
+            LlmpSharedMap::try_existing_matching(current_out_shmem, ExpectedPage::Unanchored)
+                .map_err(|rejected| rejected.release_into(&mut shmem_provider))?;
+        let expected_size_total = out_shmem.map_size - LLMP_PAGE_HEADER_LEN;
+        // # Safety
+        // `out_shmem` was validated as an initialized non-anchored `LlmpPage` above.
+        let (size_used, client_id, page_seq) = unsafe {
+            let page = out_shmem.page();
+            (
+                (*page).size_used,
+                (*page).sender_id,
+                (*page).page_seq.load_relaxed(),
+            )
+        };
+        // Construct `Self` before validating header fields so `Drop` releases `out_shmem` on `Err`.
+        let mut sender = Self::from_parts(
+            client_id,
+            shmem_provider,
+            out_shmem,
+            // drop pages to the broker if it already read them
+            RetentionState::PruneWhenDrained {
+                unused_shmem_cache: Vec::new(),
+            },
+            0,
+        );
+        sender.next_page_seq = page_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::illegal_state("LLMP sender page_seq overflow"))?;
         if size_used > expected_size_total || !size_used.is_multiple_of(align_of::<LlmpMsg>()) {
             return Err(Error::illegal_state(format!(
                 "Corrupted LLMP sender page size_used ({size_used} / {expected_size_total})"
             )));
         }
-        let last_msg_sent = match last_msg_sent_offset {
-            Some(offset) => out_shmem.msg_from_offset(offset)?,
-            None => ptr::null_mut(),
-        };
+        if let Some(offset) = last_msg_sent_offset {
+            sender.last_msg_sent = sender.out_shmems[0].msg_from_offset(offset)?;
+        }
 
         #[cfg(feature = "llmp_debug")]
         log::info!(
@@ -1166,16 +1605,7 @@ where
             std::process::id(),
             client_id
         );
-        Ok(Self {
-            id: client_id,
-            last_msg_sent,
-            out_shmems: vec![out_shmem],
-            // drop pages to the broker if it already read them
-            keep_pages_forever: false,
-            has_unsent_message: false,
-            shmem_provider,
-            unused_shmem_cache: vec![],
-        })
+        Ok(sender)
     }
 
     /// For non zero-copy, we want to get rid of old pages with duplicate messages in the client
@@ -1225,25 +1655,47 @@ where
                 );
             }
 
-            // Remove all maps that all receivers have left, move them to our unused pages cache
-            self.out_shmems.reserve(unmap_until_excl);
-            for _ in 0..unmap_until_excl {
-                let mut map = self.out_shmems.remove(0);
-
+            // Remove all maps that all receivers have left, move them to our unused pages cache.
+            let RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut self.retention
+            else {
+                return;
+            };
+            unused_shmem_cache.reserve(unmap_until_excl);
+            for mut map in self.out_shmems.drain(..unmap_until_excl) {
                 let page = map.page_mut();
                 assert!(
-                    (*page).magic == PAGE_INITIALIZED_MAGIC,
+                    (*page).magic.load_acquire() == PAGE_INITIALIZED_MAGIC,
                     "LLMP: Tried to free uninitialized shared map at addr {:#}!",
                     page as usize
                 );
-                (*page).magic = PAGE_DEINITIALIZED_MAGIC;
+                (*page).magic.store_clear_release(PAGE_DEINITIALIZED_MAGIC);
 
                 #[cfg(feature = "llmp_debug")]
                 log::debug!("Moving unused map to cache: {map:?} {:x?}", map.page());
-                self.unused_shmem_cache
-                    .insert(self.unused_shmem_cache.len(), map);
+                unused_shmem_cache.push(map);
             }
         }
+    }
+
+    /// Unlink and drop sealed pages eligible for eviction under [`PageRetention::UnlinkAfter`].
+    ///
+    /// Returns the number of evicted pages. Inline fast path avoids an out-of-line call in
+    /// `broker_once` for non-unlinking policies or when no sealed page can be evicted.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn prune_expired_pages(&mut self) -> usize {
+        let RetentionState::UnlinkAfter(state) = &mut self.retention else {
+            return 0;
+        };
+        if self.out_shmems.len().saturating_sub(1) <= state.policy.min_retained_pages {
+            return 0;
+        }
+        state.prune_expired(
+            &mut self.shmem_provider,
+            &mut self.out_shmems,
+            None,
+            PruneTiming::Current,
+        )
     }
 
     /// Grab an unused `LlmpSharedMap` from `unused_shmem_cache` or allocate a new map,
@@ -1251,52 +1703,58 @@ where
     unsafe fn new_or_unused_shmem(
         &mut self,
         sender_id: ClientId,
+        page_seq: u64,
         next_min_shmem_size: usize,
     ) -> Result<LlmpSharedMap<SHM>, Error> {
         unsafe {
-            // Find a cached shared map that all receivers have left (`left` loaded before `joined`).
-            let cached_shmem = self
-                .unused_shmem_cache
-                .iter()
-                .position(|cached_shmem| {
+            if let RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut self.retention {
+                // Find a cached shared map that all receivers have left (`left` loaded before `joined`).
+                while let Some(pos) = unused_shmem_cache.iter().position(|cached_shmem| {
                     let page = cached_shmem.page();
                     let left = (*page).receivers_left_count.load(Ordering::Acquire);
                     let joined = (*page).receivers_joined_count.load(Ordering::Acquire);
                     debug_assert!(joined >= left);
                     left != 0 && joined == left
-                })
-                .map(|e| self.unused_shmem_cache.remove(e));
-
-            match cached_shmem {
-                Some(mut cached_shmem) => {
-                    // We got cached shmems laying around, hand it out, if they are large enough.
+                }) {
+                    let mut cached_shmem = unused_shmem_cache.swap_remove(pos);
                     if cached_shmem.map_size < next_min_shmem_size {
-                        // This map is too small, we will never need it again (llmp allocation sizes always increase). Drop it, then call this function again..
+                        // Too small for `PruneWhenDrained` (allocation sizes never shrink there).
                         #[cfg(feature = "llmp_debug")]
                         log::info!("Dropping too small shmem {cached_shmem:?}");
-                        drop(cached_shmem);
-                        self.new_or_unused_shmem(sender_id, next_min_shmem_size)
-                    } else {
-                        #[cfg(feature = "llmp_debug")]
-                        log::info!("Returning cached shmem {cached_shmem:?}");
-                        cached_shmem.page =
-                            llmp_page_init(&mut cached_shmem.shmem, sender_id, false);
-                        Ok(cached_shmem)
+                        self.shmem_provider.release_shmem(&mut cached_shmem.shmem);
+                        continue;
                     }
-                }
-                _ => {
-                    // No cached maps that fit our need, let's allocate a new one.
-                    Ok(LlmpSharedMap::new(
+                    #[cfg(feature = "llmp_debug")]
+                    log::info!("Returning cached shmem {cached_shmem:?}");
+                    cached_shmem.page = llmp_page_init(
+                        &mut cached_shmem.shmem,
                         sender_id,
-                        self.shmem_provider.new_shmem(next_min_shmem_size)?,
-                    ))
+                        None,
+                        page_seq,
+                        PageInitMode::Fresh,
+                    );
+                    return Ok(cached_shmem);
                 }
             }
+
+            // No cached maps that fit our need, let's allocate a new one.
+            Ok(LlmpSharedMap::new_with_identity(
+                sender_id,
+                None,
+                page_seq,
+                self.shmem_provider.new_shmem(next_min_shmem_size)?,
+            ))
         }
     }
 
     /// listener about it using a EOP message.
-    unsafe fn handle_out_eop(&mut self) -> Result<(), Error> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn handle_out_eop(
+        &mut self,
+        #[cfg(feature = "std")] pending_alloc: usize,
+        #[cfg(not(feature = "std"))] _pending_alloc: usize,
+    ) -> Result<(), Error> {
         unsafe {
             #[cfg(all(feature = "llmp_debug", feature = "std"))]
             {
@@ -1307,58 +1765,116 @@ where
                 let shm = self.out_shmems.last().unwrap();
                 log::info!(
                     "LLMP_DEBUG: End of page reached for map {} with len {}, sending EOP, bt: {:?}",
-                    shm.shmem.id(),
+                    shm.id,
                     shm.map_size,
                     bt
                 );
             }
 
-            // If we want to get red if old pages, (client to broker), do that now
-            if !self.keep_pages_forever {
-                #[cfg(feature = "llmp_debug")]
-                log::debug!("LLMP DEBUG: pruning old pages");
-                self.prune_old_pages();
-            }
+            let new_page_seq = self.next_page_seq;
+            let after_page_seq = new_page_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::illegal_state("LLMP sender exhausted u64 page_seq"))?;
 
-            let old_map = self.out_shmems.last_mut().unwrap().page_mut();
+            // Read metadata from the active page (never evicted by pruning).
+            let old_map = self.out_shmems.last().unwrap().page();
             let old_max_alloc = (*old_map).max_alloc_size;
             let old_sender_id = (*old_map).sender_id;
-            let next_min_shmem_size = next_shmem_size(old_max_alloc);
 
-            #[cfg(feature = "llmp_debug")]
-            log::info!("Next min ShMem Size {next_min_shmem_size}");
-
-            // Get a new shared page, or reuse an old one, if available.
-            let mut new_map_shmem = self.new_or_unused_shmem(old_sender_id, next_min_shmem_size)?;
+            #[cfg(feature = "std")]
+            let mut sealed_at_now = None;
+            let mut new_map_shmem = match &mut self.retention {
+                #[cfg(feature = "std")]
+                RetentionState::UnlinkAfter(state) => {
+                    let now = std::time::Instant::now();
+                    sealed_at_now = Some(now);
+                    // Evict expired or over-cap pages accounting for the active page being sealed
+                    // so a sole-owner page is reused immediately without an extra spare segment.
+                    let evicted = state.prune_expired(
+                        &mut self.shmem_provider,
+                        &mut self.out_shmems,
+                        Some(now),
+                        PruneTiming::BeforeSeal,
+                    );
+                    if evicted > 0 {
+                        log::debug!("LLMP unlinked {evicted} expired page(s) before EOP");
+                    }
+                    // Size strictly from the pending allocation (floored at
+                    // `LLMP_CFG_INITIAL_MAP_SIZE`) so one large message never latches huge pages.
+                    let next_min_shmem_size = next_shmem_size(pending_alloc);
+                    #[cfg(feature = "llmp_debug")]
+                    log::info!("Next min ShMem Size {next_min_shmem_size}");
+                    state.take_or_alloc(
+                        &mut self.shmem_provider,
+                        old_sender_id,
+                        new_page_seq,
+                        next_min_shmem_size,
+                    )?
+                }
+                RetentionState::KeepForever | RetentionState::PruneWhenDrained { .. } => {
+                    if matches!(self.retention, RetentionState::PruneWhenDrained { .. }) {
+                        #[cfg(feature = "llmp_debug")]
+                        log::debug!("LLMP DEBUG: pruning old pages");
+                        self.prune_old_pages();
+                    }
+                    let next_min_shmem_size = next_shmem_size(old_max_alloc);
+                    #[cfg(feature = "llmp_debug")]
+                    log::info!("Next min ShMem Size {next_min_shmem_size}");
+                    let mut map =
+                        self.new_or_unused_shmem(old_sender_id, new_page_seq, next_min_shmem_size)?;
+                    // Allocations may never shrink for non-unlinking senders:
+                    // keep track of the max message size we allocated across maps.
+                    (*map.page_mut()).max_alloc_size = old_max_alloc;
+                    map
+                }
+            };
             let new_map = new_map_shmem.page_mut();
 
             #[cfg(feature = "llmp_debug")]
             log::info!("got new map at: {new_map:?}, max alloc: {old_max_alloc:?}");
 
-            // Allocations may never shrink:
-            // keep track of the max message size we allocated across maps.
-            (*new_map).max_alloc_size = old_max_alloc;
             // New maps always start with 0 as message id -> No messages yet.
             (*new_map).current_msg_id.store(0, Ordering::Release);
 
             /* On the old map, place a last message linking to the new map for the clients
              * to consume */
-            let out = self.alloc_eop()?;
+            let out = self
+                .alloc_eop()
+                .inspect_err(|_| self.shmem_provider.release_shmem(&mut new_map_shmem.shmem))?;
 
             llmp_msg_buf_mut_ptr(out)
-                .cast::<LlmpPayloadSharedMapInfo>()
-                .write_unaligned(LlmpPayloadSharedMapInfo {
-                    map_size: new_map_shmem.map_size,
-                    shm_str: *new_map_shmem.shmem.id().as_array(),
-                });
+                .cast::<LlmpPageLink>()
+                .write_unaligned(LlmpPageLink::from_description(
+                    new_page_seq,
+                    new_map_shmem.description(),
+                ));
 
             /* Send the last msg (the EOP message) on the old buf */
-            self.send(out, true)?;
+            self.send(out, true)
+                .inspect_err(|_| self.shmem_provider.release_shmem(&mut new_map_shmem.shmem))?;
 
             // Set the new page as current page.
             self.out_shmems.push(new_map_shmem);
+            self.next_page_seq = after_page_seq;
             // We never sent a msg on the new buf */
             self.last_msg_sent = ptr::null_mut();
+            self.handed_off.set(false);
+
+            #[cfg(feature = "std")]
+            if let (RetentionState::UnlinkAfter(state), Some(now)) =
+                (&mut self.retention, sealed_at_now)
+            {
+                state.sealed_at.push(now);
+                let evicted = state.prune_expired(
+                    &mut self.shmem_provider,
+                    &mut self.out_shmems,
+                    Some(now),
+                    PruneTiming::Current,
+                );
+                if evicted > 0 {
+                    log::debug!("LLMP unlinked {evicted} expired page(s) after EOP");
+                }
+            }
 
             Ok(())
         }
@@ -1376,8 +1892,9 @@ where
         }
 
         /* no more space left! We'll have to start a new page */
+        let pending_alloc = size_of::<LlmpMsg>() + buf_len + LLMP_CFG_ALIGNNMENT;
         unsafe {
-            self.handle_out_eop()?;
+            self.handle_out_eop(pending_alloc)?;
         }
 
         #[cfg(feature = "llmp_debug")]
@@ -1528,17 +2045,15 @@ where
         mut shmem_provider: SP,
         description: &LlmpDescription,
     ) -> Result<Self, Error> {
-        Self::on_existing_shmem(
-            shmem_provider.clone(),
-            shmem_provider.shmem_from_description(description.shmem)?,
-            description.last_message_offset,
-        )
+        let existing = shmem_provider.shmem_from_description(description.shmem)?;
+        Self::on_existing_shmem(shmem_provider, existing, description.last_message_offset)
     }
 
     /// Send information that this client is exiting.
     /// The other side may free up all allocated memory.
     /// We are no longer allowed to send anything afterwards.
     pub fn send_exiting(&mut self) -> Result<(), Error> {
+        self.handed_off.set(false);
         self.send_buf(LLMP_TAG_EXITING, &[])
     }
 }
@@ -1558,19 +2073,49 @@ where
         self.id = id;
     }
 
+    /// Description of the entry-point shared map that new receivers should attach to.
+    ///
+    /// Returns the permanent anchor page when using `PageRetention::UnlinkAfter`,
+    /// and the oldest currently retained data page otherwise.
+    #[must_use]
+    pub fn initial_shmem_description(&self) -> ShMemDescription {
+        #[cfg(feature = "std")]
+        if let RetentionState::UnlinkAfter(state) = &self.retention {
+            return state.anchor.description();
+        }
+        self.out_shmems.first().unwrap().description()
+    }
+
     /// Completely reset the current sender map.
     /// Afterwards, no receiver should read from it at a different location.
     /// This is only useful if all connected llmp parties start over, for example after a crash.
+    ///
+    /// # Panics
+    /// Panics if called on a `PageRetention::UnlinkAfter` sender, whose pages are initialized
+    /// once and never reset in place while receivers may probe them.
     ///
     /// # Safety
     /// Only safe if you really really restart the page on everything connected
     /// No receiver should read from this page at a different location.
     pub unsafe fn reset(&mut self) {
+        #[cfg(feature = "std")]
+        assert!(
+            !matches!(self.retention, RetentionState::UnlinkAfter(_)),
+            "LlmpSender::reset is not supported for PageRetention::UnlinkAfter"
+        );
         unsafe {
             let current_out_shmem = self.out_shmems.last_mut().unwrap();
-            current_out_shmem.page = llmp_page_init(&mut current_out_shmem.shmem, self.id, true);
+            let page_seq = (*current_out_shmem.page()).page_seq.load_relaxed();
+            current_out_shmem.page = llmp_page_init(
+                &mut current_out_shmem.shmem,
+                self.id,
+                None,
+                page_seq,
+                PageInitMode::Reinit,
+            );
             self.last_msg_sent = ptr::null_mut();
             self.has_unsent_message = false;
+            self.handed_off.set(false);
         }
     }
 
@@ -1601,12 +2146,19 @@ where
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
     pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
+        if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
+            return Err(Error::illegal_state(
+                "Cannot export an UnlinkAfter LlmpSender to env for restart",
+            ));
+        }
         unsafe {
             let current_out_shmem = self.out_shmems.last().unwrap();
             current_out_shmem.write_to_env(env_name);
             Self::client_id_to_env(env_name, self.id);
-            current_out_shmem.msg_to_env(self.last_msg_sent, env_name)
+            current_out_shmem.msg_to_env(self.last_msg_sent, env_name)?;
         }
+        self.handed_off.set(true);
+        Ok(())
     }
 
     /// Waits for this sender to be save to unmap.
@@ -1630,8 +2182,15 @@ where
         }
     }
 
-    /// If we are allowed to unmap this client
+    /// If we are allowed to unmap this sender's current page.
+    ///
+    /// Always returns `true` under `PageRetention::UnlinkAfter`, because anchored receivers do
+    /// not increment `receivers_joined_count` and rely on OS mapping reference counts instead.
     pub fn safe_to_unmap(&self) -> bool {
+        #[cfg(feature = "std")]
+        if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
+            return true;
+        }
         let current_out_shmem = self.out_shmems.last().unwrap();
         unsafe {
             (*current_out_shmem.page())
@@ -1680,7 +2239,7 @@ where
                 "Did not call send() on last message!"
             );
 
-            let eop_len = size_of::<LlmpPayloadSharedMapInfo>() as u64;
+            let eop_len = size_of::<LlmpPageLink>() as u64;
             (*ret).buf_len = eop_len;
 
             // We don't need to pad the EOP message: it'll always be the last in this page.
@@ -1720,7 +2279,7 @@ where
                 "Allocating {} bytes on page {:?} / map {:?} (last msg: {:?})",
                 buf_len,
                 page,
-                map.shmem.id().as_str(),
+                map.id.as_str(),
                 last_msg
             );
 
@@ -1837,15 +2396,24 @@ where
 
     /// Describe this [`LlmpClient`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
     pub fn describe(&self) -> Result<LlmpDescription, Error> {
+        #[cfg(feature = "std")]
+        if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
+            return Err(Error::illegal_state(
+                "Cannot describe an UnlinkAfter LlmpSender for restart",
+            ));
+        }
         let map = self.out_shmems.last().unwrap();
         let last_message_offset = if self.last_msg_sent.is_null() {
             None
         } else {
             Some(unsafe { map.msg_to_offset(self.last_msg_sent) }?)
         };
+        self.handed_off.set(true);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
+            #[cfg(feature = "std")]
+            anchor: None,
         })
     }
 }
@@ -1856,6 +2424,69 @@ enum ReceiverJoin {
     Fresh,
     /// Inherit a join slot previously handed off via `to_env` or `describe`.
     Inherit,
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum SkipAccounting {
+    /// Initial anchor attach: evictions before attaching are not counted as skipped.
+    Discard,
+    /// Restoring a saved page cursor: count pages skipped while jumping forward.
+    Record,
+}
+
+/// Per-channel receiver bookkeeping: either hand-over-hand refcounted or anchored.
+#[derive(Debug)]
+enum ReceiverMode<SHM> {
+    Refcounted {
+        /// Cleared when handing off the join slot via `to_env` or [`LlmpReceiver::describe`].
+        leave_on_drop: Cell<bool>,
+        #[cfg(not(feature = "std"))]
+        _phantom: core::marker::PhantomData<SHM>,
+    },
+    #[cfg(feature = "std")]
+    Anchored {
+        anchor: LlmpAnchorMap<SHM>,
+        skipped_pages: u64,
+    },
+}
+
+impl<SHM> ReceiverMode<SHM> {
+    #[inline]
+    fn refcounted_joined() -> Self {
+        Self::Refcounted {
+            leave_on_drop: Cell::new(true),
+            #[cfg(not(feature = "std"))]
+            _phantom: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn refcounted_unjoined() -> Self {
+        Self::Refcounted {
+            leave_on_drop: Cell::new(false),
+            #[cfg(not(feature = "std"))]
+            _phantom: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn leave_on_drop(&self) -> bool {
+        match self {
+            Self::Refcounted { leave_on_drop, .. } => leave_on_drop.get(),
+            #[cfg(feature = "std")]
+            Self::Anchored { .. } => false,
+        }
+    }
+
+    #[inline]
+    fn set_leave_on_drop(&self, leave: bool) {
+        match self {
+            Self::Refcounted { leave_on_drop, .. } => leave_on_drop.set(leave),
+            #[cfg(feature = "std")]
+            Self::Anchored { .. } => {}
+        }
+    }
 }
 
 /// Receiving end on a (unidirectional) sharedmap channel
@@ -1874,23 +2505,29 @@ pub struct LlmpReceiver<SHM, SP> {
     current_recv_shmem: LlmpSharedMap<SHM>,
     /// Caches the highest msg id we've seen so far
     highest_msg_id: MessageId,
-    /// Whether dropping this receiver should call `receiver_left` on `current_recv_shmem`.
-    /// Cleared when handing off the receiver's join slot via [`Self::to_env`] or [`Self::describe`],
-    /// and re-armed after transitioning across EOP onto a new page.
-    leave_on_drop: Cell<bool>,
+    /// Refcounted join slot or permanent [`PageRetention::UnlinkAfter`] anchor state.
+    mode: ReceiverMode<SHM>,
+    /// Type-erased `SP::release_shmem` hook so [`Drop`] needs no trait bounds on `LlmpReceiver`.
+    release_fn: fn(&mut SP, &mut SHM),
 }
 
 impl<SHM, SP> Drop for LlmpReceiver<SHM, SP> {
     fn drop(&mut self) {
-        if !self.leave_on_drop.get() {
-            return;
+        if self.mode.leave_on_drop() {
+            // # Safety
+            // `self.current_recv_shmem` owns a valid non-null `page` mapping until `release_fn`
+            // runs below, and `leave_on_drop` is true only while this receiver still owns an
+            // un-transferred join slot on `page`.
+            unsafe {
+                LlmpPage::receiver_left(self.current_recv_shmem.page);
+            }
         }
-        // # Safety
-        // `self.current_recv_shmem` owns a valid non-null `page` mapping that stays alive until
-        // after `Drop::drop` returns, and `leave_on_drop` is true only while this receiver still
-        // owns an un-transferred join slot on `page`.
-        unsafe {
-            LlmpPage::receiver_left(self.current_recv_shmem.page);
+        // `LlmpReceiver` never owns/unlinks segment names; releasing always cleans up only this
+        // receiver's local mapping/client handle (and respects `ServedShMemProvider::on_restart`).
+        (self.release_fn)(&mut self.shmem_provider, &mut self.current_recv_shmem.shmem);
+        #[cfg(feature = "std")]
+        if let ReceiverMode::Anchored { anchor, .. } = &mut self.mode {
+            (self.release_fn)(&mut self.shmem_provider, &mut anchor.shmem);
         }
     }
 }
@@ -1901,24 +2538,84 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
+    fn from_parts(
+        id: ClientId,
+        shmem_provider: SP,
+        current_recv_shmem: LlmpSharedMap<SHM>,
+        mode: ReceiverMode<SHM>,
+    ) -> Self {
+        Self {
+            id,
+            current_recv_shmem,
+            last_msg_recvd: ptr::null(),
+            shmem_provider,
+            highest_msg_id: MessageId(0),
+            mode,
+            release_fn: SP::release_shmem,
+            // We don't know the last received time, just assume the current time.
+            #[cfg(feature = "std")]
+            last_msg_time: current_time(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn from_anchor(
+        mut shmem_provider: SP,
+        mut anchor: LlmpAnchorMap<SHM>,
+        target: LlmpPageLink,
+        last_msg_recvd_offset: Option<u64>,
+        skip_accounting: SkipAccounting,
+    ) -> Result<Self, Error> {
+        let attached = attach_anchored_page(&mut shmem_provider, &anchor, target)
+            .inspect_err(|_| shmem_provider.release_shmem(&mut anchor.shmem))?;
+        let skipped_pages = match skip_accounting {
+            SkipAccounting::Discard => 0,
+            SkipAccounting::Record => attached.skipped,
+        };
+        // Construct `Self` before validating the offset so `Drop` releases both `map` and `anchor`.
+        let mut rx = Self::from_parts(
+            ClientId(0),
+            shmem_provider,
+            attached.map,
+            ReceiverMode::Anchored {
+                anchor,
+                skipped_pages,
+            },
+        );
+        // Only apply the saved message offset when reattaching to the exact saved page.
+        if attached.page_seq == target.page_seq
+            && let Some(offset) = last_msg_recvd_offset
+        {
+            rx.last_msg_recvd = rx.current_recv_shmem.msg_from_offset(offset)?.cast_const();
+        }
+        Ok(rx)
+    }
+
     /// Reattach to a vacant `recv_shmem`, to with a previous sender stored the information in an env before.
     #[cfg(feature = "std")]
-    pub fn on_existing_from_env(mut shmem_provider: SP, env_name: &str) -> Result<Self, Error> {
-        Self::on_existing_shmem_inner(
-            shmem_provider.clone(),
-            shmem_provider.existing_from_env(env_name)?,
-            msg_offset_from_env(env_name)?,
-            ReceiverJoin::Inherit,
-        )
+    pub fn on_existing_from_env(shmem_provider: SP, env_name: &str) -> Result<Self, Error> {
+        // Parse and validate all env metadata before opening any shmem handle so malformed env
+        // vars cannot leak mappings on connection-scoped providers (e.g. bare `ServedShMem`).
+        let description = LlmpDescription {
+            anchor: AnchorDescription::from_env(env_name)?,
+            shmem: ShMemDescription::from_env(env_name)?,
+            last_message_offset: msg_offset_from_env(env_name)?,
+        };
+        Self::on_existing_from_description(shmem_provider, &description)
     }
 
     /// Create a Receiver, reattaching to an existing sender map.
     /// It is essential, that the sender (or someone else) keeps a pointer to the `sender_shmem`
     /// else reattach will get a new, empty page, from the OS, or fail.
     ///
-    /// Registers a fresh receiver join slot on the page. To inherit a slot handed off by
-    /// [`Self::to_env`] or [`Self::describe`], use [`Self::on_existing_from_env`] or
-    /// [`Self::on_existing_from_description`] instead.
+    /// For non-anchored pages, registers a fresh receiver join slot (to inherit a slot handed off
+    /// by `to_env` or [`Self::describe`], use `on_existing_from_env` or
+    /// [`Self::on_existing_from_description`] instead). For `PageRetention::UnlinkAfter` anchor
+    /// pages, attaches to the anchor's oldest live data page without modifying receiver counts;
+    /// `last_msg_recvd_offset` must be `None`, and `current_sender_shmem` is released via
+    /// [`ShMemProvider::release_shmem`] if attaching fails (pass the same provider instance that
+    /// opened `current_sender_shmem` when using a bare connection-scoped provider such as
+    /// `ServedShMemProvider`).
     pub fn on_existing_shmem(
         shmem_provider: SP,
         current_sender_shmem: SHM,
@@ -1933,36 +2630,148 @@ where
     }
 
     fn on_existing_shmem_inner(
-        shmem_provider: SP,
+        mut shmem_provider: SP,
         current_sender_shmem: SHM,
         last_msg_recvd_offset: Option<u64>,
         join: ReceiverJoin,
     ) -> Result<Self, Error> {
-        let mut current_recv_shmem = LlmpSharedMap::existing(current_sender_shmem);
-        let last_msg_recvd = match last_msg_recvd_offset {
-            Some(offset) => current_recv_shmem.msg_from_offset(offset)?,
-            None => ptr::null_mut(),
+        #[cfg(feature = "std")]
+        let current_sender_shmem = match LlmpAnchorMap::try_open(current_sender_shmem) {
+            Ok(OpenedAnchor::Anchor(mut anchor)) => {
+                if last_msg_recvd_offset.is_some() {
+                    shmem_provider.release_shmem(&mut anchor.shmem);
+                    return Err(Error::illegal_argument(
+                        "Cannot resume at a message offset directly on an LLMP anchor page",
+                    ));
+                }
+                let initial = anchor.oldest_live();
+                return Self::from_anchor(
+                    shmem_provider,
+                    anchor,
+                    initial,
+                    None,
+                    SkipAccounting::Discard,
+                );
+            }
+            Ok(OpenedAnchor::NotAnchor(shm)) => shm,
+            Err(rejected) => return Err(rejected.release_into(&mut shmem_provider)),
         };
+
+        let current_recv_shmem =
+            LlmpSharedMap::try_existing_matching(current_sender_shmem, ExpectedPage::Unanchored)
+                .map_err(|rejected| rejected.release_into(&mut shmem_provider))?;
+        // Leave unjoined until offset validation succeeds so `Drop` releases without calling `receiver_left`.
+        let mut rx = Self::from_parts(
+            ClientId(0),
+            shmem_provider,
+            current_recv_shmem,
+            ReceiverMode::refcounted_unjoined(),
+        );
+        if let Some(offset) = last_msg_recvd_offset {
+            rx.last_msg_recvd = rx.current_recv_shmem.msg_from_offset(offset)?.cast_const();
+        }
         unsafe {
             match join {
-                ReceiverJoin::Fresh => LlmpPage::receiver_joined(current_recv_shmem.page_mut()),
+                ReceiverJoin::Fresh => LlmpPage::receiver_joined(rx.current_recv_shmem.page_mut()),
                 ReceiverJoin::Inherit => {
-                    LlmpPage::receiver_join_if_unjoined(current_recv_shmem.page_mut());
+                    LlmpPage::receiver_join_if_unjoined(rx.current_recv_shmem.page_mut());
                 }
             }
         }
+        rx.mode.set_leave_on_drop(true);
+        Ok(rx)
+    }
 
-        Ok(Self {
-            id: ClientId(0),
-            current_recv_shmem,
-            last_msg_recvd,
+    #[cfg(feature = "std")]
+    fn on_existing_anchored(
+        mut shmem_provider: SP,
+        anchor_shmem: SHM,
+        expected_channel_id: NonZeroU64,
+        target: LlmpPageLink,
+        last_msg_recvd_offset: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut anchor = match LlmpAnchorMap::try_open(anchor_shmem) {
+            Ok(OpenedAnchor::Anchor(anchor)) => anchor,
+            Ok(OpenedAnchor::NotAnchor(mut shm)) => {
+                shmem_provider.release_shmem(&mut shm);
+                return Err(Error::illegal_state(
+                    "Expected LLMP anchor page when restoring anchored receiver",
+                ));
+            }
+            Err(rejected) => return Err(rejected.release_into(&mut shmem_provider)),
+        };
+        if anchor.channel_id() != expected_channel_id {
+            let actual = anchor.channel_id();
+            shmem_provider.release_shmem(&mut anchor.shmem);
+            return Err(Error::illegal_state(format!(
+                "LLMP anchor channel_id mismatch (expected {expected_channel_id:#x}, got {actual:#x})"
+            )));
+        }
+        Self::from_anchor(
             shmem_provider,
-            highest_msg_id: MessageId(0),
-            leave_on_drop: Cell::new(true),
-            // We don't know the last received time, just assume the current time.
+            anchor,
+            target,
+            last_msg_recvd_offset,
+            SkipAccounting::Record,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn transition_eop(
+        &mut self,
+        page: *const LlmpPage,
+        pageinfo: &LlmpPageLink,
+    ) -> Result<(), Error> {
+        let next_recv_shmem = match &mut self.mode {
             #[cfg(feature = "std")]
-            last_msg_time: current_time(),
-        })
+            ReceiverMode::Anchored {
+                anchor,
+                skipped_pages,
+            } => {
+                // # Safety
+                // `page` is `self.current_recv_shmem`'s live, initialized header.
+                let cur_seq = unsafe { (*page).page_seq.load_relaxed() };
+                if pageinfo.page_seq <= cur_seq {
+                    return Err(Error::illegal_state(format!(
+                        "Non-monotonic EOP page_seq ({} <= {cur_seq}) in anchored LLMP map",
+                        pageinfo.page_seq
+                    )));
+                }
+                let attached = attach_anchored_page(&mut self.shmem_provider, anchor, *pageinfo)?;
+                *skipped_pages = skipped_pages.saturating_add(attached.skipped);
+                attached.map
+            }
+            ReceiverMode::Refcounted { leave_on_drop, .. } => {
+                let next_id = ShMemId::from_array(&pageinfo.map.shm_str);
+                if next_id == self.current_recv_shmem.id {
+                    return Err(Error::illegal_state(
+                        "Illegal self-referencing EOP message in LLMP map",
+                    ));
+                }
+                let next_shm = self
+                    .shmem_provider
+                    .shmem_from_id_and_size(next_id, pageinfo.map.map_size)?;
+                let mut next =
+                    LlmpSharedMap::try_existing_matching(next_shm, ExpectedPage::Unanchored)
+                        .map_err(|rejected| rejected.release_into(&mut self.shmem_provider))?;
+                // Join the next page before leaving the old page (hand-over-hand refcount).
+                // # Safety
+                // Both `next` and `page` are valid initialized `LlmpPage` mappings.
+                unsafe {
+                    LlmpPage::receiver_joined(next.page_mut());
+                    if leave_on_drop.replace(true) {
+                        LlmpPage::receiver_left(page);
+                    }
+                }
+                next
+            }
+        };
+        self.last_msg_recvd = ptr::null();
+        self.highest_msg_id = MessageId(0);
+        let mut old = core::mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
+        self.shmem_provider.release_shmem(&mut old.shmem);
+        Ok(())
     }
 
     // Never inline, to not get some strange effects
@@ -2030,45 +2839,23 @@ where
                     }
                     LLMP_TAG_END_OF_PAGE => {
                         log::debug!("Received end of page, allocating next");
-                        if checked_len < size_of::<LlmpPayloadSharedMapInfo>() {
+                        if checked_len < size_of::<LlmpPageLink>() {
                             return Err(Error::illegal_state(format!(
                                 "Illegal message length for EOP (got {checked_len}, expected at least {})",
-                                size_of::<LlmpPayloadSharedMapInfo>()
+                                size_of::<LlmpPageLink>()
                             )));
                         }
 
                         let pageinfo_cpy = llmp_msg_buf_mut_ptr(msg)
-                            .cast::<LlmpPayloadSharedMapInfo>()
+                            .cast::<LlmpPageLink>()
                             .read_unaligned();
 
-                        let next_id = ShMemId::from_array(&pageinfo_cpy.shm_str);
-                        if next_id == self.current_recv_shmem.shmem.id() {
-                            return Err(Error::illegal_state(
-                                "Illegal self-referencing EOP message in LLMP map",
-                            ));
-                        }
-
-                        // Join the next page before leaving the old page (hand-over-hand refcount).
-                        let mut next_recv_shmem = LlmpSharedMap::existing(
-                            self.shmem_provider
-                                .shmem_from_id_and_size(next_id, pageinfo_cpy.map_size)?,
-                        );
-                        LlmpPage::receiver_joined(next_recv_shmem.page_mut());
-                        // Only leave the old page if its join slot was not already handed off via
-                        // `to_env` or `describe`; always own the freshly joined next page.
-                        if self.leave_on_drop.replace(true) {
-                            LlmpPage::receiver_left(page);
-                        }
-
-                        // Set last msg we received to null (as the map may no longer exist)
-                        self.last_msg_recvd = ptr::null();
-                        self.highest_msg_id = MessageId(0);
-                        self.current_recv_shmem = next_recv_shmem;
+                        self.transition_eop(page.cast_const(), &pageinfo_cpy)?;
 
                         #[cfg(feature = "llmp_debug")]
                         log::info!(
                             "LLMP_DEBUG: Got a new recv map {} with len {:?}",
-                            self.current_recv_shmem.shmem.id(),
+                            self.current_recv_shmem.id,
                             self.current_recv_shmem.map_size
                         );
                     }
@@ -2163,12 +2950,41 @@ where
         mut shmem_provider: SP,
         description: &LlmpDescription,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "std")]
+        if let Some(anchor_desc) = description.anchor {
+            let anchor_shmem = shmem_provider.shmem_from_description(anchor_desc.shmem)?;
+            return Self::on_existing_anchored(
+                shmem_provider,
+                anchor_shmem,
+                anchor_desc.channel_id,
+                LlmpPageLink::from_description(anchor_desc.page_seq, description.shmem),
+                description.last_message_offset,
+            );
+        }
+        let existing = shmem_provider.shmem_from_description(description.shmem)?;
         Self::on_existing_shmem_inner(
-            shmem_provider.clone(),
-            shmem_provider.shmem_from_description(description.shmem)?,
+            shmem_provider,
+            existing,
             description.last_message_offset,
             ReceiverJoin::Inherit,
         )
+    }
+}
+
+/// Receiving end of an llmp channel
+impl<SHM, SP> LlmpReceiver<SHM, SP> {
+    /// Total number of evicted broadcast pages skipped by this receiver across EOP
+    /// transitions or when restoring from a description/env whose saved page was evicted.
+    ///
+    /// Pages already evicted before a fresh [`Self::on_existing_shmem`] attach are not counted.
+    #[cfg(feature = "std")]
+    #[must_use]
+    #[inline]
+    pub const fn skipped_pages(&self) -> u64 {
+        match &self.mode {
+            ReceiverMode::Refcounted { .. } => 0,
+            ReceiverMode::Anchored { skipped_pages, .. } => *skipped_pages,
+        }
     }
 }
 
@@ -2177,6 +2993,20 @@ impl<SHM, SP> LlmpReceiver<SHM, SP>
 where
     SHM: ShMem,
 {
+    #[cfg(feature = "std")]
+    fn anchor_description(&self) -> Option<AnchorDescription> {
+        let ReceiverMode::Anchored { anchor, .. } = &self.mode else {
+            return None;
+        };
+        Some(AnchorDescription {
+            shmem: anchor.description(),
+            channel_id: anchor.channel_id(),
+            // # Safety
+            // `current_recv_shmem` is a live initialized `LlmpPage` with immutable `page_seq`.
+            page_seq: unsafe { (*self.current_recv_shmem.page()).page_seq.load_relaxed() },
+        })
+    }
+
     /// Store the info to this receiver to env.
     /// A new client can reattach to it using [`LlmpReceiver::on_existing_from_env()`].
     ///
@@ -2188,9 +3018,15 @@ where
     #[cfg(feature = "std")]
     pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
         let current_out_shmem = &self.current_recv_shmem;
-        unsafe { current_out_shmem.write_to_env(env_name) };
-        unsafe { current_out_shmem.msg_to_env(self.last_msg_recvd, env_name)? };
-        self.leave_on_drop.set(false);
+        unsafe {
+            current_out_shmem.write_to_env(env_name);
+            current_out_shmem.msg_to_env(self.last_msg_recvd, env_name)?;
+            match self.anchor_description() {
+                Some(desc) => desc.write_to_env(env_name),
+                None => AnchorDescription::remove_from_env(env_name),
+            }
+        }
+        self.mode.set_leave_on_drop(false);
         Ok(())
     }
 
@@ -2205,11 +3041,75 @@ where
         } else {
             Some(unsafe { map.msg_to_offset(self.last_msg_recvd) }?)
         };
-        self.leave_on_drop.set(false);
+        #[cfg(feature = "std")]
+        let anchor = self.anchor_description();
+        self.mode.set_leave_on_drop(false);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
+            #[cfg(feature = "std")]
+            anchor,
         })
+    }
+}
+
+#[cfg(feature = "std")]
+struct AttachedPage<SHM> {
+    map: LlmpSharedMap<SHM>,
+    page_seq: u64,
+    skipped: u64,
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn attach_anchored_page<SHM, SP>(
+    shmem_provider: &mut SP,
+    anchor: &LlmpAnchorMap<SHM>,
+    initial_target: LlmpPageLink,
+) -> Result<AttachedPage<SHM>, Error>
+where
+    SHM: ShMem,
+    SP: ShMemProvider<ShMem = SHM>,
+{
+    let channel_id = anchor.channel_id();
+    let start_seq = initial_target.page_seq;
+    // Fast-forward past already-evicted pages before issuing an OS attach or shmem-server RPC.
+    let oldest = anchor.oldest_live();
+    let mut target = if oldest.page_seq > initial_target.page_seq {
+        oldest
+    } else {
+        initial_target
+    };
+    loop {
+        let expected = ExpectedPage::Anchored {
+            channel_id,
+            page_seq: target.page_seq,
+        };
+        let open_err = match shmem_provider.shmem_from_description(target.to_description()) {
+            Ok(shm) => match LlmpSharedMap::try_existing_matching(shm, expected) {
+                Ok(map) => {
+                    return Ok(AttachedPage {
+                        map,
+                        page_seq: target.page_seq,
+                        skipped: target.page_seq.saturating_sub(start_seq),
+                    });
+                }
+                Err(rejected) => rejected.release_into(shmem_provider),
+            },
+            Err(err) => err,
+        };
+
+        // The sender publishes the new `oldest_live` before unlinking/dropping any evicted page.
+        // If `target` failed due to eviction (or OS ID reuse after eviction), `oldest_live` must
+        // already be strictly ahead; otherwise return the real error immediately without spinning.
+        // Each retry strictly increases `target.page_seq`, so the loop cannot cycle.
+        let oldest = anchor.oldest_live();
+        if oldest.page_seq > target.page_seq {
+            target = oldest;
+            continue;
+        }
+        return Err(open_err);
     }
 }
 
@@ -2245,17 +3145,30 @@ where
     SHM: ShMem,
 {
     /// Creates a new page, initializing the passed shared mem struct
-    pub fn new(sender: ClientId, mut new_shmem: SHM) -> Self {
-        #[cfg(feature = "llmp_debug")]
-        log::info!(
-            "LLMP_DEBUG: Initializing map on {} with size {}",
-            new_shmem.id(),
-            new_shmem.len()
-        );
+    pub fn new(sender: ClientId, new_shmem: SHM) -> Self {
+        Self::new_with_identity(sender, None, 0, new_shmem)
+    }
 
+    pub(crate) fn new_with_identity(
+        sender: ClientId,
+        channel_id: Option<NonZeroU64>,
+        page_seq: u64,
+        mut new_shmem: SHM,
+    ) -> Self {
         let id = new_shmem.id();
-        let map_size = new_shmem.len();
-        let page = unsafe { llmp_page_init(&mut new_shmem, sender, false) };
+        let map_size = new_shmem.map_size();
+        #[cfg(feature = "llmp_debug")]
+        log::info!("LLMP_DEBUG: Initializing map on {id} with size {map_size}");
+
+        let page = unsafe {
+            llmp_page_init(
+                &mut new_shmem,
+                sender,
+                channel_id,
+                page_seq,
+                PageInitMode::Fresh,
+            )
+        };
         Self {
             shmem: new_shmem,
             id,
@@ -2264,17 +3177,21 @@ where
         }
     }
 
+    #[inline]
+    #[must_use]
+    fn channel_id(&self) -> Option<NonZeroU64> {
+        // # Safety
+        // `self.page` is a valid initialized `LlmpPage` and `channel_id` is atomic.
+        NonZeroU64::new(unsafe { (*self.page()).channel_id.load_relaxed() })
+    }
+
     /// Maps and wraps an existing
     pub fn existing(mut existing_shmem: SHM) -> Self {
-        #[cfg(feature = "llmp_debug")]
-        log::info!(
-            "LLMP_DEBUG: Using existing map {} with size {}",
-            existing_shmem.id(),
-            existing_shmem.len(),
-        );
-
         let id = existing_shmem.id();
-        let map_size = existing_shmem.len();
+        let map_size = existing_shmem.map_size();
+        #[cfg(feature = "llmp_debug")]
+        log::info!("LLMP_DEBUG: Using existing map {id} with size {map_size}");
+
         let page = unsafe { shmem2page_mut(&mut existing_shmem) };
         let ret = Self {
             shmem: existing_shmem,
@@ -2285,7 +3202,7 @@ where
         unsafe {
             let page = ret.page();
             assert!(
-                (*page).magic == PAGE_INITIALIZED_MAGIC,
+                (*page).magic.load_acquire() == PAGE_INITIALIZED_MAGIC,
                 "Map was not priviously initialized at {ret:?}"
             );
             let max_size_total = map_size - LLMP_PAGE_HEADER_LEN;
@@ -2298,11 +3215,99 @@ where
         ret
     }
 
-    // Avoid `ShMem::description` / `ShMem::write_to_env`: their defaults call `self.len()`,
-    // creating a `&[u8]` over the live shared page that aliases `self.page` and concurrent writes.
+    /// Non-panicking attach that verifies `magic`, expected identity, and `size_total` without
+    /// forming a slice over `existing_shmem` or mutating the page.
+    pub(crate) fn try_existing_matching(
+        mut existing_shmem: SHM,
+        expected: ExpectedPage,
+    ) -> Result<Self, RejectedShMem<SHM>> {
+        let map_size = existing_shmem.map_size();
+        if map_size < LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE {
+            return Err(RejectedShMem {
+                shmem: existing_shmem,
+                err: Error::illegal_state(format!("Invalid LLMP ShMem size ({map_size})")),
+            });
+        }
+        let Some(page) = existing_shmem.as_mut_ptr_of::<LlmpPage>() else {
+            return Err(RejectedShMem {
+                shmem: existing_shmem,
+                err: Error::illegal_state("Invalid LLMP ShMem alignment"),
+            });
+        };
+        // # Safety
+        // `page` is aligned and in-bounds for `LlmpPage`. `magic`, `channel_id`, and `page_seq`
+        // are all atomic, so probing a concurrently initialized or reused segment is race-free.
+        // Non-atomic `size_total` is read only after `magic` (`Acquire`) and identity match our
+        // expected live page (which cannot be reclaimed while we hold `existing_shmem` attached).
+        let validate = || -> Result<(), Error> {
+            unsafe {
+                let magic = (*page).magic.load_acquire();
+                let actual_channel = NonZeroU64::new((*page).channel_id.load_relaxed());
+                if matches!(expected, ExpectedPage::Unanchored) && actual_channel.is_some() {
+                    return Err(Error::illegal_argument(
+                        "Cannot attach directly to an UnlinkAfter data page; attach via its anchor page",
+                    ));
+                }
+                if magic != PAGE_INITIALIZED_MAGIC {
+                    return Err(Error::illegal_state(format!(
+                        "LLMP page magic mismatch (got {magic:#x}, expected {PAGE_INITIALIZED_MAGIC:#x})"
+                    )));
+                }
+                #[cfg(feature = "std")]
+                let actual_seq = match expected {
+                    ExpectedPage::Unanchored => None,
+                    ExpectedPage::Anchored { .. } => Some((*page).page_seq.load_relaxed()),
+                };
+                #[cfg(not(target_has_atomic = "64"))]
+                {
+                    // Pairs with `fence(Release)` in `llmp_page_init`: any subsequent invalidation
+                    // clears `magic` before re-initializing `channel_id`/`page_seq`.
+                    fence(Ordering::Acquire);
+                    if (*page).magic.load_relaxed() != PAGE_INITIALIZED_MAGIC {
+                        return Err(Error::illegal_state("LLMP page magic changed during probe"));
+                    }
+                }
+                #[cfg(feature = "std")]
+                if let ExpectedPage::Anchored {
+                    channel_id,
+                    page_seq,
+                } = expected
+                    && (actual_channel != Some(channel_id) || actual_seq != Some(page_seq))
+                {
+                    return Err(Error::illegal_state(format!(
+                        "LLMP page identity mismatch (expected channel {channel_id:#x} seq {page_seq}, got channel {actual_channel:?} seq {actual_seq:?})"
+                    )));
+                }
+                let max_size_total = map_size - LLMP_PAGE_HEADER_LEN;
+                let size_total = (*page).size_total;
+                if size_total > max_size_total {
+                    return Err(Error::illegal_state(format!(
+                        "Corrupted LLMP page size_total ({size_total} > {max_size_total})"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        if let Err(err) = validate() {
+            return Err(RejectedShMem {
+                shmem: existing_shmem,
+                err,
+            });
+        }
+        let id = existing_shmem.id();
+        Ok(Self {
+            shmem: existing_shmem,
+            id,
+            page,
+            map_size,
+        })
+    }
+
+    // Use cached `id` and `map_size` so we never recompute `id()` or invoke a third-party
+    // `ShMem`'s default dereferencing `map_size()` over a live shared page.
     #[inline]
     #[must_use]
-    fn description(&self) -> ShMemDescription {
+    const fn description(&self) -> ShMemDescription {
         ShMemDescription {
             size: self.map_size,
             id: self.id,
@@ -2311,10 +3316,9 @@ where
 
     #[cfg(feature = "std")]
     unsafe fn write_to_env(&self, env_name: &str) {
-        unsafe {
-            env::set_var(env_name, self.id.to_string());
-            env::set_var(format!("{env_name}_SIZE"), format!("{}", self.map_size));
-        }
+        // # Safety
+        // Caller guarantees single-threaded environment access.
+        unsafe { self.description().write_to_env(env_name) };
     }
 
     /// Registers a receiver join slot on the containing page.
@@ -2438,8 +3442,203 @@ pub struct LlmpBrokerInner<SHM, SP> {
     pub exit_cleanly_after: Option<NonZeroUsize>,
     /// Clients that should be removed soon
     clients_to_remove: Vec<ClientId>,
+    /// PID that created this broker, so forked children skip shutting down the parent's threads.
+    #[cfg(feature = "std")]
+    owner_pid: u32,
+    /// Coordinates clean shutdown of spawned listener and B2B proxy threads on [`Drop`].
+    #[cfg(feature = "std")]
+    listener_tracker: Arc<ListenerTracker>,
+    /// Local loopback addresses poked on [`Drop`] to unblock `TcpListener::accept`.
+    #[cfg(feature = "std")]
+    listener_wake_addrs: Vec<SocketAddr>,
+    /// Internally spawned listener thread handles joined on [`Drop`].
+    #[cfg(feature = "std")]
+    listener_threads: Vec<thread::JoinHandle<()>>,
     /// The `ShMemProvider` to use
     shmem_provider: SP,
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+struct StreamId(u64);
+
+#[cfg(feature = "std")]
+impl StreamId {
+    fn next(&mut self) -> Self {
+        let id = *self;
+        self.0 = self.0.wrapping_add(1);
+        id
+    }
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum ShutdownOutcome {
+    AllStopped,
+    TimedOut,
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct TrackedStream {
+    id: StreamId,
+    stream: TcpStream,
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Default)]
+struct ListenerState {
+    active: usize,
+    next_stream_id: StreamId,
+    streams: Vec<TrackedStream>,
+}
+
+/// Coordinates clean shutdown of background TCP listener and B2B proxy threads on [`Drop`].
+#[cfg(feature = "std")]
+#[derive(Debug, Default)]
+struct ListenerTracker {
+    shutdown: AtomicBool,
+    state: Mutex<ListenerState>,
+    cvar: Condvar,
+}
+
+#[cfg(feature = "std")]
+impl ListenerTracker {
+    #[inline]
+    fn lock_state(&self) -> MutexGuard<'_, ListenerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn enter_thread(self: &Arc<Self>) -> Result<ListenerExitGuard, Error> {
+        let mut state = self.lock_state();
+        if self.is_shutting_down() {
+            return Err(Error::shutting_down());
+        }
+        state.active += 1;
+        Ok(ListenerExitGuard(Arc::clone(self)))
+    }
+
+    /// Track `stream` so `shutdown_and_wait` immediately unblocks in-flight reads/writes.
+    /// Returns [`Error::ShuttingDown`] if shutdown has already begun, or the I/O error if cloning
+    /// the socket fails.
+    fn track_stream(self: &Arc<Self>, stream: &TcpStream) -> Result<TrackedStreamGuard, Error> {
+        let cloned = stream.try_clone()?;
+        let mut state = self.lock_state();
+        if self.is_shutting_down() {
+            return Err(Error::shutting_down());
+        }
+        let id = state.next_stream_id.next();
+        state.streams.push(TrackedStream { id, stream: cloned });
+        Ok(TrackedStreamGuard {
+            tracker: Arc::clone(self),
+            id,
+        })
+    }
+
+    fn shutdown_and_wait(
+        &self,
+        wake_addrs: &[SocketAddr],
+        wake_timeout: Duration,
+        wait_timeout: Duration,
+    ) -> ShutdownOutcome {
+        let streams = {
+            let mut state = self.lock_state();
+            self.shutdown.store(true, Ordering::Release);
+            core::mem::take(&mut state.streams)
+        };
+        for tracked in streams {
+            if let Err(err) = tracked.stream.shutdown(Shutdown::Both) {
+                log::trace!("LLMP stream shutdown returned: {err}");
+            }
+        }
+        for addr in wake_addrs {
+            if let Err(err) = TcpStream::connect_timeout(addr, wake_timeout) {
+                log::trace!("LLMP listener wake connect to {addr} returned: {err}");
+            }
+        }
+        let (state, _) = self
+            .cvar
+            .wait_timeout_while(self.lock_state(), wait_timeout, |s| s.active > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.active == 0 {
+            ShutdownOutcome::AllStopped
+        } else {
+            ShutdownOutcome::TimedOut
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct ListenerExitGuard(Arc<ListenerTracker>);
+
+#[cfg(feature = "std")]
+impl Drop for ListenerExitGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.lock_state();
+        debug_assert!(state.active > 0);
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct TrackedStreamGuard {
+    tracker: Arc<ListenerTracker>,
+    id: StreamId,
+}
+
+#[cfg(feature = "std")]
+impl Drop for TrackedStreamGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .lock_state()
+            .streams
+            .retain(|s| s.id != self.id);
+    }
+}
+
+impl<SHM, SP> Drop for LlmpBrokerInner<SHM, SP> {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            const LLMP_LISTENER_WAKE_TIMEOUT: Duration = Duration::from_millis(50);
+            const LLMP_LISTENER_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+            // A forked child does not inherit the parent's background threads; avoid poking or
+            // shutting down the parent's sockets or stalling on the inherited active count.
+            if std::process::id() != self.owner_pid {
+                return;
+            }
+            let wake_addrs = core::mem::take(&mut self.listener_wake_addrs);
+            let outcome = self.listener_tracker.shutdown_and_wait(
+                &wake_addrs,
+                LLMP_LISTENER_WAKE_TIMEOUT,
+                LLMP_LISTENER_SHUTDOWN_WAIT,
+            );
+            let handles = core::mem::take(&mut self.listener_threads);
+            match outcome {
+                ShutdownOutcome::AllStopped => {
+                    for handle in handles {
+                        if let Err(err) = handle.join() {
+                            log::warn!("LLMP listener thread panicked during shutdown: {err:?}");
+                        }
+                    }
+                }
+                ShutdownOutcome::TimedOut => {
+                    log::warn!(
+                        "LLMP background thread did not exit within {LLMP_LISTENER_SHUTDOWN_WAIT:?}; detaching"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The broker (node 0)
@@ -2811,17 +4010,17 @@ where
 {
     /// Create and initialize a new [`LlmpBroker`], associated with some hooks.
     pub fn new(shmem_provider: SP, hooks: HT) -> Result<Self, Error> {
-        Self::with_keep_pages(shmem_provider, hooks, true)
+        Self::with_page_retention(shmem_provider, hooks, PageRetention::KeepForever)
     }
 
-    /// Create and initialize a new [`LlmpBroker`] telling if it has to keep pages forever
-    pub fn with_keep_pages(
+    /// Create and initialize a new [`LlmpBroker`] with an explicit [`PageRetention`] policy.
+    pub fn with_page_retention(
         shmem_provider: SP,
         hooks: HT,
-        keep_pages_forever: bool,
+        retention: PageRetention,
     ) -> Result<Self, Error> {
         Ok(LlmpBroker {
-            inner: LlmpBrokerInner::with_keep_pages(shmem_provider, keep_pages_forever)?,
+            inner: LlmpBrokerInner::with_page_retention(shmem_provider, retention)?,
             hooks,
             staging_buf: Vec::new(),
         })
@@ -2840,19 +4039,19 @@ where
         })
     }
 
-    /// Create a new [`LlmpBroker`] attaching to a TCP port and telling if it has to keep pages forever
+    /// Create a new [`LlmpBroker`] attaching to a TCP port with an explicit [`PageRetention`] policy.
     #[cfg(feature = "std")]
-    pub fn with_keep_pages_attach_to_tcp(
+    pub fn with_page_retention_attach_to_tcp(
         shmem_provider: SP,
         hooks: HT,
         port: u16,
-        keep_pages_forever: bool,
+        retention: PageRetention,
     ) -> Result<Self, Error> {
         Ok(LlmpBroker {
-            inner: LlmpBrokerInner::with_keep_pages_attach_to_tcp(
+            inner: LlmpBrokerInner::with_page_retention_attach_to_tcp(
                 shmem_provider,
                 port,
-                keep_pages_forever,
+                retention,
             )?,
             hooks,
             staging_buf: Vec::new(),
@@ -3022,6 +4221,13 @@ where
         }
 
         self.inner.clients_to_remove.clear();
+        #[cfg(feature = "std")]
+        {
+            let evicted = self.inner.llmp_out.prune_expired_pages();
+            if evicted > 0 {
+                log::debug!("LLMP broker unlinked {evicted} expired broadcast page(s)");
+            }
+        }
         Ok(new_messages)
     }
 
@@ -3145,7 +4351,8 @@ where
                             #[cfg(feature = "std")]
                             continue;
                         }
-                        match self.inner.shmem_provider.shmem_from_id_and_size(
+                        let mut client_provider = self.inner.shmem_provider.clone();
+                        match client_provider.shmem_from_id_and_size(
                             ShMemId::from_array(&info.map_info.shm_str),
                             info.map_info.map_size,
                         ) {
@@ -3153,6 +4360,7 @@ where
                                 self.inner.register_client_with_id(
                                     reserved_id,
                                     LlmpSharedMap::existing(new_shmem),
+                                    client_provider,
                                 );
                             }
                             Err(e) => {
@@ -3229,27 +4437,17 @@ where
 {
     /// Create and initialize a new [`LlmpBrokerInner`], associated with some hooks.
     pub fn new(shmem_provider: SP) -> Result<Self, Error> {
-        Self::with_keep_pages(shmem_provider, true)
+        Self::with_page_retention(shmem_provider, PageRetention::KeepForever)
     }
 
-    /// Create and initialize a new [`LlmpBrokerInner`] telling if it has to keep pages forever
-    pub fn with_keep_pages(
-        mut shmem_provider: SP,
-        keep_pages_forever: bool,
+    /// Create and initialize a new [`LlmpBrokerInner`] with an explicit [`PageRetention`] policy.
+    pub fn with_page_retention(
+        shmem_provider: SP,
+        retention: PageRetention,
     ) -> Result<Self, Error> {
+        let llmp_out = LlmpSender::new(shmem_provider.clone(), ClientId(0), retention)?;
         Ok(LlmpBrokerInner {
-            llmp_out: LlmpSender {
-                id: ClientId(0),
-                last_msg_sent: ptr::null_mut(),
-                out_shmems: vec![LlmpSharedMap::new(
-                    ClientId(0),
-                    shmem_provider.new_shmem(next_shmem_size(0))?,
-                )],
-                keep_pages_forever,
-                has_unsent_message: false,
-                shmem_provider: shmem_provider.clone(),
-                unused_shmem_cache: vec![],
-            },
+            llmp_out,
             llmp_clients: vec![],
             clients_to_remove: Vec::new(),
             listeners: vec![],
@@ -3259,8 +4457,31 @@ where
             next_client_id: Arc::new(AtomicU32::new(0)),
             #[cfg(not(feature = "std"))]
             next_client_id: 0,
+            #[cfg(feature = "std")]
+            owner_pid: std::process::id(),
+            #[cfg(feature = "std")]
+            listener_tracker: Arc::default(),
+            #[cfg(feature = "std")]
+            listener_wake_addrs: Vec::new(),
+            #[cfg(feature = "std")]
+            listener_threads: Vec::new(),
             shmem_provider,
         })
+    }
+
+    /// Description of the broadcast entry-point shared map for new receivers (the anchor page
+    /// under `PageRetention::UnlinkAfter`, or the oldest retained data page otherwise).
+    #[must_use]
+    pub fn initial_shmem_description(&self) -> ShMemDescription {
+        self.llmp_out.initial_shmem_description()
+    }
+
+    /// Unlink and drop sealed broadcast pages eligible for eviction under
+    /// [`PageRetention::UnlinkAfter`], returning the number of evicted pages.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn prune_expired_pages(&mut self) -> usize {
+        self.llmp_out.prune_expired_pages()
     }
 
     #[inline]
@@ -3316,21 +4537,22 @@ where
     /// Create a new [`LlmpBrokerInner`] attaching to a TCP port
     #[cfg(feature = "std")]
     pub fn create_attach_to_tcp(shmem_provider: SP, port: u16) -> Result<Self, Error> {
-        Self::with_keep_pages_attach_to_tcp(shmem_provider, port, true)
+        Self::with_page_retention_attach_to_tcp(shmem_provider, port, PageRetention::KeepForever)
     }
 
-    /// Create a new [`LlmpBrokerInner`] attaching to a TCP port and telling if it has to keep pages forever
+    /// Create a new [`LlmpBrokerInner`] attaching to a TCP port with an explicit [`PageRetention`] policy.
     #[cfg(feature = "std")]
-    pub fn with_keep_pages_attach_to_tcp(
+    pub fn with_page_retention_attach_to_tcp(
         shmem_provider: SP,
         port: u16,
-        keep_pages_forever: bool,
+        retention: PageRetention,
     ) -> Result<Self, Error> {
+        retention.validate_for_tcp_broker()?;
         match tcp_bind(port) {
             Ok(listener) => {
-                let mut broker =
-                    LlmpBrokerInner::with_keep_pages(shmem_provider, keep_pages_forever)?;
-                let _listener_thread = broker.launch_listener(Listener::Tcp(listener))?;
+                let mut broker = LlmpBrokerInner::with_page_retention(shmem_provider, retention)?;
+                let listener_thread = broker.launch_listener(Listener::Tcp(listener))?;
+                broker.listener_threads.push(listener_thread);
                 Ok(broker)
             }
             Err(e) => Err(e),
@@ -3378,29 +4600,30 @@ where
         self.llmp_out.alloc_next(buf_len)
     }
 
-    fn register_client_with_id(&mut self, id: ClientId, mut client_page: LlmpSharedMap<SHM>) {
+    fn register_client_with_id(
+        &mut self,
+        id: ClientId,
+        mut client_page: LlmpSharedMap<SHM>,
+        client_provider: SP,
+    ) {
         // Tell the client it may unmap its initial allocated shmem page now.
         // Since we now have a handle to it, it won't be umapped too early (only after we also unmap it)
         client_page.mark_safe_to_unmap();
 
-        self.add_client_with_id(LlmpReceiver {
+        self.add_client_with_id(LlmpReceiver::from_parts(
             id,
-            current_recv_shmem: client_page,
-            last_msg_recvd: ptr::null_mut(),
-            shmem_provider: self.shmem_provider.clone(),
-            highest_msg_id: MessageId(0),
-            leave_on_drop: Cell::new(true),
-            // We don't know the last received time, just assume the current time.
-            #[cfg(feature = "std")]
-            last_msg_time: current_time(),
-        });
+            client_provider,
+            client_page,
+            ReceiverMode::refcounted_joined(),
+        ));
     }
 
     /// Registers a new client for the given sharedmap str and size.
     /// Returns the [`ClientId`] of the newly registered client.
     pub fn register_client(&mut self, client_page: LlmpSharedMap<SHM>) -> ClientId {
         let id = self.reserve_next_client_id();
-        self.register_client_with_id(id, client_page);
+        let client_provider = self.shmem_provider.clone();
+        self.register_client_with_id(id, client_page, client_provider);
         id
     }
 
@@ -3454,15 +4677,16 @@ where
         let map_description = Self::b2b_thread_on(
             stream,
             b2b_client_id,
-            &self.llmp_out.out_shmems.first().unwrap().description(),
+            &self.llmp_out.initial_shmem_description(),
+            Arc::clone(&self.listener_tracker),
         )?;
 
-        let new_shmem = LlmpSharedMap::existing(
-            self.shmem_provider
-                .shmem_from_description(map_description)?,
-        );
+        let mut client_provider = self.shmem_provider.clone();
+        let raw_shmem = client_provider.shmem_from_description(map_description)?;
+        let new_shmem = LlmpSharedMap::try_existing_matching(raw_shmem, ExpectedPage::Unanchored)
+            .map_err(|rejected| rejected.release_into(&mut client_provider))?;
 
-        self.register_client_with_id(b2b_client_id, new_shmem);
+        self.register_client_with_id(b2b_client_id, new_shmem, client_provider);
 
         Ok(())
     }
@@ -3553,10 +4777,7 @@ where
             llmp_msg_buf_mut_ptr(msg)
                 .cast::<LlmpNewClientInfo>()
                 .write_unaligned(LlmpNewClientInfo {
-                    map_info: LlmpPayloadSharedMapInfo {
-                        map_size: shmem_description.size,
-                        shm_str: *shmem_description.id.as_array(),
-                    },
+                    map_info: LlmpPayloadSharedMapInfo::from_description(*shmem_description),
                     client_id: client_id.0,
                 });
             sender.send(msg, true)
@@ -3588,35 +4809,44 @@ where
     #[cfg(feature = "std")]
     #[expect(clippy::too_many_lines)]
     fn b2b_thread_on(
-        mut stream: TcpStream,
+        stream: TcpStream,
         b2b_client_id: ClientId,
         broker_shmem_description: &ShMemDescription,
+        tracker: Arc<ListenerTracker>,
     ) -> Result<ShMemDescription, Error> {
         let broker_shmem_description = *broker_shmem_description;
+        let exit_guard = tracker.enter_thread()?;
+        let stream_guard = tracker.track_stream(&stream)?;
+        // Block on incoming data for `LLMP_B2B_BLOCK_TIME` before checking for local messages,
+        // and clear any handshake write timeout inherited from `launch_listener`.
+        stream.set_read_timeout(Some(LLMP_B2B_BLOCK_TIME))?;
+        stream.set_write_timeout(None)?;
 
         // A channel to get the new "client's" sharedmap id from
         let (send, recv) = channel();
 
         // (For now) the thread remote broker 2 broker just acts like a "normal" llmp client, except it proxies all messages to the attached socket, in both directions.
-        thread::spawn(move || {
+        thread::Builder::new().name("llmp_b2b".into()).spawn(move || {
+            // Keep `_exit_guard` declared first so all maps and sockets drop before `active` reaches 0.
+            let _exit_guard = exit_guard;
+            let _stream_guard = stream_guard;
+            let mut stream = stream;
             // Crete a new ShMemProvider for this background thread
             let mut shmem_provider_bg = SP::new().unwrap();
 
             #[cfg(feature = "llmp_debug")]
             log::info!("B2b: Spawned proxy thread");
 
-            // The background thread blocks on the incoming connection for 15 seconds (if no data is available), then checks if it should forward own messages, then blocks some more.
-            stream
-                .set_read_timeout(Some(LLMP_B2B_BLOCK_TIME))
-                .expect("Failed to set tcp stream timeout");
-
-            let mut new_sender =
-                match LlmpSender::new(shmem_provider_bg.clone(), b2b_client_id, false) {
-                    Ok(new_sender) => new_sender,
-                    Err(e) => {
-                        panic!("B2B: Could not map shared map: {e}");
-                    }
-                };
+            let mut new_sender = match LlmpSender::new(
+                shmem_provider_bg.clone(),
+                b2b_client_id,
+                PageRetention::PruneWhenDrained,
+            ) {
+                Ok(new_sender) => new_sender,
+                Err(e) => {
+                    panic!("B2B: Could not map shared map: {e}");
+                }
+            };
 
             // the receiver receives from the local broker, and forwards it to the tcp stream.
             let broker_shmem = shmem_provider_bg
@@ -3626,15 +4856,21 @@ where
                 LlmpReceiver::on_existing_shmem(shmem_provider_bg, broker_shmem, None)
                     .expect("Failed to attach local page in broker 2 broker thread!");
 
-            send.send(new_sender.out_shmems.first().unwrap().description())
+            send.send(new_sender.initial_shmem_description())
                 .expect("B2B: Error sending map description to channel!");
 
             #[cfg(feature = "llmp_debug")]
             log::info!("B2B: Starting proxy loop :)");
 
-            let peer_address = stream.peer_addr().unwrap();
+            let peer_address = match stream.peer_addr() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    log::info!("B2B: Could not read peer address ({err}), exiting thread");
+                    return;
+                }
+            };
 
-            loop {
+            while !tracker.is_shutting_down() {
                 // first, forward all data we have.
                 loop {
                     match local_receiver.recv_buf_with_flags() {
@@ -3705,6 +4941,9 @@ where
                             .expect("B2B: Error forwarding message. Exiting.");
                     }
                     Err(e) => {
+                        if tracker.is_shutting_down() {
+                            return;
+                        }
                         if let Error::OsError(e, ..) = e
                             && e.kind() == io::ErrorKind::UnexpectedEof
                         {
@@ -3717,7 +4956,7 @@ where
                     }
                 }
             }
-        });
+        })?;
 
         let ret = recv.recv().map_err(|err| {
             Error::unknown(format!(
@@ -3739,6 +4978,7 @@ where
         next_client_id: &AtomicU32,
         sender: &mut LlmpSender<SHM, SP>,
         broker_shmem_description: &ShMemDescription,
+        tracker: &Arc<ListenerTracker>,
     ) {
         match request {
             TcpRequest::ClientQuit { client_id } => {
@@ -3781,9 +5021,12 @@ where
                     return;
                 }
 
-                if let Ok(shmem_description) =
-                    Self::b2b_thread_on(stream, assigned_id, broker_shmem_description)
-                    && Self::announce_new_client(sender, assigned_id, &shmem_description).is_err()
+                if let Ok(shmem_description) = Self::b2b_thread_on(
+                    stream,
+                    assigned_id,
+                    broker_shmem_description,
+                    Arc::clone(tracker),
+                ) && Self::announce_new_client(sender, assigned_id, &shmem_description).is_err()
                 {
                     log::info!("B2B: Error announcing client {shmem_description:?}");
                 }
@@ -3794,12 +5037,37 @@ where
     #[cfg(feature = "std")]
     /// Launches a thread using a listener socket, on which new clients may connect to this broker
     pub fn launch_listener(&mut self, listener: Listener) -> Result<thread::JoinHandle<()>, Error> {
-        // Later in the execution, after the initial map filled up,
-        // the current broadcast map will point to a different map.
-        // However, the original map is (as of now) never freed, new clients will start
-        // to read from the initial map id.
+        const LLMP_TCP_LISTENER_MAP_SIZE: usize = 64 * 1024;
+        // Generous enough for loaded starts (e.g. allocating a 256 MiB map or serialized
+        // `ServedShMem` RPCs); `LlmpBrokerInner::drop` interrupts active handshakes immediately via
+        // `Shutdown::Both` rather than waiting for this timeout.
+        const LLMP_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+        // New clients always attach to the broker's initial entry-point map (the permanent anchor
+        // page under `PageRetention::UnlinkAfter`, or the first data page otherwise).
 
-        let broker_shmem_description = self.llmp_out.out_shmems.first().unwrap().description();
+        if matches!(
+            self.llmp_out.retention,
+            RetentionState::PruneWhenDrained { .. }
+        ) {
+            PageRetention::PruneWhenDrained.validate_for_tcp_broker()?;
+        }
+
+        let wake_addr = match &listener {
+            Listener::Tcp(tcp) => {
+                let mut addr = tcp.local_addr()?;
+                if addr.ip().is_unspecified() {
+                    let loopback = if addr.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    };
+                    addr.set_ip(loopback);
+                }
+                addr
+            }
+        };
+
+        let broker_shmem_description = self.llmp_out.initial_shmem_description();
         let hostname = hostname::get()
             .unwrap_or_else(|_| "<unknown>".into())
             .to_string_lossy()
@@ -3809,89 +5077,117 @@ where
             hostname,
         };
 
-        // Tcp out map sends messages from background thread tcp server to foreground client
-        let raw_shmem = self.shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?;
+        // Tcp out map sends small handshake/exit messages from background listener thread to foreground broker.
+        let tracker = Arc::clone(&self.listener_tracker);
+        let exit_guard = tracker.enter_thread()?;
+        let mut listener_provider = self.shmem_provider.clone();
+        let raw_shmem = listener_provider
+            .new_shmem(LLMP_CFG_INITIAL_MAP_SIZE.min(LLMP_TCP_LISTENER_MAP_SIZE))?;
         let llmp_tcp_id = self.reserve_next_client_id();
-        let tcp_out_shmem = LlmpSharedMap::new(llmp_tcp_id, raw_shmem);
+        let mut tcp_out_shmem = LlmpSharedMap::new(llmp_tcp_id, raw_shmem);
         let tcp_out_shmem_description = tcp_out_shmem.description();
-        self.register_client_with_id(llmp_tcp_id, tcp_out_shmem);
         let next_client_id = Arc::clone(&self.next_client_id);
 
-        let ret = thread::spawn(move || {
-            // Create a new ShMemProvider for this background thread.
-            let mut shmem_provider_bg = SP::new().unwrap();
+        let spawn_res = thread::Builder::new()
+            .name("llmp_listener".into())
+            .spawn(move || {
+                // Keep `_exit_guard` declared first so `listener` and `tcp_incoming_sender` drop
+                // before `active` reaches 0 (allowing immediate port rebind after `Drop`).
+                let _exit_guard = exit_guard;
+                let listener = listener;
+                // Create a new ShMemProvider for this background thread.
+                let mut shmem_provider_bg = SP::new().unwrap();
 
-            let mut tcp_incoming_sender = LlmpSender {
-                id: llmp_tcp_id,
-                last_msg_sent: ptr::null_mut(),
-                out_shmems: vec![LlmpSharedMap::existing(
-                    shmem_provider_bg
-                        .shmem_from_description(tcp_out_shmem_description)
-                        .unwrap(),
-                )],
-                // drop pages to the broker, if it already read them.
-                keep_pages_forever: false,
-                has_unsent_message: false,
-                shmem_provider: shmem_provider_bg.clone(),
-                unused_shmem_cache: vec![],
-            };
+                let tcp_shmem = shmem_provider_bg
+                    .shmem_from_description(tcp_out_shmem_description)
+                    .unwrap();
+                let mut tcp_incoming_sender =
+                    LlmpSender::on_existing_shmem(shmem_provider_bg, tcp_shmem, None).unwrap();
 
-            loop {
-                match listener.accept() {
-                    Ok(ListenerStream::Tcp(mut stream, addr)) => {
-                        log::info!(
-                            "New connection: {:?}/{:?}",
-                            addr,
-                            stream.peer_addr().unwrap_or(addr)
-                        );
+                while !tracker.is_shutting_down() {
+                    match listener.accept() {
+                        Ok(ListenerStream::Tcp(mut stream, addr)) => {
+                            let _stream_guard = match tracker.track_stream(&stream) {
+                                Ok(guard) => guard,
+                                Err(Error::ShuttingDown) => break,
+                                Err(err) => {
+                                    log::warn!(
+                                        "Failed to clone TCP stream for shutdown tracking: {err}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Err(err) =
+                                stream.set_read_timeout(Some(LLMP_TCP_HANDSHAKE_TIMEOUT))
+                            {
+                                log::warn!("Failed to set TCP listener read timeout: {err}");
+                                continue;
+                            }
+                            if let Err(err) =
+                                stream.set_write_timeout(Some(LLMP_TCP_HANDSHAKE_TIMEOUT))
+                            {
+                                log::warn!("Failed to set TCP listener write timeout: {err}");
+                                continue;
+                            }
+                            log::info!(
+                                "New connection: {:?}/{:?}",
+                                addr,
+                                stream.peer_addr().unwrap_or(addr)
+                            );
 
-                        // Send initial information, without anyone asking.
-                        // This makes it a tiny bit easier to map the broker map for new Clients.
-                        match send_tcp_msg(&mut stream, &broker_hello) {
-                            Ok(()) => {}
-                            Err(e) => {
+                            // Send initial information, without anyone asking.
+                            // This makes it a tiny bit easier to map the broker map for new Clients.
+                            if let Err(e) = send_tcp_msg(&mut stream, &broker_hello) {
                                 log::error!("Error sending initial hello: {e:?}");
                                 continue;
                             }
+
+                            let buf = match recv_tcp_msg(&mut stream) {
+                                Ok(buf) => buf,
+                                Err(e) => {
+                                    log::error!("Error receving from tcp: {e:?}");
+                                    continue;
+                                }
+                            };
+
+                            let req = match buf.try_into() {
+                                Ok(req) => req,
+                                Err(e) => {
+                                    log::error!("Could not deserialize tcp message: {e:?}");
+                                    continue;
+                                }
+                            };
+
+                            Self::handle_tcp_request(
+                                stream,
+                                &req,
+                                &next_client_id,
+                                &mut tcp_incoming_sender,
+                                &broker_shmem_description,
+                                &tracker,
+                            );
                         }
-
-                        let buf = match recv_tcp_msg(&mut stream) {
-                            Ok(buf) => buf,
-                            Err(e) => {
-                                log::error!("Error receving from tcp: {e:?}");
-                                continue;
-                            }
-                        };
-
-                        // log::info!("{:#?}", buf);
-                        let req = match buf.try_into() {
-                            Ok(req) => req,
-                            Err(e) => {
-                                log::error!("Could not deserialize tcp message: {e:?}");
-                                continue;
-                            }
-                        };
-
-                        Self::handle_tcp_request(
-                            stream,
-                            &req,
-                            &next_client_id,
-                            &mut tcp_incoming_sender,
-                            &broker_shmem_description,
-                        );
-                    }
-                    Ok(ListenerStream::Empty()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => {
-                        log::error!(
-                            "Fatal accept error on listener: {err:?}, terminating listener thread."
-                        );
-                        break;
+                        Ok(ListenerStream::Empty()) => {}
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                            ) => {}
+                        Err(err) => {
+                            log::error!(
+                                "Fatal accept error on listener: {err:?}, terminating listener thread."
+                            );
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            });
+        // `exit_guard` drops with the unspawned closure on `Err`, decrementing `active`.
+        let ret =
+            spawn_res.inspect_err(|_| listener_provider.release_shmem(&mut tcp_out_shmem.shmem))?;
 
+        self.register_client_with_id(llmp_tcp_id, tcp_out_shmem, listener_provider);
+        self.listener_wake_addrs.push(wake_addr);
         self.listeners.push(llmp_tcp_id);
 
         Ok(ret)
@@ -3923,46 +5219,47 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    /// Creates a new [`LlmpClient`]
+    /// Creates a new [`LlmpClient`] on a non-anchored broker [`LlmpSharedMap`].
+    ///
+    /// To attach to a `PageRetention::UnlinkAfter` broker, use `create_attach_to_tcp`,
+    /// `create_using_env`, or [`LlmpReceiver::on_existing_shmem`] with the broker's
+    /// [`LlmpBrokerInner::initial_shmem_description`].
     pub fn new(
         mut shmem_provider: SP,
         mut initial_broker_shmem: LlmpSharedMap<SHM>,
         sender_id: ClientId,
     ) -> Result<Self, Error> {
-        let out_shmem = LlmpSharedMap::new(
+        if initial_broker_shmem.channel_id().is_some() {
+            shmem_provider.release_shmem(&mut initial_broker_shmem.shmem);
+            return Err(Error::illegal_argument(
+                "Cannot pass an UnlinkAfter data page to LlmpClient::new; attach via its anchor page",
+            ));
+        }
+        let sender = LlmpSender::new(
+            shmem_provider.clone(),
             sender_id,
-            shmem_provider.new_shmem(LLMP_CFG_INITIAL_MAP_SIZE)?,
-        );
+            PageRetention::PruneWhenDrained,
+        )
+        .inspect_err(|_| shmem_provider.release_shmem(&mut initial_broker_shmem.shmem))?;
         initial_broker_shmem.mark_safe_to_unmap();
         Ok(Self {
-            sender: LlmpSender {
-                id: sender_id,
-                last_msg_sent: ptr::null_mut(),
-                out_shmems: vec![out_shmem],
-                // drop pages to the broker if it already read them
-                keep_pages_forever: false,
-                has_unsent_message: false,
-                shmem_provider: shmem_provider.clone(),
-                unused_shmem_cache: vec![],
-            },
-
-            receiver: LlmpReceiver {
-                id: ClientId(0),
-                current_recv_shmem: initial_broker_shmem,
-                last_msg_recvd: ptr::null_mut(),
+            sender,
+            receiver: LlmpReceiver::from_parts(
+                ClientId(0),
                 shmem_provider,
-                highest_msg_id: MessageId(0),
-                leave_on_drop: Cell::new(true),
-                // We don't know the last received time, just assume the current time.
-                #[cfg(feature = "std")]
-                last_msg_time: current_time(),
-            },
+                initial_broker_shmem,
+                ReceiverMode::refcounted_joined(),
+            ),
         })
     }
 
     /// Create a point-to-point channel instead of using a broker-client channel
     pub fn new_p2p(mut shmem_provider: SP, sender_id: ClientId) -> Result<Self, Error> {
-        let sender = LlmpSender::new(shmem_provider.clone(), sender_id, false)?;
+        let sender = LlmpSender::new(
+            shmem_provider.clone(),
+            sender_id,
+            PageRetention::PruneWhenDrained,
+        )?;
         let shmem = shmem_provider.clone_ref(&sender.out_shmems[0].shmem)?;
         let receiver = LlmpReceiver::on_existing_shmem(shmem_provider, shmem, None)?;
         Ok(Self { sender, receiver })
@@ -3973,25 +5270,22 @@ where
     /// else reattach will get a new, empty page, from the OS, or fail.
     /// Inherits the previous receiver's join slot on `current_broker_shmem`.
     pub fn on_existing_shmem(
-        shmem_provider: SP,
-        current_out_shmem: SHM,
+        mut shmem_provider: SP,
+        mut current_out_shmem: SHM,
         last_msg_sent_offset: Option<u64>,
         current_broker_shmem: SHM,
         last_msg_recvd_offset: Option<u64>,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            receiver: LlmpReceiver::on_existing_shmem_inner(
-                shmem_provider.clone(),
-                current_broker_shmem,
-                last_msg_recvd_offset,
-                ReceiverJoin::Inherit,
-            )?,
-            sender: LlmpSender::on_existing_shmem(
-                shmem_provider,
-                current_out_shmem,
-                last_msg_sent_offset,
-            )?,
-        })
+        let receiver = LlmpReceiver::on_existing_shmem_inner(
+            shmem_provider.clone(),
+            current_broker_shmem,
+            last_msg_recvd_offset,
+            ReceiverJoin::Inherit,
+        )
+        .inspect_err(|_| shmem_provider.release_shmem(&mut current_out_shmem))?;
+        let sender =
+            LlmpSender::on_existing_shmem(shmem_provider, current_out_shmem, last_msg_sent_offset)?;
+        Ok(Self { sender, receiver })
     }
 
     /// Recreate this client from a previous [`LlmpClient::to_env`]
@@ -4090,81 +5384,104 @@ where
     #[cfg(feature = "std")]
     /// Creates a new [`LlmpClient`], reading the map id and len from env
     pub fn create_using_env(mut shmem_provider: SP, env_var: &str) -> Result<Self, Error> {
-        let map = LlmpSharedMap::existing(shmem_provider.existing_from_env(env_var)?);
-        let client_id = unsafe { (*map.page()).sender_id };
-        Self::new(shmem_provider, map, client_id)
+        let sender_provider = shmem_provider.clone();
+        let broker_shmem = shmem_provider.existing_from_env(env_var)?;
+        let receiver = LlmpReceiver::on_existing_shmem(shmem_provider, broker_shmem, None)?;
+        let client_id = unsafe { (*receiver.current_recv_shmem.page()).sender_id };
+        let sender = LlmpSender::new(sender_provider, client_id, PageRetention::PruneWhenDrained)?;
+        Ok(Self { sender, receiver })
     }
 
     #[cfg(feature = "std")]
     /// Create a [`LlmpClient`], getting the ID from a given port, then also tell the restarter's ID so we ask to be removed later
     /// This is called when, for the first time, the restarter attaches to this process.
     pub fn create_attach_to_tcp(mut shmem_provider: SP, port: u16) -> Result<Self, Error> {
-        let mut stream = match TcpStream::connect((IP_LOCALHOST, port)) {
-            Ok(stream) => stream,
-            Err(e) => {
-                match e.kind() {
-                    io::ErrorKind::ConnectionRefused => {
-                        //connection refused. loop till the broker is up
-                        loop {
-                            if let Ok(stream) = TcpStream::connect((IP_LOCALHOST, port)) {
-                                break stream;
-                            }
+        let mut handshake = tcp_connect_broker(port)?;
 
-                            log::debug!("Connection Refused. Retrying...");
+        // Allocate `sender` first so its `Drop` cleans up automatically if attaching to the broker
+        // fails (`on_existing_shmem` handles both data pages and `UnlinkAfter` anchor pages).
+        let mut sender = LlmpSender::new(
+            shmem_provider.clone(),
+            ClientId(0),
+            PageRetention::PruneWhenDrained,
+        )?;
+        let broker_shmem =
+            shmem_provider.shmem_from_description(handshake.broker_shmem_description)?;
+        let receiver = LlmpReceiver::on_existing_shmem(shmem_provider, broker_shmem, None)?;
 
-                            #[cfg(feature = "std")]
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                    _ => return Err(Error::illegal_state(e.to_string())),
-                }
-            }
-        };
-        log::info!("Connected to port {port}");
-
-        let TcpResponse::BrokerConnectHello {
-            broker_shmem_description,
-            hostname: _,
-        } = recv_tcp_msg(&mut stream)?.try_into()?
-        else {
-            return Err(Error::illegal_state(
-                "Received unexpected Broker Hello".to_string(),
-            ));
-        };
-
-        let map = LlmpSharedMap::existing(
-            shmem_provider.shmem_from_description(broker_shmem_description)?,
-        );
-
-        // We'll set `sender_id` later
-        let mut ret = Self::new(shmem_provider, map, ClientId(0))?;
-
-        // Now sender contains 1 shmem, that must be shared back with the broker.
-        let client_hello_req = TcpRequest::LocalClientHello {
-            shmem_description: ret.sender.out_shmems.first().unwrap().description(),
-        };
-        send_tcp_msg(&mut stream, &client_hello_req)?;
-
-        // The broker accepted the client, and sent back an ID.
-        let TcpResponse::LocalClientAccepted {
-            client_id: client_sender_id,
-        } = recv_tcp_msg(&mut stream)?.try_into()?
-        else {
-            return Err(Error::illegal_state(
-                "Unexpected Response from Broker".to_string(),
-            ));
-        };
-
-        // Set our ID to the one the broker sent us.
-        // This is mainly so we can filter out our own msgs later.
-        ret.sender.id = client_sender_id;
-        // Also set the sender on our initial llmp map correctly.
-        unsafe {
-            (*ret.sender.out_shmems.first_mut().unwrap().page_mut()).sender_id = client_sender_id;
-        }
-
-        Ok(ret)
+        register_sender_over_tcp(&mut handshake.stream, &mut sender)?;
+        Ok(Self { sender, receiver })
     }
+}
+
+#[cfg(feature = "std")]
+struct BrokerHandshake {
+    stream: TcpStream,
+    broker_shmem_description: ShMemDescription,
+}
+
+#[cfg(feature = "std")]
+fn tcp_connect_broker(port: u16) -> Result<BrokerHandshake, Error> {
+    const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    let mut stream = loop {
+        match TcpStream::connect((IP_LOCALHOST, port)) {
+            Ok(stream) => break stream,
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                log::debug!("Connection refused on port {port}. Retrying...");
+                thread::sleep(CONNECT_RETRY_DELAY);
+            }
+            Err(err) => return Err(Error::illegal_state(err.to_string())),
+        }
+    };
+    log::info!("Connected to port {port}");
+
+    let TcpResponse::BrokerConnectHello {
+        broker_shmem_description,
+        hostname: _,
+    } = recv_tcp_msg(&mut stream)?.try_into()?
+    else {
+        return Err(Error::illegal_state("Received unexpected Broker Hello"));
+    };
+
+    Ok(BrokerHandshake {
+        stream,
+        broker_shmem_description,
+    })
+}
+
+#[cfg(feature = "std")]
+fn register_sender_over_tcp<SHM, SP>(
+    stream: &mut TcpStream,
+    sender: &mut LlmpSender<SHM, SP>,
+) -> Result<(), Error>
+where
+    SHM: ShMem,
+    SP: ShMemProvider<ShMem = SHM>,
+{
+    let client_hello_req = TcpRequest::LocalClientHello {
+        shmem_description: sender.initial_shmem_description(),
+    };
+    send_tcp_msg(stream, &client_hello_req)?;
+
+    let TcpResponse::LocalClientAccepted {
+        client_id: client_sender_id,
+    } = recv_tcp_msg(stream)?.try_into()?
+    else {
+        return Err(Error::illegal_state("Unexpected Response from Broker"));
+    };
+
+    sender.id = client_sender_id;
+    let first_page = sender
+        .out_shmems
+        .first_mut()
+        .ok_or_else(|| Error::illegal_state("LLMP sender has no initial shared map"))?;
+    // # Safety
+    // `first_page` is a freshly allocated `LlmpPage` owned by `sender` before any messages are sent.
+    unsafe {
+        (*first_page.page_mut()).sender_id = client_sender_id;
+    }
+    Ok(())
 }
 
 impl<SHM, SP> LlmpClient<SHM, SP>
@@ -4208,18 +5525,25 @@ where
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
     pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
+        let prev_leave = self.receiver.mode.leave_on_drop();
         unsafe {
-            self.sender.to_env(&format!("{env_name}_SENDER"))?;
-            self.receiver.to_env(&format!("{env_name}_RECEIVER"))
+            self.receiver.to_env(&format!("{env_name}_RECEIVER"))?;
+            self.sender
+                .to_env(&format!("{env_name}_SENDER"))
+                .inspect_err(|_| self.receiver.mode.set_leave_on_drop(prev_leave))?;
         }
+        Ok(())
     }
 
     /// Describe this client in a way that it can be recreated, for example after crash
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
-        Ok(LlmpClientDescription {
-            sender: self.sender.describe()?,
-            receiver: self.receiver.describe()?,
-        })
+        let prev_leave = self.receiver.mode.leave_on_drop();
+        let receiver = self.receiver.describe()?;
+        let sender = self
+            .sender
+            .describe()
+            .inspect_err(|_| self.receiver.mode.set_leave_on_drop(prev_leave))?;
+        Ok(LlmpClientDescription { sender, receiver })
     }
 }
 
@@ -4236,6 +5560,12 @@ impl<SHM, SP> LlmpClient<SHM, SP> {
         &mut self.sender
     }
 
+    /// Consume this client and return only its outgoing sender, dropping the broadcast receiver.
+    #[must_use]
+    pub fn into_sender(self) -> LlmpSender<SHM, SP> {
+        self.sender
+    }
+
     /// Incoming (broker) broadcast map
     #[must_use]
     pub fn receiver(&self) -> &LlmpReceiver<SHM, SP> {
@@ -4246,6 +5576,14 @@ impl<SHM, SP> LlmpClient<SHM, SP> {
     #[must_use]
     pub fn receiver_mut(&mut self) -> &mut LlmpReceiver<SHM, SP> {
         &mut self.receiver
+    }
+
+    /// Total number of evicted broadcast pages skipped by this client's receiver.
+    #[cfg(feature = "std")]
+    #[must_use]
+    #[inline]
+    pub const fn skipped_pages(&self) -> u64 {
+        self.receiver.skipped_pages()
     }
 }
 
@@ -4505,7 +5843,7 @@ mod tests {
         // `description()` must not deref `self.shmem` and invalidate `page_ptr`'s provenance.
         assert_eq!(map.description().size, map_size);
 
-        // 1. Valid message header right after page header (offset = 48)
+        // 1. Valid message header right after page header
         #[expect(clippy::cast_ptr_alignment)]
         let valid_msg_ptr = unsafe { page_ptr.add(size_of::<LlmpPage>()).cast::<LlmpMsg>() };
         unsafe {
@@ -4566,12 +5904,12 @@ mod tests {
 
         use shmem_providers::NopShMemProvider;
 
-        use super::{LlmpPage, llmp_page_init, shmem2page_mut};
+        use super::{LlmpPage, PageInitMode, llmp_page_init, shmem2page_mut};
 
         let mut shmem_provider = NopShMemProvider::new().unwrap();
         let mut shmem = shmem_provider.new_shmem(1024).unwrap();
         unsafe {
-            llmp_page_init(&mut shmem, ClientId(0), false);
+            llmp_page_init(&mut shmem, ClientId(0), None, 0, PageInitMode::Fresh);
         }
 
         let page_ptr = SendPagePtr(unsafe { shmem2page_mut(&mut shmem) });
@@ -4684,7 +6022,12 @@ mod tests {
         use crate::{LlmpReceiver, LlmpSender};
 
         let mut shmem_provider = StdShMemProvider::new().unwrap();
-        let mut sender = LlmpSender::new(shmem_provider.clone(), ClientId(0), false).unwrap();
+        let mut sender = LlmpSender::new(
+            shmem_provider.clone(),
+            ClientId(0),
+            crate::PageRetention::PruneWhenDrained,
+        )
+        .unwrap();
         let sender_shmem = shmem_provider
             .clone_ref(&sender.out_shmems.first().unwrap().shmem)
             .unwrap();
@@ -4719,7 +6062,12 @@ mod tests {
         use crate::{LlmpReceiver, LlmpSender};
 
         let mut shmem_provider = StdShMemProvider::new().unwrap();
-        let mut sender = LlmpSender::new(shmem_provider.clone(), ClientId(0), false).unwrap();
+        let mut sender = LlmpSender::new(
+            shmem_provider.clone(),
+            ClientId(0),
+            crate::PageRetention::PruneWhenDrained,
+        )
+        .unwrap();
         let first_map_size = sender.out_shmems[0].map_size;
         let sender_shmem = shmem_provider
             .clone_ref(&sender.out_shmems[0].shmem)
@@ -4787,7 +6135,8 @@ mod tests {
         };
 
         let mut sp = NopShMemProvider::new().unwrap();
-        let mut sender = LlmpSender::new(sp, ClientId(1), false).unwrap();
+        let mut sender =
+            LlmpSender::new(sp, ClientId(1), crate::PageRetention::PruneWhenDrained).unwrap();
         assert!(!sender.safe_to_unmap());
         assert!(sender.alloc_next(usize::MAX / 2).is_err());
 
@@ -4855,7 +6204,9 @@ mod tests {
             let first = llmp_page_messages_mut_ptr(dirty.page_mut());
             (*first).broker = BrokerId(0xDEAD);
             (*first).flags = Flags(0x7);
-            (*dirty.page_mut()).magic = PAGE_DEINITIALIZED_MAGIC;
+            (*dirty.page_mut())
+                .magic
+                .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
             LlmpPage::receiver_joined(dirty.page_mut());
             LlmpPage::receiver_left(dirty.page_mut());
         }
@@ -4863,13 +6214,17 @@ mod tests {
             id: ClientId(7),
             last_msg_sent: ptr::null(),
             out_shmems: vec![LlmpSharedMap::new(ClientId(7), sp.new_shmem(4096).unwrap())],
-            unused_shmem_cache: vec![dirty],
-            keep_pages_forever: false,
+            retention: crate::RetentionState::PruneWhenDrained {
+                unused_shmem_cache: vec![dirty],
+            },
+            next_page_seq: 2,
             has_unsent_message: false,
+            handed_off: core::cell::Cell::new(false),
+            release_fn: NopShMemProvider::release_shmem,
             shmem_provider: sp,
         };
         unsafe {
-            recycle.out_shmems[0] = recycle.new_or_unused_shmem(ClientId(7), 1024).unwrap();
+            recycle.out_shmems[0] = recycle.new_or_unused_shmem(ClientId(7), 2, 1024).unwrap();
             let fresh = recycle.alloc_next(8).unwrap();
             assert_eq!(
                 ((*fresh).broker, (*fresh).flags),
@@ -4906,7 +6261,8 @@ mod tests {
         use crate::{EOP_MSG_SIZE, LLMP_CFG_MAX_PENDING_UNREAD_PAGES, LlmpSender};
 
         let mut sp = NopShMemProvider::new().unwrap();
-        let mut sender = LlmpSender::new(sp, ClientId(0), false).unwrap();
+        let mut sender =
+            LlmpSender::new(sp, ClientId(0), crate::PageRetention::PruneWhenDrained).unwrap();
         sender.out_shmems = (0..=LLMP_CFG_MAX_PENDING_UNREAD_PAGES)
             .map(|_| LlmpSharedMap::new(ClientId(0), sp.new_shmem(1024).unwrap()))
             .collect();
@@ -4928,13 +6284,22 @@ mod tests {
         };
 
         let mut sp = NopShMemProvider::new().unwrap();
-        let mut sender = LlmpSender::new(sp, ClientId(0), false).unwrap();
+        let mut sender =
+            LlmpSender::new(sp, ClientId(0), crate::PageRetention::PruneWhenDrained).unwrap();
         let active = SendPagePtr(unsafe { sender.out_shmems[0].page_mut() });
         let mut cached = LlmpSharedMap::new(ClientId(0), sp.new_shmem(1024).unwrap());
         cached.mark_safe_to_unmap();
         let cached_ptr = SendPagePtr(unsafe { cached.page_mut() });
-        unsafe { (*cached_ptr.0).magic = PAGE_DEINITIALIZED_MAGIC };
-        sender.unused_shmem_cache.push(cached);
+        unsafe {
+            (*cached_ptr.0)
+                .magic
+                .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+        };
+        let crate::RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut sender.retention
+        else {
+            panic!("expected PruneWhenDrained sender");
+        };
+        unused_shmem_cache.push(cached);
 
         std::thread::scope(|s| {
             s.spawn(move || unsafe {
@@ -4952,9 +6317,13 @@ mod tests {
                 while (*cached_ptr.0).receivers_left_count.load(Ordering::Relaxed) == 0 {
                     core::hint::spin_loop();
                 }
-                let reused = sender.new_or_unused_shmem(ClientId(0), 512).unwrap();
+                let reused = sender.new_or_unused_shmem(ClientId(0), 2, 512).unwrap();
                 assert_eq!(reused.page(), cached_ptr.0.cast_const());
-                assert!(sender.unused_shmem_cache.is_empty());
+                assert!(matches!(
+                    &sender.retention,
+                    crate::RetentionState::PruneWhenDrained { unused_shmem_cache }
+                        if unused_shmem_cache.is_empty()
+                ));
             }
         });
     }
@@ -5009,7 +6378,7 @@ mod tests {
 
         let sp = NopShMemProvider::new().unwrap();
         let mut broker = LlmpBroker::new(sp, tuple_list!(TestHook)).unwrap();
-        let mut s0 = LlmpSender::new(sp, ClientId(1), true).unwrap();
+        let mut s0 = LlmpSender::new(sp, ClientId(1), crate::PageRetention::KeepForever).unwrap();
         s0.send_buf(LLMP_TAG_CLIENT_EXIT, &[]).unwrap();
         s0.send_buf(Tag(0x1), &[0xAA]).unwrap();
         s0.send_buf(Tag(0x10), &[0xAA]).unwrap();
@@ -5021,7 +6390,7 @@ mod tests {
                 .add(size_of::<LlmpMsg>() + (*last).buf_len_padded as usize);
             core::ptr::write_bytes(after, 0xFE, 16);
         }
-        let mut idle = LlmpSender::new(sp, ClientId(2), true).unwrap();
+        let mut idle = LlmpSender::new(sp, ClientId(2), crate::PageRetention::KeepForever).unwrap();
         for s in [&mut s0, &mut idle] {
             let rx = LlmpReceiver::on_existing_shmem(sp, s.out_shmems.pop().unwrap().shmem, None)
                 .unwrap();
@@ -5049,7 +6418,7 @@ mod tests {
 
         // Replacing `*inner` mid-hook must not UAF `recv_shmem`.
         let mut broker2 = LlmpBroker::new(sp, tuple_list!(TestHook)).unwrap();
-        let mut s1 = LlmpSender::new(sp, ClientId(3), true).unwrap();
+        let mut s1 = LlmpSender::new(sp, ClientId(3), crate::PageRetention::KeepForever).unwrap();
         s1.send_buf(Tag(0x30), &[1, 2, 3, 4]).unwrap();
         let id = broker2
             .inner_mut()
@@ -5066,7 +6435,7 @@ mod tests {
         // `announce_client_exit` + `exit_cleanly_after = 1`.
         let mut broker3 = LlmpBroker::new(sp, tuple_list!()).unwrap();
         broker3.set_exit_after(NonZeroUsize::new(1).unwrap());
-        let mut s2 = LlmpSender::new(sp, ClientId(0), true).unwrap();
+        let mut s2 = LlmpSender::new(sp, ClientId(0), crate::PageRetention::KeepForever).unwrap();
         LlmpBrokerInner::announce_client_exit(&mut s2, 0).unwrap();
         let rx2 =
             LlmpReceiver::on_existing_shmem(sp, s2.out_shmems.pop().unwrap().shmem, None).unwrap();
@@ -5089,9 +6458,10 @@ mod tests {
         let half_plus = vec![0x42u8; (LLMP_CFG_INITIAL_MAP_SIZE / 2) + 1024];
 
         // `recv_blocking` across EOP.
-        let mut s_block = LlmpSender::new(sp.clone(), ClientId(0), true).unwrap();
-        let desc0 = s_block.out_shmems[0].description();
-        unsafe { s_block.handle_out_eop().unwrap() };
+        let mut s_block =
+            LlmpSender::new(sp.clone(), ClientId(0), crate::PageRetention::KeepForever).unwrap();
+        let desc0 = s_block.initial_shmem_description();
+        unsafe { s_block.handle_out_eop(0).unwrap() };
         let waiter = std::thread::spawn(move || unsafe {
             let mut bg = StdShMemProvider::new().unwrap();
             let shm = bg.shmem_from_description(desc0).unwrap();
@@ -5110,7 +6480,12 @@ mod tests {
         waiter.join().unwrap();
 
         // Repeated client restart handoff preserves single join slot without premature pruning.
-        let mut broker = LlmpBroker::with_keep_pages(sp.clone(), tuple_list!(), false).unwrap();
+        let mut broker = LlmpBroker::with_page_retention(
+            sp.clone(),
+            tuple_list!(),
+            crate::PageRetention::PruneWhenDrained,
+        )
+        .unwrap();
         let init_bcast = LlmpSharedMap::existing(
             sp.clone_ref(&broker.inner().llmp_out.out_shmems[0].shmem)
                 .unwrap(),
@@ -5133,8 +6508,13 @@ mod tests {
         }
 
         // Multi-receiver hand-over-hand refcounting holds pages until slowest receiver leaves.
-        let mut bcast = LlmpBroker::with_keep_pages(sp.clone(), tuple_list!(), false).unwrap();
-        let p0 = bcast.inner().llmp_out.out_shmems[0].description();
+        let mut bcast = LlmpBroker::with_page_retention(
+            sp.clone(),
+            tuple_list!(),
+            crate::PageRetention::PruneWhenDrained,
+        )
+        .unwrap();
+        let p0 = bcast.inner().initial_shmem_description();
         let mut fast = LlmpReceiver::on_existing_shmem(
             sp.clone(),
             sp.shmem_from_description(p0).unwrap(),
@@ -5151,7 +6531,11 @@ mod tests {
             bcast.inner_mut().send_buf(t, &half_plus).unwrap();
             assert_eq!(fast.recv_buf().unwrap().unwrap().1, t);
         }
-        assert!(bcast.inner().llmp_out.unused_shmem_cache.is_empty());
+        assert!(matches!(
+            &bcast.inner().llmp_out.retention,
+            crate::RetentionState::PruneWhenDrained { unused_shmem_cache }
+                if unused_shmem_cache.is_empty()
+        ));
         for t in [Tag(0x101), Tag(0x102), Tag(0x103)] {
             assert_eq!(slow.recv_buf().unwrap().unwrap().1, t);
         }

@@ -12,8 +12,8 @@ categories = ["development-tools::testing"]
 edition = "2021"
 
 [dependencies]
-clap = { version = "4.5.18", features = ["derive", "env"] }
-env_logger = "0.11.3"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+env_logger = "0.11.13"
 libafl = { path = "../../../crates/libafl", features = [
   "std",
   "derive",
@@ -26,10 +26,10 @@ libafl_bolts = { path = "../../../crates/libafl_bolts", features = [
   "errors_backtrace",
 ] }
 libafl_targets = { path = "../../../crates/libafl_targets" }
-memmap2 = "0.9.4"
-nix = { version = "0.31.2", features = ["fs"] }
-regex = "1.10.5"
-serde = { version = "1.0.228", features = ["derive"] }
+memmap2 = "0.9.12"
+nix = { version = "0.32.0", features = ["fs"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libafl_nyx = { path = "../../../crates/libafl_nyx", optional = true }

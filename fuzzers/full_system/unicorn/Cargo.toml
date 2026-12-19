@@ -15,6 +15,6 @@ libafl_bolts = { path = "../../../crates/libafl_bolts/" }
 libafl_targets = { path = "../../../crates/libafl_targets" }
 libafl_unicorn = { path = "../../../crates/libafl_unicorn/" }
 
-unicorn-engine = "2.1.2"
-log = "0.4.25"
-env_logger = "0.11.6"
+unicorn-engine = "2.1.5"
+log = "0.4.35"
+env_logger = "0.11.13"

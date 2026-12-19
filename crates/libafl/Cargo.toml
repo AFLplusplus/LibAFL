@@ -53,7 +53,6 @@ document-features = ["dep:document-features"]
 ## Enables features that need rust's `std` lib to work, like print, env, ... support
 std = [
   "backtrace",
-  "bincode",
   "dep:nix",
   "fastbloom",
   "fs2",
@@ -219,17 +218,16 @@ tuple_list_ex = { workspace = true }
 
 ahash = { workspace = true } # The hash function already used in hashbrown
 arbitrary-int = { workspace = true }
-arrayvec = { version = "0.7.8", optional = true, default-features = false } # used for fixed-len collects
+arrayvec = { version = "0.7.9", optional = true, default-features = false } # used for fixed-len collects
 backtrace = { workspace = true, optional = true } # Used to get the stacktrace in StacktraceObserver
-bincode = { version = "2.0.1", optional = true, features = ["serde"] }
 bitbybit = { workspace = true }
 bitvec = { version = "1.1.1", optional = true, features = [
   "serde",
 ] } # used for string range storage
 cadence = { version = "1.8.0", optional = true } # For the statsd monitor
 clap = { workspace = true, optional = true }
-const_format = "0.2.36" # used for providing helpful compiler output
-const_panic = { version = "0.2.15", default-features = false } # similarly, for formatting const panic output
+const_format = "0.2.37" # used for providing helpful compiler output
+const_panic = { version = "0.2.17", default-features = false } # similarly, for formatting const panic output
 crossterm = { version = "0.29.0", optional = true }
 enumflags2 = { version = "0.7.12", optional = true }
 fastbloom = { workspace = true, optional = true }
@@ -252,7 +250,7 @@ nix = { workspace = true, optional = true, features = [
 num_enum = { workspace = true, optional = true }
 num-traits = { workspace = true, default-features = false }
 postcard = { workspace = true } # no_std compatible serde serialization format
-prometheus-client = { version = "0.25.0", optional = true } # For the prometheus monitor
+prometheus-client = { version = "0.26.0", optional = true } # For the prometheus monitor
 pyo3 = { workspace = true, optional = true }
 ratatui = { version = "0.30.2", default-features = false, features = [
   'crossterm',
@@ -262,7 +260,7 @@ serde_json = { workspace = true, default-features = false, features = [
   "alloc",
 ], optional = true }
 axum = { version = "0.8.9", optional = true }
-tokio = { version = "1.53.1", optional = true, features = [
+tokio = { version = "1.54.2", optional = true, features = [
   "sync",
   "net",
   "rt",
@@ -277,7 +275,7 @@ uuid = { workspace = true, optional = true, features = ["serde", "v4"] }
 wait-timeout = { version = "0.2.1", optional = true } # used by CommandExecutor to wait for child process
 
 regex = { workspace = true, optional = true }
-regex-syntax = { version = "0.8.11", optional = true } # For nautilus
+regex-syntax = { version = "0.8.12", optional = true } # For nautilus
 
 z3 = { workspace = true, optional = true } # for corpus minimization
 
@@ -291,7 +289,7 @@ document-features = { workspace = true, optional = true }
 # Optional
 # For Lua Mutators
 # TODO: macros is not needed/ a temporary fix for docsrs, see <https://github.com/mlua-rs/mlua/issues/579>
-mlua = { version = "0.12.0", features = [
+mlua = { version = "0.12.3", features = [
   "lua54",
   "vendored",
   "macros",
@@ -310,7 +308,7 @@ windows = { workspace = true, features = [
   "Win32_Security",
   "Win32_System_SystemInformation",
 ] }
-winapi = { version = "0.3", features = [
+winapi = { version = "0.3.9", features = [
   "dbghelp",
   "minwindef",
   "winnt",

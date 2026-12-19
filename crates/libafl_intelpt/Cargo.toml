@@ -19,8 +19,8 @@ export_raw = []
 
 [dev-dependencies]
 static_assertions = { workspace = true }
-proc-maps = "0.4.0"
-env_logger = "0.11.10"
+proc-maps = "0.5.0"
+env_logger = "0.11.13"
 
 [target.'cfg(target_os = "linux" )'.dev-dependencies]
 nix = { workspace = true }
@@ -38,10 +38,11 @@ raw-cpuid = { version = "11.6.0" }
 
 [target.'cfg(target_os = "linux" )'.dependencies]
 caps = { version = "0.5.6" }
-perf-event-open-sys = { version = "6.0.0" }
+perf-event-open-sys = { version = "7.1.0" }
 
 [target.'cfg(target_os = "windows" )'.dependencies]
-windows = { workspace = true, features = [
+# TODO: Switch back to `workspace = true` once https://github.com/Marcondiro/ipt/pull/1 is merged and released.
+windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
 ] }
