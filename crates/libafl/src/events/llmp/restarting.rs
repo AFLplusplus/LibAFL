@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use libafl_bolts::llmp::{TcpRequest, TcpResponse, recv_tcp_msg, send_tcp_msg};
 use libafl_bolts::{
     core_affinity::CoreId,
-    llmp::{Broker, LlmpBroker, LlmpClientDescription, LlmpConnection},
+    llmp::{Broker, LlmpBroker, LlmpClientDescription, LlmpConnection, PageRetention},
     shmem::{ShMem, ShMemProvider, StdShMem, StdShMemProvider},
     tuples::tuple_list,
 };
@@ -77,8 +77,6 @@ where
 
 use crate::events::ShouldSaveState;
 
-/// The llmp connection from the actual fuzzer to the process supervising it
-const _ENV_FUZZER_SENDER: &str = "_AFL_ENV_FUZZER_SENDER";
 const _ENV_FUZZER_RECEIVER: &str = "_AFL_ENV_FUZZER_RECEIVER";
 /// The llmp (2 way) connection from a fuzzer to the broker (broadcasting all other fuzzer messages)
 const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT";
@@ -189,12 +187,61 @@ where
 }
 
 /// Sets up a restarting fuzzer, using the [`StdShMemProvider`], and standard features.
+#[expect(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn setup_restarting_mgr_llmp<EMH, I, MT, S, SP>(
+    shmem_provider: SP,
+    configuration: EventConfig,
+    monitor: Option<MT>,
+    broker_port: u16,
+    kind: ManagerKind,
+    exit_cleanly_after: Option<NonZeroUsize>,
+    serialize_state: ShouldSaveState,
+    hooks: EMH,
+) -> Result<
+    (
+        Option<S>,
+        LlmpRestartingEventManager<EMH, I, S, SP::ShMem, SP>,
+    ),
+    Error,
+>
+where
+    EMH: EventManagerHooksTuple<I, S> + Copy + Clone,
+    I: DeserializeOwned + Input,
+    MT: Monitor,
+    S: Serialize
+        + DeserializeOwned
+        + HasCurrentStageId
+        + HasImported
+        + HasCurrentTestcase<I>
+        + HasSolutions<I>
+        + Stoppable
+        + HasMetadata
+        + HasExecutions
+        + HasLastReportTime
+        + MaybeHasClientPerfMonitor
+        + HasCurrentCorpusId
+        + HasCorpus<I>,
+    SP: ShMemProvider,
+{
+    setup_restarting_mgr_llmp_with_retention(
+        shmem_provider,
+        configuration,
+        monitor,
+        broker_port,
+        kind,
+        exit_cleanly_after,
+        serialize_state,
+        hooks,
+        PageRetention::KeepForever,
+    )
+}
+
 #[expect(
     clippy::type_complexity,
     clippy::too_many_arguments,
     clippy::needless_pass_by_value
 )]
-pub fn setup_restarting_mgr_llmp<EMH, I, MT, S, SP>(
+pub(crate) fn setup_restarting_mgr_llmp_with_retention<EMH, I, MT, S, SP>(
     shmem_provider: SP,
     configuration: EventConfig,
     mut monitor: Option<MT>,
@@ -203,6 +250,7 @@ pub fn setup_restarting_mgr_llmp<EMH, I, MT, S, SP>(
     exit_cleanly_after: Option<NonZeroUsize>,
     serialize_state: ShouldSaveState,
     hooks: EMH,
+    page_retention: PageRetention,
 ) -> Result<
     (
         Option<S>,
@@ -277,8 +325,11 @@ where
             } else {
                 match &kind {
                     ManagerKind::Any => {
-                        let connection =
-                            LlmpConnection::on_port(shmem_provider.clone(), broker_port)?;
+                        let connection = LlmpConnection::on_port_with_page_retention(
+                            shmem_provider.clone(),
+                            broker_port,
+                            page_retention,
+                        )?;
                         match connection {
                             LlmpConnection::IsBroker { broker } => {
                                 let llmp_hook =
@@ -310,10 +361,11 @@ where
                     ManagerKind::Broker => {
                         let llmp_hook = StdLlmpEventHook::<I, MT>::new(monitor.take().unwrap())?;
 
-                        let broker = LlmpBroker::create_attach_to_tcp(
+                        let broker = LlmpBroker::with_page_retention_attach_to_tcp(
                             shmem_provider.clone(),
                             tuple_list!(llmp_hook),
                             broker_port,
+                            page_retention,
                         )?;
 
                         broker_things(broker, None)?;
@@ -358,7 +410,7 @@ mod tests {
     use crate::{
         StdFuzzer,
         corpus::{Corpus, InMemoryCorpus, Testcase},
-        events::llmp::restarting::_ENV_FUZZER_SENDER,
+        events::restarting::ENV_FUZZER_SENDER,
         executors::{ExitKind, InProcessExecutor},
         feedbacks::ConstFeedback,
         fuzzer::Fuzzer,
@@ -450,12 +502,12 @@ mod tests {
         // # Safety
         // Single-threaded test code
         unsafe {
-            staterestorer.write_to_env(_ENV_FUZZER_SENDER).unwrap();
+            staterestorer.write_to_env(ENV_FUZZER_SENDER).unwrap();
         }
 
         compiler_fence(Ordering::SeqCst);
 
-        let sc_cpy = StateRestorer::from_env(&mut shmem_provider, _ENV_FUZZER_SENDER).unwrap();
+        let sc_cpy = StateRestorer::from_env(&mut shmem_provider, ENV_FUZZER_SENDER).unwrap();
         assert!(sc_cpy.has_content());
 
         let (mut state_clone, mgr_description) = staterestorer.restore().unwrap().unwrap();

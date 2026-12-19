@@ -301,14 +301,14 @@ fn run_testcases(filenames: &[&str], _dump_coverage_dir: Option<PathBuf>) {
     };
 
     let mut mgr = NopEventManager::new();
-    let mut executor = InProcessExecutor::new(
-        &mut harness,
-        tuple_list!(),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .unwrap();
+    let mut executor = InProcessExecutor::builder()
+        .harness(&mut harness)
+        .observers(tuple_list!())
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .unwrap();
 
     #[cfg(feature = "dump_cov")]
     let mut stage = ReplayStage::with_hook(CoverageDumpHook::new(_dump_coverage_dir));
@@ -398,7 +398,7 @@ fn fuzz_binary(
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
-    let cmplog_observer = CmpLogObserver::new("cmplog", true);
+    let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
     let map_feedback = MaxMapFeedback::new(&edges_observer);
 
@@ -622,7 +622,7 @@ fn fuzz_text(
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
-    let cmplog_observer = CmpLogObserver::new("cmplog", true);
+    let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
     // New maximization map feedback linked to the edges observer and the feedback state
     let map_feedback = MaxMapFeedback::new(&edges_observer);

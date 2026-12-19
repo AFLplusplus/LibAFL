@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-wasm-bindgen = "0.2.93"
+wasm-bindgen = "0.2.130"
 
 libafl = { path = "../../../crates/libafl", default-features = false }
 libafl_bolts = { path = "../../../crates/libafl_bolts", default-features = false }
@@ -22,7 +22,7 @@ libafl_bolts = { path = "../../../crates/libafl_bolts", default-features = false
 # code size when deploying.
 console_error_panic_hook = { version = "0.1.7", optional = true }
 
-web-sys = { version = "0.3.70", features = [
+web-sys = { version = "0.3.107", features = [
   'console',
   'Window',
   'Performance',
@@ -30,7 +30,7 @@ web-sys = { version = "0.3.70", features = [
 ] }
 
 [dev-dependencies]
-wasm-bindgen-test = "0.3.43"
+wasm-bindgen-test = "0.3.80"
 
 [profile.release]
 opt-level = 3

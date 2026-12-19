@@ -18,15 +18,15 @@ codegen-units = 1
 opt-level = 3
 
 [dependencies]
-clap = { version = "4.5.18", features = ["derive"] }
-env_logger = "0.11.5"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.13"
 libafl = { path = "../../../crates/libafl", features = ["std", "derive"] }
 libafl_bolts = { path = "../../../crates/libafl_bolts" }
 libafl_targets = { path = "../../../crates/libafl_targets", features = [
   "sancov_pcguard_hitcounts",
 ] }
-libc = "0.2"
-nix = { version = "0.31.2", features = ["signal"] }
+libc = "0.2.191"
+nix = { version = "0.32.0", features = ["signal"] }
 
 [[bin]]
 name = "target"

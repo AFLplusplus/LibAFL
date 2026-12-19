@@ -15,7 +15,9 @@ runs:
     - name: Uninstall all currently installed Rust
       shell: bash
       run: |
-        sudo apt purge -y 'cargo*' 'rust*' 'rustup*'
+        sudo apt-get purge -y 'cargo*' || true
+        sudo apt-get purge -y 'rust*' || true
+        sudo apt-get purge -y 'rustup*' || true
 
     - name: Install and cache deps
       shell: bash
@@ -28,8 +30,9 @@ runs:
     # ---------- toolchain selection ----------
     - name: Install Rust (stable)
       if: ${{ inputs.use_nightly == 'false' }}
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@master
       with:
+        toolchain: ${{ env.CI_RUST_VERSION }}
         components: clippy, rustfmt
 
     - name: Install Rust (nightly)
@@ -65,7 +68,8 @@ runs:
         NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
         NODE_OPTIONS: --use-system-ca
       with:
-        version: latest
+        # Pin to the last release built against glibc 2.39 (5.4.2+ requires glibc 2.43 on x64).
+        version: 5.4.1
         add_to_library_path: true
 
     - name: Install Z3 to system

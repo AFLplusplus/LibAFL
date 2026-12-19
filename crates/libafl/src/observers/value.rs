@@ -22,7 +22,6 @@ use crate::{
 /// The intent is that the value is something with interior mutability which the target could write to even though this
 /// observer has a reference to it. Use [`RefCellValueObserver`] if using a [`RefCell`] around the value.
 #[derive(Serialize, Deserialize, Debug)]
-#[expect(clippy::unsafe_derive_deserialize)]
 pub struct ValueObserver<'a, T> {
     /// The name of this observer.
     name: Cow<'static, str>,
@@ -58,9 +57,8 @@ impl<'a, T> ValueObserver<'a, T> {
         T: Clone,
     {
         match self.value {
-            OwnedRef::RefRaw(r, _) => unsafe { (*r).clone() },
-            OwnedRef::Ref(r) => r.clone(),
             OwnedRef::Owned(v) => *v,
+            other => other.as_ref().clone(),
         }
     }
 }
@@ -84,7 +82,6 @@ impl<OTA, OTB, I, S, T> DifferentialObserver<OTA, OTB, I, S> for ValueObserver<'
 
 /// A simple observer with a single [`RefCell`]'d value.
 #[derive(Serialize, Deserialize, Debug)]
-#[expect(clippy::unsafe_derive_deserialize)]
 pub struct RefCellValueObserver<'a, T> {
     /// The name of this observer.
     name: Cow<'static, str>,
@@ -136,9 +133,8 @@ impl<'a, T> RefCellValueObserver<'a, T> {
         T: Clone,
     {
         match self.value {
-            OwnedRef::RefRaw(r, _) => unsafe { (*r).borrow().deref().clone() },
-            OwnedRef::Ref(r) => r.borrow().deref().clone(),
             OwnedRef::Owned(v) => v.borrow().clone(),
+            other => other.as_ref().borrow().clone(),
         }
     }
 }

@@ -322,13 +322,13 @@ unsafe fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
                 // Create the executor for an in-process function with just one observer for edge coverage
                 let mut executor = FridaInProcessExecutor::new(
                     &gum,
-                    InProcessExecutor::new(
-                        &mut frida_harness,
-                        observers,
-                        &mut fuzzer,
-                        &mut state,
-                        &mut mgr,
-                    )?,
+                    InProcessExecutor::builder()
+                        .harness(&mut frida_harness)
+                        .observers(observers)
+                        .fuzzer(&mut fuzzer)
+                        .state(&mut state)
+                        .event_mgr(&mut mgr)
+                        .build()?,
                     Rc::clone(&frida_helper),
                 );
 
@@ -347,7 +347,7 @@ unsafe fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
 
                 println!("Cmplog observer is enabled");
                 // Create an observation channel using cmplog map
-                let cmplog_observer = CmpLogObserver::new("cmplog", true);
+                let cmplog_observer = unsafe { CmpLogObserver::new("cmplog", true) };
 
                 let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
 
@@ -518,6 +518,6 @@ unsafe fn fuzz(options: &FuzzerOptions) -> Result<(), Error> {
 
     #[cfg(not(all(unix, feature = "std")))]
     {
-        return builder.build().launch();
+        builder.build().launch()
     }
 }

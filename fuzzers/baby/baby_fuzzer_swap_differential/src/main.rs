@@ -113,8 +113,9 @@ pub fn main() {
             unsafe { StdMapObserver::from_mut_ptr("second-edges", second_edges.0, second_edges.1) };
 
         // create a map swapper so that we can replace the coverage map pointer (requires feature pointer_maps!)
-        let map_swapper =
-            DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer);
+        let map_swapper = unsafe {
+            DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer)
+        };
 
         // create a combined map observer, e.g. for calibration
         // we use MultiMapObserver::differential to indicate that we want to use the observer in
@@ -153,8 +154,9 @@ pub fn main() {
         };
 
         // create a map swapper so that we can replace the coverage map pointer (requires feature pointer_maps!)
-        let map_swapper =
-            DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer);
+        let map_swapper = unsafe {
+            DifferentialAFLMapSwapObserver::new(&mut first_map_observer, &mut second_map_observer)
+        };
 
         // create a combined map observer, e.g. for calibration
         // we use StdMapObserver::differential to indicate that we want to use the observer in
@@ -219,22 +221,22 @@ pub fn main() {
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
     // Create the executor for an in-process function with just one observer
-    let first_executor = InProcessExecutor::new(
-        &mut first_harness,
-        tuple_list!(first_map_observer),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .expect("Failed to create the first executor");
-    let second_executor = InProcessExecutor::new(
-        &mut second_harness,
-        tuple_list!(second_map_observer),
-        &mut fuzzer,
-        &mut state,
-        &mut mgr,
-    )
-    .expect("Failed to create the second executor");
+    let first_executor = InProcessExecutor::builder()
+        .harness(&mut first_harness)
+        .observers(tuple_list!(first_map_observer))
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .expect("Failed to create the first executor");
+    let second_executor = InProcessExecutor::builder()
+        .harness(&mut second_harness)
+        .observers(tuple_list!(second_map_observer))
+        .fuzzer(&mut fuzzer)
+        .state(&mut state)
+        .event_mgr(&mut mgr)
+        .build()
+        .expect("Failed to create the second executor");
 
     // create the differential executor, providing both the map swapper (which will ensure the
     // instrumentation picks the correct map to write to) and the map observer (which provides the

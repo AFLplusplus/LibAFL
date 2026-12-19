@@ -20,9 +20,9 @@ opt-level = 3
 debug = true
 
 [build-dependencies]
-anyhow = "1.0.104"
-bindgen = "0.72.1"
-cc = "1.4.0"
+anyhow = "1.0.105"
+bindgen = "0.73.2"
+cc = "1.14.0"
 
 [dependencies]
 libafl = { path = "../../../crates/libafl", features = ["tui_monitor"] }

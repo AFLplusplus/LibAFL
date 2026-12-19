@@ -8,6 +8,8 @@ use alloc::{
     vec::Vec,
 };
 use core::{fmt::Debug, ops::RangeInclusive, ptr::slice_from_raw_parts_mut};
+// TODO: Remove `io::Error::from` conversions once https://github.com/Marcondiro/ipt/pull/1 is merged and released.
+use std::io;
 
 use ::ipt::{AddressFilterMode, Ipt, TraceBuffer};
 use ipt::IptOption;
@@ -74,13 +76,15 @@ impl<'a> IntelPT<'a> {
                 .map_or((AddressFilterMode::Disabled, &(0..=0)), |f| {
                     (AddressFilterMode::Filter, f)
                 });
-            self.ipt.configure_thread_address_filter_range(
-                *self.thread_handle,
-                i,
-                filter_mode,
-                *filter_range.start(),
-                *filter_range.end(),
-            )?;
+            self.ipt
+                .configure_thread_address_filter_range(
+                    *self.thread_handle,
+                    i,
+                    filter_mode,
+                    *filter_range.start(),
+                    *filter_range.end(),
+                )
+                .map_err(io::Error::from)?;
             i += 1;
         }
 
@@ -97,7 +101,9 @@ impl<'a> IntelPT<'a> {
 
     /// Resume tracing of the traced thread
     pub fn enable_tracing(&mut self) -> Result<(), Error> {
-        self.ipt.resume_thread_trace(*self.thread_handle)?;
+        self.ipt
+            .resume_thread_trace(*self.thread_handle)
+            .map_err(io::Error::from)?;
         Ok(())
     }
 
@@ -105,7 +111,9 @@ impl<'a> IntelPT<'a> {
     ///
     /// This doesn't drop [`IntelPT`], the configuration will be preserved.
     pub fn disable_tracing(&mut self) -> Result<(), Error> {
-        self.ipt.pause_thread_trace(*self.thread_handle)?;
+        self.ipt
+            .pause_thread_trace(*self.thread_handle)
+            .map_err(io::Error::from)?;
         Ok(())
     }
 
@@ -134,7 +142,8 @@ impl<'a> IntelPT<'a> {
         for retry in 0..MAX_RETRY {
             let trace_size = self
                 .ipt
-                .get_trace_buffer_size(*self.target_process_handle)?;
+                .get_trace_buffer_size(*self.target_process_handle)
+                .map_err(io::Error::from)?;
             self.trace_buffer.clear();
             self.trace_buffer.reserve(trace_size);
             match self
@@ -142,7 +151,7 @@ impl<'a> IntelPT<'a> {
                 .get_trace_buffer(*self.target_process_handle, &mut self.trace_buffer)
             {
                 Ok(()) => break,
-                Err(e) if retry + 1 == MAX_RETRY => return Err(e.into()),
+                Err(e) if retry + 1 == MAX_RETRY => return Err(io::Error::from(e).into()),
                 Err(e) => log::debug!("PT trace buffer was too small, retrying. Error: {e}"),
             }
         }
@@ -248,7 +257,9 @@ impl<'a> IntelPTBuilder<'a> {
             self = self.start_tracing()?;
         }
         let (ipt, target_process_handle) = self.ipt.take().unwrap();
-        let thread_handle = unsafe { Owned::new(OpenThread(THREAD_GET_CONTEXT, false, self.tid)?) };
+        let thread_handle = unsafe {
+            Owned::new(OpenThread(THREAD_GET_CONTEXT, false, self.tid).map_err(io::Error::from)?)
+        };
 
         let mut intel_pt = IntelPT {
             ipt,
@@ -308,7 +319,8 @@ impl<'a> IntelPTBuilder<'a> {
         let target_process_handle = unsafe {
             OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, self.pid)
                 .map(|h| Owned::new(h))
-        }?;
+        }
+        .map_err(io::Error::from)?;
         ipt.start_process_trace(*target_process_handle, self.ipt_option)
             .map_err(|e| {
                 Error::unknown(format!(

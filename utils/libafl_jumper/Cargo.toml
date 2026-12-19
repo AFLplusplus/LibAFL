@@ -13,4 +13,4 @@ default = ["std"]
 std = []
 
 [build-dependencies]
-cc = "1"
+cc = "1.14.0"
