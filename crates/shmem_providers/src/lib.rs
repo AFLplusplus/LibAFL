@@ -2727,6 +2727,7 @@ mod tests {
     #[test]
     fn test_format_win32_shmem_id() {
         use core::ffi::CStr;
+
         use fast_rands::{Rand, StdRand};
 
         use crate::format_win32_shmem_id;
