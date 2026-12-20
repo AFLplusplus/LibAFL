@@ -29,11 +29,11 @@ document-features = ["dep:document-features"]
 ## Enables features that need rust's `std` lib to work, like print, env, ... support
 std = [
   "alloc",
+  "fast_rands/std",
   "libafl_core/std",
   "nix",
   "libafl_core/nix",
   "serial_test",
-  "uuid",
 ]
 
 ## Enables all features that allocate in `no_std`
@@ -61,7 +61,6 @@ hashbrown = { workspace = true, features = [
 serial_test = { workspace = true, optional = true, default-features = false, features = [
   "logging",
 ] }
-uuid = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

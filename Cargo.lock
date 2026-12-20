@@ -5000,7 +5000,6 @@ dependencies = [
  "rustversion",
  "serde",
  "serial_test",
- "uuid",
  "windows 0.101.0",
 ]
 
