@@ -8,7 +8,7 @@ use core::{
 use libafl_bolts::llmp::LLMP_FLAG_COMPRESSED;
 use libafl_bolts::{
     ClientId, Error,
-    llmp::{Flags, LLMP_FLAG_FROM_MM, LlmpBrokerInner, LlmpHook, LlmpMsgHookResult, Tag},
+    llmp::{Flags, LLMP_FLAG_FROM_MM, LlmpHook, LlmpMsgHookResult, Tag},
     ownedref::OwnedRef,
 };
 use serde::Serialize;
@@ -115,14 +115,15 @@ where
     I: Input,
     A: Clone + Display + ToSocketAddrs + Send + Sync + 'static,
 {
+    const IS_READ_ONLY: bool = true;
+
     /// check for received messages, and forward them alongside the incoming message to inner.
-    fn on_new_message(
+    fn on_new_message_ro(
         &mut self,
-        _broker_inner: &mut LlmpBrokerInner<SHM, SP>,
         _client_id: ClientId,
         _msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
-        msg: &mut [u8],
+        msg: &[u8],
         _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         let shared_state = self.shared_state.clone();
@@ -153,14 +154,15 @@ where
     I: Input,
     A: Clone + Display + ToSocketAddrs + Send + Sync + 'static,
 {
+    const IS_READ_ONLY: bool = true;
+
     /// check for received messages, and forward them alongside the incoming message to inner.
-    fn on_new_message(
+    fn on_new_message_ro(
         &mut self,
-        _broker_inner: &mut LlmpBrokerInner<SHM, SP>,
         _client_id: ClientId,
         _msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
-        _msg: &mut [u8],
+        _msg: &[u8],
         new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         let shared_state = self.shared_state.clone();
@@ -208,9 +210,6 @@ where
         });
 
         res?;
-
-        // Add incoming events to the ones we should filter
-        // events.extend_from_slice(&incoming_events);
 
         Ok(LlmpMsgHookResult::ForwardToClients)
     }

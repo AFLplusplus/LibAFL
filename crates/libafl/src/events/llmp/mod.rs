@@ -1,5 +1,6 @@
 //! LLMP-backed event manager for scalable multi-processed fuzzing
 
+#[cfg(feature = "llmp_compression")]
 use alloc::vec::Vec;
 use core::{fmt::Debug, marker::PhantomData, time::Duration};
 
@@ -236,6 +237,7 @@ pub struct LlmpEventManager<EMH, I, S, SHM, SP> {
     /// A node will not re-use the observer values sent over LLMP
     /// from nodes with other configurations.
     configuration: EventConfig,
+    #[cfg(feature = "llmp_compression")]
     event_buffer: Vec<u8>,
     /// Decide if the state restorer must save the serialized state
     save_state: ShouldSaveState,
@@ -265,6 +267,7 @@ where
             #[cfg(feature = "llmp_compression")]
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
+            #[cfg(feature = "llmp_compression")]
             event_buffer: Vec::with_capacity(1024),
             save_state,
             phantom: PhantomData,
@@ -286,6 +289,7 @@ where
             #[cfg(feature = "llmp_compression")]
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
+            #[cfg(feature = "llmp_compression")]
             event_buffer: Vec::with_capacity(1024),
             save_state,
             phantom: PhantomData,
@@ -342,47 +346,68 @@ where
     SP: ShMemProvider<ShMem = SHM>,
 {
     fn fire(&mut self, _state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
-        // Check if we are going to crash in the event, in which case we store our current state for the next runner
-        #[cfg(feature = "llmp_compression")]
-        let flags = LLMP_FLAG_INITIALIZED;
-
-        self.event_buffer.resize(self.event_buffer.capacity(), 0);
-
-        // Serialize the event, reallocating event_buffer if needed
-        let written_len = match postcard::to_slice(&event, &mut self.event_buffer) {
-            Ok(written) => written.len(),
-            Err(postcard::Error::SerializeBufferFull) => {
-                let serialized = postcard::to_allocvec(&event)?;
-                self.event_buffer = serialized;
-                self.event_buffer.len()
-            }
-            Err(e) => return Err(Error::from(e)),
-        };
-
-        #[cfg(feature = "llmp_compression")]
-        {
-            match self
-                .compressor
-                .maybe_compress(&self.event_buffer[..written_len])
-            {
-                Some(comp_buf) => {
-                    self.llmp.send_buf_with_flags(
-                        LLMP_TAG_EVENT_TO_BOTH,
-                        flags | LLMP_FLAG_COMPRESSED,
-                        &comp_buf,
-                    )?;
-                }
-                None => {
-                    self.llmp
-                        .send_buf(LLMP_TAG_EVENT_TO_BOTH, &self.event_buffer[..written_len])?;
-                }
-            }
-        }
-
         #[cfg(not(feature = "llmp_compression"))]
         {
-            self.llmp
-                .send_buf(LLMP_TAG_EVENT_TO_BOTH, &self.event_buffer[..written_len])?;
+            self.llmp.send_serialized(LLMP_TAG_EVENT_TO_BOTH, &event)?;
+        }
+
+        #[cfg(feature = "llmp_compression")]
+        {
+            // Fast path: serialize zero-copy directly into the current shared-memory page's
+            // spare capacity. Events below `COMPRESS_THRESHOLD` (or incompressible) commit
+            // in place with zero heap allocations and zero intermediate copies.
+            let compressor = &self.compressor;
+            let sent_in_place =
+                self.llmp
+                    .sender_mut()
+                    .try_send_in_spare(LLMP_TAG_EVENT_TO_BOTH, |spare| {
+                        let written_len = match postcard::to_slice(&event, spare) {
+                            Ok(written) => written.len(),
+                            Err(postcard::Error::SerializeBufferFull) => return Ok(None),
+                            Err(e) => return Err(Error::from(e)),
+                        };
+                        if let Some(comp_buf) = compressor.maybe_compress(&spare[..written_len])
+                            && comp_buf.len() <= spare.len()
+                        {
+                            spare[..comp_buf.len()].copy_from_slice(&comp_buf);
+                            Ok(Some((
+                                comp_buf.len(),
+                                LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
+                            )))
+                        } else {
+                            Ok(Some((written_len, LLMP_FLAG_INITIALIZED)))
+                        }
+                    })?;
+
+            if sent_in_place.is_none() {
+                // Fallback when the active page is nearly full and needs EOP rollover.
+                self.event_buffer.resize(self.event_buffer.capacity(), 0);
+                let written_len = match postcard::to_slice(&event, &mut self.event_buffer) {
+                    Ok(written) => written.len(),
+                    Err(postcard::Error::SerializeBufferFull) => {
+                        let serialized = postcard::to_allocvec(&event)?;
+                        self.event_buffer = serialized;
+                        self.event_buffer.len()
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                };
+                match self
+                    .compressor
+                    .maybe_compress(&self.event_buffer[..written_len])
+                {
+                    Some(comp_buf) => {
+                        self.llmp.send_buf_with_flags(
+                            LLMP_TAG_EVENT_TO_BOTH,
+                            LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
+                            &comp_buf,
+                        )?;
+                    }
+                    None => {
+                        self.llmp
+                            .send_buf(LLMP_TAG_EVENT_TO_BOTH, &self.event_buffer[..written_len])?;
+                    }
+                }
+            }
         }
 
         self.last_sent = libafl_bolts::current_time();
