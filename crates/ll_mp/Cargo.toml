@@ -33,59 +33,54 @@ std = [
   "hostname",
   "libafl_core/std",
   "nix",
-  "no_std_time/std",
-  "serial_test",
   "shmem_providers/std",
 ]
 
 ## Enables all features that allocate in `no_std`
 alloc = [
-  "exceptional/alloc",
   "libafl_core/alloc",
   "libafl_core/serde",
-  "no_std_time/alloc",
   "postcard",
   "shmem_providers/alloc",
 ]
 
-## Enables gzip compression in certain parts of the lib
-gzip = ["miniz_oxide", "alloc"]
+## Compatibility feature flag (compression is handled at higher layers)
+gzip = ["alloc"]
 
 #! ### LLMP features
 
-## If set, llmp will bind to 0.0.0.0, allowing cross-device communication. Binds to localhost by default.
+## If set, llmp will default to binding to 0.0.0.0, allowing cross-device communication. Binds to localhost by default.
 llmp_bind_public = ["alloc"]
 
-## Enables llmp compression using GZip
+## Compatibility feature flag (compression is handled at higher layers)
 llmp_compression = ["alloc", "gzip"]
 
 ## Enables debug output for LLMP (also needs a `logger` installed)
 llmp_debug = ["alloc", "std"]
 
-## Reduces the initial map size for llmp
+## Reduces the default initial map size for llmp to 1 MiB
 llmp_small_maps = ["alloc"]
 
 
-[build-dependencies]
-rustversion = { workspace = true }
-
 [dev-dependencies]
+serial_test = { workspace = true }
+tuple_list = { workspace = true }
 
 [dependencies]
 # Document all features of this crate (for `cargo doc`)
 document-features = { workspace = true, optional = true }
-exceptional = { workspace = true }
-hostname = { version = "0.4.2", optional = true }                  # Is there really no gethostname in the stdlib?
 libafl_core = { workspace = true, features = ["serde"] }
 log = { workspace = true }
-miniz_oxide = { version = "0.9.1", optional = true }
-nix = { workspace = true, features = ["socket"], optional = true }
-no_std_time = { workspace = true }
 postcard = { workspace = true, optional = true }                   # no_std compatible serde serialization format
 serde = { workspace = true, features = ["alloc", "derive"] }
-serial_test = { workspace = true, optional = true }
 shmem_providers = { workspace = true }
-tuple_list = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["socket"], optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+exceptional = { workspace = true, optional = true }
+hostname = { version = "0.4.2", optional = true }                  # Is there really no gethostname in the stdlib?
 
 [[example]]
 name = "llmp_test"

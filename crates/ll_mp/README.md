@@ -8,7 +8,7 @@ This crate provides a low-level message passing (LLMP) mechanism designed for hi
 
 To send new messages, the clients place a new message at the end of their
 `client_out_mem`. If the current map is filled up, they place an end of page (`EOP`)
-msg and alloc a new [`ShMem`].
+msg and alloc a new [`shmem_providers::ShMem`].
 Once the broker mapped this same page, it flags it as safe for unmapping.
 
 ```text
@@ -48,85 +48,95 @@ current map.
 
 In the future, if we would need zero copy, the `current_broadcast_shmem` could instead
 list the `client_out_shmem` ID an offset for each message. In that case, the clients
-also need to create a new [`ShMem`] each time their bufs are filled up.
+also need to create a new [`shmem_providers::ShMem`] each time their bufs are filled up.
 
 
-## Usage Example
+## Usage Examples
 
-Here is a simple example of a broker and a client communicating in the same process using threads. In a real-world scenario, the client and broker would run in separate processes.
+### Zero-copy channel (`LlmpSender` / `LlmpReceiver`)
 
-This example requires the `llmp_serde` feature to be enabled, which allows sending and receiving `serde`-serializable structs.
+```rust
+use libafl_core::ClientId;
+use ll_mp::{Flags, LlmpReceiver, LlmpSender, PageRetention, SenderConfig, Tag};
+use serde::{Deserialize, Serialize};
+use shmem_providers::{ShMemProvider, StdShMemProvider};
 
-```rust,ignore
-use libafl_bolts::llmp;
-use serde::{Serialize, Deserialize};
-use std::{thread, time::Duration};
-
-const BROKER_PORT: u16 = 1337;
-
-// A simple message type that we can serialize
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MyMessage {
-    data: String,
+    seq: u64,
+    text: String,
 }
 
-// The client part
-fn client_logic() {
-    // Give the broker a moment to start
-    thread::sleep(Duration::from_millis(100));
+let mut sp = StdShMemProvider::new().unwrap();
+let mut sender = LlmpSender::with_config(
+    sp.clone(),
+    ClientId(1),
+    SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(64 * 1024),
+)
+.unwrap();
 
-    // Connect to the broker over TCP
-    let mut client = llmp::LlmpClient::new(llmp::LlmpConnection::Tcp { port: BROKER_PORT }, 0).expect("Failed to connect to broker");
+let shm = sp
+    .shmem_from_description(sender.initial_shmem_description())
+    .unwrap();
+let mut receiver = LlmpReceiver::on_existing_shmem(sp, shm, None).unwrap();
 
-    // Create a message
-    let msg = MyMessage {
-        data: "Hello from client!".to_string(),
-    };
+// 1. Safe zero-copy RAII reservation directly in shared memory:
+let mut grant = sender.reserve(16).unwrap();
+grant[..5].copy_from_slice(b"hello");
+grant.commit_len(5, Tag(1), Flags(0)).unwrap();
+assert_eq!(receiver.recv_buf().unwrap().unwrap().2, b"hello");
 
-    // Send the message to the broker
-    client.send_obj(&msg).expect("Failed to send message");
-    println!("Client sent a message.");
+// 2. Zero-copy direct postcard serialization (no intermediate Vec):
+let msg = MyMessage {
+    seq: 42,
+    text: "zero-copy".into(),
+};
+sender.send_serialized(Tag(2), &msg).unwrap();
+let (_cid, tag, _flags, decoded): (_, _, _, MyMessage) =
+    receiver.recv_deserialized().unwrap().unwrap();
+assert_eq!((tag, decoded), (Tag(2), msg));
+
+// 3. Batched publish (one atomic Release store for the entire batch):
+{
+    let mut batch = sender.batch();
+    batch.send_buf(Tag(3), b"a").unwrap();
+    batch.send_buf(Tag(4), b"b").unwrap();
 }
-
-// The broker part
-fn main() {
-    // Create a new broker listening on a TCP port
-    let mut broker = llmp::LlmpBroker::new(llmp::LlmpConnection::Tcp { port: BROKER_PORT }).expect("Failed to start broker");
-
-    // Spawn a client thread
-    let client_handle = thread::spawn(client_logic);
-
-    println!("Broker started, waiting for message...");
-
-    // Block until we receive a message
-    let (client_id, msg) = loop {
-        // Handle events, this is non-blocking
-        broker.loop_once().unwrap();
-        
-        // Try to receive a message.
-        // This is also non-blocking and will return Ok(None) if no message is available.
-        if let Ok(Some(msg)) = broker.recv_obj::<MyMessage>() {
-            break msg;
-        }
-
-        // Don't spin the CPU
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    println!("Broker received: '{:?}' from client {:?}", msg, client_id);
-
-    // Clean up
-    client_handle.join().unwrap();
-}
+assert_eq!(receiver.recv_buf().unwrap().unwrap().2, b"a");
+assert_eq!(receiver.recv_buf().unwrap().unwrap().2, b"b");
 ```
 
-## Fancy features
+### Broker with zero-copy read-only hook (`ReadOnlyHookFn`)
 
-* **Shared Memory IPC**: Utilizes shared memory segments for efficient data exchange between processes.
-* **Lock-Free Design**: Employs atomic operations and careful memory management to avoid locks, reducing contention and improving performance.
-* **Message-Based Communication**: Provides a clear message-passing interface for sending and receiving data.
-* **Scalability**: Designed to scale across multiple processes and potentially multiple machines (when combined with other networking layers).
-* **Fuzzing-Oriented**: Optimized for the specific needs of fuzzing, such as rapid test case delivery and feedback collection.
+```rust
+use ll_mp::{BrokerConfig, LlmpBroker, LlmpMsgHookResult, PageRetention, ReadOnlyHookFn, Tag};
+use shmem_providers::{ShMemProvider, StdShMemProvider};
+use tuple_list::tuple_list;
+
+let sp = StdShMemProvider::new().unwrap();
+let hook = ReadOnlyHookFn::new(|_client_id, tag, _flags, _payload: &[u8]| {
+    if *tag == Tag(0x1) {
+        Ok(LlmpMsgHookResult::Handled)
+    } else {
+        Ok(LlmpMsgHookResult::ForwardToClients)
+    }
+});
+
+let mut broker = LlmpBroker::with_config(
+    sp,
+    tuple_list!(hook),
+    BrokerConfig::new(PageRetention::KeepForever).with_signal_handlers(false),
+)
+.unwrap();
+assert!(!broker.broker_once().unwrap());
+```
+
+## Key Features
+
+* **Zero-Copy Shared Memory IPC**: Write payloads directly into shared memory via [`SendGrant`] or [`LlmpSender::send_serialized`], inspect messages zero-copy in broker read-only hooks ([`ReadOnlyHookFn`] / [`LlmpHook::IS_READ_ONLY`]), and borrow zero-copy `&[u8]` slices on receive.
+* **Lock-Free & Cache-Line Isolated**: Separates immutable page metadata, writer-hot publication cursors, and receiver refcounts onto distinct cache lines, with batched atomic publication (`SendBatch`) and zero-syscall refcounted page recycling.
+* **Runtime Configurable**: Configure page sizes, retention policies (`KeepForever`, `PruneWhenDrained`, `UnlinkAfter`), backpressure (`SlowReceiverPolicy`), fairness caps, bind addresses, and per-broker `ShutdownHandle`s at runtime.
+* **Local & Multi-Machine Transports**: Supports TCP, Unix domain sockets (`create_attach_to_uds`), and full-duplex broker-to-broker (B2B) proxying.
 
 ## LLMP != LLVM != LLM
 

@@ -26,7 +26,8 @@ use crate::LLMP_CFG_INITIAL_MAP_SIZE;
 use crate::{
     EOP_MSG_SIZE, ExpectedPage, LLMP_PAGE_HEADER_LEN, LlmpBroker, LlmpClient, LlmpPage,
     LlmpPageLink, LlmpReceiver, LlmpSender, LlmpSharedMap, PAGE_DEINITIALIZED_MAGIC,
-    PAGE_INITIALIZED_MAGIC, PageRetention, ReceiverMode, RetentionState, Tag, UnlinkPolicy,
+    PAGE_INITIALIZED_MAGIC, PageRetention, ReceiverMode, RetentionState, SenderConfig, Tag,
+    UnlinkPolicy,
     anchor::{
         AnchorDescription, ENV_ANCHOR_SUFFIX, ENV_CHANNEL_ID_SUFFIX, ENV_PAGE_SEQ_SUFFIX,
         LLMP_ANCHOR_MAP_SIZE, LlmpAnchorMap, OpenedAnchor,
@@ -58,7 +59,7 @@ fn lock_state(state: &Mutex<InMemState>) -> MutexGuard<'_, InMemState> {
 }
 
 #[derive(Debug)]
-struct InMemShMem {
+pub(crate) struct InMemShMem {
     id: ShMemId,
     buf: Option<Arc<MemBuf>>,
     state: Option<Arc<Mutex<InMemState>>>,
@@ -149,7 +150,7 @@ struct InMemState {
 /// In-process `ShMemProvider` that panics on `Deref`/`DerefMut`, supports explicit unlink on
 /// owner `release_shmem`, and injects deterministic ABA races (works under Miri).
 #[derive(Debug, Clone, Default)]
-struct InMemShMemProvider {
+pub(crate) struct InMemShMemProvider {
     state: Arc<Mutex<InMemState>>,
     allow_sole_reclaim: bool,
 }
@@ -896,7 +897,12 @@ fn unlink_after_fork_sigkill_reclaims_sysv_page() {
 #[test]
 fn unlink_after_concurrent_reclaim_and_probe_race() {
     let mut sp = InMemShMemProvider::with_sole_reclaim();
-    let mut sender = unlink_sender(sp.clone(), 1);
+    let mut sender = LlmpSender::with_config(
+        sp.clone(),
+        ClientId(0),
+        SenderConfig::new(cap_retention(1)).with_initial_map_size(4096),
+    )
+    .unwrap();
     let anchor_desc = sender.initial_shmem_description();
     let mut rx = attach_desc(&mut sp, anchor_desc);
     sender.send_buf(Tag(1), b"init").unwrap();
@@ -916,8 +922,8 @@ fn unlink_after_concurrent_reclaim_and_probe_race() {
         }
     });
 
-    let mut seen_ids = Vec::new();
-    for step in 0..12_u8 {
+    let mut seen_ids = vec![sender.out_shmems[0].id];
+    for step in 0..24_u8 {
         roll_page(&mut sender);
         seen_ids.push(sender.out_shmems.last().unwrap().id);
         sender.send_buf(Tag(2), &[step]).unwrap();
