@@ -1147,6 +1147,7 @@ mod tests {
         io::{Read, Write},
         net::{TcpListener, TcpStream},
         thread,
+        time::Instant,
     };
 
     #[cfg(feature = "tcp_compression")]
@@ -1198,6 +1199,20 @@ mod tests {
         StdState::new(rand, corpus, solutions, &mut feedback, &mut objective).unwrap()
     }
 
+    /// Polls a non-blocking TCP probe until loopback data or EOF arrives, avoiding races where
+    /// `write_all` / `drop` has not yet been delivered to the peer receive queue under CI load.
+    fn poll_until_ready<T>(mut f: impl FnMut() -> Result<Option<T>, Error>) -> Result<T, Error> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match f() {
+                Ok(Some(val)) => return Ok(val),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                Ok(None) => panic!("timed out waiting for TCP loopback data or EOF"),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     #[test]
     fn try_read_frame_len_handles_partial_header_wouldblock_and_eof() {
         let (client, mut server) = loopback_pair();
@@ -1208,15 +1223,18 @@ mod tests {
         let header = 42_u32.to_le_bytes();
         server.write_all(&header[..2]).unwrap();
         let sender = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(25));
             server.write_all(&header[2..]).unwrap();
             server
         });
-        assert_eq!(mgr.try_read_frame_len().unwrap(), Some(42));
+        assert_eq!(poll_until_ready(|| mgr.try_read_frame_len()).unwrap(), 42);
         let server = sender.join().unwrap();
 
         drop(server);
-        assert!(matches!(mgr.try_read_frame_len(), Err(Error::ShuttingDown)));
+        assert!(matches!(
+            poll_until_ready(|| mgr.try_read_frame_len()),
+            Err(Error::ShuttingDown)
+        ));
     }
 
     #[test]
@@ -1242,7 +1260,7 @@ mod tests {
         server.write_all(&ClientId(0).0.to_le_bytes()).unwrap();
         server.write_all(&payload).unwrap();
 
-        let (received, execute) = mgr.try_receive(&mut state).unwrap().unwrap();
+        let (received, execute) = poll_until_ready(|| mgr.try_receive(&mut state)).unwrap();
         assert!(!execute);
         assert!(matches!(
             received.event(),
@@ -1268,13 +1286,13 @@ mod tests {
             .write_all(&(TCP_MAX_MSG_LEN + 1).to_le_bytes())
             .unwrap();
         assert!(matches!(
-            mgr.try_receive(&mut state),
+            poll_until_ready(|| mgr.try_receive(&mut state)),
             Err(Error::IllegalState(..))
         ));
 
         drop(server);
         assert!(matches!(
-            mgr.try_receive(&mut state),
+            poll_until_ready(|| mgr.try_receive(&mut state)),
             Err(Error::ShuttingDown)
         ));
     }
