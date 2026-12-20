@@ -106,6 +106,7 @@ pub struct Testcase<I> {
 
 impl<I> Testcase<I> {
     #[inline]
+    #[cfg_attr(not(feature = "std"), expect(clippy::unused_self))]
     fn assert_metadata_resident(&self, action: &str) {
         #[cfg(feature = "std")]
         assert_ne!(
@@ -118,6 +119,7 @@ impl<I> Testcase<I> {
     }
 
     #[inline]
+    #[cfg_attr(not(feature = "std"), expect(clippy::unused_self))]
     fn mark_metadata_dirty(&mut self) {
         #[cfg(feature = "std")]
         {
