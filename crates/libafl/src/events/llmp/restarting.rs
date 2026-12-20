@@ -1,19 +1,14 @@
 //! LLMP restarting event manager alias and [`crate::events::LaunchableEventManager`] support for
 //! [`LlmpEventManagerBuilder`].
 
-use alloc::string::ToString;
 use core::{net::SocketAddr, num::NonZeroUsize, time::Duration};
-use std::{io, net::TcpStream};
+use std::io;
 
 use libafl_bolts::{
-    llmp::{
-        Broker, LlmpBroker, LlmpClientDescription, PageRetention, TcpRequest, TcpResponse,
-        UnlinkPolicy, recv_tcp_msg, send_tcp_msg,
-    },
-    shmem::{ShMem, ShMemProvider},
+    llmp::{Broker, LlmpBroker, LlmpClientDescription, PageRetention, UnlinkPolicy},
+    shmem::ShMemProvider,
     tuples::tuple_list,
 };
-use libafl_core::IP_LOCALHOST;
 use serde::de::DeserializeOwned;
 
 use super::{LlmpEventManager, LlmpEventManagerBuilder};
@@ -56,35 +51,6 @@ pub(crate) const BROKER_IDLE_SLEEP: Duration = Duration::from_millis(5);
 /// An [`LlmpEventManager`] wrapped in [`RestartingEventManager`] for crash and timeout recovery.
 pub type LlmpRestartingEventManager<EMH, I, S, SHM, SP> =
     RestartingEventManager<LlmpEventManager<EMH, I, S, SHM, SP>, SP>;
-
-impl<EMH, I, S, SHM, SP> LlmpRestartingEventManager<EMH, I, S, SHM, SP>
-where
-    SHM: ShMem,
-    SP: ShMemProvider<ShMem = SHM>,
-{
-    /// Notify the LLMP broker over TCP that this client is exiting.
-    ///
-    /// Call this from the supervising restarter rather than the fuzzing client itself; the
-    /// fuzzing client should call `send_exiting()` instead.
-    pub fn detach_from_broker(&self, broker_port: u16) -> Result<(), Error> {
-        let client_id = self.inner.llmp.sender().id();
-        let Ok(mut stream) = TcpStream::connect((IP_LOCALHOST, broker_port)) else {
-            log::error!("Connection refused.");
-            return Ok(());
-        };
-        let TcpResponse::BrokerConnectHello { .. } = recv_tcp_msg(&mut stream)?.try_into()? else {
-            return Err(Error::illegal_state(
-                "Received unexpected Broker Hello".to_string(),
-            ));
-        };
-        let msg = TcpRequest::ClientQuit { client_id };
-        if let Err(err) = send_tcp_msg(&mut stream, &msg) {
-            log::error!("Failed to send tcp message {err:#?}");
-        }
-        log::debug!("Asking the broker to be disconnected");
-        Ok(())
-    }
-}
 
 /// Non-generic broker settings carried by [`LlmpEventManagerBuilder`] under `std`.
 #[derive(Debug, Copy, Clone)]

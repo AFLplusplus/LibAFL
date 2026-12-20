@@ -807,19 +807,6 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
         Ok(())
     }
 
-    /// Restore the state from the restart state
-    pub fn on_restore(
-        &mut self,
-        _state: &mut S,
-        restart_state: &Option<ClientId>,
-    ) -> Result<(), Error> {
-        // TODO: Don't ignore state
-        if let Some(client_id) = restart_state {
-            self.client_id = *client_id;
-        }
-        Ok(())
-    }
-
     /// Probes the socket for the next 4-byte little-endian frame length without leaving the
     /// socket in non-blocking mode or losing a partially delivered header.
     fn try_read_frame_len(&mut self) -> Result<Option<u32>, Error> {
