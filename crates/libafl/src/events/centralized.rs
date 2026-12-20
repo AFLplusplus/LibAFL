@@ -231,7 +231,7 @@ impl<B, SP> CentralizedEventManagerBuilder<B, SP> {
 }
 
 impl<SP> CentralizedEventManagerBuilder<(), SP> {
-    fn build_from_link<EM, I, S, SHM, LSP>(
+    fn build_from_link<EM, I, LSP, S, SHM>(
         inner: EM,
         link: CentralizedLink<SHM, LSP>,
     ) -> CentralizedEventManager<EM, I, S, SHM, LSP> {
@@ -389,13 +389,28 @@ where
         client: &ClientDescription,
         spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        let shmem_provider = self.inner.shmem_provider().clone();
-        let (state, inner_mgr) = self.inner.build_client(client, spawn_mode)?;
-        let c_mgr = CentralizedEventManager::builder()
-            .is_main(client.id() == 1)
-            .shmem_provider(shmem_provider)
-            .centralized_broker_port(self.centralized_broker_port)
-            .build_on_port(inner_mgr)?;
+        let (state, mut inner_mgr) = self.inner.build_client(client, spawn_mode)?;
+        // Clone after `build_client` returns so forked children using `ServedShMemProvider`
+        // (macOS/Android) get a fresh client handle instead of inheriting a pre-fork socket fd.
+        let shmem_provider = inner_mgr.inner.llmp.shmem_provider().clone();
+        let port = self.centralized_broker_port;
+        let link_res = if client.id() == 1 {
+            LlmpClient::create_attach_to_tcp(shmem_provider, port).map(CentralizedLink::Main)
+        } else {
+            LlmpSender::create_attach_to_tcp(shmem_provider, port).map(CentralizedLink::Secondary)
+        };
+        let link = match link_res {
+            Ok(link) => link,
+            Err(Error::ShuttingDown) => {
+                inner_mgr.staterestorer.send_exiting();
+                return Err(Error::shutting_down());
+            }
+            Err(err) => {
+                inner_mgr.staterestorer.reset();
+                return Err(err);
+            }
+        };
+        let c_mgr = CentralizedEventManagerBuilder::<(), ()>::build_from_link(inner_mgr, link);
         Ok((state, c_mgr))
     }
 
@@ -430,8 +445,6 @@ where
             self.centralized_broker_port,
             self.centralized_page_retention,
         )?;
-        centralized_broker.set_exit_after(exit_after);
-        brokers.add(Box::new(centralized_broker));
 
         if llmp.broker.spawn_broker {
             let monitor = llmp.monitor.ok_or_else(|| {
@@ -456,7 +469,13 @@ where
                 broker.inner_mut().connect_b2b(remote_broker_addr)?;
             }
             broker.set_exit_after(exit_after);
+            // Keep centralized_broker alive across client restarts; the primary broadcast broker
+            // governs clean exit once all expected workers have exited.
+            brokers.add_auxiliary(Box::new(centralized_broker));
             brokers.add(Box::new(broker));
+        } else {
+            centralized_broker.set_exit_after(exit_after);
+            brokers.add(Box::new(centralized_broker));
         }
 
         brokers.loop_with_timeouts(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP));
@@ -536,11 +555,9 @@ where
     fn on_restart(&mut self, state: &mut S) -> Result<(), Error> {
         // Persist state to the restorer before closing or waiting on the centralized link.
         self.inner.on_restart(state)?;
-        if !self.link.is_main() {
-            // Secondary nodes open a fresh sender on respawn, so tell the centralized broker to
-            // drop this sender immediately instead of waiting for a timeout.
-            self.link.sender_mut().send_exiting()?;
-        }
+        // Both main and secondary nodes open a fresh centralized connection on respawn, so notify
+        // the centralized broker immediately instead of stranding a dead client slot.
+        self.link.sender_mut().send_exiting()?;
         self.link.sender().await_safe_to_unmap_blocking();
         Ok(())
     }
@@ -553,13 +570,17 @@ where
     SP: ShMemProvider<ShMem = SHM>,
 {
     fn send_exiting(&mut self) -> Result<(), Error> {
-        self.link.sender_mut().send_exiting()?;
-        self.inner.send_exiting()
+        // Mark the inner restarter exiting first so a centralized send error cannot trigger an
+        // endless OOM-safe respawn loop.
+        let inner_res = self.inner.send_exiting();
+        let link_res = self.link.sender_mut().send_exiting();
+        inner_res.and(link_res)
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
-        self.inner.on_shutdown()?;
-        self.link.sender_mut().send_exiting()
+        let inner_res = self.inner.on_shutdown();
+        let link_res = self.link.sender_mut().send_exiting();
+        inner_res.and(link_res)
     }
 }
 

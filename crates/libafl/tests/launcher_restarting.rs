@@ -422,7 +422,35 @@ mod unix_suite {
             .build()
             .launch(backend, |state, mut mgr, desc| {
                 if mgr.is_main() {
-                    let mut st = state.unwrap_or_else(make_initial_state);
+                    let main_crashed = dir.join("main.crashed");
+                    if !main_crashed.exists() {
+                        fs::write(&main_crashed, "1").expect("write main.crashed");
+                        let mut st = state.unwrap_or_else(make_initial_state);
+                        let mut fuzzer =
+                            StdFuzzer::new(QueueScheduler::new(), (), CrashFeedback::new());
+                        let mut harness =
+                            |_input: &BytesInput| -> ExitKind { std::process::abort() };
+                        let mut executor = InProcessExecutor::builder()
+                            .harness(&mut harness)
+                            .observers(tuple_list!())
+                            .fuzzer(&mut fuzzer)
+                            .state(&mut st)
+                            .event_mgr(&mut mgr)
+                            .timeout(Duration::from_secs(2))
+                            .build()?;
+                        let _ = executor.run_target(
+                            &mut fuzzer,
+                            &mut st,
+                            &mut mgr,
+                            &BytesInput::from(vec![0xCC]),
+                        );
+                        unreachable!();
+                    }
+                    let mut st = state.expect("main state must be restored after crash");
+                    assert!(
+                        st.solutions().count() >= 1,
+                        "main post-crash state must preserve crash solution"
+                    );
                     let sec_done = dir.join("sec.done");
                     for _ in 0..2_000 {
                         if let Some((_ev, _new)) = mgr.try_receive(&mut st)? {
@@ -681,7 +709,7 @@ mod unix_suite {
             .save_state(ShouldSaveState::OOMSafeOnRestart)
             .state_restorer_size(2 * 1024 * 1024);
 
-        let cores = Cores::from_cmdline("0").expect("cores");
+        let cores = Cores::from(vec![first_core().0]);
         let res = Launcher::builder()
             .cores(&cores)
             .launch_delay(5)
@@ -803,7 +831,7 @@ mod unix_suite {
             .restarting()
             .state_restorer_size(2 * 1024 * 1024);
 
-        let cores = Cores::from_cmdline("0").expect("cores");
+        let cores = Cores::from(vec![first_core().0]);
         let res = Launcher::builder()
             .cores(&cores)
             .launch_delay(20)
@@ -817,6 +845,112 @@ mod unix_suite {
             "Launcher::launch should return an error when broker port is already in use"
         );
         fs::write(dir.join("broker_err.done"), "ok").expect("write marker");
+    }
+
+    fn scenario_simple_oom_sigkill() {
+        let dir = read_env_path();
+        let mon_log = dir.join("monitor.log");
+        let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
+        match SimpleEventManager::new(mon)
+            .restarting()
+            .expect("shmem provider")
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(TEST_RESTORER_BYTES)
+            .launch()
+        {
+            Ok((state, mut mgr)) => {
+                let stage1 = dir.join("client.sigkill");
+                let stage2 = dir.join("client.crash");
+                if !stage1.exists() {
+                    assert!(state.is_none(), "first run must start with state = None");
+                    fs::write(&stage1, "1").expect("write sigkill marker");
+                    // SAFETY: Terminates only this child process to simulate an abrupt OOM SIGKILL.
+                    unsafe {
+                        libc::raise(libc::SIGKILL);
+                        libc::_exit(1);
+                    }
+                }
+                if !stage2.exists() {
+                    assert!(
+                        state.is_none(),
+                        "SIGKILL recovery under OOMSafeOnRestart must respawn with state = None"
+                    );
+                    let mut st = make_initial_state();
+                    *st.executions_mut() += 17;
+                    fs::write(&stage2, "1").expect("write crash marker");
+                    let mut fuzzer =
+                        StdFuzzer::new(QueueScheduler::new(), (), CrashFeedback::new());
+                    let mut harness = |_input: &BytesInput| -> ExitKind {
+                        // SAFETY: Intentional SIGABRT to verify full state save after SIGKILL recovery.
+                        unsafe { libc::abort() }
+                    };
+                    let mut executor = InProcessExecutor::builder()
+                        .harness(&mut harness)
+                        .observers(tuple_list!())
+                        .fuzzer(&mut fuzzer)
+                        .state(&mut st)
+                        .event_mgr(&mut mgr)
+                        .build()
+                        .expect("build executor");
+                    let _ = executor.run_target(
+                        &mut fuzzer,
+                        &mut st,
+                        &mut mgr,
+                        &BytesInput::from(vec![0xCC]),
+                    );
+                    unreachable!();
+                }
+                let mut st = state.expect("in-process crash must restore full state");
+                assert!(
+                    *st.executions() >= 17 && st.solutions().count() >= 1,
+                    "post-crash state must preserve executions and crash solution"
+                );
+                mgr.report_progress(&mut st).expect("report progress");
+                fs::write(dir.join("client.done"), "ok").expect("write done marker");
+                mgr.send_exiting().expect("send exiting");
+            }
+            Err(Error::ShuttingDown) => {}
+            Err(err) => panic!("simple_oom_sigkill failed: {err:?}"),
+        }
+    }
+
+    fn scenario_oom_client_err_no_loop() {
+        let dir = read_env_path();
+        let attempt_marker = dir.join("client.attempts");
+        let res = SimpleEventManager::new(NopMonitor::new())
+            .restarting()
+            .expect("shmem provider")
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(TEST_RESTORER_BYTES)
+            .launch();
+        match res {
+            Ok((state, mut mgr)) => {
+                assert!(
+                    !attempt_marker.exists(),
+                    "OOMSafeOnRestart must not respawn after client drops mgr and exits"
+                );
+                fs::write(&attempt_marker, "1").expect("write attempt marker");
+                // Constrain `I` and `S` without turbofish by exercising `try_receive`.
+                let mut st = state.unwrap_or_else(make_initial_state);
+                let _: Result<Option<(libafl::events::EventWithStats<BytesInput>, bool)>, Error> =
+                    mgr.try_receive(&mut st);
+                drop(mgr);
+                std::process::exit(1);
+            }
+            Err(Error::ShuttingDown) => {
+                panic!(
+                    "expected supervisor error after non-graceful client exit, not ShuttingDown"
+                );
+            }
+            Err(_) => {
+                assert_eq!(
+                    fs::read_to_string(&attempt_marker).expect("read attempt marker"),
+                    "1",
+                    "client must execute exactly once"
+                );
+                fs::write(dir.join("oom_err.done"), "ok").expect("write oom_err marker");
+            }
+        }
     }
 
     struct ScenarioCase {
@@ -843,6 +977,8 @@ mod unix_suite {
                 "nop_multicore" => scenario_nop_multicore(),
                 "simple_crash" => scenario_simple_inprocess(FaultKind::Crash),
                 "simple_timeout" => scenario_simple_inprocess(FaultKind::Timeout),
+                "simple_oom_sigkill" => scenario_simple_oom_sigkill(),
+                "oom_client_err_no_loop" => scenario_oom_client_err_no_loop(),
                 "llmp_multicore_crash" => {
                     let p = mon_log();
                     scenario_llmp(
@@ -922,6 +1058,8 @@ mod unix_suite {
         let cases = [
             ScenarioCase::new("simple_crash", 0, &["client.done", "monitor.log"]),
             ScenarioCase::new("simple_timeout", 0, &["client.done"]),
+            ScenarioCase::new("simple_oom_sigkill", 0, &["client.done", "monitor.log"]),
+            ScenarioCase::new("oom_client_err_no_loop", 0, &["oom_err.done"]),
             ScenarioCase::new(
                 "llmp_multicore_crash",
                 1,

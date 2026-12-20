@@ -265,11 +265,11 @@ where
     }
 }
 
-/// Provides a `builder` which can be used to build a [`SimpleRestartingEventManager`].
+/// Type alias for a [`SimpleEventManager`] wrapped in [`crate::events::RestartingEventManager`].
 ///
-/// The [`SimpleRestartingEventManager`] is a combination of a
-/// `restarter` and `runner`, that can be used on systems both with and without `fork` support. The
-/// `restarter` will start a new process each time the child crashes or times out.
+/// Construct and launch it via `SimpleEventManager::new(monitor).restarting()?.launch()` (or
+/// `.restarting_with(shmem_provider)` for a custom provider). It works both with and without `fork`
+/// support, starting a new process each time the child crashes or times out.
 #[cfg(feature = "std")]
 pub type SimpleRestartingEventManager<I, MT, S, SP> =
     crate::events::RestartingEventManager<SimpleEventManager<I, MT, S>, SP>;
@@ -291,6 +291,10 @@ impl<I, MT, S> Restorable for SimpleEventManager<I, MT, S> {
             start_time: self.client_stats_manager.start_time(),
             client_stats: self.client_stats_manager.client_stats().clone(),
         })
+    }
+
+    fn initial_oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        self.restart_state().map(Some)
     }
 }
 

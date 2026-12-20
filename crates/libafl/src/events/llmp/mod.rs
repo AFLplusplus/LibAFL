@@ -237,6 +237,8 @@ pub struct LlmpEventManager<EMH, I, S, SHM, SP> {
     /// from nodes with other configurations.
     configuration: EventConfig,
     event_buffer: Vec<u8>,
+    #[cfg(feature = "std")]
+    last_oom_rx_cursor: Option<(libafl_bolts::shmem::ShMemId, libafl_bolts::llmp::MessageId)>,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -263,6 +265,8 @@ where
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
             event_buffer: Vec::with_capacity(1024),
+            #[cfg(feature = "std")]
+            last_oom_rx_cursor: None,
             phantom: PhantomData,
         })
     }
@@ -392,6 +396,17 @@ where
         // Wait until the broker has mapped the current sender page so an abrupt SIGKILL cannot
         // cause a served shared-memory provider (e.g. macOS) to reclaim the page before reattach.
         self.llmp.await_safe_to_unmap_blocking();
+        self.last_oom_rx_cursor = Some(self.llmp.receiver().recv_cursor());
+        Ok(Some(self.llmp.snapshot_description()?))
+    }
+
+    fn oom_restart_state_on_receive(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        let cursor = self.llmp.receiver().recv_cursor();
+        if self.last_oom_rx_cursor == Some(cursor) {
+            return Ok(None);
+        }
+        self.llmp.await_safe_to_unmap_blocking();
+        self.last_oom_rx_cursor = Some(cursor);
         Ok(Some(self.llmp.snapshot_description()?))
     }
 }

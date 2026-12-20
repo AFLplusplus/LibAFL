@@ -62,8 +62,10 @@ extern "C" fn respawn_supervisor_sigterm_handler(_sig: libc::c_int) {
 fn install_respawn_supervisor_handlers() {
     RESPAWN_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
-    // SAFETY: Installs an async-signal-safe SIGTERM handler for this supervisor process.
+    // SAFETY: Installs an async-signal-safe SIGTERM handler for this supervisor process and ignores
+    // SIGINT so Ctrl-C is handled by the active child process.
     unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
         let mut sa: libc::sigaction = core::mem::zeroed();
         sa.sa_sigaction = respawn_supervisor_sigterm_handler as *const () as usize;
         libc::sigemptyset(&raw mut sa.sa_mask);
@@ -130,7 +132,7 @@ fn wait_child_pid(pid: libc::pid_t) -> ChildExit {
 
 /// Payload stored inside [`StateRestorer`] across a client restart.
 #[derive(Debug, Serialize, Deserialize)]
-struct RestartEnvelope<S, R> {
+struct RestartEnvelope<R, S> {
     state: Option<S>,
     restart_state: R,
 }
@@ -159,6 +161,12 @@ pub trait Restorable {
     /// Capture an updated reconnection handle after sending an event when an OOM-safe policy is
     /// enabled (for transports whose handle advances per message, such as LLMP offsets/pages).
     fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        Ok(None)
+    }
+
+    /// Capture an updated reconnection handle after `try_receive()` when an OOM-safe policy is
+    /// enabled, returning `Ok(None)` if the receiver cursor did not advance.
+    fn oom_restart_state_on_receive(&mut self) -> Result<Option<Self::RestartState>, Error> {
         Ok(None)
     }
 }
@@ -195,6 +203,7 @@ where
     /// Shared-memory state restorer used to hand state to the respawned client.
     pub staterestorer: StateRestorer<SP::ShMem, SP>,
     save_state: ShouldSaveState,
+    has_oom_token: bool,
 }
 
 impl<EM, SP> RestartingEventManager<EM, SP>
@@ -211,6 +220,7 @@ where
             inner,
             staterestorer,
             save_state,
+            has_oom_token: false,
         }
     }
 
@@ -221,6 +231,27 @@ where
     }
 
     #[inline]
+    fn write_oom_token<R: Serialize>(&mut self, token: &R) -> Result<(), Error> {
+        self.has_oom_token = false;
+        save_oom_token(&mut self.staterestorer, token)?;
+        self.has_oom_token = true;
+        Ok(())
+    }
+
+    #[inline]
+    fn seed_oom_token(&mut self) -> Result<(), Error>
+    where
+        EM: Restorable,
+    {
+        if self.save_state.oom_safe()
+            && let Some(token) = self.inner.initial_oom_restart_state()?
+        {
+            self.write_oom_token(&token)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn refresh_oom_token(&mut self) -> Result<(), Error>
     where
         EM: Restorable,
@@ -228,9 +259,20 @@ where
         if self.save_state.oom_safe()
             && let Some(token) = self.inner.oom_restart_state()?
         {
-            save_oom_token(&mut self.staterestorer, &token)?;
+            self.write_oom_token(&token)?;
         }
         Ok(())
+    }
+}
+
+impl<EM, SP> Drop for RestartingEventManager<EM, SP>
+where
+    SP: ShMemProvider,
+{
+    fn drop(&mut self) {
+        if self.has_oom_token {
+            self.staterestorer.reset();
+        }
     }
 }
 
@@ -267,6 +309,7 @@ where
             restart_state: inner_state,
         };
 
+        self.has_oom_token = false;
         self.staterestorer.reset();
         self.staterestorer.save(&envelope)?;
 
@@ -277,11 +320,17 @@ where
 
 impl<EM, I, S, SP> EventReceiver<I, S> for RestartingEventManager<EM, SP>
 where
-    EM: EventReceiver<I, S>,
+    EM: EventReceiver<I, S> + Restorable,
     SP: ShMemProvider,
 {
     fn try_receive(&mut self, state: &mut S) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
-        self.inner.try_receive(state)
+        let res = self.inner.try_receive(state)?;
+        if self.save_state.oom_safe()
+            && let Some(token) = self.inner.oom_restart_state_on_receive()?
+        {
+            self.write_oom_token(&token)?;
+        }
+        Ok(res)
     }
 
     fn on_interesting(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
@@ -345,11 +394,13 @@ where
     fn send_exiting(&mut self) -> Result<(), Error> {
         // Mark exiting before notifying the inner transport so an inner failure cannot trigger
         // an endless OOM-safe respawn loop.
+        self.has_oom_token = false;
         self.staterestorer.send_exiting();
         self.inner.send_exiting()
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
+        self.has_oom_token = false;
         self.staterestorer.send_exiting();
         self.inner.on_shutdown()
     }
@@ -487,11 +538,14 @@ where
     }
 
     fn pre_fork(&mut self) -> Result<(), Error> {
+        self.inner.pre_fork()?;
         self.shmem_provider.pre_fork()
     }
 
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
-        self.shmem_provider.post_fork(is_child)
+        let inner_res = self.inner.post_fork(is_child);
+        let shmem_res = self.shmem_provider.post_fork(is_child);
+        inner_res.and(shmem_res)
     }
 
     fn build_client(
@@ -514,7 +568,7 @@ where
 }
 
 fn run_restarting_client<B, I, S, SP>(
-    backend: B,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut backend: B,
     mut shmem_provider: SP,
     save_state: ShouldSaveState,
     state_restorer_size: usize,
@@ -535,6 +589,8 @@ where
             }
             respawn_loop(
                 #[cfg(unix)]
+                &mut backend,
+                #[cfg(unix)]
                 &mut shmem_provider,
                 &staterestorer,
                 spawn_mode,
@@ -550,8 +606,15 @@ where
         log::error!("Failed to setup signal handlers: {err}");
     }
 
-    let restored =
-        staterestorer.restore::<RestartEnvelope<S, <B::Manager as Restorable>::RestartState>>()?;
+    let restored = match staterestorer
+        .restore::<RestartEnvelope<<B::Manager as Restorable>::RestartState, S>>()
+    {
+        Ok(restored) => restored,
+        Err(err) => {
+            staterestorer.reset();
+            return Err(err);
+        }
+    };
     let (state, restart_state) = match restored {
         None => {
             log::info!("First run. Setting up event manager.");
@@ -563,27 +626,22 @@ where
         }
     };
 
-    let mut mgr = match backend.build_restarting_client(restart_state) {
+    let mgr = match backend.build_restarting_client(restart_state) {
         Ok(mgr) => mgr,
         Err(Error::ShuttingDown) => {
             staterestorer.send_exiting();
             return Err(Error::shutting_down());
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            staterestorer.reset();
+            return Err(err);
+        }
     };
 
     staterestorer.reset();
-    if save_state.oom_safe()
-        && let Some(token) = mgr.initial_oom_restart_state()?
-    {
-        // Seed the reconnect handle immediately so an abrupt SIGKILL/OOM before the first event
-        // still allows the respawned client to reattach with `state = None`.
-        save_oom_token(&mut staterestorer, &token)?;
-    }
-    Ok((
-        state,
-        RestartingEventManager::new(mgr, staterestorer, save_state),
-    ))
+    let mut restarting = RestartingEventManager::new(mgr, staterestorer, save_state);
+    restarting.seed_oom_token()?;
+    Ok((state, restarting))
 }
 
 fn save_oom_token<R, SP>(
@@ -628,12 +686,49 @@ impl Drop for ActiveChildGuard {
     }
 }
 
-fn respawn_loop<SP>(
+#[cfg(unix)]
+struct SigTermBlockGuard {
+    prev: libc::sigset_t,
+}
+
+#[cfg(unix)]
+impl SigTermBlockGuard {
+    fn block() -> Self {
+        // SAFETY: Blocks SIGTERM around fork so the parent records the child PID before any
+        // pending SIGTERM is delivered, and the child resets handlers before unblocking.
+        unsafe {
+            let mut set: libc::sigset_t = core::mem::zeroed();
+            let mut prev: libc::sigset_t = core::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_BLOCK, &raw const set, &raw mut prev);
+            Self { prev }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SigTermBlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the previous signal mask saved in `Self::block`.
+        unsafe {
+            libc::sigprocmask(
+                libc::SIG_SETMASK,
+                &raw const self.prev,
+                core::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+fn respawn_loop<B, I, S, SP>(
+    #[cfg(unix)] backend: &mut B,
     #[cfg(unix)] shmem_provider: &mut SP,
     staterestorer: &StateRestorer<SP::ShMem, SP>,
     spawn_mode: SpawnMode,
 ) -> Result<(), Error>
 where
+    B: LaunchableEventManager<I, S>,
     SP: ShMemProvider,
 {
     #[cfg(unix)]
@@ -650,47 +745,73 @@ where
         let child_exit = match spawn_mode {
             #[cfg(unix)]
             SpawnMode::Fork => {
+                let sigterm_guard = SigTermBlockGuard::block();
+                if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    return Err(Error::shutting_down());
+                }
+                backend.pre_fork()?;
                 shmem_provider.pre_fork()?;
-                // SAFETY: `pre_fork`/`post_fork` synchronize shared-memory state around the fork.
+                // SAFETY: `pre_fork`/`post_fork` synchronize backend and shared-memory state
+                // around the fork, while `sigterm_guard` prevents SIGTERM races around tracking.
                 match unsafe { fork() }? {
                     ForkResult::Parent(handle) => {
-                        // SAFETY: Ignoring SIGINT in the supervisor lets the child handle Ctrl-C.
-                        unsafe {
-                            libc::signal(libc::SIGINT, libc::SIG_IGN);
-                        }
                         let _active = ActiveChildGuard::track(handle.pid);
-                        shmem_provider.post_fork(false)?;
-                        wait_child_pid(handle.pid)
+                        drop(sigterm_guard);
+                        let backend_post = backend.post_fork(false);
+                        let shmem_post = shmem_provider.post_fork(false);
+                        let exit = wait_child_pid(handle.pid);
+                        backend_post?;
+                        shmem_post?;
+                        exit
                     }
                     ForkResult::Child => {
                         reset_child_signal_handlers();
+                        drop(sigterm_guard);
+                        if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                            // SAFETY: Supervisor already received SIGTERM before fork completed.
+                            unsafe {
+                                libc::_exit(CTRL_C_EXIT);
+                            }
+                        }
+                        backend.post_fork(true)?;
                         shmem_provider.post_fork(true)?;
                         return Ok(());
                     }
                 }
             }
             SpawnMode::Spawn => {
-                #[cfg(unix)]
-                // SAFETY: Ignoring SIGINT in the supervisor lets the child handle Ctrl-C.
-                unsafe {
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                }
                 let mut cmd = startable_self()?;
                 #[cfg(unix)]
-                {
+                let sigterm_guard = {
                     use std::os::unix::process::CommandExt;
-                    // SAFETY: `libc::signal` with `SIG_DFL` is async-signal-safe and avoids
-                    // leaking `SIGINT = SIG_IGN` across `exec` into the spawned client.
+                    let guard = SigTermBlockGuard::block();
+                    if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                        return Err(Error::shutting_down());
+                    }
+                    // SAFETY: Async-signal-safe calls avoiding leaked `SIGINT = SIG_IGN`,
+                    // supervisor `SIGTERM`, or blocked `SIGTERM` mask across `exec`.
                     unsafe {
                         cmd.pre_exec(|| {
                             libc::signal(libc::SIGINT, libc::SIG_DFL);
+                            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                            let mut set: libc::sigset_t = core::mem::zeroed();
+                            libc::sigemptyset(&raw mut set);
+                            libc::sigaddset(&raw mut set, libc::SIGTERM);
+                            libc::sigprocmask(
+                                libc::SIG_UNBLOCK,
+                                &raw const set,
+                                core::ptr::null_mut(),
+                            );
                             Ok(())
                         });
                     }
-                }
+                    guard
+                };
                 let mut child = cmd.spawn()?;
                 #[cfg(unix)]
                 let _active = ActiveChildGuard::track(i32::try_from(child.id()).unwrap_or(0));
+                #[cfg(unix)]
+                drop(sigterm_guard);
                 ChildExit::from_exit_status(child.wait()?)
             }
         };
@@ -751,6 +872,10 @@ impl Restorable for NopEventManager {
 
     fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
         Ok(())
+    }
+
+    fn initial_oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        Ok(Some(()))
     }
 }
 

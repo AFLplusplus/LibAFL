@@ -4,8 +4,9 @@
 //! such as an LLMP, TCP, simple, or custom backend, optionally wrapped in a
 //! [`crate::events::RestartingMgr`].
 //!
-//! Child output is suppressed or redirected according to the configured files unless the
-//! `LIBAFL_DEBUG_OUTPUT` environment variable is set.
+//! Unless the `LIBAFL_DEBUG_OUTPUT` environment variable is set, `SpawnMode::Spawn` suppresses
+//! child stdout/stderr when no files are configured, and both modes redirect to `stdout_file` /
+//! `stderr_file` when provided.
 
 use alloc::string::String;
 use core::{num::NonZeroUsize, time::Duration};
@@ -301,12 +302,12 @@ impl Launcher<'_> {
     }
 }
 
-struct SpawnGuard<T, F: FnOnce(&mut alloc::vec::Vec<T>)> {
+struct SpawnGuard<F: FnOnce(&mut alloc::vec::Vec<T>), T> {
     items: alloc::vec::Vec<T>,
     on_drop: Option<F>,
 }
 
-impl<T, F: FnOnce(&mut alloc::vec::Vec<T>)> SpawnGuard<T, F> {
+impl<F: FnOnce(&mut alloc::vec::Vec<T>), T> SpawnGuard<F, T> {
     fn new(capacity: usize, on_drop: F) -> Self {
         Self {
             items: alloc::vec::Vec::with_capacity(capacity),
@@ -329,7 +330,7 @@ impl<T, F: FnOnce(&mut alloc::vec::Vec<T>)> SpawnGuard<T, F> {
     }
 }
 
-impl<T, F: FnOnce(&mut alloc::vec::Vec<T>)> Drop for SpawnGuard<T, F> {
+impl<F: FnOnce(&mut alloc::vec::Vec<T>), T> Drop for SpawnGuard<F, T> {
     fn drop(&mut self) {
         if let Some(on_drop) = self.on_drop.take() {
             on_drop(&mut self.items);
@@ -396,13 +397,15 @@ impl Launcher<'_> {
             }
         }
         drop((opened_stdout, opened_stderr));
-        let handles = handles.into_inner();
 
+        // Keep `handles` guarded across `run_broker_and_log` so a panicking broker still cleans
+        // up spawned children.
         let broker_res = if spawn_broker {
             Self::run_broker_and_log(backend, expected_clients)
         } else {
             Ok(())
         };
+        let handles = handles.into_inner();
         Self::wait_for_pids(&handles, spawn_broker);
         broker_res
     }
@@ -476,13 +479,15 @@ impl Launcher<'_> {
         }
         #[cfg(unix)]
         drop((opened_stdout, opened_stderr));
-        let mut handles = handles.into_inner();
 
+        // Keep `handles` guarded across `run_broker_and_log` so a panicking broker still cleans
+        // up spawned children.
         let broker_res = if spawn_broker {
             Self::run_broker_and_log(backend, expected_clients)
         } else {
             Ok(())
         };
+        let mut handles = handles.into_inner();
         Self::wait_for_child_processes(&mut handles, spawn_broker);
         broker_res
     }

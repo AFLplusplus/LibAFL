@@ -1,6 +1,8 @@
 //! TCP-backed event manager for scalable multi-processed fuzzing
 
 use alloc::{sync::Arc, vec::Vec};
+#[cfg(unix)]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::{
     env,
@@ -81,6 +83,28 @@ where
 
 const UNDEFINED_CLIENT_ID: ClientId = ClientId(0xffffffff);
 
+#[cfg(unix)]
+static TCP_BROKER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn tcp_broker_shutdown_handler(_sig: libc::c_int) {
+    TCP_BROKER_SHUTDOWN.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_tcp_broker_shutdown_handlers() {
+    TCP_BROKER_SHUTDOWN.store(false, Ordering::Release);
+    // SAFETY: Installs an async-signal-safe handler that only sets an AtomicBool.
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = tcp_broker_shutdown_handler as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut());
+    }
+}
+
 impl<I, MT> TcpEventBroker<I, MT>
 where
     I: Input,
@@ -115,6 +139,9 @@ where
     #[tokio::main(flavor = "current_thread")]
     #[expect(clippy::too_many_lines)]
     pub async fn broker_loop(&mut self) -> Result<(), Error> {
+        #[cfg(unix)]
+        install_tcp_broker_shutdown_handlers();
+
         let (tx_bc, rx) = broadcast::channel(65536);
         let (tx, mut rx_mpsc) = mpsc::channel(65536);
 
@@ -302,7 +329,23 @@ where
         });
 
         loop {
-            let buf = rx_mpsc.recv().await.expect("Could not receive");
+            #[cfg(unix)]
+            if TCP_BROKER_SHUTDOWN.load(Ordering::Acquire) {
+                tokio_broker.abort();
+                break;
+            }
+
+            let buf = match tokio::time::timeout(Duration::from_millis(50), rx_mpsc.recv()).await {
+                Ok(Some(buf)) => buf,
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    if tokio_broker.is_finished() {
+                        tokio_broker.await.unwrap();
+                        break;
+                    }
+                    continue;
+                }
+            };
 
             // read client ID.
             let mut client_id_buf = [0_u8; 4];
@@ -604,8 +647,8 @@ impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
         tcp.read_exact(&mut our_client_id_buf)?;
         let client_id = ClientId(u32::from_le_bytes(our_client_id_buf));
 
-        if client_id.0 == 0xffffffff {
-            log::error!("Client ID is UNDEFINED in build_from_client!");
+        if client_id == UNDEFINED_CLIENT_ID {
+            return Err(Error::shutting_down());
         }
 
         let mgr = TcpEventManager {
@@ -658,7 +701,6 @@ impl<EMH, I, S> core::fmt::Debug for TcpEventManager<EMH, I, S> {
 }
 
 impl<EMH, I, S> Drop for TcpEventManager<EMH, I, S> {
-    /// TCP clients will have to wait until their pages are mapped by somebody.
     fn drop(&mut self) {
         self.await_restart_safe();
     }
@@ -860,11 +902,8 @@ where
 }
 
 impl<EMH, I, S> AwaitRestartSafe for TcpEventManager<EMH, I, S> {
-    /// The TCP client needs to wait until a broker has mapped all pages before shutting down.
-    /// Otherwise, the OS may already have removed the shared maps.
     fn await_restart_safe(&mut self) {
-        // wait until we can drop the message safely.
-        //self.tcp.await_safe_to_unmap_blocking();
+        // TCP connections do not rely on shared-memory pages that must stay mapped until mapped by a broker.
     }
 }
 
