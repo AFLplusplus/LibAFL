@@ -1,11 +1,11 @@
 //! Network listeners (TCP/UDS) and full-duplex broker-to-broker (B2B) proxy threads.
 
-use alloc::string::ToString;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::slice;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use core::time::Duration;
+use alloc::{string::ToString, sync::Arc, vec::Vec};
+use core::{
+    slice,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 #[cfg(unix)]
 use std::path::Path;
 use std::{
@@ -18,6 +18,7 @@ use std::{
 use libafl_core::{ClientId, Error, format};
 use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
 
+use super::{LlmpClientExitInfo, LlmpNewClientInfo};
 #[cfg(unix)]
 use crate::transport::uds_bind;
 use crate::{
@@ -30,8 +31,6 @@ use crate::{
         send_stream_msg_with_buf, tcp_bind, tcp_bind_ip, wake_addr_for_tcp,
     },
 };
-
-use super::{LlmpClientExitInfo, LlmpNewClientInfo};
 
 fn local_hostname() -> alloc::string::String {
     #[cfg(any(unix, windows))]

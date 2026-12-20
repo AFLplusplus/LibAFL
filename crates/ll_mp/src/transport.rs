@@ -1,6 +1,8 @@
 //! Network and local-socket transport for LLMP handshakes and full-duplex broker-to-broker (B2B) proxying.
 
 #[cfg(feature = "std")]
+use alloc::string::ToString;
+#[cfg(feature = "std")]
 use alloc::sync::Arc;
 use alloc::{string::String, vec::Vec};
 #[cfg(feature = "std")]
@@ -22,8 +24,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "std")]
-use alloc::string::ToString;
 use libafl_core::ClientId;
 #[cfg(feature = "std")]
 use libafl_core::IP_LOCALHOST;

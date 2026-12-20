@@ -1168,6 +1168,7 @@ where
     }
 
     /// Create and initialize a new [`LlmpBrokerInner`] with an explicit [`BrokerConfig`].
+    #[cfg_attr(not(feature = "std"), expect(clippy::needless_pass_by_value))]
     pub fn with_config(shmem_provider: SP, config: BrokerConfig) -> Result<Self, Error> {
         let sender_cfg =
             SenderConfig::new(config.retention).with_initial_map_size(config.initial_map_size);
@@ -1354,6 +1355,7 @@ where
 
     /// Returns `true` when shutdown has been requested (via per-broker handle or OS signal).
     #[inline]
+    #[cfg_attr(not(feature = "std"), expect(clippy::unused_self))]
     pub(crate) fn is_shutting_down(&self) -> bool {
         #[cfg(feature = "std")]
         if self.shutdown_flag.load(Ordering::Acquire) {

@@ -13,9 +13,9 @@ use std::{thread, time};
 
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use libafl_core::{ClientId, Error};
+use ll_mp::LlmpMsgHookResult;
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use ll_mp::{self, Flags, LlmpHook, Tag};
-use ll_mp::LlmpMsgHookResult;
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use shmem_providers::{ShMemProvider, StdShMemProvider};
 use tuple_list::tuple_list;

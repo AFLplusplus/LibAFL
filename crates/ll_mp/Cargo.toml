@@ -71,7 +71,7 @@ tuple_list = { workspace = true }
 document-features = { workspace = true, optional = true }
 libafl_core = { workspace = true, features = ["serde"] }
 log = { workspace = true }
-postcard = { workspace = true, optional = true }                   # no_std compatible serde serialization format
+postcard = { workspace = true, optional = true }             # no_std compatible serde serialization format
 serde = { workspace = true, features = ["alloc", "derive"] }
 shmem_providers = { workspace = true }
 
@@ -80,7 +80,7 @@ nix = { workspace = true, features = ["socket"], optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 exceptional = { workspace = true, optional = true }
-hostname = { version = "0.4.2", optional = true }                  # Is there really no gethostname in the stdlib?
+hostname = { version = "0.4.2", optional = true }   # Is there really no gethostname in the stdlib?
 
 [[example]]
 name = "llmp_test"

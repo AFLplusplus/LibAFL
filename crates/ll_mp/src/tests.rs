@@ -1039,6 +1039,7 @@ fn test_send_grant_batch_and_zero_copy_serde() {
 fn test_read_only_hook_fn_fairness_and_shutdown_handle() {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
+
     use tuple_list::tuple_list;
 
     use crate::{
@@ -1130,6 +1131,7 @@ fn test_read_only_hook_fn_fairness_and_shutdown_handle() {
 #[cfg_attr(miri, ignore)]
 fn test_uds_broker_and_full_duplex_b2b_latency() {
     use std::{net::TcpListener, time::Instant};
+
     use tuple_list::tuple_list;
 
     use crate::{BrokerConfig, LlmpBroker, LlmpClient, LlmpSender, PageRetention};
