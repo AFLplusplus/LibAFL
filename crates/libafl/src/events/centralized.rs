@@ -10,7 +10,7 @@
 use alloc::{boxed::Box, string::String};
 #[cfg(feature = "multi_machine")]
 use core::net::SocketAddr;
-use core::{fmt::Debug, marker::PhantomData, mem::size_of, num::NonZeroUsize, time::Duration};
+use core::{fmt::Debug, marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::process;
 
 use libafl_bolts::{
@@ -59,7 +59,7 @@ pub(crate) const LLMP_TAG_TO_MAIN: Tag = Tag(0x3453453);
 /// Default TCP port used by the secondary centralized LLMP broker.
 pub const DEFAULT_CENTRALIZED_BROKER_PORT: u16 = 1338;
 
-type RestartingLlmpBuilder<EMH, SP, MT> = RestartingMgr<LlmpEventManagerBuilder<EMH, SP, MT>, SP>;
+type RestartingLlmpBuilder<EMH, MT, SP> = RestartingMgr<LlmpEventManagerBuilder<EMH, MT, SP>, SP>;
 
 /// Standard inner manager type used by [`CentralizedEventManagerBuilder`].
 pub type StdCentralizedInnerMgr<I, S, SHM, SP> = LlmpRestartingEventManager<(), I, S, SHM, SP>;
@@ -123,14 +123,14 @@ impl CentralizedEventManager<(), (), (), (), ()> {
 /// [`crate::events::Launcher::launch`]. The first launched client (`client.id() == 1`) becomes the
 /// main evaluator node; all others attach as sender-only secondary nodes.
 #[derive(Debug)]
-pub struct CentralizedEventManagerBuilder<B = (), SHM = ()> {
+pub struct CentralizedEventManagerBuilder<B = (), SP = ()> {
     is_main: bool,
     inner: B,
+    shmem_provider: SP,
     centralized_broker_port: u16,
     centralized_page_retention: PageRetention,
     #[cfg(feature = "multi_machine")]
     multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
-    keepalive_shmem: Option<SHM>,
 }
 
 impl Default for CentralizedEventManagerBuilder {
@@ -146,42 +146,59 @@ impl CentralizedEventManagerBuilder {
         Self {
             is_main: false,
             inner: (),
+            shmem_provider: (),
             centralized_broker_port: DEFAULT_CENTRALIZED_BROKER_PORT,
             centralized_page_retention: DEFAULT_BROKER_PAGE_RETENTION,
             #[cfg(feature = "multi_machine")]
             multi_machine_node_descriptor: NodeDescriptor::builder().parent_addr(None).build(),
-            keepalive_shmem: None,
         }
     }
 
     /// Attach the restarting LLMP builder used for the main broadcast channel when launching via
     /// [`crate::events::Launcher::launch`].
     #[must_use]
-    pub fn inner<EMH, SP, MT>(
+    pub fn inner<EMH, MT, SP>(
         self,
-        inner: RestartingLlmpBuilder<EMH, SP, MT>,
-    ) -> CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, SP, MT>, SP::ShMem>
+        inner: RestartingLlmpBuilder<EMH, MT, SP>,
+    ) -> CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, MT, SP>>
     where
         SP: ShMemProvider,
     {
         CentralizedEventManagerBuilder {
             is_main: self.is_main,
             inner,
+            shmem_provider: (),
             centralized_broker_port: self.centralized_broker_port,
             centralized_page_retention: self.centralized_page_retention,
             #[cfg(feature = "multi_machine")]
             multi_machine_node_descriptor: self.multi_machine_node_descriptor,
-            keepalive_shmem: None,
         }
     }
 }
 
-impl<B, SHM> CentralizedEventManagerBuilder<B, SHM> {
+impl<B, SP> CentralizedEventManagerBuilder<B, SP> {
     /// Make this a main evaluator node.
     #[must_use]
     pub const fn is_main(mut self, is_main: bool) -> Self {
         self.is_main = is_main;
         self
+    }
+
+    /// Set the shared-memory provider used when connecting directly to the centralized broker.
+    #[must_use]
+    pub fn shmem_provider<NewSP>(
+        self,
+        shmem_provider: NewSP,
+    ) -> CentralizedEventManagerBuilder<B, NewSP> {
+        CentralizedEventManagerBuilder {
+            is_main: self.is_main,
+            inner: self.inner,
+            shmem_provider,
+            centralized_broker_port: self.centralized_broker_port,
+            centralized_page_retention: self.centralized_page_retention,
+            #[cfg(feature = "multi_machine")]
+            multi_machine_node_descriptor: self.multi_machine_node_descriptor,
+        }
     }
 
     /// Set the TCP port for the centralized broker that collects candidate testcases.
@@ -213,11 +230,11 @@ impl<B, SHM> CentralizedEventManagerBuilder<B, SHM> {
     }
 }
 
-impl CentralizedEventManagerBuilder {
-    fn build_from_link<EM, I, S, SHM, SP>(
+impl<SP> CentralizedEventManagerBuilder<(), SP> {
+    fn build_from_link<EM, I, S, SHM, LSP>(
         inner: EM,
-        link: CentralizedLink<SHM, SP>,
-    ) -> CentralizedEventManager<EM, I, S, SHM, SP> {
+        link: CentralizedLink<SHM, LSP>,
+    ) -> CentralizedEventManager<EM, I, S, SHM, LSP> {
         CentralizedEventManager {
             inner,
             link,
@@ -228,13 +245,13 @@ impl CentralizedEventManagerBuilder {
     }
 
     /// Creates a new [`CentralizedEventManager`].
-    pub fn build_from_client<EM, I, S, SP>(
+    pub fn build_from_client<CSP, EM, I, S>(
         self,
         inner: EM,
-        client: LlmpClient<SP::ShMem, SP>,
-    ) -> Result<CentralizedEventManager<EM, I, S, SP::ShMem, SP>, Error>
+        client: LlmpClient<CSP::ShMem, CSP>,
+    ) -> Result<CentralizedEventManager<EM, I, S, CSP::ShMem, CSP>, Error>
     where
-        SP: ShMemProvider,
+        CSP: ShMemProvider,
     {
         let link = if self.is_main {
             CentralizedLink::Main(client)
@@ -243,67 +260,70 @@ impl CentralizedEventManagerBuilder {
         };
         Ok(Self::build_from_link(inner, link))
     }
+}
 
-    /// Create a centralized event manager connected to the centralized broker on `port`.
+impl<SP> CentralizedEventManagerBuilder<(), SP>
+where
+    SP: ShMemProvider,
+{
+    /// Create a centralized event manager connected to the configured centralized broker port
+    /// using this builder's `shmem_provider`.
     ///
     /// Main evaluator nodes attach a full bidirectional client, while secondary nodes attach a
     /// sender-only channel so they never map or pin the centralized broker's broadcast pages.
-    pub fn build_on_port<EM, I, S, SHM, SP>(
+    pub fn build_on_port<EM, I, S>(
         self,
         inner: EM,
-        shmem_provider: SP,
-        port: u16,
-    ) -> Result<CentralizedEventManager<EM, I, S, SHM, SP>, Error>
-    where
-        SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
-    {
+    ) -> Result<CentralizedEventManager<EM, I, S, SP::ShMem, SP>, Error> {
+        let port = self.centralized_broker_port;
         let link = if self.is_main {
-            CentralizedLink::Main(LlmpClient::create_attach_to_tcp(shmem_provider, port)?)
+            CentralizedLink::Main(LlmpClient::create_attach_to_tcp(self.shmem_provider, port)?)
         } else {
-            CentralizedLink::Secondary(LlmpSender::create_attach_to_tcp(shmem_provider, port)?)
+            CentralizedLink::Secondary(LlmpSender::create_attach_to_tcp(self.shmem_provider, port)?)
         };
         Ok(Self::build_from_link(inner, link))
     }
 
     /// If a client respawns, it may reuse the existing connection, previously
-    /// stored by [`CentralizedEventManager::to_env()`].
-    pub fn build_existing_client_from_env<EM, I, S, SHM, SP>(
+    /// stored by [`CentralizedEventManager::to_env()`], using this builder's `shmem_provider`.
+    pub fn build_existing_client_from_env<EM, I, S>(
         self,
         inner: EM,
-        shmem_provider: SP,
         env_name: &str,
-    ) -> Result<CentralizedEventManager<EM, I, S, SHM, SP>, Error>
-    where
-        SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
-    {
+    ) -> Result<CentralizedEventManager<EM, I, S, SP::ShMem, SP>, Error> {
         let link = if self.is_main {
-            CentralizedLink::Main(LlmpClient::on_existing_from_env(shmem_provider, env_name)?)
+            CentralizedLink::Main(LlmpClient::on_existing_from_env(
+                self.shmem_provider,
+                env_name,
+            )?)
         } else {
-            CentralizedLink::Secondary(LlmpSender::on_existing_from_env(shmem_provider, env_name)?)
+            CentralizedLink::Secondary(LlmpSender::on_existing_from_env(
+                self.shmem_provider,
+                env_name,
+            )?)
         };
         Ok(Self::build_from_link(inner, link))
     }
 
-    /// Create an existing client from description
-    pub fn existing_client_from_description<EM, I, S, SHM, SP>(
+    /// Reattach to an existing client from `description` using this builder's `shmem_provider`.
+    pub fn build_existing_client_from_description<EM, I, S>(
         self,
         inner: EM,
-        shmem_provider: SP,
         description: &LlmpClientDescription,
-    ) -> Result<CentralizedEventManager<EM, I, S, SHM, SP>, Error>
-    where
-        SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
-    {
-        let client = LlmpClient::existing_client_from_description(shmem_provider, description)?;
-        Self::build_from_client(self, inner, client)
+    ) -> Result<CentralizedEventManager<EM, I, S, SP::ShMem, SP>, Error> {
+        let client =
+            LlmpClient::existing_client_from_description(self.shmem_provider, description)?;
+        let link = if self.is_main {
+            CentralizedLink::Main(client)
+        } else {
+            CentralizedLink::Secondary(client.into_sender())
+        };
+        Ok(Self::build_from_link(inner, link))
     }
 }
 
 impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S>
-    for CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, SP, MT>, SP::ShMem>
+    for CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, MT, SP>>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: Input + Send + Sync + 'static,
@@ -326,10 +346,12 @@ where
     >;
 
     fn validate(&self) -> Result<(), Error> {
+        // The centralized broker always runs locally in `run_broker`, so validate its retention
+        // policy regardless of whether the main broadcast broker is spawned here.
+        self.centralized_page_retention.validate_for_tcp_broker()?;
         let llmp = self.inner.inner();
         if llmp.broker.spawn_broker {
             llmp.broker.page_retention.validate_for_tcp_broker()?;
-            self.centralized_page_retention.validate_for_tcp_broker()?;
             if llmp.monitor.is_none() {
                 return Err(Error::illegal_argument(
                     "Monitor must be provided when spawning a centralized LLMP broker",
@@ -349,25 +371,14 @@ where
         true
     }
 
-    fn prepare_launch(&mut self) -> Result<(), Error> {
-        // Eagerly initialize any shared-memory server in the parent before forking children.
-        let shmem = self
-            .inner
-            .shmem_provider()
-            .clone()
-            .new_shmem(size_of::<usize>())?;
-        self.keepalive_shmem = Some(shmem);
-        Ok(())
-    }
-
     fn pre_fork(&mut self) -> Result<(), Error> {
-        <RestartingLlmpBuilder<EMH, SP, MT> as LaunchableEventManager<I, S>>::pre_fork(
+        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::pre_fork(
             &mut self.inner,
         )
     }
 
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
-        <RestartingLlmpBuilder<EMH, SP, MT> as LaunchableEventManager<I, S>>::post_fork(
+        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::post_fork(
             &mut self.inner,
             is_child,
         )
@@ -382,12 +393,15 @@ where
         let (state, inner_mgr) = self.inner.build_client(client, spawn_mode)?;
         let c_mgr = CentralizedEventManager::builder()
             .is_main(client.id() == 1)
-            .build_on_port(inner_mgr, shmem_provider, self.centralized_broker_port)?;
+            .shmem_provider(shmem_provider)
+            .centralized_broker_port(self.centralized_broker_port)
+            .build_on_port(inner_mgr)?;
         Ok((state, c_mgr))
     }
 
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
         let llmp = self.inner.into_inner();
+        let exit_after = llmp.broker.exit_cleanly_after.unwrap_or(expected_clients);
 
         #[cfg(feature = "multi_machine")]
         // SAFETY: The shared-memory region backing incoming messages outlives the async worker.
@@ -416,7 +430,7 @@ where
             self.centralized_broker_port,
             self.centralized_page_retention,
         )?;
-        centralized_broker.set_exit_after(expected_clients);
+        centralized_broker.set_exit_after(exit_after);
         brokers.add(Box::new(centralized_broker));
 
         if llmp.broker.spawn_broker {
@@ -441,7 +455,7 @@ where
                 log::info!("B2b: Connecting to {remote_broker_addr:?}");
                 broker.inner_mut().connect_b2b(remote_broker_addr)?;
             }
-            broker.set_exit_after(expected_clients);
+            broker.set_exit_after(exit_after);
             brokers.add(Box::new(broker));
         }
 
@@ -828,11 +842,15 @@ mod tests {
         let mut main_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
             CentralizedEventManager::builder()
                 .is_main(true)
-                .build_on_port(NopEventManager::new(), sp.clone(), port)
+                .shmem_provider(sp.clone())
+                .centralized_broker_port(port)
+                .build_on_port(NopEventManager::new())
                 .unwrap();
         let mut sec_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
             CentralizedEventManager::builder()
-                .build_on_port(NopEventManager::new(), sp, port)
+                .shmem_provider(sp)
+                .centralized_broker_port(port)
+                .build_on_port(NopEventManager::new())
                 .unwrap();
 
         assert!(main_mgr.is_main());
@@ -929,7 +947,9 @@ mod tests {
             _,
             _,
         > = CentralizedEventManager::builder()
-            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .shmem_provider(sp.clone())
+            .centralized_broker_port(port)
+            .build_on_port(NopEventManager::new())
             .unwrap();
         // SAFETY: `page` points to the live initialized broadcast `LlmpPage` owned by `broker`.
         unsafe {
@@ -997,7 +1017,9 @@ mod tests {
             _,
         > = CentralizedEventManager::builder()
             .is_main(true)
-            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .shmem_provider(sp.clone())
+            .centralized_broker_port(port)
+            .build_on_port(NopEventManager::new())
             .unwrap();
         let sec_mgr: CentralizedEventManager<
             NopEventManager,
@@ -1006,7 +1028,9 @@ mod tests {
             _,
             _,
         > = CentralizedEventManager::builder()
-            .build_on_port(NopEventManager::new(), sp.clone(), port)
+            .shmem_provider(sp.clone())
+            .centralized_broker_port(port)
+            .build_on_port(NopEventManager::new())
             .unwrap();
 
         // Wait for the broker to register the secondary's outgoing map before handing it off.
@@ -1025,7 +1049,8 @@ mod tests {
             _,
             _,
         > = CentralizedEventManager::builder()
-            .build_existing_client_from_env(NopEventManager::new(), sp, PREFIX)
+            .shmem_provider(sp)
+            .build_existing_client_from_env(NopEventManager::new(), PREFIX)
             .unwrap();
         assert!(!restored.is_main());
 

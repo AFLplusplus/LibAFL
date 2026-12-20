@@ -108,7 +108,7 @@ impl Default for LlmpBrokerOptions {
     }
 }
 
-impl<EMH, SP, MT> LlmpEventManagerBuilder<EMH, SP, MT> {
+impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
     /// Set the TCP port on which the LLMP broker listens for initial handshakes.
     #[must_use]
     pub const fn broker_port(mut self, broker_port: u16) -> Self {
@@ -157,6 +157,13 @@ impl<EMH, SP, MT> LlmpEventManagerBuilder<EMH, SP, MT> {
         SP: ShMemProvider,
     {
         let shmem_provider = self.shmem_provider.clone();
+        self.restarting_with(shmem_provider)
+    }
+
+    /// Wrap this builder in a [`RestartingMgr`] using a custom `shmem_provider` for state
+    /// snapshots.
+    #[must_use]
+    pub fn restarting_with<OSP>(self, shmem_provider: OSP) -> RestartingMgr<Self, OSP> {
         RestartingMgr::builder()
             .inner(self)
             .shmem_provider(shmem_provider)
@@ -186,7 +193,7 @@ impl<EMH, SP, MT> LlmpEventManagerBuilder<EMH, SP, MT> {
     }
 }
 
-impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S> for LlmpEventManagerBuilder<EMH, SP, MT>
+impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S> for LlmpEventManagerBuilder<EMH, MT, SP>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: DeserializeOwned + Input,
@@ -225,10 +232,7 @@ where
         _client: &ClientDescription,
         _spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        let sp = self.shmem_provider.clone();
-        let port = self.broker.broker_port;
-        let cfg = self.configuration;
-        Ok((None, self.build_on_port(sp, port, cfg)?))
+        Ok((None, self.build_on_port()?))
     }
 
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
@@ -250,7 +254,7 @@ where
     }
 }
 
-impl<EMH, I, MT, S, SP> RestartableEventManager<I, S> for LlmpEventManagerBuilder<EMH, SP, MT>
+impl<EMH, I, MT, S, SP> RestartableEventManager<I, S> for LlmpEventManagerBuilder<EMH, MT, SP>
 where
     EMH: EventManagerHooksTuple<I, S>,
     I: DeserializeOwned + Input,
@@ -262,13 +266,9 @@ where
         self,
         restart_state: Option<LlmpClientDescription>,
     ) -> Result<Self::Manager, Error> {
-        let sp = self.shmem_provider.clone();
-        let cfg = self.configuration;
-        if let Some(desc) = restart_state {
-            self.build_existing_client_from_description(sp, &desc, cfg)
-        } else {
-            let port = self.broker.broker_port;
-            self.build_on_port(sp, port, cfg)
+        match restart_state {
+            Some(desc) => self.build_existing_client_from_description(&desc),
+            None => self.build_on_port(),
         }
     }
 
@@ -381,7 +381,8 @@ mod tests {
         }
 
         let mut llmp_mgr = crate::events::llmp::LlmpEventManagerBuilder::new()
-            .build_from_client(llmp_client, "fuzzer".into())
+            .configuration("fuzzer".into())
+            .build_from_client(llmp_client)
             .unwrap();
 
         let scheduler = RandScheduler::new();
@@ -423,11 +424,9 @@ mod tests {
 
         let (mut state_clone, mgr_description) = staterestorer.restore().unwrap().unwrap();
         let mut llmp_clone = crate::events::llmp::LlmpEventManagerBuilder::new()
-            .build_existing_client_from_description(
-                shmem_provider,
-                &mgr_description,
-                "fuzzer".into(),
-            )
+            .shmem_provider(shmem_provider)
+            .configuration("fuzzer".into())
+            .build_existing_client_from_description(&mgr_description)
             .unwrap();
 
         fuzzer

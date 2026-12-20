@@ -7,9 +7,9 @@ use core::{fmt::Debug, marker::PhantomData, time::Duration};
 use hashbrown::HashMap;
 use libafl_bolts::ClientId;
 #[cfg(feature = "std")]
-use libafl_bolts::shmem::ShMemProvider;
+use libafl_bolts::shmem::{ShMemProvider, StdShMemProvider};
 #[cfg(feature = "std")]
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use super::{AwaitRestartSafe, EventWithStats, ProgressReporter, std_on_restart};
 use crate::{
@@ -30,7 +30,6 @@ use crate::{
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
     },
     monitors::{SimplePrintingMonitor, stats::ClientStats},
-    state::HasSolutions,
 };
 
 /// A simple, single-threaded event manager that just logs
@@ -297,9 +296,14 @@ impl<I, MT, S> Restorable for SimpleEventManager<I, MT, S> {
 
 #[cfg(feature = "std")]
 impl<I, MT, S> SimpleEventManager<I, MT, S> {
+    /// Wrap this event manager in a [`RestartingMgr`] backed by a fresh [`StdShMemProvider`].
+    pub fn restarting(self) -> Result<RestartingMgr<Self, StdShMemProvider>, Error> {
+        Ok(self.restarting_with(StdShMemProvider::new()?))
+    }
+
     /// Wrap this event manager in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
     #[must_use]
-    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+    pub fn restarting_with<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
         RestartingMgr::builder()
             .inner(self)
             .shmem_provider(shmem_provider)
@@ -332,39 +336,5 @@ impl<I, MT, S> RestartableEventManager<I, S> for SimpleEventManager<I, MT, S> {
                 .update_all_client_stats(saved.client_stats);
         }
         Ok(self)
-    }
-}
-
-#[cfg(feature = "std")]
-impl<I, MT, S, SP> SimpleRestartingEventManager<I, MT, S, SP>
-where
-    I: Debug,
-    MT: Monitor,
-    S: Stoppable,
-    SP: ShMemProvider,
-{
-    /// Launch the simple restarting manager.
-    ///
-    /// This [`SimpleEventManager`] wrapper is single-threaded and uses shared memory to recover
-    /// from crashes and timeouts.
-    pub fn launch(
-        monitor: MT,
-        shmem_provider: &mut SP,
-        #[cfg(unix)] use_fork: bool,
-        #[cfg(not(unix))] _use_fork: bool,
-    ) -> Result<(Option<S>, Self), Error>
-    where
-        S: DeserializeOwned + Serialize + HasSolutions<I> + HasCurrentStageId,
-        MT: Debug,
-    {
-        #[cfg(unix)]
-        let spawn_mode = SpawnMode::from_fork(use_fork);
-        #[cfg(not(unix))]
-        let spawn_mode = SpawnMode::Spawn;
-
-        SimpleEventManager::new(monitor)
-            .restarting(shmem_provider.clone())
-            .spawn_mode(spawn_mode)
-            .launch()
     }
 }

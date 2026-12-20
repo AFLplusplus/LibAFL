@@ -28,7 +28,6 @@ use libafl::{
 };
 use libafl_bolts::{
     rands::StdRand,
-    shmem::{ShMemProvider, StdShMemProvider},
     tuples::{tuple_list, Merge},
 };
 use libafl_targets::{libfuzzer_initialize, libfuzzer_test_one_input, EDGES_MAP, MAX_EDGES_FOUND};
@@ -69,7 +68,8 @@ pub extern "C" fn libafl_main() {
         .configuration(EventConfig::AlwaysUnique)
         .monitor(monitor)
         .broker_port(broker_port)
-        .restarting(StdShMemProvider::new().expect("Failed to init shared memory"))
+        .restarting()
+        .expect("Failed to init shared memory")
         .launch()
     {
         Ok(res) => res,

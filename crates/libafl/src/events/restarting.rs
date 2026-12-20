@@ -5,6 +5,8 @@
 //! [`RestartingMgr`] wraps any [`RestartableEventManager`] so it can be launched standalone via
 //! [`RestartingMgr::launch`] or across multiple cores via [`crate::events::Launcher`].
 
+#[cfg(unix)]
+use core::sync::atomic::{AtomicBool, AtomicI32};
 use core::{fmt::Debug, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
 
 #[cfg(all(unix, not(miri)))]
@@ -13,7 +15,7 @@ use libafl_bolts::os::unix_signals::setup_signal_handler;
 use libafl_bolts::os::{ForkResult, fork};
 use libafl_bolts::{
     os::{CTRL_C_EXIT, startable_self},
-    shmem::ShMemProvider,
+    shmem::{ShMemProvider, StdShMemProvider},
     staterestore::StateRestorer,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -29,7 +31,8 @@ use crate::{
         ShouldSaveState,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
     },
-    state::HasCurrentStageId,
+    inputs::NopInput,
+    state::{HasCurrentStageId, HasLastReportTime},
 };
 
 /// Environment variable storing the [`StateRestorer`] shared-memory descriptor across spawns.
@@ -37,6 +40,93 @@ pub const ENV_FUZZER_SENDER: &str = "_AFL_ENV_FUZZER_SENDER";
 
 /// Default size in bytes of the shared-memory buffer allocated for [`StateRestorer`].
 pub const DEFAULT_STATE_RESTORER_SIZE: usize = 256 * 1024 * 1024;
+
+#[cfg(unix)]
+static RESPAWN_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static RESPAWN_ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn respawn_supervisor_sigterm_handler(_sig: libc::c_int) {
+    RESPAWN_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    let child_pid = RESPAWN_ACTIVE_CHILD_PID.load(Ordering::Acquire);
+    if child_pid > 0 {
+        // SAFETY: `libc::kill` is async-signal-safe and `child_pid` is our active direct child.
+        unsafe {
+            libc::kill(child_pid, libc::SIGTERM);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_respawn_supervisor_handlers() {
+    RESPAWN_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
+    // SAFETY: Installs an async-signal-safe SIGTERM handler for this supervisor process.
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = respawn_supervisor_sigterm_handler as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut());
+    }
+}
+
+#[cfg(unix)]
+fn reset_child_signal_handlers() {
+    // SAFETY: Restores default SIGINT/SIGTERM dispositions in a freshly forked child process.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum ChildExit {
+    Code(i32),
+    #[cfg(unix)]
+    Signal(i32),
+}
+
+impl ChildExit {
+    fn from_exit_status(status: std::process::ExitStatus) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                return Self::Signal(sig);
+            }
+        }
+        Self::Code(status.code().unwrap_or(1))
+    }
+
+    fn is_graceful_interrupt(self) -> bool {
+        match self {
+            Self::Code(code) => code == CTRL_C_EXIT,
+            #[cfg(unix)]
+            Self::Signal(sig) => sig == libc::SIGINT || sig == libc::SIGTERM,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_child_pid(pid: libc::pid_t) -> ChildExit {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: `pid` is a direct child process spawned by this supervisor.
+        let res = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if res < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return ChildExit::Code(0);
+        }
+        if libc::WIFSIGNALED(status) {
+            return ChildExit::Signal(libc::WTERMSIG(status));
+        }
+        return ChildExit::Code(libc::WEXITSTATUS(status));
+    }
+}
 
 /// Payload stored inside [`StateRestorer`] across a client restart.
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,7 +147,17 @@ pub trait Restorable {
     /// Capture the transport's reconnection handle before exiting for a restart.
     fn restart_state(&mut self) -> Result<Self::RestartState, Error>;
 
-    /// Capture a reconnection handle after firing an event when an OOM-safe policy is enabled.
+    /// Capture a reconnection handle once immediately after client startup under an OOM-safe
+    /// policy.
+    ///
+    /// Defaults to [`Self::oom_restart_state`]. Transports with an immutable handle (such as a
+    /// fixed client ID) can override only this method so per-event `fire()` calls remain free.
+    fn initial_oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        self.oom_restart_state()
+    }
+
+    /// Capture an updated reconnection handle after sending an event when an OOM-safe policy is
+    /// enabled (for transports whose handle advances per message, such as LLMP offsets/pages).
     fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
         Ok(None)
     }
@@ -119,6 +219,19 @@ where
     pub const fn save_state(&self) -> ShouldSaveState {
         self.save_state
     }
+
+    #[inline]
+    fn refresh_oom_token(&mut self) -> Result<(), Error>
+    where
+        EM: Restorable,
+    {
+        if self.save_state.oom_safe()
+            && let Some(token) = self.inner.oom_restart_state()?
+        {
+            save_oom_token(&mut self.staterestorer, &token)?;
+        }
+        Ok(())
+    }
 }
 
 impl<EM, I, S, SP> EventFirer<I, S> for RestartingEventManager<EM, SP>
@@ -132,12 +245,7 @@ where
 
     fn fire(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
         self.inner.fire(state, event)?;
-        if self.save_state.oom_safe()
-            && let Some(token) = self.inner.oom_restart_state()?
-        {
-            save_oom_token(&mut self.staterestorer, &token)?;
-        }
-        Ok(())
+        self.refresh_oom_token()
     }
 
     fn configuration(&self) -> crate::events::EventConfig {
@@ -183,7 +291,8 @@ where
 
 impl<EM, S, SP> ProgressReporter<S> for RestartingEventManager<EM, SP>
 where
-    EM: ProgressReporter<S>,
+    EM: ProgressReporter<S> + Restorable,
+    S: HasLastReportTime,
     SP: ShMemProvider,
 {
     fn maybe_report_progress(
@@ -191,11 +300,20 @@ where
         state: &mut S,
         monitor_timeout: Duration,
     ) -> Result<(), Error> {
-        self.inner.maybe_report_progress(state, monitor_timeout)
+        let prev_report_time = *state.last_report_time();
+        self.inner.maybe_report_progress(state, monitor_timeout)?;
+        if self.save_state.oom_safe()
+            && prev_report_time.is_some()
+            && (monitor_timeout.is_zero() || *state.last_report_time() != prev_report_time)
+        {
+            self.refresh_oom_token()?;
+        }
+        Ok(())
     }
 
     fn report_progress(&mut self, state: &mut S) -> Result<(), Error> {
-        self.inner.report_progress(state)
+        self.inner.report_progress(state)?;
+        self.refresh_oom_token()
     }
 }
 
@@ -225,15 +343,15 @@ where
     SP: ShMemProvider,
 {
     fn send_exiting(&mut self) -> Result<(), Error> {
-        self.inner.send_exiting()?;
+        // Mark exiting before notifying the inner transport so an inner failure cannot trigger
+        // an endless OOM-safe respawn loop.
         self.staterestorer.send_exiting();
-        Ok(())
+        self.inner.send_exiting()
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
-        self.inner.on_shutdown()?;
         self.staterestorer.send_exiting();
-        Ok(())
+        self.inner.on_shutdown()
     }
 }
 
@@ -301,7 +419,7 @@ impl<B, SP> RestartingMgr<B, SP> {
 }
 
 /// Result returned when starting or restoring a client through [`RestartingMgr`].
-pub type RestartLaunchResult<S, EM, SP> =
+pub type RestartLaunchResult<EM, S, SP> =
     Result<(Option<S>, RestartingEventManager<EM, SP>), Error>;
 
 impl<B, SP> RestartingMgr<B, SP>
@@ -313,7 +431,7 @@ where
     /// If the backend supports a broker and no broker is listening yet, this process runs the
     /// broker directly and returns [`Error::ShuttingDown`] when the broker exits. Otherwise, this
     /// process supervises and respawns the fuzzing child on crashes and timeouts.
-    pub fn launch<I, S>(self) -> RestartLaunchResult<S, B::Manager, SP>
+    pub fn launch<I, S>(self) -> RestartLaunchResult<B::Manager, S, SP>
     where
         B: RestartableEventManager<I, S>,
         B::Manager: Restorable,
@@ -401,7 +519,7 @@ fn run_restarting_client<B, I, S, SP>(
     save_state: ShouldSaveState,
     state_restorer_size: usize,
     spawn_mode: SpawnMode,
-) -> RestartLaunchResult<S, B::Manager, SP>
+) -> RestartLaunchResult<B::Manager, S, SP>
 where
     B: RestartableEventManager<I, S>,
     B::Manager: Restorable,
@@ -456,7 +574,7 @@ where
 
     staterestorer.reset();
     if save_state.oom_safe()
-        && let Some(token) = mgr.oom_restart_state()?
+        && let Some(token) = mgr.initial_oom_restart_state()?
     {
         // Seed the reconnect handle immediately so an abrupt SIGKILL/OOM before the first event
         // still allows the respawned client to reattach with `state = None`.
@@ -484,6 +602,32 @@ where
     })
 }
 
+#[cfg(unix)]
+struct ActiveChildGuard;
+
+#[cfg(unix)]
+impl ActiveChildGuard {
+    fn track(pid: libc::pid_t) -> Self {
+        if pid > 0 {
+            RESPAWN_ACTIVE_CHILD_PID.store(pid, Ordering::Release);
+            if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                // SAFETY: `pid` is our active direct child process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ActiveChildGuard {
+    fn drop(&mut self) {
+        RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
+    }
+}
+
 fn respawn_loop<SP>(
     #[cfg(unix)] shmem_provider: &mut SP,
     staterestorer: &StateRestorer<SP::ShMem, SP>,
@@ -492,24 +636,34 @@ fn respawn_loop<SP>(
 where
     SP: ShMemProvider,
 {
+    #[cfg(unix)]
+    install_respawn_supervisor_handlers();
+
     let mut ctr: u64 = 0;
     loop {
+        #[cfg(unix)]
+        if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return Err(Error::shutting_down());
+        }
+
         log::info!("Spawning next client (id {ctr})");
-        let child_status = match spawn_mode {
+        let child_exit = match spawn_mode {
             #[cfg(unix)]
             SpawnMode::Fork => {
                 shmem_provider.pre_fork()?;
                 // SAFETY: `pre_fork`/`post_fork` synchronize shared-memory state around the fork.
                 match unsafe { fork() }? {
                     ForkResult::Parent(handle) => {
-                        // SAFETY: Ignoring SIGINT in the supervisor lets the child handle shutdown.
+                        // SAFETY: Ignoring SIGINT in the supervisor lets the child handle Ctrl-C.
                         unsafe {
                             libc::signal(libc::SIGINT, libc::SIG_IGN);
                         }
+                        let _active = ActiveChildGuard::track(handle.pid);
                         shmem_provider.post_fork(false)?;
-                        handle.status()
+                        wait_child_pid(handle.pid)
                     }
                     ForkResult::Child => {
+                        reset_child_signal_handlers();
                         shmem_provider.post_fork(true)?;
                         return Ok(());
                     }
@@ -517,32 +671,44 @@ where
             }
             SpawnMode::Spawn => {
                 #[cfg(unix)]
-                // SAFETY: Ignoring SIGINT in the supervisor lets the child handle shutdown.
+                // SAFETY: Ignoring SIGINT in the supervisor lets the child handle Ctrl-C.
                 unsafe {
                     libc::signal(libc::SIGINT, libc::SIG_IGN);
                 }
                 let mut cmd = startable_self()?;
-                let status = cmd.status()?;
                 #[cfg(unix)]
                 {
-                    use std::os::unix::process::ExitStatusExt;
-                    status.code().or_else(|| status.signal()).unwrap_or(1)
+                    use std::os::unix::process::CommandExt;
+                    // SAFETY: `libc::signal` with `SIG_DFL` is async-signal-safe and avoids
+                    // leaking `SIGINT = SIG_IGN` across `exec` into the spawned client.
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            libc::signal(libc::SIGINT, libc::SIG_DFL);
+                            Ok(())
+                        });
+                    }
                 }
-                #[cfg(not(unix))]
-                {
-                    status.code().unwrap_or(1)
-                }
+                let mut child = cmd.spawn()?;
+                #[cfg(unix)]
+                let _active = ActiveChildGuard::track(i32::try_from(child.id()).unwrap_or(0));
+                ChildExit::from_exit_status(child.wait()?)
             }
         };
 
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
 
-        if child_status == CTRL_C_EXIT || staterestorer.wants_to_exit() {
+        #[cfg(unix)]
+        let shutdown_requested = RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire);
+        #[cfg(not(unix))]
+        let shutdown_requested = false;
+
+        if child_exit.is_graceful_interrupt() || staterestorer.wants_to_exit() || shutdown_requested
+        {
             return Err(Error::shutting_down());
         }
 
-        #[cfg(all(unix, feature = "std", not(miri)))]
-        if child_status == libafl_bolts::os::SIGNAL_RECURSION_EXIT {
+        #[cfg(all(unix, not(miri)))]
+        if child_exit == ChildExit::Code(libafl_bolts::os::SIGNAL_RECURSION_EXIT) {
             return Err(Error::illegal_state(
                 "The fuzzer crashed inside a crash handler; this is likely a bug in the fuzzer or libafl.",
             ));
@@ -550,17 +716,33 @@ where
 
         if !staterestorer.has_content() {
             #[cfg(unix)]
-            if child_status == libc::SIGKILL {
+            if child_exit == ChildExit::Signal(libc::SIGKILL) {
                 return Err(Error::illegal_state(
                     "Target received SIGKILL and could not save state to restart (possible OOM or external kill).",
                 ));
             }
             return Err(Error::illegal_state(format!(
-                "Fuzzer-respawner: storing state in crashed fuzzer instance did not work (child exited with: {child_status})."
+                "Fuzzer-respawner: storing state in crashed fuzzer instance did not work (child exited with: {child_exit:?})."
             )));
         }
 
         ctr = ctr.wrapping_add(1);
+    }
+}
+
+impl NopEventManager {
+    /// Wrap this event manager in a [`RestartingMgr`] backed by a fresh [`StdShMemProvider`].
+    pub fn restarting(self) -> Result<RestartingMgr<Self, StdShMemProvider>, Error> {
+        Ok(self.restarting_with(StdShMemProvider::new()?))
+    }
+
+    /// Wrap this event manager in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+    #[must_use]
+    pub fn restarting_with<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+        RestartingMgr::builder()
+            .inner(self)
+            .shmem_provider(shmem_provider)
+            .build()
     }
 }
 
@@ -572,7 +754,10 @@ impl Restorable for NopEventManager {
     }
 }
 
-impl<I, S> LaunchableEventManager<I, S> for NopEventManager {
+// `NopEventManager` never transports inputs, so its launcher input type is pinned to `NopInput`.
+// Otherwise `I` would be unconstrained and `Launcher::launch` would need a turbofish. The
+// handed-out manager still implements `EventFirer<I, S>` for every `I`, so any fuzzer can use it.
+impl<S> LaunchableEventManager<NopInput, S> for NopEventManager {
     type Manager = Self;
 
     fn build_client(
@@ -584,7 +769,7 @@ impl<I, S> LaunchableEventManager<I, S> for NopEventManager {
     }
 }
 
-impl<I, S> RestartableEventManager<I, S> for NopEventManager {
+impl<S> RestartableEventManager<NopInput, S> for NopEventManager {
     fn build_restarting_client(self, _restart_state: Option<()>) -> Result<Self::Manager, Error> {
         Ok(self)
     }

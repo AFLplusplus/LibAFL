@@ -299,7 +299,45 @@ impl Launcher<'_> {
             }
         }
     }
+}
 
+struct SpawnGuard<T, F: FnOnce(&mut alloc::vec::Vec<T>)> {
+    items: alloc::vec::Vec<T>,
+    on_drop: Option<F>,
+}
+
+impl<T, F: FnOnce(&mut alloc::vec::Vec<T>)> SpawnGuard<T, F> {
+    fn new(capacity: usize, on_drop: F) -> Self {
+        Self {
+            items: alloc::vec::Vec::with_capacity(capacity),
+            on_drop: Some(on_drop),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        self.items.push(item);
+    }
+
+    #[cfg(unix)]
+    fn disarm(&mut self) {
+        self.on_drop = None;
+    }
+
+    fn into_inner(mut self) -> alloc::vec::Vec<T> {
+        self.on_drop = None;
+        core::mem::take(&mut self.items)
+    }
+}
+
+impl<T, F: FnOnce(&mut alloc::vec::Vec<T>)> Drop for SpawnGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop(&mut self.items);
+        }
+    }
+}
+
+impl Launcher<'_> {
     #[cfg(unix)]
     fn launch_fork<B, CF, I, S>(self, mut backend: B, run_client: CF) -> Result<(), Error>
     where
@@ -310,8 +348,12 @@ impl Launcher<'_> {
         let clients = self.selected_clients()?;
         let expected_clients = NonZeroUsize::try_from(clients.len())
             .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
-        let (opened_stdout, opened_stderr) = self.open_output_files()?;
         let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
+        let (opened_stdout, opened_stderr) = if debug_output {
+            (None, None)
+        } else {
+            self.open_output_files()?
+        };
         let spawn_broker = backend.spawns_broker();
 
         log::info!(
@@ -320,15 +362,15 @@ impl Launcher<'_> {
         );
         backend.prepare_launch()?;
 
-        let mut handles = alloc::vec::Vec::with_capacity(clients.len());
+        let mut handles = SpawnGuard::new(clients.len(), |pids| Self::wait_for_pids(pids, true));
         for client_description in clients {
             backend.pre_fork()?;
             // SAFETY: Callers invoke `Launcher::launch` before spawning worker threads, and
             // `backend.pre_fork`/`post_fork` coordinate shared-memory state across the fork.
             match unsafe { fork() }? {
                 ForkResult::Parent(child) => {
-                    backend.post_fork(false)?;
                     handles.push(child.pid);
+                    backend.post_fork(false)?;
                     log::info!(
                         "Child spawned with id {} on core {:?}",
                         client_description.id(),
@@ -336,6 +378,8 @@ impl Launcher<'_> {
                     );
                 }
                 ForkResult::Child => {
+                    // Disarm immediately so the child never signals earlier siblings on exit.
+                    handles.disarm();
                     backend.post_fork(true)?;
                     thread::sleep(Duration::from_millis(
                         client_description.id() as u64 * self.launch_delay,
@@ -344,12 +388,15 @@ impl Launcher<'_> {
                     if !debug_output {
                         Self::redirect_stdio(opened_stdout.as_ref(), opened_stderr.as_ref())?;
                     }
+                    drop((opened_stdout, opened_stderr));
                     let (state, mgr) =
                         backend.build_client(&client_description, SpawnMode::Fork)?;
                     return run_client(state, mgr, client_description);
                 }
             }
         }
+        drop((opened_stdout, opened_stderr));
+        let handles = handles.into_inner();
 
         let broker_res = if spawn_broker {
             Self::run_broker_and_log(backend, expected_clients)
@@ -400,11 +447,13 @@ impl Launcher<'_> {
 
         backend.prepare_launch()?;
 
-        let mut handles = alloc::vec::Vec::with_capacity(clients.len());
-        for client_description in clients {
-            thread::sleep(Duration::from_millis(
-                client_description.id() as u64 * self.launch_delay,
-            ));
+        let mut handles = SpawnGuard::new(clients.len(), |children| {
+            Self::wait_for_child_processes(children, true);
+        });
+        for (idx, client_description) in clients.into_iter().enumerate() {
+            if idx > 0 && self.launch_delay > 0 {
+                thread::sleep(Duration::from_millis(self.launch_delay));
+            }
             let mut cmd = startable_self()?;
             cmd.env(AFL_LAUNCHER_CLIENT, client_description.to_safe_string());
             if !debug_output {
@@ -425,6 +474,9 @@ impl Launcher<'_> {
             }
             handles.push(cmd.spawn()?);
         }
+        #[cfg(unix)]
+        drop((opened_stdout, opened_stderr));
+        let mut handles = handles.into_inner();
 
         let broker_res = if spawn_broker {
             Self::run_broker_and_log(backend, expected_clients)
@@ -439,9 +491,11 @@ impl Launcher<'_> {
     fn wait_for_pids(handles: &[libc::pid_t], kill_children: bool) {
         if kill_children {
             for &pid in handles {
+                // Send SIGTERM (not SIGINT) so RestartingMgr supervisors forward shutdown to their
+                // active child instead of ignoring it via SIGINT = SIG_IGN.
                 // SAFETY: `pid` is a direct child process spawned by this launcher.
                 unsafe {
-                    libc::kill(pid, libc::SIGINT);
+                    libc::kill(pid, libc::SIGTERM);
                 }
             }
             for &pid in handles {
@@ -467,6 +521,25 @@ impl Launcher<'_> {
 
     fn wait_for_child_processes(handles: &mut [Child], kill_children: bool) {
         if kill_children {
+            #[cfg(unix)]
+            {
+                for handle in &*handles {
+                    if let Ok(pid) = i32::try_from(handle.id()) {
+                        // Send SIGTERM first so RestartingMgr supervisors cleanly shut down and
+                        // reap their grandchildren rather than being SIGKILLed and orphaning them.
+                        // SAFETY: `pid` is a direct child process spawned by this launcher.
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                    }
+                }
+                for handle in &mut *handles {
+                    if let Err(err) = handle.wait() {
+                        log::debug!("Failed to wait on child process {}: {err}", handle.id());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
             for handle in &mut *handles {
                 if let Err(err) = handle.kill() {
                     log::debug!("Failed to kill child process {}: {err}", handle.id());

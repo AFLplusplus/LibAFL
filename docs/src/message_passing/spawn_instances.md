@@ -52,7 +52,7 @@ Advanced use-cases:
 1. To connect multiple nodes together via TCP, you can use `remote_broker_addr` on `LlmpEventManager::builder()`. this requires the `llmp_bind_public` compile-time feature for `LibAFL`.
 2. To use multiple launchers for individual configurations, you can set `spawn_broker` to `false` on `LlmpEventManager::builder()` on all instances but one.
 3. Launcher will not select the cores automatically, so you need to specify the `cores` that you want.
-4. On `Unix`, you can choose between a forking and non-forking version of Launcher via `.spawn_mode(SpawnMode::from_fork(...))` (with the `fork` feature in LibAFL). Some targets may not like forking, but it is faster than restarting processes from scratch. Windows will never fork.
+4. On `Unix`, you can choose between a forking and non-forking version of Launcher via `.spawn_mode(SpawnMode::from_fork(...))`. Some targets may not like forking, but it is faster than restarting processes from scratch. Windows will never fork.
 5. For simple debugging, first set the `LIBAFL_DEBUG_OUTPUT` env variable to see if a child process printed anything.
 6. For further debugging of fuzzer failures, it may make sense to replace `Launcher` temporarily with a [`SimpleEventManager`](https://docs.rs/libafl/latest/libafl/events/simple/struct.SimpleEventManager.html#method.new) and call your harness fn (`run_client(None, mgr, 0);`) directly, so that fuzzing runs in the same thread and is easier to debug, before moving back to `Launcher` after the bugfix.
 

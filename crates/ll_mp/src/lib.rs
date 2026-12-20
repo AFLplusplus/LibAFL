@@ -2394,8 +2394,11 @@ where
         }
     }
 
-    /// Describe this [`LlmpClient`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Snapshot this [`LlmpSender`]'s descriptor without transferring ownership.
+    ///
+    /// Unlike [`Self::describe`], this leaves the live sender responsible for releasing its shared
+    /// memory on normal [`Drop`], making it suitable for periodic OOM-recovery checkpoints.
+    pub fn snapshot_description(&self) -> Result<LlmpDescription, Error> {
         #[cfg(feature = "std")]
         if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
             return Err(Error::illegal_state(
@@ -2408,13 +2411,19 @@ where
         } else {
             Some(unsafe { map.msg_to_offset(self.last_msg_sent) }?)
         };
-        self.handed_off.set(true);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
             #[cfg(feature = "std")]
             anchor: None,
         })
+    }
+
+    /// Describe this [`LlmpClient`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
+    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+        let desc = self.snapshot_description()?;
+        self.handed_off.set(true);
+        Ok(desc)
     }
 }
 
@@ -3030,11 +3039,11 @@ where
         Ok(())
     }
 
-    /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`].
+    /// Snapshot this [`LlmpReceiver`]'s descriptor without transferring its page join slot.
     ///
-    /// Transfers this receiver's join slot on the current page to the future restored receiver,
-    /// so this receiver will not decrement the current page's receiver count on drop or EOP.
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Unlike [`Self::describe`], this keeps `leave_on_drop` enabled so a live receiver continues
+    /// to release its join slot on EOP transitions and clean drops.
+    pub fn snapshot_description(&self) -> Result<LlmpDescription, Error> {
         let map = &self.current_recv_shmem;
         let last_message_offset = if self.last_msg_recvd.is_null() {
             None
@@ -3043,13 +3052,22 @@ where
         };
         #[cfg(feature = "std")]
         let anchor = self.anchor_description();
-        self.mode.set_leave_on_drop(false);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
             #[cfg(feature = "std")]
             anchor,
         })
+    }
+
+    /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`].
+    ///
+    /// Transfers this receiver's join slot on the current page to the future restored receiver,
+    /// so this receiver will not decrement the current page's receiver count on drop or EOP.
+    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+        let desc = self.snapshot_description()?;
+        self.mode.set_leave_on_drop(false);
+        Ok(desc)
     }
 }
 
@@ -5533,6 +5551,15 @@ where
                 .inspect_err(|_| self.receiver.mode.set_leave_on_drop(prev_leave))?;
         }
         Ok(())
+    }
+
+    /// Snapshot this client's descriptor without transferring sender/receiver ownership.
+    ///
+    /// Suitable for periodic OOM-recovery checkpoints on a live client.
+    pub fn snapshot_description(&self) -> Result<LlmpClientDescription, Error> {
+        let receiver = self.receiver.snapshot_description()?;
+        let sender = self.sender.snapshot_description()?;
+        Ok(LlmpClientDescription { sender, receiver })
     }
 
     /// Describe this client in a way that it can be recreated, for example after crash

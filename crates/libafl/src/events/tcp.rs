@@ -9,9 +9,12 @@ use std::{
     thread,
 };
 
-use libafl_bolts::ClientId;
 #[cfg(feature = "tcp_compression")]
 use libafl_bolts::compress::GzipCompressor;
+use libafl_bolts::{
+    ClientId,
+    shmem::{ShMemProvider, StdShMemProvider},
+};
 use libafl_core::IP_LOCALHOST;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -573,21 +576,26 @@ impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
         self
     }
 
+    /// Wrap this builder in a [`RestartingMgr`] backed by a fresh [`StdShMemProvider`].
+    pub fn restarting(self) -> Result<RestartingMgr<Self, StdShMemProvider>, Error> {
+        Ok(self.restarting_with(StdShMemProvider::new()?))
+    }
+
     /// Wrap this builder in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
     #[must_use]
-    pub fn restarting<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+    pub fn restarting_with<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
         RestartingMgr::builder()
             .inner(self)
             .shmem_provider(shmem_provider)
             .build()
     }
 
-    /// Create a manager connected to `addr` with the given `client_id`.
+    /// Create a manager connected to `addr` with the given `client_id`, using this builder's
+    /// hooks, configuration, and throttle.
     pub fn build_from_client<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         client_id: ClientId,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
         let mut tcp = connect_with_retry(addr)?;
 
@@ -608,32 +616,30 @@ impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
             client_id,
             #[cfg(feature = "tcp_compression")]
             compressor: GzipCompressor::new(),
-            configuration,
+            configuration: self.configuration,
             phantom: PhantomData,
         };
 
         Ok(mgr)
     }
 
-    /// Create a TCP event manager connected to localhost on `port`.
+    /// Create a TCP event manager connected to localhost on the configured `broker_port`.
     pub fn build_on_port<I, S>(
         self,
-        port: u16,
         client_id: ClientId,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        self.build_from_client(&(IP_LOCALHOST, port), client_id, configuration)
+        let port = self.broker_port;
+        self.build_from_client(&(IP_LOCALHOST, port), client_id)
     }
 
     /// Create a TCP event manager reading its previous `ClientId` from `env_name`.
-    pub fn build_existing_from_env<A: ToSocketAddrs, I, S>(
+    pub fn build_existing_client_from_env<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         env_name: &str,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
         let this_id = ClientId(str::parse::<u32>(&env::var(env_name)?)?);
-        self.build_from_client(addr, this_id, configuration)
+        self.build_from_client(addr, this_id)
     }
 }
 
@@ -681,7 +687,9 @@ impl<EMH, I, S> Restorable for TcpEventManager<EMH, I, S> {
         Ok(self.client_id)
     }
 
-    fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+    fn initial_oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        // `ClientId` is immutable for the lifetime of the client, so seed it once at startup
+        // without re-serializing on every `fire()`.
         Ok(Some(self.client_id))
     }
 }
@@ -945,9 +953,7 @@ where
         _client: &ClientDescription,
         _spawn_mode: SpawnMode,
     ) -> Result<(Option<S>, Self::Manager), Error> {
-        let port = self.broker_port;
-        let cfg = self.configuration;
-        Ok((None, self.build_on_port(port, UNDEFINED_CLIENT_ID, cfg)?))
+        Ok((None, self.build_on_port(UNDEFINED_CLIENT_ID)?))
     }
 
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
@@ -971,9 +977,7 @@ where
         self,
         restart_state: Option<ClientId>,
     ) -> Result<Self::Manager, Error> {
-        let port = self.broker_port;
-        let cfg = self.configuration;
-        self.build_on_port(port, restart_state.unwrap_or(UNDEFINED_CLIENT_ID), cfg)
+        self.build_on_port(restart_state.unwrap_or(UNDEFINED_CLIENT_ID))
     }
 
     fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {

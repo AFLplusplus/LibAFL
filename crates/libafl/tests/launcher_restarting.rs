@@ -24,7 +24,9 @@ mod unix_suite {
             EventRestarter, HasEventManagerId, Launcher, LlmpEventManager, NopEventManager,
             ProgressReporter, SendExiting, ShouldSaveState, SimpleEventManager, SpawnMode,
         },
-        executors::{ExitKind, ForkserverExecutor, InProcessExecutor, forkserver::FORKSRV_FD},
+        executors::{
+            Executor, ExitKind, ForkserverExecutor, InProcessExecutor, forkserver::FORKSRV_FD,
+        },
         feedbacks::{ConstFeedback, CrashFeedback, MaxMapFeedback, TimeoutFeedback},
         fuzzer::{Fuzzer, StdFuzzer},
         inputs::BytesInput,
@@ -300,9 +302,9 @@ mod unix_suite {
             .overcommit(2)
             .launch_delay(1)
             .build()
-            .launch::<_, _, BytesInput, NopState<BytesInput>>(
+            .launch(
                 NopEventManager::new(),
-                |state, mut mgr, desc| {
+                |state: Option<NopState<BytesInput>>, mut mgr, desc| {
                     assert!(state.is_none());
                     fs::write(
                         dir.join(format!("nop_{}.done", desc.id())),
@@ -320,9 +322,9 @@ mod unix_suite {
         let dir = read_env_path();
         let mon_log = dir.join("monitor.log");
         let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
-        let sp = StdShMemProvider::new().expect("shmem provider");
         match SimpleEventManager::new(mon)
-            .restarting(sp)
+            .restarting()
+            .expect("shmem provider")
             .state_restorer_size(TEST_RESTORER_BYTES)
             .launch()
         {
@@ -422,7 +424,7 @@ mod unix_suite {
                 if mgr.is_main() {
                     let mut st = state.unwrap_or_else(make_initial_state);
                     let sec_done = dir.join("sec.done");
-                    for _ in 0..400 {
+                    for _ in 0..2_000 {
                         if let Some((_ev, _new)) = mgr.try_receive(&mut st)? {
                             // Drain incoming events from the secondary node.
                         }
@@ -577,14 +579,14 @@ mod unix_suite {
         let port = read_env_port(PORT_ENV);
         let mon_log = dir.join("monitor.log");
         let mon = SimpleMonitor::new(move |msg| append_line(&mon_log, msg));
-        let sp = StdShMemProvider::new().expect("shmem provider");
         let spawn_broker = role == "broker";
         let res = TcpEventManager::builder()
             .configuration(EventConfig::from_name("tcp"))
             .monitor(mon)
             .broker_port(port)
             .spawn_broker(spawn_broker)
-            .restarting(sp)
+            .restarting()
+            .expect("shmem provider")
             .state_restorer_size(TEST_RESTORER_BYTES)
             .launch();
         match res {
@@ -665,6 +667,158 @@ mod unix_suite {
         );
     }
 
+    fn scenario_llmp_oom_progress_sigkill() {
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let mon_path = dir.join("monitor.log");
+        let monitor = SimpleMonitor::new(move |m| append_line(&mon_path, m));
+        let shmem_provider = StdShMemProvider::new().expect("shmem provider");
+        let backend = LlmpEventManager::builder()
+            .shmem_provider(shmem_provider)
+            .monitor(monitor)
+            .broker_port(port)
+            .restarting()
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(2 * 1024 * 1024);
+
+        let cores = Cores::from_cmdline("0").expect("cores");
+        let res = Launcher::builder()
+            .cores(&cores)
+            .launch_delay(5)
+            .build()
+            .launch(backend, |state, mut mgr, desc| {
+                let had_state = state.is_some();
+                let mut st = state.unwrap_or_else(make_initial_state);
+                let stage1 = dir.join(format!("client_{}.sigkill", desc.id()));
+                let stage2 = dir.join(format!("client_{}.crash", desc.id()));
+                let stage3 = dir.join(format!("client_{}.timeout", desc.id()));
+
+                if !stage1.exists() {
+                    // Stage 1: send Heartbeat via ProgressReporter before abrupt SIGKILL;
+                    // RestartingEventManager must refresh the OOM token so respawn reattaches.
+                    mgr.report_progress(&mut st)?;
+                    fs::write(&stage1, "1").expect("write stage1");
+                    // SAFETY: Terminates only this child process to simulate an abrupt OOM SIGKILL.
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGKILL);
+                    }
+                    unreachable!();
+                }
+
+                if !stage2.exists() {
+                    assert!(
+                        !had_state,
+                        "SIGKILL recovery should respawn with state = None"
+                    );
+                    *st.executions_mut() += 41;
+                    mgr.report_progress(&mut st)?;
+                    fs::write(&stage2, "1").expect("write stage2");
+                    // Stage 2: real in-process crash under OOMSafeOnRestart must overwrite the OOM
+                    // token with the full serialized state.
+                    let mut fuzzer =
+                        StdFuzzer::new(QueueScheduler::new(), (), CrashFeedback::new());
+                    let mut harness = |_input: &BytesInput| -> ExitKind { std::process::abort() };
+                    let mut executor = InProcessExecutor::builder()
+                        .harness(&mut harness)
+                        .observers(tuple_list!())
+                        .fuzzer(&mut fuzzer)
+                        .state(&mut st)
+                        .event_mgr(&mut mgr)
+                        .timeout(Duration::from_secs(2))
+                        .build()?;
+                    let _ = executor.run_target(
+                        &mut fuzzer,
+                        &mut st,
+                        &mut mgr,
+                        &BytesInput::from(vec![0xAA]),
+                    );
+                    unreachable!();
+                }
+
+                if !stage3.exists() {
+                    assert!(
+                        had_state,
+                        "in-process crash under OOMSafeOnRestart must restore full state"
+                    );
+                    assert!(
+                        *st.executions() >= 41 && st.solutions().count() >= 1,
+                        "post-crash state must preserve executions and crash solution"
+                    );
+                    *st.executions_mut() += 100;
+                    fs::write(&stage3, "1").expect("write stage3");
+                    // Stage 3: real in-process timeout under OOMSafeOnRestart must also persist full state.
+                    let mut fuzzer =
+                        StdFuzzer::new(QueueScheduler::new(), (), TimeoutFeedback::new());
+                    let mut harness = |_input: &BytesInput| -> ExitKind {
+                        loop {
+                            core::hint::spin_loop();
+                        }
+                    };
+                    let mut executor = InProcessExecutor::builder()
+                        .harness(&mut harness)
+                        .observers(tuple_list!())
+                        .fuzzer(&mut fuzzer)
+                        .state(&mut st)
+                        .event_mgr(&mut mgr)
+                        .timeout(Duration::from_millis(100))
+                        .build()?;
+                    let _ = executor.run_target(
+                        &mut fuzzer,
+                        &mut st,
+                        &mut mgr,
+                        &BytesInput::from(vec![0xBB]),
+                    );
+                    unreachable!();
+                }
+
+                assert!(
+                    had_state,
+                    "in-process timeout under OOMSafeOnRestart must restore full state"
+                );
+                assert!(
+                    *st.executions() >= 141 && st.solutions().count() >= 2,
+                    "post-timeout state must preserve executions and both solutions"
+                );
+                mgr.report_progress(&mut st)?;
+                fs::write(dir.join("client.done"), "ok").expect("write done");
+                mgr.send_exiting()?;
+                Ok(())
+            });
+        match res {
+            Ok(()) | Err(Error::ShuttingDown) => {}
+            Err(err) => panic!("llmp_oom_progress_sigkill failed: {err:?}"),
+        }
+    }
+
+    fn scenario_launcher_broker_err_cleanup() {
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        // Hold the broker port open so `run_broker` fails immediately after spawning children.
+        let _occupied = TcpListener::bind(("127.0.0.1", port)).expect("occupy broker port");
+        let shmem_provider = StdShMemProvider::new().expect("shmem provider");
+        let backend = LlmpEventManager::builder()
+            .shmem_provider(shmem_provider)
+            .monitor(NopMonitor::new())
+            .broker_port(port)
+            .restarting()
+            .state_restorer_size(2 * 1024 * 1024);
+
+        let cores = Cores::from_cmdline("0").expect("cores");
+        let res = Launcher::builder()
+            .cores(&cores)
+            .launch_delay(20)
+            .build()
+            .launch(backend, |_: Option<TestState>, _mgr, _desc| {
+                thread::sleep(Duration::from_secs(30));
+                Ok(())
+            });
+        assert!(
+            res.is_err(),
+            "Launcher::launch should return an error when broker port is already in use"
+        );
+        fs::write(dir.join("broker_err.done"), "ok").expect("write marker");
+    }
+
     struct ScenarioCase {
         name: &'static str,
         ports: u8,
@@ -738,7 +892,9 @@ mod unix_suite {
                     FaultKind::SigKill,
                     false,
                 ),
-                "llmp_standalone" => scenario_llmp_standalone(),
+                "llmp_oom_progress_sigkill" => scenario_llmp_oom_progress_sigkill(),
+                "launcher_broker_err_cleanup" => scenario_launcher_broker_err_cleanup(),
+                "llmp_standalone_broker" | "llmp_standalone_client" => scenario_llmp_standalone(),
                 "centralized_multicore_crash" => scenario_centralized_multicore_crash(),
                 "forkserver_target" => scenario_forkserver_target(),
                 "forkserver_multicore" => scenario_forkserver_multicore(),
@@ -776,6 +932,12 @@ mod unix_suite {
             ScenarioCase::new("llmp_save_state_never", 1, &["client_1.done"]),
             ScenarioCase::new("llmp_oom_safe_sigkill", 1, &["client_1.done"]),
             ScenarioCase::new(
+                "llmp_oom_progress_sigkill",
+                1,
+                &["client.done", "monitor.log"],
+            ),
+            ScenarioCase::new("launcher_broker_err_cleanup", 1, &["broker_err.done"]),
+            ScenarioCase::new(
                 "centralized_multicore_crash",
                 2,
                 &["main.done", "sec.done", "monitor.log"],
@@ -800,9 +962,9 @@ mod unix_suite {
         // Standalone LlmpEventManager broker (outside RestartingMgr) + standalone crashing client.
         let d = TempDirGuard::new("llmp_standalone");
         let port = free_port();
-        let mut broker = spawn_scenario("llmp_standalone", d.path(), Some(port), None);
+        let mut broker = spawn_scenario("llmp_standalone_broker", d.path(), Some(port), None);
         thread::sleep(Duration::from_millis(150));
-        run_and_wait("llmp_standalone", d.path(), Some(port), None);
+        run_and_wait("llmp_standalone_client", d.path(), Some(port), None);
         let bstatus = broker
             .wait_timeout(SCENARIO_TIMEOUT)
             .expect("wait broker")

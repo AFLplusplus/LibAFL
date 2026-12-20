@@ -422,7 +422,7 @@ pub extern "C" fn libafl_main() {
             .configuration(EventConfig::from_name("default"))
             .monitor(monitor)
             .broker_port(broker_port)
-            .restarting(shmem_provider);
+            .restarting_with(shmem_provider);
 
         let builder = Launcher::builder().cores(&cores).overcommit(opt.overcommit);
 
