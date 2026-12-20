@@ -82,6 +82,7 @@ mod unix_restart {
             unsafe {
                 libafl_bolts::serdeany::RegistryBuilder::register::<SchedulerTestcaseMetadata>();
                 libafl_bolts::serdeany::RegistryBuilder::register::<MapIndexesMetadata>();
+                libafl_bolts::serdeany::RegistryBuilder::register::<libafl::executors::ExitKind>();
             }
         }
     }
@@ -317,6 +318,227 @@ mod unix_restart {
         }
     }
 
+    fn run_inprocess_crash_and_timeout_roundtrip() {
+        use core::time::Duration;
+
+        use libafl::{
+            StdFuzzer,
+            events::{SimpleEventManager, SimpleRestartingEventManager},
+            executors::{Executor, ExitKind, InProcessExecutor},
+            feedbacks::{CrashFeedback, TimeoutFeedback},
+            monitors::NopMonitor,
+            schedulers::QueueScheduler,
+        };
+        use libafl_bolts::tuples::tuple_list;
+
+        type RestoredTuple = (
+            Option<TestState>,
+            (
+                Duration,
+                hashbrown::HashMap<libafl_bolts::ClientId, libafl::monitors::stats::ClientStats>,
+            ),
+        );
+
+        let root = TempDirGuard::new("meta_inproc_crash_timeout");
+        let corpus_dir = root.path().join("corpus");
+        let solutions_dir = root.path().join("solutions");
+        let mut shmem_provider = StdShMemProvider::new().expect("shmem provider");
+        let shmem = shmem_provider
+            .new_shmem(FORK_SHMEM_BYTES)
+            .expect("alloc shmem");
+        let mut restorer = StateRestorer::<StdShMem, StdShMemProvider>::new(shmem);
+
+        // Child 1: trigger a real in-process crash (SIGABRT) with offloaded + dirty corpus entries
+        // and default-offloaded OnDiskCorpus solutions.
+        shmem_provider.pre_fork().expect("pre_fork crash");
+        match unsafe { fork() }.expect("fork crash") {
+            ForkResult::Child => run_in_forked_child(|| {
+                shmem_provider.post_fork(true).expect("post_fork crash");
+                let mut corpus = CachedOnDiskCorpus::<BytesInput>::with_meta_format(
+                    &corpus_dir,
+                    2,
+                    Some(OnDiskMetadataFormat::Postcard),
+                )
+                .unwrap()
+                .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
+                .unwrap();
+                let id0 = corpus
+                    .add(make_testcase(1, 10, make_indexes(0, 16)))
+                    .unwrap();
+                let id1 = corpus
+                    .add(make_testcase(2, 20, make_indexes(1, 16)))
+                    .unwrap();
+                assert!(
+                    corpus
+                        .inner()
+                        .get(id0)
+                        .unwrap()
+                        .borrow()
+                        .is_metadata_offloaded()
+                );
+                // Leave `id1` dirty in RAM before the crash.
+                corpus
+                    .testcase_mut(id1)
+                    .unwrap()
+                    .metadata_mut::<SchedulerTestcaseMetadata>()
+                    .unwrap()
+                    .set_depth(222);
+
+                let solutions = OnDiskCorpus::<BytesInput>::with_meta_format(
+                    &solutions_dir,
+                    OnDiskMetadataFormat::Postcard,
+                )
+                .unwrap();
+                let mut state = StdState::new(
+                    StdRand::with_seed(TEST_SEED),
+                    corpus,
+                    solutions,
+                    &mut (),
+                    &mut (),
+                )
+                .unwrap();
+                let mut mgr = SimpleRestartingEventManager::new(
+                    SimpleEventManager::new(NopMonitor::new()),
+                    restorer,
+                );
+                let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), CrashFeedback::new());
+                let mut harness = |_input: &BytesInput| -> ExitKind { std::process::abort() };
+                let mut executor = InProcessExecutor::builder()
+                    .harness(&mut harness)
+                    .observers(tuple_list!())
+                    .fuzzer(&mut fuzzer)
+                    .state(&mut state)
+                    .event_mgr(&mut mgr)
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap();
+                let _ = executor.run_target(
+                    &mut fuzzer,
+                    &mut state,
+                    &mut mgr,
+                    &BytesInput::from(vec![0xAA]),
+                );
+            }),
+            ForkResult::Parent(child) => {
+                shmem_provider.post_fork(false).expect("post_fork crash");
+                let status = wait_child(child.pid);
+                assert!(libc::WIFEXITED(status), "crash child status={status}");
+                assert_eq!(libc::WEXITSTATUS(status), 128 + libc::SIGABRT);
+            }
+        }
+
+        // Child 2: restore post-crash state, verify dirty + offloaded metadata and solution, then
+        // trigger a real in-process timeout (SIGALRM).
+        shmem_provider.pre_fork().expect("pre_fork timeout");
+        match unsafe { fork() }.expect("fork timeout") {
+            ForkResult::Child => run_in_forked_child(|| {
+                shmem_provider.post_fork(true).expect("post_fork timeout");
+                let mut state = restorer
+                    .restore::<RestoredTuple>()
+                    .expect("restore post-crash")
+                    .expect("some post-crash envelope")
+                    .0
+                    .expect("some post-crash state");
+                assert_eq!(state.solutions().count(), 1);
+                let id0 = state.corpus().nth(0);
+                let id1 = state.corpus().nth(1);
+                assert_eq!(
+                    state
+                        .corpus()
+                        .testcase(id1)
+                        .unwrap()
+                        .metadata::<SchedulerTestcaseMetadata>()
+                        .unwrap()
+                        .depth(),
+                    222
+                );
+                assert_eq!(
+                    state
+                        .corpus()
+                        .testcase(id0)
+                        .unwrap()
+                        .metadata::<SchedulerTestcaseMetadata>()
+                        .unwrap()
+                        .depth(),
+                    10
+                );
+                // Mutate `id0` before timing out to verify dirty preservation across timeouts too.
+                state
+                    .corpus()
+                    .testcase_mut(id0)
+                    .unwrap()
+                    .metadata_mut::<SchedulerTestcaseMetadata>()
+                    .unwrap()
+                    .set_depth(111);
+
+                restorer.reset();
+                let mut mgr = SimpleRestartingEventManager::new(
+                    SimpleEventManager::new(NopMonitor::new()),
+                    restorer,
+                );
+                let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), TimeoutFeedback::new());
+                let mut harness = |_input: &BytesInput| -> ExitKind {
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                };
+                let mut executor = InProcessExecutor::builder()
+                    .harness(&mut harness)
+                    .observers(tuple_list!())
+                    .fuzzer(&mut fuzzer)
+                    .state(&mut state)
+                    .event_mgr(&mut mgr)
+                    .timeout(Duration::from_millis(100))
+                    .build()
+                    .unwrap();
+                let _ = executor.run_target(
+                    &mut fuzzer,
+                    &mut state,
+                    &mut mgr,
+                    &BytesInput::from(vec![0xBB]),
+                );
+            }),
+            ForkResult::Parent(child) => {
+                shmem_provider.post_fork(false).expect("post_fork timeout");
+                let status = wait_child(child.pid);
+                assert!(libc::WIFEXITED(status), "timeout child status={status}");
+                assert_eq!(libc::WEXITSTATUS(status), 55);
+            }
+        }
+
+        // Verify post-timeout restored state preserved both solutions and both dirty mutations.
+        let state = restorer
+            .restore::<RestoredTuple>()
+            .expect("restore post-timeout")
+            .expect("some post-timeout envelope")
+            .0
+            .expect("some post-timeout state");
+        assert_eq!(state.solutions().count(), 2);
+        let id0 = state.corpus().nth(0);
+        let id1 = state.corpus().nth(1);
+        assert_eq!(
+            state
+                .corpus()
+                .testcase(id0)
+                .unwrap()
+                .metadata::<SchedulerTestcaseMetadata>()
+                .unwrap()
+                .depth(),
+            111
+        );
+        assert_eq!(
+            state
+                .corpus()
+                .testcase(id1)
+                .unwrap()
+                .metadata::<SchedulerTestcaseMetadata>()
+                .unwrap()
+                .depth(),
+            222
+        );
+        restorer.reset();
+    }
+
     pub fn run() {
         ensure_test_metadata_registered();
         match env::var(ROLE_ENV).as_deref() {
@@ -396,6 +618,7 @@ mod unix_restart {
         );
 
         restorer.reset();
+        run_inprocess_crash_and_timeout_roundtrip();
         println!("corpus_metadata_offload_fork: ok");
     }
 }

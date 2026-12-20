@@ -366,9 +366,23 @@ impl<I> OnDiskCorpus<I> {
         Ok(self)
     }
 
+    /// Returns the configured maximum number of resident [`Testcase`] metadata maps, if bounded.
+    #[must_use]
+    #[inline]
+    pub const fn metadata_cache_max_len(&self) -> Option<NonZeroUsize> {
+        self.inner.metadata_cache_max_len()
+    }
+
     /// Flushes all dirty in-memory [`Testcase`] metadata maps to disk without evicting them.
     pub fn flush_metadata(&self) -> Result<(), Error> {
         self.inner.flush_metadata()
+    }
+
+    /// Flushes and evicts all unborrowed resident [`Testcase`] metadata maps to disk.
+    ///
+    /// Does nothing when metadata offloading is disabled (`metadata_cache_max_len` is `None`).
+    pub fn evict_all_metadata(&self) -> Result<(), Error> {
+        self.inner.evict_all_metadata()
     }
 
     /// Path to the corpus directory associated with this corpus

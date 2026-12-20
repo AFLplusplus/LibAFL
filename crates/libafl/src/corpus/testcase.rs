@@ -1,19 +1,23 @@
 //! The [`Testcase`] is a struct embedded in each [`Corpus`].
 //! It will contain a respective input, and metadata.
 
-use alloc::string::String;
 #[cfg(feature = "track_hit_feedbacks")]
 use alloc::{borrow::Cow, vec::Vec};
+use alloc::{boxed::Box, string::String};
 #[cfg(feature = "std")]
 use core::cell::Cell;
 use core::{
+    any::type_name,
     cell::{Ref, RefMut},
     time::Duration,
 };
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
-use libafl_bolts::{HasLen, serdeany::SerdeAnyMap};
+use libafl_bolts::{
+    HasLen,
+    serdeany::{SerdeAny, SerdeAnyMap},
+};
 use serde::{Deserialize, Serialize};
 
 use super::Corpus;
@@ -100,32 +104,86 @@ pub struct Testcase<I> {
     hit_objectives: Vec<Cow<'static, str>>,
 }
 
-impl<I> HasMetadata for Testcase<I> {
-    /// Get all the metadata into an [`hashbrown::HashMap`]
+impl<I> Testcase<I> {
     #[inline]
-    fn metadata_map(&self) -> &SerdeAnyMap {
+    fn assert_metadata_resident(&self, action: &str) {
         #[cfg(feature = "std")]
         assert_ne!(
             self.metadata_state,
             MetadataState::Offloaded,
-            "Testcase metadata accessed while offloaded; load it through the owning Corpus first"
+            "Testcase metadata {action} while offloaded; load it through the owning Corpus first"
         );
+        #[cfg(not(feature = "std"))]
+        let _ = action;
+    }
+
+    #[inline]
+    fn mark_metadata_dirty(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            self.metadata_state = MetadataState::Dirty;
+        }
+    }
+}
+
+impl<I> HasMetadata for Testcase<I> {
+    /// Get all the metadata into an [`hashbrown::HashMap`]
+    #[inline]
+    fn metadata_map(&self) -> &SerdeAnyMap {
+        self.assert_metadata_resident("accessed");
         &self.metadata
     }
 
     /// Get all the metadata into an [`hashbrown::HashMap`] (mutable)
     #[inline]
     fn metadata_map_mut(&mut self) -> &mut SerdeAnyMap {
+        self.assert_metadata_resident("mutated");
+        self.mark_metadata_dirty();
+        &mut self.metadata
+    }
+
+    /// Add a metadata to the metadata map without marking clean metadata dirty on duplicate error.
+    #[inline]
+    fn try_add_metadata<M>(&mut self, meta: M) -> Result<(), Error>
+    where
+        M: SerdeAny,
+    {
+        self.assert_metadata_resident("mutated");
+        self.metadata.try_insert(meta)?;
+        self.mark_metadata_dirty();
+        Ok(())
+    }
+
+    /// Remove a metadata from the metadata map without marking clean metadata dirty when absent.
+    #[inline]
+    fn remove_metadata<M>(&mut self) -> Option<Box<M>>
+    where
+        M: SerdeAny,
+    {
+        self.assert_metadata_resident("mutated");
+        let removed = self.metadata.remove::<M>();
+        if removed.is_some() {
+            self.mark_metadata_dirty();
+        }
+        removed
+    }
+
+    /// Get mutable metadata without marking clean metadata dirty when the key is not found.
+    #[inline]
+    fn metadata_mut<M>(&mut self) -> Result<&mut M, Error>
+    where
+        M: SerdeAny,
+    {
+        self.assert_metadata_resident("mutated");
+        let meta = self
+            .metadata
+            .get_mut::<M>()
+            .ok_or_else(|| Error::key_not_found(format!("{} not found", type_name::<M>())))?;
         #[cfg(feature = "std")]
         {
-            assert_ne!(
-                self.metadata_state,
-                MetadataState::Offloaded,
-                "Testcase metadata mutated while offloaded; load it through the owning Corpus first"
-            );
             self.metadata_state = MetadataState::Dirty;
         }
-        &mut self.metadata
+        Ok(meta)
     }
 }
 

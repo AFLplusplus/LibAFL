@@ -625,3 +625,124 @@ fn metadata_offload_format_and_cache_hit_sanity() {
         );
     }
 }
+
+#[test]
+fn noop_metadata_ops_do_not_dirty_clean_testcase() {
+    let root = TempDirGuard::new("meta_noop_clean");
+    let mut corpus = new_postcard_corpus(root.path(), 1);
+    let id1 = corpus.add(make_testcase(1, 7, vec![1, 2])).unwrap();
+
+    #[cfg(unix)]
+    let (meta_path1, ino_before) = {
+        use std::os::unix::fs::MetadataExt;
+        let path = corpus
+            .inner()
+            .get(id1)
+            .unwrap()
+            .borrow()
+            .metadata_path()
+            .clone()
+            .unwrap();
+        let ino = fs::metadata(&path).unwrap().ino();
+        (path, ino)
+    };
+
+    {
+        use libafl::schedulers::minimizer::IsFavoredMetadata;
+        let mut tc1 = corpus.testcase_mut(id1).unwrap();
+        assert!(tc1.remove_metadata::<IsFavoredMetadata>().is_none());
+        assert!(
+            tc1.try_add_metadata(SchedulerTestcaseMetadata::new(99))
+                .is_err()
+        );
+        assert!(tc1.metadata_mut::<IsFavoredMetadata>().is_err());
+    }
+
+    // Evict `id1` by adding `id2`: none of the no-op calls above should have marked `id1` dirty.
+    let _id2 = corpus.add(make_testcase(2, 8, vec![3])).unwrap();
+    assert!(is_offloaded(&corpus, id1));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&meta_path1).unwrap().ino(), ino_before);
+    }
+}
+
+#[test]
+fn failed_save_does_not_corrupt_lockfile_or_replace() {
+    let root = TempDirGuard::new("meta_save_rollback");
+    let mut corpus = new_postcard_corpus(root.path(), 2);
+
+    // Adding a testcase with a filename but no input must fail without leaving a stale lockfile
+    // counter `"1"` that would cause a subsequent valid add with the same filename to skip writing
+    // its input file.
+    let mut broken = Testcase::<BytesInput>::default();
+    *broken.filename_mut() = Some("same_name".to_string());
+    assert!(corpus.add(broken).is_err());
+    assert_eq!(corpus.count(), 0);
+
+    let mut valid = make_testcase(42, 3, vec![9]);
+    *valid.filename_mut() = Some("same_name".to_string());
+    let id = corpus.add(valid).unwrap();
+    assert_eq!(
+        corpus.cloned_input_for_id(id).unwrap(),
+        BytesInput::from(vec![42])
+    );
+
+    // Replacing with an invalid testcase (different filename) must preserve the existing entry.
+    let mut broken_diff = Testcase::<BytesInput>::default();
+    *broken_diff.filename_mut() = Some("other_name".to_string());
+    assert!(corpus.replace(id, broken_diff).is_err());
+    assert_eq!(
+        corpus.cloned_input_for_id(id).unwrap(),
+        BytesInput::from(vec![42])
+    );
+    assert_eq!(
+        corpus
+            .testcase(id)
+            .unwrap()
+            .metadata::<SchedulerTestcaseMetadata>()
+            .unwrap()
+            .depth(),
+        3
+    );
+
+    // Replacing with an invalid testcase using the SAME filename must also roll back cleanly.
+    let mut broken_same = Testcase::<BytesInput>::default();
+    *broken_same.filename_mut() = Some("same_name".to_string());
+    assert!(corpus.replace(id, broken_same).is_err());
+    assert_eq!(
+        corpus.cloned_input_for_id(id).unwrap(),
+        BytesInput::from(vec![42])
+    );
+    assert_eq!(
+        corpus
+            .testcase(id)
+            .unwrap()
+            .metadata::<SchedulerTestcaseMetadata>()
+            .unwrap()
+            .depth(),
+        3
+    );
+}
+
+#[test]
+fn ondisk_corpus_exposes_metadata_cache_parity_methods() {
+    let root = TempDirGuard::new("meta_ondisk_parity");
+    let mut corpus =
+        OnDiskCorpus::<BytesInput>::with_meta_format(root.path(), OnDiskMetadataFormat::Postcard)
+            .unwrap();
+    assert_eq!(corpus.metadata_cache_max_len(), Some(NonZeroUsize::MIN));
+    let id = corpus.add(make_testcase(5, 11, vec![7])).unwrap();
+    corpus.evict_all_metadata().unwrap();
+    assert_eq!(
+        corpus
+            .testcase(id)
+            .unwrap()
+            .metadata::<SchedulerTestcaseMetadata>()
+            .unwrap()
+            .depth(),
+        11
+    );
+}

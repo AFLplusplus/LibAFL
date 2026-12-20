@@ -57,6 +57,15 @@ fn try_create_new<P: AsRef<Path>>(path: P) -> Result<Option<File>, io::Error> {
     }
 }
 
+/// Removes `path`, ignoring `NotFound` and logging a warning on other I/O errors.
+fn remove_file_if_exists(path: &Path, label: &str) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("Failed to remove {label} {}: {err}", path.display());
+    }
+}
+
 /// A corpus able to store [`Testcase`]s to disk, while also keeping all of them in memory.
 ///
 /// Metadata is written to a `.<filename>.metadata` file in the same folder by default.
@@ -93,58 +102,69 @@ where
     /// Add an enabled testcase to the corpus and return its index
     #[inline]
     fn add(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        Self::ensure_metadata_resident(&testcase)?;
-        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let id = self.inner.add(testcase)?;
-        let save_res = {
-            let mut testcase = self.get(id)?.borrow_mut();
-            self.save_testcase(&mut testcase, Some(id))
-                .map(|()| *testcase.input_mut() = None)
-        };
-        if let Err(err) = save_res {
-            if let Err(rm_err) = self.inner.remove(id) {
-                log::warn!("Failed to roll back unsaved testcase {id:?}: {rm_err}");
-            }
-            return Err(err);
-        }
-        Ok(id)
+        self.add_inner(testcase, false)
     }
 
     /// Add a disabled testcase to the corpus and return its index
     #[inline]
     fn add_disabled(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        Self::ensure_metadata_resident(&testcase)?;
-        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let id = self.inner.add_disabled(testcase)?;
-        let save_res = {
-            let mut testcase = self.get_from_all(id)?.borrow_mut();
-            self.save_testcase(&mut testcase, Some(id))
-                .map(|()| *testcase.input_mut() = None)
-        };
-        if let Err(err) = save_res {
-            if let Err(rm_err) = self.inner.remove(id) {
-                log::warn!("Failed to roll back unsaved disabled testcase {id:?}: {rm_err}");
-            }
-            return Err(err);
-        }
-        Ok(id)
+        self.add_inner(testcase, true)
     }
 
     /// Replaces the testcase at the given idx
     #[inline]
-    fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
+    fn replace(&mut self, id: CorpusId, mut testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         Self::ensure_metadata_resident(&testcase)?;
-        {
+        let new_file_name = self.target_filename(&testcase, Some(id))?;
+        let (same_filename, existing_had_input) = {
             let mut existing = self.inner.get(id)?.borrow_mut();
             self.load_metadata_into(&mut existing)?;
-        }
+            let same = existing.filename().as_deref() == Some(new_file_name.as_str());
+            let had_input = existing.input().is_some();
+            if same && !had_input {
+                // Keep the existing input in memory so we can restore it on disk if saving fails.
+                self.load_input_into(&mut existing)?;
+            }
+            (same, had_input)
+        };
+
         testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let entry = self.inner.replace(id, testcase)?;
-        self.remove_testcase(&entry)?;
+        let entry = if same_filename {
+            let mut old = self.inner.replace(id, testcase)?;
+            let mut restore_on_disk = false;
+            let save_res = self.remove_testcase(&old).and_then(|()| {
+                restore_on_disk = true;
+                let mut new_tc = self.get(id)?.borrow_mut();
+                self.save_testcase_with_name(&mut new_tc, new_file_name.clone())
+                    .map(|()| *new_tc.input_mut() = None)
+            });
+            if let Err(err) = save_res {
+                if restore_on_disk {
+                    let old_name = old.filename().clone().unwrap_or(new_file_name);
+                    if let Err(restore_err) = self.save_testcase_with_name(&mut old, old_name) {
+                        log::warn!(
+                            "Failed to restore replaced testcase {id:?} on disk: {restore_err}"
+                        );
+                    }
+                }
+                if !existing_had_input {
+                    *old.input_mut() = None;
+                }
+                let _ = self.inner.replace(id, old);
+                return Err(err);
+            }
+            if !existing_had_input {
+                *old.input_mut() = None;
+            }
+            old
+        } else {
+            self.save_testcase_with_name(&mut testcase, new_file_name)?;
+            *testcase.input_mut() = None;
+            let old = self.inner.replace(id, testcase)?;
+            self.remove_testcase(&old)?;
+            old
+        };
         entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let mut testcase = self.get(id)?.borrow_mut();
-        self.save_testcase(&mut testcase, Some(id))?;
-        *testcase.input_mut() = None;
         Ok(entry)
     }
 
@@ -369,6 +389,32 @@ impl<I> InMemoryOnDiskCorpus<I> {
         })
     }
 
+    fn apply_prefix(&self, base: String) -> String {
+        match &self.prefix {
+            Some(pref) => format!("{pref}{base}"),
+            None => base,
+        }
+    }
+
+    fn target_filename(&self, testcase: &Testcase<I>, id: Option<CorpusId>) -> Result<String, Error>
+    where
+        I: Input,
+    {
+        let base = match testcase.filename() {
+            Some(name) => name.clone(),
+            None => testcase
+                .input()
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::illegal_argument(
+                        "No input available for testcase. Could not generate filename.",
+                    )
+                })?
+                .generate_name(id),
+        };
+        Ok(self.apply_prefix(base))
+    }
+
     /// Sets the filename for a [`Testcase`].
     /// If an error gets returned from the corpus (i.e., file exists), we'll have to retry with a different filename.
     /// Renaming testcases will most likely cause duplicate testcases to not be handled correctly
@@ -379,36 +425,66 @@ impl<I> InMemoryOnDiskCorpus<I> {
         &self,
         testcase: &mut Testcase<I>,
         filename: String,
-        id: Option<CorpusId>,
+        _id: Option<CorpusId>,
     ) -> Result<(), Error>
     where
         I: Input,
     {
-        if testcase.filename().is_some() {
-            // We are renaming!
-
-            let old_filename = testcase.filename_mut().take().unwrap();
-            let new_filename = filename;
-
-            // Do operations below when new filename is specified
-            if old_filename == new_filename {
-                *testcase.filename_mut() = Some(old_filename);
-                return Ok(());
-            }
-
-            let new_file_path = self.dir_path.join(&new_filename);
-            self.load_metadata_into(testcase)?;
-            self.remove_testcase(testcase)?;
-            *testcase.filename_mut() = Some(new_filename);
-            self.save_testcase(testcase, id)?;
-            *testcase.file_path_mut() = Some(new_file_path);
-
-            Ok(())
-        } else {
-            Err(Error::illegal_argument(
+        let Some(old_filename) = testcase.filename().clone() else {
+            return Err(Error::illegal_argument(
                 "Cannot rename testcase without name!",
-            ))
+            ));
+        };
+        let new_filename = self.apply_prefix(filename);
+        if old_filename == new_filename {
+            return Ok(());
         }
+
+        self.load_metadata_into(testcase)?;
+        let had_input = testcase.input().is_some();
+        if !had_input {
+            self.load_input_into(testcase)?;
+        }
+
+        let old_file_path = testcase.file_path().clone();
+        let old_metadata_path = testcase.metadata_path().clone();
+        *testcase.file_path_mut() = None;
+        if let Err(err) = self.save_testcase_with_name(testcase, new_filename) {
+            *testcase.file_path_mut() = old_file_path;
+            if !had_input {
+                *testcase.input_mut() = None;
+            }
+            return Err(err);
+        }
+        if !had_input {
+            *testcase.input_mut() = None;
+        }
+        self.remove_testcase_files(&old_filename, old_metadata_path.as_deref())
+    }
+
+    fn add_inner(&mut self, testcase: Testcase<I>, disabled: bool) -> Result<CorpusId, Error>
+    where
+        I: Input,
+    {
+        Self::ensure_metadata_resident(&testcase)?;
+        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+        let id = if disabled {
+            self.inner.add_disabled(testcase)?
+        } else {
+            self.inner.add(testcase)?
+        };
+        let save_res = {
+            let mut tc = self.get_from_all(id)?.borrow_mut();
+            self.save_testcase(&mut tc, Some(id))
+                .map(|()| *tc.input_mut() = None)
+        };
+        if let Err(err) = save_res {
+            if let Err(rm_err) = self.inner.remove(id) {
+                log::warn!("Failed to roll back unsaved testcase {id:?}: {rm_err}");
+            }
+            return Err(err);
+        }
+        Ok(id)
     }
 
     #[inline]
@@ -421,21 +497,29 @@ impl<I> InMemoryOnDiskCorpus<I> {
         Ok(())
     }
 
-    /// Opens (creating if absent) and exclusively locks `lockfile_path`, retrying if a concurrent
-    /// `remove_testcase` unlinked the file before the lock was acquired.
-    fn open_and_lock_exclusive(lockfile_path: &Path) -> Result<File, io::Error> {
+    /// Opens (creating if `create` is true) and exclusively locks `lockfile_path`, retrying on
+    /// Unix if a concurrent `remove_testcase` unlinked or replaced the inode before the lock was
+    /// acquired.
+    fn open_and_lock_exclusive(lockfile_path: &Path, create: bool) -> Result<File, io::Error> {
         loop {
-            let lockfile = match try_create_new(lockfile_path)? {
-                Some(file) => file,
-                None => match OpenOptions::new()
+            let lockfile = if create {
+                match try_create_new(lockfile_path)? {
+                    Some(file) => file,
+                    None => match OpenOptions::new()
+                        .write(true)
+                        .read(true)
+                        .open(lockfile_path)
+                    {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    },
+                }
+            } else {
+                OpenOptions::new()
                     .write(true)
                     .read(true)
-                    .open(lockfile_path)
-                {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(err),
-                },
+                    .open(lockfile_path)?
             };
             lockfile.lock_exclusive()?;
             #[cfg(unix)]
@@ -448,7 +532,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
                             && fd_meta.dev() == path_meta.dev()
                             && fd_meta.ino() == path_meta.ino() => {}
                     Ok(_) => continue,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) if create && err.kind() == io::ErrorKind::NotFound => continue,
                     Err(err) => return Err(err),
                 }
             }
@@ -456,29 +540,54 @@ impl<I> InMemoryOnDiskCorpus<I> {
         }
     }
 
+    fn unlock_and_remove_lockfile(lockfile: File, lockfile_path: &Path) -> Result<(), Error> {
+        #[cfg(unix)]
+        {
+            // Unlink while holding the exclusive lock so concurrent waiters see nlink == 0 / inode
+            // mismatch and retry on a fresh lockfile.
+            remove_file_if_exists(lockfile_path, "lockfile");
+            FileExt::unlock(&lockfile)?;
+            drop(lockfile);
+        }
+        #[cfg(not(unix))]
+        {
+            FileExt::unlock(&lockfile)?;
+            drop(lockfile);
+            remove_file_if_exists(lockfile_path, "lockfile");
+        }
+        Ok(())
+    }
+
+    fn write_lockfile_counter(lockfile: &mut File, ctr: u32) -> io::Result<()> {
+        lockfile.set_len(0)?;
+        lockfile.seek(SeekFrom::Start(0))?;
+        lockfile.write_all(ctr.to_string().as_bytes())
+    }
+
     fn save_testcase(&self, testcase: &mut Testcase<I>, id: Option<CorpusId>) -> Result<(), Error>
     where
         I: Input,
     {
         Self::ensure_metadata_resident(testcase)?;
+        let file_name = self.target_filename(testcase, id)?;
+        self.save_testcase_with_name(testcase, file_name)
+    }
 
-        let base = testcase.filename_mut().take().unwrap_or_else(|| {
-            // TODO walk entry metadata to ask for pieces of filename (e.g. :havoc in AFL)
-            testcase.input().as_ref().unwrap().generate_name(id)
-        });
-
-        let file_name = match &self.prefix {
-            Some(pref) => format!("{pref}{base}"),
-            None => base,
-        };
+    fn save_testcase_with_name(
+        &self,
+        testcase: &mut Testcase<I>,
+        file_name: String,
+    ) -> Result<(), Error>
+    where
+        I: Input,
+    {
+        Self::ensure_metadata_resident(testcase)?;
 
         let mut ctr = 1u32;
-        // Keep the lockfile open until both metadata and input files are written.
-        let _lockfile = if self.locking {
-            let lockfile_name = format!(".{file_name}");
-            let lockfile_path = self.dir_path.join(lockfile_name);
-
-            let mut lockfile = Self::open_and_lock_exclusive(&lockfile_path)?;
+        // Keep the lockfile open until metadata, input, and the updated counter are written.
+        let mut lockfile_guard = if self.locking {
+            let lockfile_path = self.dir_path.join(format!(".{file_name}"));
+            let mut lockfile = Self::open_and_lock_exclusive(&lockfile_path, true)?;
 
             let mut old_ctr = String::new();
             lockfile.read_to_string(&mut old_ctr)?;
@@ -489,51 +598,80 @@ impl<I> InMemoryOnDiskCorpus<I> {
                     .checked_add(1)
                     .ok_or_else(|| Error::illegal_state("Testcase lockfile counter overflow"))?;
             }
-
-            lockfile.set_len(0)?;
-            lockfile.seek(SeekFrom::Start(0))?;
-            lockfile.write_all(ctr.to_string().as_bytes())?;
-            Some(lockfile)
+            Some((lockfile, lockfile_path))
         } else {
             None
         };
 
-        if testcase.file_path().is_none() {
-            *testcase.file_path_mut() = Some(self.dir_path.join(&file_name));
+        let had_file_path = testcase.file_path().is_some();
+        let mut written_metafile_path = None;
+        let mut wrote_input = false;
+
+        let write_res: Result<(), Error> = (|| {
+            if let Some(meta_format) = self.meta_format {
+                let metafile_path = if self.locking {
+                    let mut slot = ctr;
+                    loop {
+                        let candidate = self.dir_path.join(format!(".{file_name}_{slot}.metadata"));
+                        if !candidate.exists() {
+                            break candidate;
+                        }
+                        slot = slot.checked_add(1).ok_or_else(|| {
+                            Error::illegal_state("Testcase metadata slot counter overflow")
+                        })?;
+                    }
+                } else {
+                    self.dir_path.join(format!(".{file_name}.metadata"))
+                };
+                Self::write_metadata_file(meta_format, &metafile_path, testcase)?;
+                written_metafile_path = Some(metafile_path);
+            }
+
+            if !had_file_path {
+                *testcase.file_path_mut() = Some(self.dir_path.join(&file_name));
+            }
+
+            // Only write input bytes when `ctr == 1`; duplicates reuse the existing input file.
+            if ctr == 1 {
+                match self.store_input_from(testcase) {
+                    Ok(()) => wrote_input = true,
+                    Err(err) if self.locking => return Err(err),
+                    Err(err) => log::error!(
+                        "An error occurred when trying to write a testcase without locking: {err}"
+                    ),
+                }
+            }
+
+            if let Some((ref mut lockfile, _)) = lockfile_guard {
+                Self::write_lockfile_counter(lockfile, ctr)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            if wrote_input && let Some(file_path) = testcase.file_path() {
+                remove_file_if_exists(file_path, "input file");
+            }
+            if !had_file_path {
+                *testcase.file_path_mut() = None;
+            }
+            if let Some(ref metafile_path) = written_metafile_path {
+                remove_file_if_exists(metafile_path, "metadata file");
+            }
+            #[cfg(unix)]
+            if ctr == 1
+                && let Some((lockfile, lockfile_path)) = lockfile_guard
+            {
+                let _ = Self::unlock_and_remove_lockfile(lockfile, &lockfile_path);
+            }
+            return Err(err);
         }
 
-        if let Some(meta_format) = self.meta_format {
-            let metafile_path = if self.locking {
-                let mut slot = ctr;
-                loop {
-                    let candidate = self.dir_path.join(format!(".{file_name}_{slot}.metadata"));
-                    if !candidate.exists() {
-                        break candidate;
-                    }
-                    slot = slot.checked_add(1).ok_or_else(|| {
-                        Error::illegal_state("Testcase metadata slot counter overflow")
-                    })?;
-                }
-            } else {
-                self.dir_path.join(format!(".{file_name}.metadata"))
-            };
-            Self::write_metadata_file(meta_format, &metafile_path, testcase)?;
+        if let Some(metafile_path) = written_metafile_path {
             testcase.mark_metadata_clean();
             *testcase.metadata_path_mut() = Some(metafile_path);
         }
         *testcase.filename_mut() = Some(file_name);
-
-        // Only try to write the data if the counter is 1.
-        // Otherwise we already have a file with this name, and
-        // we can assume the data has already been written.
-        if ctr == 1
-            && let Err(err) = self.store_input_from(testcase)
-        {
-            if self.locking {
-                return Err(err);
-            }
-            log::error!("An error occurred when trying to write a testcase without locking: {err}");
-        }
         Ok(())
     }
 
@@ -558,14 +696,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             .write_to_path(&tmpfile_path, &ondisk_meta)
             .and_then(|()| fs::rename(&tmpfile_path, metafile_path).map_err(Error::from));
         if let Err(err) = res {
-            if let Err(rm_err) = fs::remove_file(&tmpfile_path)
-                && rm_err.kind() != io::ErrorKind::NotFound
-            {
-                log::warn!(
-                    "Failed to remove temporary metadata file {}: {rm_err}",
-                    tmpfile_path.display()
-                );
-            }
+            remove_file_if_exists(&tmpfile_path, "temporary metadata file");
             return Err(err);
         }
         Ok(())
@@ -643,6 +774,9 @@ impl<I> InMemoryOnDiskCorpus<I> {
         if self.meta_format.is_none() || testcase.is_metadata_offloaded() {
             return Ok(());
         }
+        if testcase.metadata_path().is_none() {
+            return Err(Error::illegal_argument("No metadata path set for testcase"));
+        }
         self.flush_metadata_if_dirty(testcase)?;
         testcase.offload_metadata();
         Ok(())
@@ -650,14 +784,14 @@ impl<I> InMemoryOnDiskCorpus<I> {
 
     fn remove_metadata_file(
         &self,
-        testcase: &Testcase<I>,
+        metadata_path: Option<&Path>,
         filename: &str,
         ctr: &str,
     ) -> Result<(), Error> {
         if self.meta_format.is_none() {
             return Ok(());
         }
-        if let Some(meta_path) = testcase.metadata_path() {
+        if let Some(meta_path) = metadata_path {
             fs::remove_file(meta_path)?;
         } else if self.locking {
             fs::remove_file(self.dir_path.join(format!(".{filename}_{ctr}.metadata")))?;
@@ -669,65 +803,40 @@ impl<I> InMemoryOnDiskCorpus<I> {
 
     fn remove_testcase(&self, testcase: &Testcase<I>) -> Result<(), Error> {
         if let Some(filename) = testcase.filename() {
-            let mut ctr = String::new();
-            if self.locking {
-                let lockfile_path = self.dir_path.join(format!(".{filename}"));
-                let mut lockfile = OpenOptions::new()
-                    .write(true)
-                    .read(true)
-                    .open(&lockfile_path)?;
-
-                lockfile.lock_exclusive()?;
-                lockfile.read_to_string(&mut ctr)?;
-                ctr = ctr.trim().to_string();
-
-                if ctr == "1" {
-                    fs::remove_file(self.dir_path.join(filename))?;
-                    self.remove_metadata_file(testcase, filename, &ctr)?;
-                    #[cfg(unix)]
-                    {
-                        // Unlink while still holding the exclusive lock so waiters detect the
-                        // unlinked inode via `fstat`/`stat` and retry on a fresh lockfile.
-                        if let Err(err) = fs::remove_file(&lockfile_path)
-                            && err.kind() != io::ErrorKind::NotFound
-                        {
-                            log::warn!(
-                                "Failed to remove lockfile {}: {err}",
-                                lockfile_path.display()
-                            );
-                        }
-                        FileExt::unlock(&lockfile)?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        FileExt::unlock(&lockfile)?;
-                        drop(lockfile);
-                        if let Err(err) = fs::remove_file(&lockfile_path)
-                            && err.kind() != io::ErrorKind::NotFound
-                        {
-                            log::warn!(
-                                "Failed to remove lockfile {}: {err}",
-                                lockfile_path.display()
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                let next_ctr = ctr
-                    .parse::<u32>()?
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::illegal_state("Testcase lockfile counter underflow"))?
-                    .to_string();
-                lockfile.set_len(0)?;
-                lockfile.seek(SeekFrom::Start(0))?;
-                lockfile.write_all(next_ctr.as_bytes())?;
-                self.remove_metadata_file(testcase, filename, &ctr)?;
-                return Ok(());
-            }
-
-            fs::remove_file(self.dir_path.join(filename))?;
-            self.remove_metadata_file(testcase, filename, &ctr)?;
+            self.remove_testcase_files(filename, testcase.metadata_path().as_deref())?;
         }
+        Ok(())
+    }
+
+    fn remove_testcase_files(
+        &self,
+        filename: &str,
+        metadata_path: Option<&Path>,
+    ) -> Result<(), Error> {
+        let mut ctr = String::new();
+        if self.locking {
+            let lockfile_path = self.dir_path.join(format!(".{filename}"));
+            let mut lockfile = Self::open_and_lock_exclusive(&lockfile_path, false)?;
+
+            lockfile.read_to_string(&mut ctr)?;
+            ctr = ctr.trim().to_string();
+
+            if ctr == "1" {
+                self.remove_metadata_file(metadata_path, filename, &ctr)?;
+                fs::remove_file(self.dir_path.join(filename))?;
+                return Self::unlock_and_remove_lockfile(lockfile, &lockfile_path);
+            }
+            let next_ctr = ctr
+                .parse::<u32>()?
+                .checked_sub(1)
+                .ok_or_else(|| Error::illegal_state("Testcase lockfile counter underflow"))?;
+            self.remove_metadata_file(metadata_path, filename, &ctr)?;
+            Self::write_lockfile_counter(&mut lockfile, next_ctr)?;
+            return Ok(());
+        }
+
+        self.remove_metadata_file(metadata_path, filename, &ctr)?;
+        fs::remove_file(self.dir_path.join(filename))?;
         Ok(())
     }
 

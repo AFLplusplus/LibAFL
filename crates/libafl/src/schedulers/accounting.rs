@@ -274,7 +274,9 @@ where
                 continue;
             }
 
-            entry.add_metadata(IsFavoredMetadata {});
+            if !entry.has_metadata::<IsFavoredMetadata>() {
+                entry.add_metadata(IsFavoredMetadata {});
+            }
         }
 
         Ok(())

@@ -1,6 +1,6 @@
 //! The [`CachedOnDiskCorpus`] stores [`Testcase`]s to disk, keeping a subset of them in memory/cache, evicting in a FIFO manner.
 
-use alloc::{collections::vec_deque::VecDeque, string::String};
+use alloc::{collections::vec_deque::VecDeque, string::String, vec::Vec};
 use core::{
     cell::{Ref, RefCell, RefMut},
     num::NonZeroUsize,
@@ -136,6 +136,14 @@ where
         self.cached_metadata.borrow_mut().push_back(id);
         Ok(())
     }
+
+    #[inline]
+    fn is_metadata_tracked(&self, id: CorpusId) -> bool {
+        self.metadata_cache_max_len.is_some()
+            && self.inner.get_from_all_raw(id).is_ok_and(|cell| {
+                cell.borrow().metadata_cache_flag() != MetadataCacheFlag::Untracked
+            })
+    }
 }
 
 impl<I> Corpus<I> for CachedOnDiskCorpus<I>
@@ -184,9 +192,12 @@ where
     /// Replaces the testcase at `id` (same id, new testcase).
     /// Inner save clears the in-memory input, drop `id` from `cached_indexes` so the RAM cache list matches.
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
+        let was_meta_tracked = self.is_metadata_tracked(id);
         let old = self.inner.replace(id, testcase)?;
         self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        if was_meta_tracked {
+            self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        }
         if let Some(max_len) = self.metadata_cache_max_len {
             let cell = self.inner.get(id)?;
             self.load_and_track_metadata(id, cell, max_len, false)?;
@@ -196,9 +207,12 @@ where
 
     /// Removes an entry from the corpus, returning it if it was present; considers both enabled and disabled testcases.
     fn remove(&mut self, id: CorpusId) -> Result<Testcase<I>, Error> {
+        let was_meta_tracked = self.is_metadata_tracked(id);
         let testcase = self.inner.remove(id)?;
         self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        if was_meta_tracked {
+            self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        }
         Ok(testcase)
     }
 
@@ -300,10 +314,16 @@ where
         self.cached_indexes.borrow_mut().retain(|e| *e != id);
         self.inner.disable(id)?;
         if self.metadata_cache_max_len.is_some() {
-            let mut tc = self.inner.get_from_all(id)?.borrow_mut();
-            self.inner.evict_metadata_from(&mut tc)?;
-            tc.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-            self.cached_metadata.borrow_mut().retain(|e| *e != id);
+            let was_tracked = {
+                let mut tc = self.inner.get_from_all(id)?.borrow_mut();
+                self.inner.evict_metadata_from(&mut tc)?;
+                let tracked = tc.metadata_cache_flag() != MetadataCacheFlag::Untracked;
+                tc.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+                tracked
+            };
+            if was_tracked {
+                self.cached_metadata.borrow_mut().retain(|e| *e != id);
+            }
         }
         Ok(())
     }
@@ -479,18 +499,19 @@ impl<I> CachedOnDiskCorpus<I> {
 
     fn evict_metadata_to_fit(&self, target_len: usize) -> Result<(), Error> {
         let mut queue = self.cached_metadata.borrow_mut();
-        // At most two passes: one to clear `Referenced` bits, one to evict; stops cleanly if all
-        // remaining entries are currently borrowed or fail to flush.
+        // At most two passes: one to clear `Referenced` bits, one to evict; borrowed or unflushable
+        // entries are parked until the end of the sweep so they are never retried redundantly.
         let mut remaining_spins = queue.len().saturating_mul(2);
+        let mut skipped = Vec::new();
         let mut first_err = None;
-        while queue.len() > target_len && remaining_spins > 0 {
+        while queue.len() + skipped.len() > target_len && remaining_spins > 0 {
             remaining_spins -= 1;
             let Some(victim_id) = queue.pop_front() else {
                 break;
             };
             let cell = self.inner.get_from_all_raw(victim_id)?;
             let Ok(mut victim) = cell.try_borrow_mut() else {
-                queue.push_back(victim_id);
+                skipped.push(victim_id);
                 continue;
             };
             match victim.metadata_cache_flag() {
@@ -503,8 +524,9 @@ impl<I> CachedOnDiskCorpus<I> {
                 MetadataCacheFlag::Resident => {}
             }
             if let Err(err) = self.inner.evict_metadata_from(&mut victim) {
-                // Rotate failed victim to the back so one unflushable entry cannot block others.
-                queue.push_back(victim_id);
+                // Park failed victim until the sweep ends so one unflushable entry cannot block
+                // other evictions or trigger duplicate serialization attempts in the same sweep.
+                skipped.push(victim_id);
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -512,6 +534,7 @@ impl<I> CachedOnDiskCorpus<I> {
             }
             victim.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         }
+        queue.extend(skipped);
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
