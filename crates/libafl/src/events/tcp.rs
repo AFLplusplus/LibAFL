@@ -68,6 +68,16 @@ fn create_nonblocking_listener<A: ToSocketAddrs>(addr: A) -> Result<TcpListener,
     Ok(listener)
 }
 
+fn is_tcp_disconnect(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
 /// An TCP-backed event manager for simple multi-processed fuzzing
 #[derive(Debug)]
 pub struct TcpEventBroker<I, MT>
@@ -158,14 +168,18 @@ where
         let listener = tokio::net::TcpListener::from_std(listener)?;
 
         let tokio_broker = spawn(async move {
-            let mut recv_handles: Vec<JoinHandle<_>> = vec![];
-            let mut send_handles: Vec<JoinHandle<()>> = vec![];
-            let mut receivers: Vec<Arc<tokio::sync::Mutex<broadcast::Receiver<_>>>> = vec![];
+            struct BrokerClient {
+                recv: JoinHandle<()>,
+                rx: Arc<tokio::sync::Mutex<broadcast::Receiver<Vec<u8>>>>,
+                send: JoinHandle<()>,
+            }
+
+            let mut clients: Vec<BrokerClient> = vec![];
 
             loop {
                 let mut reached_max = false;
                 if let Some(max_clients) = exit_cleanly_after
-                    && max_clients.get() <= recv_handles.len()
+                    && max_clients.get() <= clients.len()
                 {
                     // we waited for all the clients we wanted to see attached. Now wait for them to close their tcp connections.
                     reached_max = true;
@@ -196,9 +210,9 @@ where
                         (UNDEFINED_CLIENT_ID, false) // Dumb id
                     } else {
                         // ClientIds for this broker start at 0.
-                        (ClientId(recv_handles.len().try_into().unwrap()), false)
+                        (ClientId(clients.len().try_into().unwrap()), false)
                     }
-                } else if (this_client_id.0 as usize) >= recv_handles.len() {
+                } else if (this_client_id.0 as usize) >= clients.len() {
                     log::warn!("Rejecting unknown returning TCP client id {this_client_id:?}");
                     let _ = write.write_all(&UNDEFINED_CLIENT_ID.0.to_le_bytes()).await;
                     continue;
@@ -275,82 +289,84 @@ where
 
                 let client_idx = this_client_id.0 as usize;
 
-                // Keep all handles around.
-                if is_old {
-                    recv_handles[client_idx].abort();
-                    recv_handles[client_idx] = spawn(handle);
+                // Abort and drain stale tasks before spawning replacements on reconnect so a
+                // pre-crash task cannot consume broadcasts intended for the restarted client.
+                let rx_inner = if is_old {
+                    let client = &mut clients[client_idx];
+                    client.recv.abort();
+                    client.send.abort();
+                    let _ = (&mut client.recv).await;
+                    let _ = (&mut client.send).await;
+                    Arc::clone(&client.rx)
                 } else {
-                    recv_handles.push(spawn(handle));
-                    // Get old messages only if new
-                    let rx_inner = Arc::new(tokio::sync::Mutex::new(rx.resubscribe()));
-                    receivers.push(rx_inner.clone());
-                }
+                    Arc::new(tokio::sync::Mutex::new(rx.resubscribe()))
+                };
 
-                let rx_inner = receivers[client_idx].clone();
+                let recv_handle = spawn(handle);
+                let send_handle = spawn({
+                    let rx_inner = Arc::clone(&rx_inner);
+                    async move {
+                        // In a loop, read data from the socket and write the data back.
+                        loop {
+                            let buf: Vec<u8> = match rx_inner.lock().await.recv().await {
+                                Ok(buf) => buf,
+                                Err(RecvError::Lagged(num)) => {
+                                    log::error!("Receiver lagged, skipping {num} messages");
+                                    continue;
+                                }
+                                Err(RecvError::Closed) => return,
+                            };
 
-                // The forwarding end: replace on reconnect so the stale pre-crash task cannot
-                // consume broadcasts intended for the restarted client.
-                let send_handle = spawn(async move {
-                    // In a loop, read data from the socket and write the data back.
-                    loop {
-                        let buf: Vec<u8> = match rx_inner.lock().await.recv().await {
-                            Ok(buf) => buf,
-                            Err(RecvError::Lagged(num)) => {
-                                log::error!("Receiver lagged, skipping {num} messages");
+                            log::debug!("TCP Manager - {buf:?}");
+
+                            if buf.len() <= 4 {
+                                log::warn!(
+                                    "We got no contents (or only the length) in a broadcast"
+                                );
                                 continue;
                             }
-                            Err(RecvError::Closed) => return,
-                        };
 
-                        log::debug!("TCP Manager - {buf:?}");
-
-                        if buf.len() <= 4 {
-                            log::warn!("We got no contents (or only the length) in a broadcast");
-                            continue;
-                        }
-
-                        if buf[..4] == this_client_id_bytes {
-                            log::debug!(
-                                "TCP Manager - Not forwarding message from this very client ({this_client_id:?})."
+                            if buf[..4] == this_client_id_bytes {
+                                log::debug!(
+                                    "TCP Manager - Not forwarding message from this very client ({this_client_id:?})."
+                                );
+                                continue;
+                            }
+                            log::info!(
+                                "TCP Manager - Forwarding message from {this_client_id:?} (buf starts with {:?})",
+                                &buf[..4]
                             );
-                            continue;
-                        }
-                        log::info!(
-                            "TCP Manager - Forwarding message from {this_client_id:?} (buf starts with {:?})",
-                            &buf[..4]
-                        );
 
-                        // subtract 4 since the client_id isn't part of the actual message.
-                        let len = u32::try_from(buf.len() - 4).unwrap();
-                        let len_buf: [u8; 4] = len.to_le_bytes();
+                            // subtract 4 since the client_id isn't part of the actual message.
+                            let len = u32::try_from(buf.len() - 4).unwrap();
+                            let len_buf: [u8; 4] = len.to_le_bytes();
 
-                        // Write message length
-                        if write.write_all(&len_buf).await.is_err() {
-                            // The socket is closed, the client is restarting
-                            log::info!("Socket closed, client restarting");
-                            return;
-                        }
-                        // Write the rest
-                        if write.write_all(&buf).await.is_err() {
-                            // The socket is closed, the client is restarting
-                            log::info!("Socket closed, client restarting");
-                            return;
+                            // Write message length
+                            if write.write_all(&len_buf).await.is_err() {
+                                // The socket is closed, the client is restarting
+                                log::info!("Socket closed, client restarting");
+                                return;
+                            }
+                            // Write the rest
+                            if write.write_all(&buf).await.is_err() {
+                                // The socket is closed, the client is restarting
+                                log::info!("Socket closed, client restarting");
+                                return;
+                            }
                         }
                     }
                 });
                 if is_old {
-                    send_handles[client_idx].abort();
-                    send_handles[client_idx] = send_handle;
+                    clients[client_idx].recv = recv_handle;
+                    clients[client_idx].send = send_handle;
                 } else {
-                    send_handles.push(send_handle);
+                    clients.push(BrokerClient {
+                        recv: recv_handle,
+                        rx: rx_inner,
+                        send: send_handle,
+                    });
                 }
             }
-
-            /*log::info!("Joining handles..");
-            // wait for all clients to exit/error out
-            for recv_handle in recv_handles {
-                drop(recv_handle.await);
-            }*/
         });
 
         let mut exited_clients = HashSet::new();
@@ -803,6 +819,42 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
         }
         Ok(())
     }
+
+    /// Probes the socket for the next 4-byte little-endian frame length without leaving the
+    /// socket in non-blocking mode or losing a partially delivered header.
+    fn try_read_frame_len(&mut self) -> Result<Option<u32>, Error> {
+        let mut len_buf = [0_u8; 4];
+        self.tcp.set_nonblocking(true)?;
+        let first = loop {
+            match self.tcp.read(&mut len_buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                res => break res,
+            }
+        };
+        let restore = self.tcp.set_nonblocking(false);
+        match first {
+            Ok(0) => Err(Error::shutting_down()),
+            Ok(n) => {
+                restore?;
+                if n < len_buf.len() {
+                    self.tcp.read_exact(&mut len_buf[n..]).map_err(|e| {
+                        if is_tcp_disconnect(&e) {
+                            Error::shutting_down()
+                        } else {
+                            Error::from(e)
+                        }
+                    })?;
+                }
+                Ok(Some(u32::from_le_bytes(len_buf)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                restore?;
+                Ok(None)
+            }
+            Err(e) if is_tcp_disconnect(&e) => Err(Error::shutting_down()),
+            Err(e) => Err(Error::from(e)),
+        }
+    }
 }
 
 impl<EMH, I, S> EventFirer<I, S> for TcpEventManager<EMH, I, S>
@@ -864,92 +916,75 @@ where
     fn try_receive(&mut self, state: &mut S) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
         // TODO: Get around local event copy by moving handle_in_client
         let self_id = self.client_id;
-        let mut len_buf = [0_u8; 4];
-        self.tcp.set_nonblocking(true).expect("set to non-blocking");
         // read all pending messages
-        loop {
-            match self.tcp.read_exact(&mut len_buf) {
-                Ok(()) => {
-                    self.tcp.set_nonblocking(false).expect("set to blocking");
-                    let len = u32::from_le_bytes(len_buf);
-                    let mut buf = vec![0_u8; 4_usize + len as usize];
-                    self.tcp.read_exact(&mut buf)?;
+        while let Some(len) = self.try_read_frame_len()? {
+            if len > TCP_MAX_MSG_LEN {
+                return Err(Error::illegal_state(format!(
+                    "TCP message length {len} exceeds maximum allowed {TCP_MAX_MSG_LEN}"
+                )));
+            }
+            let total_len = 4_usize
+                .checked_add(len as usize)
+                .ok_or_else(|| Error::illegal_state("TCP message length overflow"))?;
+            let mut buf = vec![0_u8; total_len];
+            self.tcp.read_exact(&mut buf).map_err(|e| {
+                if is_tcp_disconnect(&e) {
+                    Error::shutting_down()
+                } else {
+                    Error::from(e)
+                }
+            })?;
 
-                    let mut client_id_buf = [0_u8; 4];
-                    client_id_buf.copy_from_slice(&buf[..4]);
+            let mut client_id_buf = [0_u8; 4];
+            client_id_buf.copy_from_slice(&buf[..4]);
 
-                    let other_client_id = ClientId(u32::from_le_bytes(client_id_buf));
+            let other_client_id = ClientId(u32::from_le_bytes(client_id_buf));
 
-                    self.tcp.set_nonblocking(true).expect("set to non-blocking");
+            assert_ne!(
+                self_id, other_client_id,
+                "Own ID should never have been sent by the broker"
+            );
 
-                    assert_ne!(
-                        self_id, other_client_id,
-                        "Own ID should never have been sent by the broker"
+            let buf = &buf[4..];
+            #[cfg(feature = "tcp_compression")]
+            let buf = &self.compressor.decompress(buf)?;
+
+            // make decompressed vec and slice compatible
+            let event: EventWithStats<I> = postcard::from_bytes(buf)?;
+
+            if !self.hooks.pre_receive_all(state, other_client_id, &event)? {
+                continue;
+            }
+            match event.event() {
+                Event::NewTestcase {
+                    client_config,
+                    observers_buf,
+                    forward_id,
+                    ..
+                } => {
+                    log::info!(
+                        "Received new Testcase from {other_client_id:?} ({client_config:?}, forward {forward_id:?})"
                     );
-
-                    let buf = &buf[4..];
-                    #[cfg(feature = "tcp_compression")]
-                    let buf = &self.compressor.decompress(buf)?;
-
-                    // make decompressed vec and slice compatible
-                    let event: EventWithStats<I> = postcard::from_bytes(buf)?;
-
-                    if !self.hooks.pre_receive_all(state, other_client_id, &event)? {
-                        continue;
+                    if client_config.match_with(&self.configuration) && observers_buf.is_some() {
+                        return Ok(Some((event, true)));
                     }
-                    match event.event() {
-                        Event::NewTestcase {
-                            client_config,
-                            observers_buf,
-                            forward_id,
-                            ..
-                        } => {
-                            log::info!(
-                                "Received new Testcase from {other_client_id:?} ({client_config:?}, forward {forward_id:?})"
-                            );
-                            if client_config.match_with(&self.configuration)
-                                && observers_buf.is_some()
-                            {
-                                return Ok(Some((event, true)));
-                            }
-                            return Ok(Some((event, false)));
-                        }
-                        Event::Objective { .. } => {
-                            log::info!("Received new Objective");
-                            return Ok(Some((event, false)));
-                        }
-                        Event::Stop => {
-                            state.request_stop();
-                        }
-                        _ => {
-                            return Err(Error::unknown(format!(
-                                "Received illegal message that message should not have arrived: {:?}.",
-                                event.event().name()
-                            )));
-                        }
-                    }
+                    return Ok(Some((event, false)));
                 }
-                #[allow(clippy::std_instead_of_core)]
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // no new data on the socket
-                    break;
+                Event::Objective { .. } => {
+                    log::info!("Received new Objective");
+                    return Ok(Some((event, false)));
                 }
-                #[allow(clippy::std_instead_of_core)]
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    let _ = self.tcp.set_nonblocking(false);
-                    return Err(Error::shutting_down());
+                Event::Stop => {
+                    state.request_stop();
                 }
-                Err(e) => {
-                    panic!("Unexpected error {e:?}");
+                _ => {
+                    return Err(Error::unknown(format!(
+                        "Received illegal message that message should not have arrived: {:?}.",
+                        event.event().name()
+                    )));
                 }
             }
         }
-        self.tcp.set_nonblocking(false).expect("set to blocking");
         Ok(None)
     }
 
@@ -1102,5 +1137,145 @@ where
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{marker::PhantomData, time::Duration};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    #[cfg(feature = "tcp_compression")]
+    use libafl_bolts::compress::GzipCompressor;
+    use libafl_bolts::{ClientId, rands::StdRand};
+
+    use super::{TCP_MAX_MSG_LEN, TcpEventManager};
+    use crate::{
+        Error,
+        corpus::InMemoryCorpus,
+        events::{Event, EventConfig, EventReceiver, EventWithStats, ExecStats},
+        feedbacks::ConstFeedback,
+        inputs::BytesInput,
+        state::StdState,
+    };
+
+    type TestState =
+        StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn test_manager(tcp: TcpStream) -> TcpEventManager<(), BytesInput, TestState> {
+        TcpEventManager {
+            throttle: None,
+            last_sent: Duration::ZERO,
+            hooks: (),
+            tcp,
+            client_id: ClientId(1),
+            #[cfg(feature = "tcp_compression")]
+            compressor: GzipCompressor::new(),
+            configuration: EventConfig::AlwaysUnique,
+            exited: false,
+            phantom: PhantomData,
+        }
+    }
+
+    fn test_state() -> TestState {
+        let rand = StdRand::with_seed(0);
+        let corpus = InMemoryCorpus::<BytesInput>::new();
+        let solutions = InMemoryCorpus::<BytesInput>::new();
+        let mut feedback = ConstFeedback::new(false);
+        let mut objective = ConstFeedback::new(false);
+        StdState::new(rand, corpus, solutions, &mut feedback, &mut objective).unwrap()
+    }
+
+    #[test]
+    fn try_read_frame_len_handles_partial_header_wouldblock_and_eof() {
+        let (client, mut server) = loopback_pair();
+        let mut mgr = test_manager(client);
+
+        assert!(mgr.try_read_frame_len().unwrap().is_none());
+
+        let header = 42_u32.to_le_bytes();
+        server.write_all(&header[..2]).unwrap();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            server.write_all(&header[2..]).unwrap();
+            server
+        });
+        assert_eq!(mgr.try_read_frame_len().unwrap(), Some(42));
+        let server = sender.join().unwrap();
+
+        drop(server);
+        assert!(matches!(mgr.try_read_frame_len(), Err(Error::ShuttingDown)));
+    }
+
+    #[test]
+    fn try_receive_restores_blocking_rejects_oversized_and_handles_disconnect() {
+        let (client, mut server) = loopback_pair();
+        let mut mgr = test_manager(client);
+        let mut state = test_state();
+
+        let event = EventWithStats::new(
+            Event::Objective {
+                input: Some(BytesInput::new(vec![1, 2, 3])),
+                objective_size: 1,
+            },
+            ExecStats::new(Duration::ZERO, 1),
+        );
+        let payload = postcard::to_allocvec(&event).unwrap();
+        #[cfg(feature = "tcp_compression")]
+        let payload = GzipCompressor::new().compress(&payload);
+
+        server
+            .write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
+            .unwrap();
+        server.write_all(&ClientId(0).0.to_le_bytes()).unwrap();
+        server.write_all(&payload).unwrap();
+
+        let (received, execute) = mgr.try_receive(&mut state).unwrap().unwrap();
+        assert!(!execute);
+        assert!(matches!(
+            received.event(),
+            Event::Objective {
+                objective_size: 1,
+                ..
+            }
+        ));
+
+        // Verify `try_receive` restored blocking mode: a delayed byte must wait instead of
+        // returning `WouldBlock`.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            server.write_all(b"X").unwrap();
+            server
+        });
+        let mut byte = [0_u8; 1];
+        mgr.tcp.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"X");
+        let mut server = sender.join().unwrap();
+
+        server
+            .write_all(&(TCP_MAX_MSG_LEN + 1).to_le_bytes())
+            .unwrap();
+        assert!(matches!(
+            mgr.try_receive(&mut state),
+            Err(Error::IllegalState(..))
+        ));
+
+        drop(server);
+        assert!(matches!(
+            mgr.try_receive(&mut state),
+            Err(Error::ShuttingDown)
+        ));
     }
 }
