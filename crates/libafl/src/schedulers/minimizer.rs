@@ -170,12 +170,7 @@ where
 
             for (entry, (_, new_id)) in map_iter {
                 let mut new = state.corpus().get(*new_id)?.borrow_mut();
-                let new_meta = new.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                    Error::key_not_found(format!(
-                        "{} needed for MinimizerScheduler not found in testcase #{new_id}",
-                        type_name::<M>()
-                    ))
-                })?;
+                let new_meta = new.metadata_mut::<M>()?;
                 *new_meta.refcnt_mut() += 1;
                 meta.map.insert(*entry, *new_id);
             }
@@ -256,11 +251,7 @@ where
         {
             let mut entry = state.corpus().get(id)?.borrow_mut();
             let factor = F::compute(state, &mut *entry)?;
-            let meta = entry.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                Error::key_not_found(format!(
-                    "Metadata needed for MinimizerScheduler not found in testcase #{id}"
-                ))
-            })?;
+            let meta = entry.metadata_mut::<M>()?;
             let top_rateds = state.metadata_map().get::<TopRatedsMetadata>().unwrap();
             for elem in meta.as_iter() {
                 if let Some(old_id) = top_rateds.map.get(&*elem) {
@@ -276,18 +267,13 @@ where
                             }
 
                             let must_remove = {
-                                let old_meta = old.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                                Error::key_not_found(format!(
-                                    "{} needed for MinimizerScheduler not found in testcase #{old_id}",
-                                    type_name::<M>()
-                                ))
-                            })?;
+                                let old_meta = old.metadata_mut::<M>()?;
                                 *old_meta.refcnt_mut() -= 1;
                                 old_meta.refcnt() <= 0
                             };
 
                             if must_remove && self.remove_metadata {
-                                drop(old.metadata_map_mut().remove::<M>());
+                                drop(old.remove_metadata::<M>());
                             }
                         }
                         Err(Error::KeyNotFound(_, _)) => {
@@ -305,14 +291,7 @@ where
         }
 
         if new_favoreds.is_empty() && self.remove_metadata {
-            drop(
-                state
-                    .corpus()
-                    .get(id)?
-                    .borrow_mut()
-                    .metadata_map_mut()
-                    .remove::<M>(),
-            );
+            drop(state.corpus().get(id)?.borrow_mut().remove_metadata::<M>());
             return Ok(());
         }
 

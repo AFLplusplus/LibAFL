@@ -16,8 +16,8 @@ use libafl::state::{HasCorpus, StdState};
 use libafl::{
     HasMetadata,
     corpus::{
-        CachedOnDiskCorpus, Corpus, CorpusId, HasTestcase, OnDiskCorpus, SchedulerTestcaseMetadata,
-        Testcase, ondisk::OnDiskMetadataFormat,
+        CachedOnDiskCorpus, Corpus, CorpusId, HasTestcase, InMemoryOnDiskCorpus, OnDiskCorpus,
+        SchedulerTestcaseMetadata, Testcase, ondisk::OnDiskMetadataFormat,
     },
     feedbacks::MapIndexesMetadata,
     inputs::BytesInput,
@@ -429,7 +429,7 @@ fn error_paths_preserve_invariants_and_clean_temp_files() {
             .is_err()
     );
     let od_unlocked = OnDiskCorpus::<BytesInput>::with_meta_format_and_prefix(
-        &root.path().join("od_unlocked"),
+        root.path().join("od_unlocked"),
         Some(OnDiskMetadataFormat::Postcard),
         None,
         false,
@@ -845,4 +845,72 @@ fn failed_remove_prunes_metadata_cache_and_keeps_flush_and_evict_working() {
             .depth(),
         99
     );
+}
+
+#[test]
+fn serialize_drops_cached_inputs_and_ondisk_and_inmemory_helpers() {
+    ensure_test_metadata_registered();
+    let root = TempDirGuard::new("meta_cached_input_evict");
+
+    // 1. CachedOnDiskCorpus::serialize drops unborrowed cached inputs without losing disk reload.
+    let cached_dir = root.path().join("cached");
+    let mut cached = new_postcard_corpus(&cached_dir, 2);
+    let large_bytes = vec![0xA5_u8; 64 * 1024];
+    let mut tc = Testcase::new(BytesInput::new(large_bytes.clone()));
+    tc.add_metadata(SchedulerTestcaseMetadata::new(7));
+    let id = cached.add(tc).unwrap();
+    let loaded = cached.cloned_input_for_id(id).unwrap();
+    assert_eq!(loaded.as_ref(), large_bytes.as_slice());
+    assert!(cached.testcase(id).unwrap().input().is_some());
+
+    let encoded = postcard::to_allocvec(&cached).unwrap();
+    assert!(
+        encoded.len() < 4096,
+        "serialized corpus should drop cached 64 KiB input, got {} bytes",
+        encoded.len()
+    );
+    assert!(cached.testcase(id).unwrap().input().is_none());
+    let decoded: CachedOnDiskCorpus<BytesInput> = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(
+        decoded.cloned_input_for_id(id).unwrap().as_ref(),
+        large_bytes.as_slice()
+    );
+
+    // 2. InMemoryOnDiskCorpus::flush_metadata persists dirty metadata to disk.
+    let mut inmem = InMemoryOnDiskCorpus::<BytesInput>::with_meta_format(
+        root.path().join("inmem"),
+        Some(OnDiskMetadataFormat::Json),
+    )
+    .unwrap();
+    let inmem_id = inmem.add(make_testcase(1, 5, vec![1, 2, 3])).unwrap();
+    let inmem_meta_path = inmem
+        .testcase(inmem_id)
+        .unwrap()
+        .metadata_path()
+        .clone()
+        .unwrap();
+    inmem
+        .testcase_mut(inmem_id)
+        .unwrap()
+        .metadata_mut::<SchedulerTestcaseMetadata>()
+        .unwrap()
+        .set_depth(42);
+    let before_flush = fs::read_to_string(&inmem_meta_path).unwrap();
+    assert!(before_flush.contains("\"depth\":5"));
+    inmem.flush_metadata().unwrap();
+    let after_flush = fs::read_to_string(&inmem_meta_path).unwrap();
+    assert!(after_flush.contains("\"depth\":42"));
+
+    // 3. OnDiskCorpus::dir_path delegates to inner and survives round-trip serialization.
+    let ondisk = OnDiskCorpus::<BytesInput>::with_meta_format_and_prefix(
+        root.path().join("ondisk"),
+        Some(OnDiskMetadataFormat::Postcard),
+        Some("od_".into()),
+        true,
+    )
+    .unwrap();
+    let expected_dir = ondisk.dir_path().clone();
+    let od_bytes = postcard::to_allocvec(&ondisk).unwrap();
+    let od_decoded: OnDiskCorpus<BytesInput> = postcard::from_bytes(&od_bytes).unwrap();
+    assert_eq!(od_decoded.dir_path(), &expected_dir);
 }

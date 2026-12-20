@@ -770,7 +770,8 @@ impl<I> InMemoryOnDiskCorpus<I> {
         self.flush_metadata_if_dirty(&mut tc)
     }
 
-    pub(crate) fn flush_all_dirty_metadata(&self) -> Result<(), Error> {
+    /// Flushes all dirty in-memory [`Testcase`] metadata maps to disk.
+    pub fn flush_metadata(&self) -> Result<(), Error> {
         if self.meta_format.is_none() {
             return Ok(());
         }

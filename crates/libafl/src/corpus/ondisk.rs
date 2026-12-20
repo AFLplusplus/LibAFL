@@ -116,9 +116,7 @@ struct OwnedOnDiskMetadata {
 /// Metadata is written to a `.<filename>.metadata` file in the same folder by default.
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 pub struct OnDiskCorpus<I> {
-    /// The root directory backing this corpus
-    dir_path: PathBuf,
-    /// We wrapp a cached corpus and set its size to 1.
+    /// We wrap a cached corpus and set its size to 1.
     inner: CachedOnDiskCorpus<I>,
 }
 
@@ -334,16 +332,19 @@ impl<I> OnDiskCorpus<I> {
         Self::with_meta_format_and_prefix(dir_path.as_ref(), None, None, true)
     }
 
-    /// Creates a new corpus at the given (non-generic) path with the given optional `meta_format`
+    /// Creates a new corpus at the given path with the given optional `meta_format`
     /// and `prefix`.
     ///
     /// Will error, if [`std::fs::create_dir_all()`] failed for `dir_path`.
-    pub fn with_meta_format_and_prefix(
-        dir_path: &Path,
+    pub fn with_meta_format_and_prefix<P>(
+        dir_path: P,
         meta_format: Option<OnDiskMetadataFormat>,
         prefix: Option<String>,
         locking: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        P: AsRef<Path>,
+    {
         let mut inner = CachedOnDiskCorpus::with_meta_format_and_prefix(
             dir_path,
             1,
@@ -354,8 +355,7 @@ impl<I> OnDiskCorpus<I> {
         if meta_format.is_some() && locking {
             inner = inner.with_metadata_cache_max_len(Some(NonZeroUsize::MIN))?;
         }
-        let dir_path = inner.inner().dir_path().clone();
-        Ok(OnDiskCorpus { dir_path, inner })
+        Ok(OnDiskCorpus { inner })
     }
 
     /// Configure the maximum number of [`Testcase`] metadata maps kept resident in memory.
@@ -392,6 +392,6 @@ impl<I> OnDiskCorpus<I> {
 
     /// Path to the corpus directory associated with this corpus
     pub fn dir_path(&self) -> &PathBuf {
-        &self.dir_path
+        self.inner.inner().dir_path()
     }
 }

@@ -28,8 +28,9 @@ const CACHED_ON_DISK_CORPUS_FIELDS: usize = 5;
 /// Inputs are evicted in FIFO order. When metadata caching is enabled via
 /// [`Self::with_metadata_cache_max_len`], metadata maps are evicted with a second-chance (CLOCK)
 /// policy and dirty maps are flushed atomically before eviction. Serializing the corpus (for
-/// example during state snapshotting or restarts) drops clean, unborrowed resident metadata maps
-/// without disk I/O so snapshots stay small while dirty maps remain preserved in the snapshot.
+/// example during state snapshotting or restarts) drops unborrowed cached inputs and clean,
+/// unborrowed resident metadata maps without disk I/O so snapshots stay small while dirty maps
+/// remain preserved in the snapshot.
 #[derive(Default, Deserialize, Clone, Debug)]
 pub struct CachedOnDiskCorpus<I> {
     inner: InMemoryOnDiskCorpus<I>,
@@ -41,6 +42,7 @@ pub struct CachedOnDiskCorpus<I> {
 
 impl<I: Serialize> Serialize for CachedOnDiskCorpus<I> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.evict_cached_inputs();
         self.evict_clean_metadata();
         let mut state =
             serializer.serialize_struct("CachedOnDiskCorpus", CACHED_ON_DISK_CORPUS_FIELDS)?;
@@ -529,7 +531,7 @@ impl<I> CachedOnDiskCorpus<I> {
                 None => Ok(()),
             }
         } else {
-            self.inner.flush_all_dirty_metadata()
+            self.inner.flush_metadata()
         }
     }
 
@@ -588,6 +590,27 @@ impl<I> CachedOnDiskCorpus<I> {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Drops unborrowed cached testcase inputs backed by a file on disk without I/O so serialized
+    /// snapshots do not carry large inputs that already live on disk.
+    fn evict_cached_inputs(&self) {
+        let Ok(mut queue) = self.cached_indexes.try_borrow_mut() else {
+            return;
+        };
+        queue.retain(|&id| {
+            let Ok(cell) = self.inner.get_from_all_raw(id) else {
+                return false;
+            };
+            let Ok(mut tc) = cell.try_borrow_mut() else {
+                return true;
+            };
+            if tc.file_path().is_none() {
+                return true;
+            }
+            *tc.input_mut() = None;
+            false
+        });
     }
 
     /// Drops clean, unborrowed resident metadata maps without performing disk I/O or allocating.
