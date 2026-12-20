@@ -193,27 +193,51 @@ where
     /// Inner save clears the in-memory input, drop `id` from `cached_indexes` so the RAM cache list matches.
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         let was_meta_tracked = self.is_metadata_tracked(id);
-        let old = self.inner.replace(id, testcase)?;
-        self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        if was_meta_tracked {
-            self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        let res = self.inner.replace(id, testcase);
+        let slot_replaced = match &res {
+            Ok(_) => true,
+            Err(_) => self.inner.get(id).is_ok_and(|cell| {
+                let tc = cell.borrow();
+                tc.metadata_cache_flag() == MetadataCacheFlag::Untracked
+                    && !tc.is_metadata_offloaded()
+            }),
+        };
+        if slot_replaced {
+            self.cached_indexes.borrow_mut().retain(|e| *e != id);
+            if was_meta_tracked {
+                self.cached_metadata.borrow_mut().retain(|e| *e != id);
+            }
+            if let Some(max_len) = self.metadata_cache_max_len {
+                match self.inner.get(id) {
+                    Ok(cell) => {
+                        let track_res = self.load_and_track_metadata(id, cell, max_len, false);
+                        if res.is_ok() {
+                            track_res?;
+                        } else if let Err(err) = track_res {
+                            log::warn!(
+                                "Failed to track replaced testcase {id:?} after error: {err}"
+                            );
+                        }
+                    }
+                    Err(err) if res.is_ok() => return Err(err),
+                    Err(_) => {}
+                }
+            }
         }
-        if let Some(max_len) = self.metadata_cache_max_len {
-            let cell = self.inner.get(id)?;
-            self.load_and_track_metadata(id, cell, max_len, false)?;
-        }
-        Ok(old)
+        res
     }
 
     /// Removes an entry from the corpus, returning it if it was present; considers both enabled and disabled testcases.
     fn remove(&mut self, id: CorpusId) -> Result<Testcase<I>, Error> {
         let was_meta_tracked = self.is_metadata_tracked(id);
-        let testcase = self.inner.remove(id)?;
-        self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        if was_meta_tracked {
-            self.cached_metadata.borrow_mut().retain(|e| *e != id);
+        let res = self.inner.remove(id);
+        if res.is_ok() || self.inner.get_from_all_raw(id).is_err() {
+            self.cached_indexes.borrow_mut().retain(|e| *e != id);
+            if was_meta_tracked {
+                self.cached_metadata.borrow_mut().retain(|e| *e != id);
+            }
         }
-        Ok(testcase)
+        res
     }
 
     /// Get by id; considers only enabled testcases
@@ -289,6 +313,13 @@ where
     #[inline]
     fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
         self.inner.store_input_from(testcase)
+    }
+
+    #[inline]
+    fn cloned_input_for_id(&self, id: CorpusId) -> Result<I, Error> {
+        let mut testcase = self.inner.get(id)?.borrow_mut();
+        self.cache_testcase_input(&mut testcase)?;
+        Ok(testcase.input().as_ref().unwrap().clone())
     }
 }
 
@@ -476,12 +507,27 @@ impl<I> CachedOnDiskCorpus<I> {
     /// or if writing its metadata file fails.
     pub fn flush_metadata(&self) -> Result<(), Error> {
         if self.metadata_cache_max_len.is_some() {
-            let queue = self.cached_metadata.borrow();
-            for &id in queue.iter() {
-                let cell = self.inner.get_from_all_raw(id)?;
-                self.inner.flush_cell_if_dirty(id, cell)?;
+            let mut queue = self.cached_metadata.borrow_mut();
+            let mut first_err = None;
+            let mut i = 0;
+            while i < queue.len() {
+                let id = queue[i];
+                let Ok(cell) = self.inner.get_from_all_raw(id) else {
+                    log::warn!("Dropping stale testcase {id:?} from metadata cache");
+                    queue.remove(i);
+                    continue;
+                };
+                if let Err(err) = self.inner.flush_cell_if_dirty(id, cell)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                i += 1;
             }
-            Ok(())
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         } else {
             self.inner.flush_all_dirty_metadata()
         }
@@ -509,7 +555,10 @@ impl<I> CachedOnDiskCorpus<I> {
             let Some(victim_id) = queue.pop_front() else {
                 break;
             };
-            let cell = self.inner.get_from_all_raw(victim_id)?;
+            let Ok(cell) = self.inner.get_from_all_raw(victim_id) else {
+                log::warn!("Dropping stale testcase {victim_id:?} from metadata cache");
+                continue;
+            };
             let Ok(mut victim) = cell.try_borrow_mut() else {
                 skipped.push(victim_id);
                 continue;

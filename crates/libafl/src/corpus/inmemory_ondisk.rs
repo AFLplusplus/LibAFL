@@ -116,16 +116,19 @@ where
     fn replace(&mut self, id: CorpusId, mut testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         Self::ensure_metadata_resident(&testcase)?;
         let new_file_name = self.target_filename(&testcase, Some(id))?;
-        let (same_filename, existing_had_input) = {
+        let (same_filename, existing_had_input, existing_was_offloaded) = {
             let mut existing = self.inner.get(id)?.borrow_mut();
-            self.load_metadata_into(&mut existing)?;
             let same = existing.filename().as_deref() == Some(new_file_name.as_str());
             let had_input = existing.input().is_some();
-            if same && !had_input {
-                // Keep the existing input in memory so we can restore it on disk if saving fails.
-                self.load_input_into(&mut existing)?;
+            let was_offloaded = existing.is_metadata_offloaded();
+            if same {
+                self.load_metadata_into(&mut existing)?;
+                if !had_input {
+                    // Keep the existing input in memory so we can restore it on disk if saving fails.
+                    self.load_input_into(&mut existing)?;
+                }
             }
-            (same, had_input)
+            (same, had_input, was_offloaded)
         };
 
         testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
@@ -150,6 +153,9 @@ where
                 if !existing_had_input {
                     *old.input_mut() = None;
                 }
+                if existing_was_offloaded && old.metadata_path().is_some() {
+                    let _ = self.evict_metadata_from(&mut old);
+                }
                 let _ = self.inner.replace(id, old);
                 return Err(err);
             }
@@ -158,8 +164,22 @@ where
             }
             old
         } else {
-            self.save_testcase_with_name(&mut testcase, new_file_name)?;
+            self.save_testcase_with_name(&mut testcase, new_file_name.clone())?;
             *testcase.input_mut() = None;
+            let load_res = {
+                let mut existing = self.inner.get(id)?.borrow_mut();
+                self.load_metadata_into(&mut existing)
+            };
+            if let Err(err) = load_res {
+                if let Err(cleanup_err) =
+                    self.remove_testcase_files(&new_file_name, testcase.metadata_path().as_deref())
+                {
+                    log::warn!(
+                        "Failed to clean up newly saved testcase {id:?} after metadata load error: {cleanup_err}"
+                    );
+                }
+                return Err(err);
+            }
             let old = self.inner.replace(id, testcase)?;
             self.remove_testcase(&old)?;
             old
@@ -440,6 +460,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             return Ok(());
         }
 
+        let was_offloaded = testcase.is_metadata_offloaded();
         self.load_metadata_into(testcase)?;
         let had_input = testcase.input().is_some();
         if !had_input {
@@ -454,10 +475,16 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if !had_input {
                 *testcase.input_mut() = None;
             }
+            if was_offloaded {
+                let _ = self.evict_metadata_from(testcase);
+            }
             return Err(err);
         }
         if !had_input {
             *testcase.input_mut() = None;
+        }
+        if was_offloaded {
+            let _ = self.evict_metadata_from(testcase);
         }
         self.remove_testcase_files(&old_filename, old_metadata_path.as_deref())
     }
@@ -551,6 +578,9 @@ impl<I> InMemoryOnDiskCorpus<I> {
         }
         #[cfg(not(unix))]
         {
+            // Truncate while holding the exclusive lock so a concurrent writer that acquires the
+            // lock before unlink sees an empty counter (ctr = 1) and recreates the deleted input.
+            lockfile.set_len(0)?;
             FileExt::unlock(&lockfile)?;
             drop(lockfile);
             remove_file_if_exists(lockfile_path, "lockfile");
@@ -658,7 +688,6 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if let Some(ref metafile_path) = written_metafile_path {
                 remove_file_if_exists(metafile_path, "metadata file");
             }
-            #[cfg(unix)]
             if ctr == 1
                 && let Some((lockfile, lockfile_path)) = lockfile_guard
             {

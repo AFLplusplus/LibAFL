@@ -237,6 +237,11 @@ where
     fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
         self.inner.store_input_from(testcase)
     }
+
+    #[inline]
+    fn cloned_input_for_id(&self, id: CorpusId) -> Result<I, Error> {
+        self.inner.cloned_input_for_id(id)
+    }
 }
 
 impl<I> HasTestcase<I> for OnDiskCorpus<I>

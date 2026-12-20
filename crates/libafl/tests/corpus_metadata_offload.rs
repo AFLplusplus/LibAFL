@@ -746,3 +746,103 @@ fn ondisk_corpus_exposes_metadata_cache_parity_methods() {
         11
     );
 }
+
+#[test]
+fn cloned_input_for_id_does_not_load_or_evict_metadata() {
+    ensure_test_metadata_registered();
+    let root = TempDirGuard::new("meta_clone_input_no_evict");
+    let mut corpus = new_postcard_corpus(root.path(), 1);
+    let id1 = corpus.add(make_testcase(1, 10, vec![1, 2])).unwrap();
+    let id2 = corpus.add(make_testcase(2, 20, vec![3, 4])).unwrap();
+    assert!(is_offloaded(&corpus, id1));
+    assert!(!is_offloaded(&corpus, id2));
+
+    let cloned = corpus.cloned_input_for_id(id1).unwrap();
+    assert_eq!(cloned, BytesInput::from(vec![1]));
+    // Reading input bytes must neither reload id1's metadata nor evict id2's resident metadata.
+    assert!(is_offloaded(&corpus, id1));
+    assert!(!is_offloaded(&corpus, id2));
+}
+
+#[cfg(not(target_os = "haiku"))]
+#[test]
+fn on_next_metadata_default_does_not_dirty_zero_handicap_testcase() {
+    ensure_test_metadata_registered();
+    let root = TempDirGuard::new("meta_on_next_clean");
+    let mut corpus = new_postcard_corpus(root.path(), 2);
+    let mut tc = make_testcase(1, 1, vec![1]);
+    tc.metadata_mut::<SchedulerTestcaseMetadata>()
+        .unwrap()
+        .set_handicap(0);
+    let id = corpus.add(tc).unwrap();
+    *corpus.current_mut() = Some(id);
+
+    let mut feedback = ();
+    let mut objective = ();
+    let mut state = StdState::new(
+        StdRand::with_seed(42),
+        corpus,
+        OnDiskCorpus::<BytesInput>::with_meta_format(
+            root.path().join("solutions"),
+            OnDiskMetadataFormat::Postcard,
+        )
+        .unwrap(),
+        &mut feedback,
+        &mut objective,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let before_ino = file_inode(&meta_path_of(state.corpus(), id));
+    libafl::schedulers::on_next_metadata_default(&mut state).unwrap();
+    state.corpus().evict_all_metadata().unwrap();
+    assert!(is_offloaded(state.corpus(), id));
+    #[cfg(unix)]
+    assert_eq!(file_inode(&meta_path_of(state.corpus(), id)), before_ino);
+}
+
+#[test]
+fn failed_remove_prunes_metadata_cache_and_keeps_flush_and_evict_working() {
+    ensure_test_metadata_registered();
+    let root = TempDirGuard::new("meta_failed_remove_prune");
+    let mut corpus = new_postcard_corpus(root.path(), 2);
+    let id1 = corpus.add(make_testcase(1, 10, vec![1])).unwrap();
+    let id2 = corpus.add(make_testcase(2, 20, vec![2])).unwrap();
+
+    // Delete id1's backing input file so `remove(id1)` fails after removing id1 from RAM.
+    let id1_input_path = corpus
+        .inner()
+        .get(id1)
+        .unwrap()
+        .borrow()
+        .file_path()
+        .clone()
+        .unwrap();
+    fs::remove_file(&id1_input_path).unwrap();
+
+    assert!(corpus.remove(id1).is_err());
+    // Cache tracking must have dropped id1 so flush_metadata and evict_all_metadata stay healthy.
+    corpus.flush_metadata().unwrap();
+    corpus
+        .testcase_mut(id2)
+        .unwrap()
+        .metadata_mut::<SchedulerTestcaseMetadata>()
+        .unwrap()
+        .set_depth(99);
+    // Hold id2 mutably borrowed while running eviction to confirm skipped entries are retained.
+    {
+        let _borrowed = corpus.testcase_mut(id2).unwrap();
+        corpus.evict_all_metadata().unwrap();
+    }
+    corpus.evict_all_metadata().unwrap();
+    assert!(is_offloaded(&corpus, id2));
+    assert_eq!(
+        corpus
+            .testcase(id2)
+            .unwrap()
+            .metadata::<SchedulerTestcaseMetadata>()
+            .unwrap()
+            .depth(),
+        99
+    );
+}

@@ -119,7 +119,7 @@ where
         for current_id in state.corpus().ids() {
             let mut old = state.corpus().get(current_id)?.borrow_mut();
             let factor = F::compute(state, &mut *old)?;
-            if let Some(old_map) = old.metadata_map_mut().get_mut::<M>() {
+            if let Some(old_map) = old.metadata_map().get::<M>() {
                 let mut e_iter = entries.iter();
                 let mut map_iter = old_map.as_iter(); // ASSERTION: guaranteed to be in order?
 
