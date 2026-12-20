@@ -345,6 +345,7 @@ struct WindowsJob(windows::Win32::Foundation::HANDLE);
 impl WindowsJob {
     fn new() -> Option<Self> {
         use core::{ffi::c_void, mem::size_of};
+
         use windows::{
             Win32::{
                 Foundation::CloseHandle,
@@ -390,6 +391,7 @@ impl WindowsJob {
 
     fn assign(&self, child: &Child) {
         use std::os::windows::io::AsRawHandle;
+
         use windows::Win32::{Foundation::HANDLE, System::JobObjects::AssignProcessToJobObject};
 
         // SAFETY: `self.0` is a valid job handle and `child` holds an open process handle.
