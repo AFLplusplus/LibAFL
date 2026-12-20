@@ -568,7 +568,7 @@ where
 }
 
 fn run_restarting_client<B, I, S, SP>(
-    #[cfg_attr(not(unix), allow(unused_mut))] mut backend: B,
+    mut backend: B,
     mut shmem_provider: SP,
     save_state: ShouldSaveState,
     state_restorer_size: usize,
@@ -588,7 +588,6 @@ where
                 staterestorer.write_to_env(ENV_FUZZER_SENDER)?;
             }
             respawn_loop(
-                #[cfg(unix)]
                 &mut backend,
                 #[cfg(unix)]
                 &mut shmem_provider,
@@ -722,7 +721,7 @@ impl Drop for SigTermBlockGuard {
 }
 
 fn respawn_loop<B, I, S, SP>(
-    #[cfg(unix)] backend: &mut B,
+    #[cfg_attr(not(unix), allow(unused_variables))] backend: &mut B,
     #[cfg(unix)] shmem_provider: &mut SP,
     staterestorer: &StateRestorer<SP::ShMem, SP>,
     spawn_mode: SpawnMode,
