@@ -613,6 +613,7 @@ mod unix_suite {
             .monitor(mon)
             .broker_port(port)
             .spawn_broker(spawn_broker)
+            .exit_cleanly_after(spawn_broker.then(|| NonZeroUsize::new(1).expect("non-zero")))
             .restarting()
             .expect("shmem provider")
             .state_restorer_size(TEST_RESTORER_BYTES)
@@ -624,6 +625,37 @@ mod unix_suite {
             }
             Err(Error::ShuttingDown) => {}
             Err(err) => panic!("tcp {role} failed: {err:?}"),
+        }
+    }
+
+    #[cfg(feature = "tcp_manager")]
+    fn scenario_tcp_launcher_multicore_crash() {
+        use libafl::events::tcp::TcpEventManager;
+
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let mon_log = dir.join("monitor.log");
+        let mon = MultiMonitor::new(move |msg| append_line(&mon_log, msg));
+        let backend = TcpEventManager::builder()
+            .configuration(EventConfig::from_name("tcp_launcher"))
+            .monitor(mon)
+            .broker_port(port)
+            .restarting()
+            .expect("shmem provider")
+            .state_restorer_size(TEST_RESTORER_BYTES);
+        let (cores, overcommit) = two_cores_or_overcommit();
+        let res = Launcher::builder()
+            .cores(&cores)
+            .overcommit(overcommit)
+            .launch_delay(5)
+            .build()
+            .launch(backend, |state, mgr, desc| {
+                let prefix = dir.join(format!("tcp_{}", desc.id()));
+                run_fault_client(state, mgr, &prefix, FaultKind::Crash, true)
+            });
+        match res {
+            Ok(()) | Err(Error::ShuttingDown) => {}
+            Err(err) => panic!("tcp_launcher_multicore_crash failed: {err:?}"),
         }
     }
 
@@ -1038,6 +1070,8 @@ mod unix_suite {
                 "tcp_broker" => scenario_tcp_standalone("broker"),
                 #[cfg(feature = "tcp_manager")]
                 "tcp_client" => scenario_tcp_standalone("client"),
+                #[cfg(feature = "tcp_manager")]
+                "tcp_launcher_multicore_crash" => scenario_tcp_launcher_multicore_crash(),
                 other => panic!("unknown scenario: {other}"),
             }
             return;
@@ -1085,6 +1119,12 @@ mod unix_suite {
                 1,
                 &["fs_1.done", "fs_2.done", "monitor.log"],
             ),
+            #[cfg(feature = "tcp_manager")]
+            ScenarioCase::new(
+                "tcp_launcher_multicore_crash",
+                1,
+                &["tcp_1.done", "tcp_2.done", "monitor.log"],
+            ),
         ];
         for case in cases {
             let d = TempDirGuard::new(case.name);
@@ -1112,20 +1152,24 @@ mod unix_suite {
         assert_non_empty(&d.path().join("monitor.log"));
         println!("ok: llmp_standalone");
 
-        // 10. TcpEventManager + SimpleMonitor in-process crash recovery + ClientId preservation.
+        // 10. TcpEventManager + SimpleMonitor in-process crash recovery + ClientId preservation
+        //     and automatic broker exit via `exit_cleanly_after`.
         #[cfg(feature = "tcp_manager")]
         {
             let d = TempDirGuard::new("tcp_crash");
             let port = free_port();
             let mut broker = spawn_scenario("tcp_broker", d.path(), Some(port), None);
             run_and_wait("tcp_client", d.path(), Some(port), None);
+            let bstatus = broker
+                .wait_timeout(SCENARIO_TIMEOUT)
+                .expect("wait tcp broker")
+                .expect("tcp broker did not exit cleanly");
+            assert!(
+                bstatus.success(),
+                "standalone tcp broker exited with {bstatus}"
+            );
             assert_non_empty(&d.path().join("tcp_client.done"));
-            if let Err(err) = broker.kill() {
-                eprintln!("failed to kill tcp broker: {err}");
-            }
-            if let Err(err) = broker.wait() {
-                eprintln!("failed to wait on tcp broker: {err}");
-            }
+            assert_non_empty(&d.path().join("monitor.log"));
             println!("ok: tcp_crash");
         }
 

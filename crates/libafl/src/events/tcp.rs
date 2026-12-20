@@ -11,6 +11,7 @@ use std::{
     thread,
 };
 
+use hashbrown::HashSet;
 #[cfg(feature = "tcp_compression")]
 use libafl_bolts::compress::GzipCompressor;
 use libafl_bolts::{
@@ -49,6 +50,9 @@ const TCP_CONNECT_MAX_RETRIES: usize = 200;
 
 /// Delay between TCP broker connection retries.
 const TCP_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Framing length sentinel sent by a client before its 4-byte `ClientId` to signal a clean exit.
+const TCP_CLIENT_EXIT_LEN: u32 = 0;
 
 /// Maximum size, in bytes, we are willing to allocate for a single incoming
 /// framed TCP message. Guards against a peer sending a bogus/huge size
@@ -155,6 +159,7 @@ where
 
         let tokio_broker = spawn(async move {
             let mut recv_handles: Vec<JoinHandle<_>> = vec![];
+            let mut send_handles: Vec<JoinHandle<()>> = vec![];
             let mut receivers: Vec<Arc<tokio::sync::Mutex<broadcast::Receiver<_>>>> = vec![];
 
             loop {
@@ -193,6 +198,10 @@ where
                         // ClientIds for this broker start at 0.
                         (ClientId(recv_handles.len().try_into().unwrap()), false)
                     }
+                } else if (this_client_id.0 as usize) >= recv_handles.len() {
+                    log::warn!("Rejecting unknown returning TCP client id {this_client_id:?}");
+                    let _ = write.write_all(&UNDEFINED_CLIENT_ID.0.to_le_bytes()).await;
+                    continue;
                 } else {
                     (this_client_id, true)
                 };
@@ -222,9 +231,16 @@ where
                             return;
                         }
 
-                        let len = u32::from_le_bytes(len_buf);
+                        let raw_len = u32::from_le_bytes(len_buf);
+                        if raw_len == TCP_CLIENT_EXIT_LEN {
+                            let mut buf = vec![0; 4];
+                            if read.read_exact(&mut buf).await.is_ok() {
+                                let _ = tx_inner.send(buf).await;
+                            }
+                            return;
+                        }
                         // we forward the sender id as well, so we add 4 bytes to the message length
-                        let Some(len) = len.checked_add(4) else {
+                        let Some(len) = raw_len.checked_add(4) else {
                             log::error!("TCP message length overflow");
                             return;
                         };
@@ -251,7 +267,9 @@ where
                         }
 
                         log::debug!("TCP Manager - len: {len:?} - {buf:?}");
-                        tx_inner.send(buf).await.expect("Could not send");
+                        if tx_inner.send(buf).await.is_err() {
+                            return;
+                        }
                     }
                 };
 
@@ -270,8 +288,9 @@ where
 
                 let rx_inner = receivers[client_idx].clone();
 
-                // The forwarding end. No need to keep a handle to this (TODO: unless they don't quit/get stuck?)
-                spawn(async move {
+                // The forwarding end: replace on reconnect so the stale pre-crash task cannot
+                // consume broadcasts intended for the restarted client.
+                let send_handle = spawn(async move {
                     // In a loop, read data from the socket and write the data back.
                     loop {
                         let buf: Vec<u8> = match rx_inner.lock().await.recv().await {
@@ -280,7 +299,7 @@ where
                                 log::error!("Receiver lagged, skipping {num} messages");
                                 continue;
                             }
-                            _ => panic!("Could not receive"),
+                            Err(RecvError::Closed) => return,
                         };
 
                         log::debug!("TCP Manager - {buf:?}");
@@ -319,6 +338,12 @@ where
                         }
                     }
                 });
+                if is_old {
+                    send_handles[client_idx].abort();
+                    send_handles[client_idx] = send_handle;
+                } else {
+                    send_handles.push(send_handle);
+                }
             }
 
             /*log::info!("Joining handles..");
@@ -328,6 +353,7 @@ where
             }*/
         });
 
+        let mut exited_clients = HashSet::new();
         loop {
             #[cfg(unix)]
             if TCP_BROKER_SHUTDOWN.load(Ordering::Acquire) {
@@ -353,6 +379,17 @@ where
 
             let client_id = ClientId(u32::from_le_bytes(client_id_buf));
 
+            if buf.len() == 4 {
+                exited_clients.insert(client_id);
+                if let Some(max_clients) = exit_cleanly_after
+                    && exited_clients.len() >= max_clients.get()
+                {
+                    tokio_broker.abort();
+                    break;
+                }
+                continue;
+            }
+
             // cut off the ID.
             let event_bytes = &buf[4..];
 
@@ -367,7 +404,7 @@ where
                 event,
             )? {
                 BrokerEventResult::Forward => {
-                    tx_bc.send(buf).expect("Could not send");
+                    let _ = tx_bc.send(buf);
                 }
                 BrokerEventResult::Handled => (),
             }
@@ -507,6 +544,8 @@ pub struct TcpEventManager<EMH, I, S> {
     /// A node will not re-use the observer values sent over TCP
     /// from nodes with other configurations.
     configuration: EventConfig,
+    /// Tracks whether this client already sent its clean-exit frame to the broker.
+    exited: bool,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -660,6 +699,7 @@ impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
             #[cfg(feature = "tcp_compression")]
             compressor: GzipCompressor::new(),
             configuration: self.configuration,
+            exited: false,
             phantom: PhantomData,
         };
 
@@ -741,6 +781,13 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
     /// The other side may free up all allocated memory.
     /// We are no longer allowed to send anything afterwards.
     pub fn send_exiting(&mut self) -> Result<(), Error> {
+        if self.exited {
+            return Ok(());
+        }
+        self.exited = true;
+        self.tcp.write_all(&TCP_CLIENT_EXIT_LEN.to_le_bytes())?;
+        self.tcp.write_all(&self.client_id.0.to_le_bytes())?;
+        let _ = self.tcp.flush();
         Ok(())
     }
 
@@ -887,6 +934,16 @@ where
                     // no new data on the socket
                     break;
                 }
+                #[allow(clippy::std_instead_of_core)]
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    let _ = self.tcp.set_nonblocking(false);
+                    return Err(Error::shutting_down());
+                }
                 Err(e) => {
                     panic!("Unexpected error {e:?}");
                 }
@@ -909,9 +966,7 @@ impl<EMH, I, S> AwaitRestartSafe for TcpEventManager<EMH, I, S> {
 
 impl<EMH, I, S> SendExiting for TcpEventManager<EMH, I, S> {
     fn send_exiting(&mut self) -> Result<(), Error> {
-        //TODO: Should not be needed since TCP does that for us
-        //self.tcp.sender.send_exiting()
-        Ok(())
+        Self::send_exiting(self)
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {

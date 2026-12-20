@@ -338,6 +338,90 @@ impl<F: FnOnce(&mut alloc::vec::Vec<T>), T> Drop for SpawnGuard<F, T> {
     }
 }
 
+#[cfg(windows)]
+struct WindowsJob(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn new() -> Option<Self> {
+        use core::{ffi::c_void, mem::size_of};
+        use windows::{
+            Win32::{
+                Foundation::CloseHandle,
+                System::JobObjects::{
+                    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                    SetInformationJobObject,
+                },
+            },
+            core::PCWSTR,
+        };
+
+        // SAFETY: Creates an anonymous job object and configures kill-on-close so terminating or
+        // closing the job tears down spawned clients together with any restarted grandchildren.
+        unsafe {
+            let job = match CreateJobObjectW(None, PCWSTR::null()) {
+                Ok(job) => job,
+                Err(err) => {
+                    log::debug!("Failed to create Windows Job Object: {err}");
+                    return None;
+                }
+            };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let Ok(info_len) = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            else {
+                let _ = CloseHandle(job);
+                return None;
+            };
+            if let Err(err) = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast::<c_void>(),
+                info_len,
+            ) {
+                log::debug!("Failed to configure Windows Job Object kill-on-close: {err}");
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn assign(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::JobObjects::AssignProcessToJobObject};
+
+        // SAFETY: `self.0` is a valid job handle and `child` holds an open process handle.
+        if let Err(err) = unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())) }
+        {
+            log::debug!(
+                "Failed to assign child process {} to Windows Job Object: {err}",
+                child.id()
+            );
+        }
+    }
+
+    fn terminate(&self) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.0` is a valid job handle owned by `self`.
+        if let Err(err) = unsafe { TerminateJobObject(self.0, 1) } {
+            log::debug!("Failed to terminate Windows Job Object: {err}");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+
+        // SAFETY: `self.0` is a valid job handle exclusively owned by `self`.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 impl Launcher<'_> {
     #[cfg(unix)]
     fn launch_fork<B, CF, I, S>(self, mut backend: B, run_client: CF) -> Result<(), Error>
@@ -450,8 +534,15 @@ impl Launcher<'_> {
 
         backend.prepare_launch()?;
 
+        #[cfg(windows)]
+        let job = WindowsJob::new();
         let mut handles = SpawnGuard::new(clients.len(), |children| {
-            Self::wait_for_child_processes(children, true);
+            Self::wait_for_child_processes(
+                children,
+                true,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
         });
         for (idx, client_description) in clients.into_iter().enumerate() {
             if idx > 0 && self.launch_delay > 0 {
@@ -475,7 +566,12 @@ impl Launcher<'_> {
                 #[cfg(not(unix))]
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
             }
-            handles.push(cmd.spawn()?);
+            let child = cmd.spawn()?;
+            #[cfg(windows)]
+            if let Some(ref job) = job {
+                job.assign(&child);
+            }
+            handles.push(child);
         }
         #[cfg(unix)]
         drop((opened_stdout, opened_stderr));
@@ -488,7 +584,12 @@ impl Launcher<'_> {
             Ok(())
         };
         let mut handles = handles.into_inner();
-        Self::wait_for_child_processes(&mut handles, spawn_broker);
+        Self::wait_for_child_processes(
+            &mut handles,
+            spawn_broker,
+            #[cfg(windows)]
+            job.as_ref(),
+        );
         broker_res
     }
 
@@ -524,7 +625,11 @@ impl Launcher<'_> {
         }
     }
 
-    fn wait_for_child_processes(handles: &mut [Child], kill_children: bool) {
+    fn wait_for_child_processes(
+        handles: &mut [Child],
+        kill_children: bool,
+        #[cfg(windows)] job: Option<&WindowsJob>,
+    ) {
         if kill_children {
             #[cfg(unix)]
             {
@@ -544,7 +649,19 @@ impl Launcher<'_> {
                     }
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                if let Some(job) = job {
+                    job.terminate();
+                }
+                for handle in &mut *handles {
+                    let _ = handle.kill();
+                    if let Err(err) = handle.wait() {
+                        log::debug!("Failed to wait on child process {}: {err}", handle.id());
+                    }
+                }
+            }
+            #[cfg(all(not(unix), not(windows)))]
             for handle in &mut *handles {
                 if let Err(err) = handle.kill() {
                     log::debug!("Failed to kill child process {}: {err}", handle.id());
@@ -587,5 +704,26 @@ mod tests {
         assert!(ClientDescription::try_from_safe_string("3_1").is_err());
         assert!(ClientDescription::try_from_safe_string("3_1_7_9").is_err());
         assert!(ClientDescription::try_from_safe_string("3_x_7").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_terminates_child_tree() {
+        use std::process::Command;
+
+        use super::WindowsJob;
+
+        let job = WindowsJob::new().expect("create Windows Job Object");
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .spawn()
+            .expect("spawn cmd child");
+        job.assign(&child);
+        job.terminate();
+        let status = child.wait().expect("wait on terminated child");
+        assert!(
+            !status.success(),
+            "terminated job child should exit nonzero"
+        );
     }
 }
