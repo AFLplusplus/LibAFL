@@ -760,6 +760,14 @@ where
     }
 }
 
+#[cfg(all(unix, feature = "std", not(target_os = "haiku")))]
+#[derive(Debug, Default)]
+struct RcShMemForkSync {
+    depth: usize,
+    child_parent_pipe: Option<Pipe>,
+    parent_child_pipe: Option<Pipe>,
+}
+
 /// A Handle Counted `ShMemProvider`,
 /// that can use internal mutability.
 /// Useful if the `ShMemProvider` needs to keep local state.
@@ -768,14 +776,8 @@ where
 pub struct RcShMemProvider<SP> {
     /// The wrapped [`ShMemProvider`].
     internal: Rc<RefCell<SP>>,
-    /// A pipe the child uses to communicate progress to the parent after fork.
-    /// This prevents a potential race condition when using the [`ShMemService`].
-    #[cfg(unix)]
-    child_parent_pipe: Option<Pipe>,
-    #[cfg(unix)]
-    /// A pipe the parent uses to communicate progress to the child after fork.
-    /// This prevents a potential race condition when using the [`ShMemService`].
-    parent_child_pipe: Option<Pipe>,
+    /// Shared fork synchronization state across clones of the same [`RcShMemProvider`].
+    fork_sync: Rc<RefCell<RcShMemForkSync>>,
 }
 
 #[cfg(all(unix, feature = "std", not(target_os = "haiku")))]
@@ -788,8 +790,7 @@ where
     fn new() -> Result<Self, Error> {
         Ok(Self {
             internal: Rc::new(RefCell::new(SP::new()?)),
-            child_parent_pipe: None,
-            parent_child_pipe: None,
+            fork_sync: Rc::new(RefCell::new(RcShMemForkSync::default())),
         })
     }
 
@@ -824,29 +825,44 @@ where
     /// This method should be called before a fork or a thread creation event, allowing the [`ShMemProvider`] to
     /// get ready for a potential reset of thread specific info, and for potential reconnects.
     fn pre_fork(&mut self) -> Result<(), Error> {
-        // Set up the pipes to communicate progress over, later.
-        self.child_parent_pipe = Some(Pipe::new()?);
-        self.parent_child_pipe = Some(Pipe::new()?);
-        self.internal.borrow_mut().pre_fork()
+        let mut sync = self.fork_sync.borrow_mut();
+        if sync.depth == 0 {
+            let child_parent = Pipe::new()?;
+            let parent_child = Pipe::new()?;
+            self.internal.borrow_mut().pre_fork()?;
+            sync.child_parent_pipe = Some(child_parent);
+            sync.parent_child_pipe = Some(parent_child);
+        }
+        sync.depth += 1;
+        Ok(())
     }
 
     /// After fork, make sure everything gets set up correctly internally.
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
+        let mut sync = self.fork_sync.borrow_mut();
+        if sync.depth == 0 {
+            return Err(Error::illegal_state(
+                "Unexpected `post_fork()` without matching `pre_fork()` in RcShMemProvider"
+                    .to_string(),
+            ));
+        }
+        sync.depth -= 1;
+        if sync.parent_child_pipe.is_none() && sync.child_parent_pipe.is_none() {
+            // A sibling clone already synchronized the shared provider for this fork.
+            return Ok(());
+        }
+        let mut parent_child_pipe = sync.parent_child_pipe.take();
+        let mut child_parent_pipe = sync.child_parent_pipe.take();
         if is_child {
-            self.await_parent_done()?;
-            //let child_shmem = self.internal.borrow_mut().clone();
-            //self.internal = Rc::new(RefCell::new(child_shmem));
+            Self::pipe_await(&mut parent_child_pipe)?;
         }
         self.internal.borrow_mut().post_fork(is_child)?;
         if is_child {
-            self.set_child_done()?;
+            Self::pipe_set(&mut child_parent_pipe)?;
         } else {
-            self.set_parent_done()?;
-            self.await_child_done()?;
+            Self::pipe_set(&mut parent_child_pipe)?;
+            Self::pipe_await(&mut child_parent_pipe)?;
         }
-
-        self.parent_child_pipe = None;
-        self.child_parent_pipe = None;
         Ok(())
     }
 }
@@ -863,7 +879,7 @@ impl<SP> RcShMemProvider<SP> {
                 Ok(())
             }
             None => Err(Error::illegal_state(
-                "Unexpected `None` Pipe in RcShMemProvider! Missing post_fork()?".to_string(),
+                "Unexpected `None` Pipe in RcShMemProvider! Missing pre_fork()?".to_string(),
             )),
         }
     }
@@ -884,29 +900,9 @@ impl<SP> RcShMemProvider<SP> {
                 }
             }
             None => Err(Error::illegal_state(
-                "Unexpected `None` Pipe in RcShMemProvider! Missing post_fork()?".to_string(),
+                "Unexpected `None` Pipe in RcShMemProvider! Missing pre_fork()?".to_string(),
             )),
         }
-    }
-
-    /// After fork, wait for the parent to write to our pipe :)
-    fn await_parent_done(&mut self) -> Result<(), Error> {
-        Self::pipe_await(&mut self.parent_child_pipe)
-    }
-
-    /// After fork, inform the new child we're done
-    fn set_parent_done(&mut self) -> Result<(), Error> {
-        Self::pipe_set(&mut self.parent_child_pipe)
-    }
-
-    /// After fork, wait for the child to write to our pipe :)
-    fn await_child_done(&mut self) -> Result<(), Error> {
-        Self::pipe_await(&mut self.child_parent_pipe)
-    }
-
-    /// After fork, inform the new child we're done
-    fn set_child_done(&mut self) -> Result<(), Error> {
-        Self::pipe_set(&mut self.child_parent_pipe)
     }
 }
 
@@ -2704,6 +2700,55 @@ mod tests {
         assert_eq!(shmem.map_size(), 0);
         assert_eq!(shmem.id(), id_before);
         provider.release_shmem(&mut shmem);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(all(
+        feature = "std",
+        any(target_os = "linux", target_vendor = "apple"),
+        not(miri)
+    ))]
+    fn test_rc_served_shmem_cloned_pre_post_fork() -> Result<(), Error> {
+        #[cfg(target_vendor = "apple")]
+        use crate::MmapShMemProvider as InnerProvider;
+        #[cfg(target_os = "linux")]
+        use crate::unix_shmem::memfd::MemfdShMemProvider as InnerProvider;
+        use crate::{RcShMemProvider, ServedShMemProvider};
+
+        let mut sp1 = RcShMemProvider::<ServedShMemProvider<InnerProvider>>::new()?;
+        let mut sp2 = sp1.clone();
+        let _map = sp1.new_shmem(4096)?;
+
+        for _ in 0..2 {
+            sp1.pre_fork()?;
+            sp2.pre_fork()?;
+            // SAFETY: Single-threaded test verifying fork sync with shared RcShMemProvider clones.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                let ok = sp1.post_fork(true).is_ok()
+                    && sp2.post_fork(true).is_ok()
+                    && sp2.new_shmem(4096).is_ok();
+                // SAFETY: Exit child immediately without running parent test harness destructors.
+                unsafe {
+                    libc::_exit(i32::from(!ok));
+                }
+            }
+            let r1 = sp1.post_fork(false);
+            let r2 = sp2.post_fork(false);
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pid` is our direct child process.
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(r1.is_ok(), "sp1 post_fork failed: {r1:?}");
+            assert!(r2.is_ok(), "sp2 post_fork failed: {r2:?}");
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "child exited abnormally: status={status}"
+            );
+        }
         Ok(())
     }
 }
