@@ -1332,19 +1332,19 @@ fn test_b2b_rejects_forged_control_tag() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
 
-    let server_sp = sp.clone();
+    let _dummy = LlmpSender::with_config(
+        sp.clone(),
+        ClientId(99),
+        SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(64 * 1024),
+    )
+    .unwrap();
+    let dummy_desc = _dummy.initial_shmem_description();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let dummy = LlmpSender::with_config(
-            server_sp,
-            ClientId(99),
-            SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(64 * 1024),
-        )
-        .unwrap();
         send_stream_msg(
             &mut stream,
             &TcpResponse::BrokerConnectHello {
-                broker_shmem_description: dummy.initial_shmem_description(),
+                broker_shmem_description: dummy_desc,
                 hostname: "mock-peer".into(),
             },
         )
