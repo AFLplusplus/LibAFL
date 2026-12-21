@@ -454,7 +454,14 @@ impl Launcher<'_> {
             backend.pre_fork()?;
             // SAFETY: Callers invoke `Launcher::launch` before spawning worker threads, and
             // `backend.pre_fork`/`post_fork` coordinate shared-memory state across the fork.
-            match unsafe { fork() }? {
+            let fork_res = match unsafe { fork() } {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = backend.post_fork(false);
+                    return Err(err);
+                }
+            };
+            match fork_res {
                 ForkResult::Parent(child) => {
                     handles.push(child.pid);
                     backend.post_fork(false)?;

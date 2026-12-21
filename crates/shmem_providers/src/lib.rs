@@ -839,22 +839,36 @@ where
 
     /// After fork, make sure everything gets set up correctly internally.
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
-        let mut sync = self.fork_sync.borrow_mut();
-        if sync.depth == 0 {
-            return Err(Error::illegal_state(
-                "Unexpected `post_fork()` without matching `pre_fork()` in RcShMemProvider"
-                    .to_string(),
-            ));
-        }
-        sync.depth -= 1;
-        if sync.parent_child_pipe.is_none() && sync.child_parent_pipe.is_none() {
-            // A sibling clone already synchronized the shared provider for this fork.
-            return Ok(());
-        }
-        let mut parent_child_pipe = sync.parent_child_pipe.take();
-        let mut child_parent_pipe = sync.child_parent_pipe.take();
+        let (mut parent_child_pipe, mut child_parent_pipe) = {
+            let mut sync = self.fork_sync.borrow_mut();
+            if sync.depth == 0 {
+                return Err(Error::illegal_state(
+                    "Unexpected `post_fork()` without matching `pre_fork()` in RcShMemProvider"
+                        .to_string(),
+                ));
+            }
+            sync.depth -= 1;
+            if sync.parent_child_pipe.is_none() && sync.child_parent_pipe.is_none() {
+                // A sibling clone already synchronized the shared provider for this fork.
+                return Ok(());
+            }
+            (sync.parent_child_pipe.take(), sync.child_parent_pipe.take())
+        };
         if is_child {
+            if let Some(pipe) = parent_child_pipe.as_mut() {
+                pipe.close_write_end();
+            }
+            if let Some(pipe) = child_parent_pipe.as_mut() {
+                pipe.close_read_end();
+            }
             Self::pipe_await(&mut parent_child_pipe)?;
+        } else {
+            if let Some(pipe) = parent_child_pipe.as_mut() {
+                pipe.close_read_end();
+            }
+            if let Some(pipe) = child_parent_pipe.as_mut() {
+                pipe.close_write_end();
+            }
         }
         self.internal.borrow_mut().post_fork(is_child)?;
         if is_child {

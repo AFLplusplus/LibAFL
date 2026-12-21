@@ -697,9 +697,17 @@ impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
         let mut tcp = connect_with_retry(addr)?;
 
+        let map_disconnect = |e: io::Error| {
+            if is_tcp_disconnect(&e) {
+                Error::shutting_down()
+            } else {
+                Error::from(e)
+            }
+        };
         let mut our_client_id_buf = client_id.0.to_le_bytes();
-        tcp.write_all(&our_client_id_buf)?;
-        tcp.read_exact(&mut our_client_id_buf)?;
+        tcp.write_all(&our_client_id_buf).map_err(map_disconnect)?;
+        tcp.read_exact(&mut our_client_id_buf)
+            .map_err(map_disconnect)?;
         let client_id = ClientId(u32::from_le_bytes(our_client_id_buf));
 
         if client_id == UNDEFINED_CLIENT_ID {
@@ -866,10 +874,21 @@ where
         #[cfg(feature = "tcp_compression")]
         let serialized = self.compressor.compress(&serialized);
 
+        let map_disconnect = |e: io::Error| {
+            if is_tcp_disconnect(&e) {
+                Error::shutting_down()
+            } else {
+                Error::from(e)
+            }
+        };
         let size = u32::try_from(serialized.len())?;
-        self.tcp.write_all(&size.to_le_bytes())?;
-        self.tcp.write_all(&self.client_id.0.to_le_bytes())?;
-        self.tcp.write_all(&serialized)?;
+        self.tcp
+            .write_all(&size.to_le_bytes())
+            .map_err(map_disconnect)?;
+        self.tcp
+            .write_all(&self.client_id.0.to_le_bytes())
+            .map_err(map_disconnect)?;
+        self.tcp.write_all(&serialized).map_err(map_disconnect)?;
 
         self.last_sent = libafl_bolts::current_time();
         Ok(())

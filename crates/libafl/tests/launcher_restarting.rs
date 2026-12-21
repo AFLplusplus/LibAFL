@@ -985,6 +985,299 @@ mod unix_suite {
         }
     }
 
+    fn scenario_centralized_external_broker_survives() {
+        use libafl::events::{CentralizedEventManager, LlmpEventManager};
+        use libafl_bolts::llmp::LlmpClient;
+
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let cport = read_env_port(PORT2_ENV);
+
+        // Host the primary broadcast LLMP broker in a separate process so we never fork after spawning threads.
+        let ext_broker_bin = env::current_exe().expect("current_exe");
+        let mut ext_broker = Command::new(ext_broker_bin)
+            .env(SCENARIO_ENV, "llmp_standalone_broker")
+            .env(DIR_ENV, &dir)
+            .env(PORT_ENV, port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn external broker");
+        thread::sleep(Duration::from_millis(150));
+
+        let done_path = dir.join("ext_survives.done");
+        let crashed_path = dir.join("ext_crashed");
+        let dir_child = dir.clone();
+        let done_child = done_path.clone();
+
+        // SAFETY: Single-threaded scenario subprocess before spawning launcher workers.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let sp = StdShMemProvider::new().expect("child shmem");
+            let llmp = LlmpEventManager::builder()
+                .shmem_provider(sp)
+                .configuration(EventConfig::from_name("ext_cent"))
+                .broker_port(port)
+                .spawn_broker(false)
+                .restarting()
+                .state_restorer_size(TEST_RESTORER_BYTES);
+            let backend = CentralizedEventManager::builder()
+                .inner(llmp)
+                .centralized_broker_port(cport);
+            let cores = Cores::from(vec![first_core().0]);
+            let res = Launcher::builder()
+                .cores(&cores)
+                .launch_delay(5)
+                .build()
+                .launch(backend, |state, mut mgr, desc| {
+                    let mut st = state.unwrap_or_else(make_initial_state);
+                    if !crashed_path.exists() {
+                        fs::write(&crashed_path, "1").expect("write ext_crashed");
+                        mgr.on_restart(&mut st)?;
+                        std::process::abort();
+                    }
+                    mgr.report_progress(&mut st)?;
+                    fs::write(&done_child, format!("ok:{}", desc.id()))
+                        .expect("write ext_survives.done");
+                    mgr.send_exiting()?;
+                    Ok(())
+                });
+            let _ = fs::write(dir_child.join("ext_launch.res"), format!("{res:?}"));
+            // SAFETY: Exit forked launcher child immediately.
+            unsafe { libc::_exit(0) };
+        }
+
+        let deadline = std::time::Instant::now() + SCENARIO_TIMEOUT;
+        while !done_path.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            done_path.exists(),
+            "centralized client did not restart and finish with spawn_broker(false); res={:?}",
+            fs::read_to_string(dir.join("ext_launch.res")).ok()
+        );
+
+        // Give the broker a moment to observe client exit, then verify it is still alive.
+        thread::sleep(Duration::from_millis(150));
+        let probe_sp = StdShMemProvider::new().expect("probe shmem");
+        let probe = LlmpClient::create_attach_to_tcp(probe_sp, cport);
+        assert!(
+            probe.is_ok(),
+            "centralized broker with spawn_broker(false) must remain alive after client exit"
+        );
+        drop(probe);
+
+        // Shut down the centralized launcher and external broker cleanly.
+        // SAFETY: `pid` is our live direct child process.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &raw mut status, 0);
+        }
+        let _ = ext_broker.kill();
+        let _ = ext_broker.wait();
+    }
+
+    fn scenario_centralized_oom_shutting_down() {
+        use libafl::events::{
+            CentralizedEventManager, ClientDescription, LaunchableEventManager, LlmpEventManager,
+            restarting::ENV_FUZZER_SENDER,
+        };
+        use libafl_bolts::shmem::ShMemDescription;
+        type TestState =
+            StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
+
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let cport = read_env_port(PORT2_ENV);
+
+        let ext_broker_bin = env::current_exe().expect("current_exe");
+        let mut ext_broker = Command::new(ext_broker_bin)
+            .env(SCENARIO_ENV, "llmp_standalone_broker")
+            .env(DIR_ENV, &dir)
+            .env(PORT_ENV, port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn external broker");
+        thread::sleep(Duration::from_millis(150));
+
+        // Bind a listener on cport in a forked child so this process stays single-threaded before fork.
+        let listener = TcpListener::bind(("127.0.0.1", cport)).expect("bind cport");
+        // SAFETY: Single-threaded scenario subprocess; child accepts once, closes, and exits.
+        let fake_c_pid = unsafe { libc::fork() };
+        assert!(fake_c_pid >= 0, "fork fake_c failed");
+        if fake_c_pid == 0 {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+            // SAFETY: Exit forked mock-broker child immediately.
+            unsafe { libc::_exit(0) };
+        }
+        drop(listener);
+
+        let owner_pid = std::process::id();
+        let sp = StdShMemProvider::new().expect("client shmem");
+        let llmp = LlmpEventManager::builder()
+            .shmem_provider(sp)
+            .configuration(EventConfig::from_name("oom_sd"))
+            .broker_port(port)
+            .spawn_broker(false)
+            .restarting()
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(TEST_RESTORER_BYTES);
+        let backend = CentralizedEventManager::builder()
+            .inner(llmp)
+            .centralized_broker_port(cport);
+        let desc = ClientDescription::new(1, 0, first_core());
+        let res: Result<(Option<TestState>, _), Error> =
+            backend.build_client(&desc, SpawnMode::Fork);
+        if std::process::id() != owner_pid {
+            // SAFETY: Exit forked worker child immediately without touching parent subprocesses.
+            unsafe { libc::_exit(i32::from(res.is_ok())) };
+        }
+        assert!(
+            res.is_err(),
+            "build_client must fail when centralized broker closes"
+        );
+
+        // SAFETY: `fake_c_pid` is our direct child process.
+        unsafe {
+            libc::kill(fake_c_pid, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(fake_c_pid, &raw mut status, 0);
+        }
+        let _ = ext_broker.kill();
+        let _ = ext_broker.wait();
+
+        // Clear ENV_FUZZER_SENDER while single-threaded before running the Drop guard check.
+        // SAFETY: Single-threaded test scenario process.
+        unsafe {
+            ShMemDescription::remove_from_env(ENV_FUZZER_SENDER);
+        }
+
+        // Verify RestartingEventManager::drop preserves `wants_to_exit()` even when `has_oom_token` is set
+        // (seeded by `launch()` under `OOMSafeOnRestart`).
+        let drop_res = SimpleEventManager::new(NopMonitor::new())
+            .restarting()
+            .expect("shmem provider")
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(TEST_RESTORER_BYTES)
+            .launch();
+        match drop_res {
+            Ok((state, mut mgr)) => {
+                let mut st = state.unwrap_or_else(make_initial_state);
+                let _: Result<Option<(libafl::events::EventWithStats<BytesInput>, bool)>, Error> =
+                    mgr.try_receive(&mut st);
+                mgr.send_exiting().expect("send_exiting");
+                drop(mgr);
+                std::process::exit(0);
+            }
+            Err(Error::ShuttingDown) => {}
+            Err(err) => panic!(
+                "OOMSafe RestartingEventManager::drop did not preserve wants_to_exit: {err:?}"
+            ),
+        }
+
+        fs::write(dir.join("oom_shutting_down.done"), "ok").expect("write oom_shutting_down.done");
+    }
+
+    fn scenario_llmp_oom_rx_cursor_sigkill() {
+        use libafl::events::{Event, EventWithStats, ExecStats};
+
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let sp = StdShMemProvider::new().expect("shmem provider");
+        let backend = LlmpEventManager::builder()
+            .shmem_provider(sp)
+            .monitor(NopMonitor::new())
+            .broker_port(port)
+            .restarting()
+            .save_state(ShouldSaveState::OOMSafeOnRestart)
+            .state_restorer_size(TEST_RESTORER_BYTES);
+
+        let (cores, overcommit) = two_cores_or_overcommit();
+        let res = Launcher::builder()
+            .cores(&cores)
+            .overcommit(overcommit)
+            .launch_delay(5)
+            .build()
+            .launch(backend, |state, mut mgr, desc| {
+                let had_state = state.is_some();
+                let mut st = state.unwrap_or_else(make_initial_state);
+                let sent_flag = dir.join("sender.sent");
+                let rx_seen = dir.join("rx.seen");
+                let rx_done = dir.join("rx_cursor.done");
+
+                if desc.id() == 1 {
+                    let ev = EventWithStats::new(
+                        Event::NewTestcase {
+                            input: BytesInput::from(b"cursor-sentinel".to_vec()),
+                            observers_buf: None,
+                            exit_kind: ExitKind::Ok,
+                            corpus_size: 1,
+                            client_config: EventConfig::AlwaysUnique,
+                            forward_id: None,
+                        },
+                        ExecStats::new(Duration::ZERO, 0),
+                    );
+                    mgr.fire(&mut st, ev)?;
+                    fs::write(&sent_flag, "1").expect("write sender.sent");
+                    while !rx_done.exists() {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    mgr.send_exiting()?;
+                    Ok(())
+                } else if !rx_seen.exists() {
+                    let deadline = std::time::Instant::now() + SCENARIO_TIMEOUT;
+                    let mut saw_sentinel = false;
+                    while std::time::Instant::now() < deadline {
+                        if let Some((ev, _)) = mgr.try_receive(&mut st)?
+                            && matches!(
+                                ev.event(),
+                                Event::NewTestcase { input, .. }
+                                    if input.as_ref() == b"cursor-sentinel"
+                            )
+                        {
+                            saw_sentinel = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(saw_sentinel, "client 2 did not receive cursor-sentinel");
+                    fs::write(&rx_seen, "1").expect("write rx.seen");
+                    // SAFETY: Abrupt SIGKILL simulating OOM after try_receive advanced recv_cursor.
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGKILL);
+                    }
+                    unreachable!();
+                } else {
+                    assert!(!had_state, "SIGKILL must respawn with state = None");
+                    for _ in 0..20 {
+                        if let Some((ev, _)) = mgr.try_receive(&mut st)? {
+                            assert!(
+                                !matches!(
+                                    ev.event(),
+                                    Event::NewTestcase { input, .. }
+                                        if input.as_ref() == b"cursor-sentinel"
+                                ),
+                                "cursor-sentinel must not be replayed after OOMSafe SIGKILL"
+                            );
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    fs::write(&rx_done, "ok").expect("write rx_cursor.done");
+                    mgr.send_exiting()?;
+                    Ok(())
+                }
+            });
+        match res {
+            Ok(()) | Err(Error::ShuttingDown) => {}
+            Err(err) => panic!("llmp_oom_rx_cursor_sigkill failed: {err:?}"),
+        }
+    }
+
     struct ScenarioCase {
         name: &'static str,
         ports: u8,
@@ -1064,6 +1357,11 @@ mod unix_suite {
                 "launcher_broker_err_cleanup" => scenario_launcher_broker_err_cleanup(),
                 "llmp_standalone_broker" | "llmp_standalone_client" => scenario_llmp_standalone(),
                 "centralized_multicore_crash" => scenario_centralized_multicore_crash(),
+                "centralized_external_broker_survives" => {
+                    scenario_centralized_external_broker_survives();
+                }
+                "centralized_oom_shutting_down" => scenario_centralized_oom_shutting_down(),
+                "llmp_oom_rx_cursor_sigkill" => scenario_llmp_oom_rx_cursor_sigkill(),
                 "forkserver_target" => scenario_forkserver_target(),
                 "forkserver_multicore" => scenario_forkserver_multicore(),
                 #[cfg(feature = "tcp_manager")]
@@ -1108,11 +1406,22 @@ mod unix_suite {
                 1,
                 &["client.done", "monitor.log"],
             ),
+            ScenarioCase::new("llmp_oom_rx_cursor_sigkill", 1, &["rx_cursor.done"]),
             ScenarioCase::new("launcher_broker_err_cleanup", 1, &["broker_err.done"]),
             ScenarioCase::new(
                 "centralized_multicore_crash",
                 2,
                 &["main.done", "sec.done", "monitor.log"],
+            ),
+            ScenarioCase::new(
+                "centralized_external_broker_survives",
+                2,
+                &["ext_survives.done"],
+            ),
+            ScenarioCase::new(
+                "centralized_oom_shutting_down",
+                2,
+                &["oom_shutting_down.done"],
             ),
             ScenarioCase::new(
                 "forkserver_multicore",

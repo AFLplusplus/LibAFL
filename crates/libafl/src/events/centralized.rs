@@ -371,6 +371,12 @@ where
         true
     }
 
+    fn prepare_launch(&mut self) -> Result<(), Error> {
+        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::prepare_launch(
+            &mut self.inner,
+        )
+    }
+
     fn pre_fork(&mut self) -> Result<(), Error> {
         <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::pre_fork(
             &mut self.inner,
@@ -402,6 +408,7 @@ where
         let link = match link_res {
             Ok(link) => link,
             Err(Error::ShuttingDown) => {
+                let _ = inner_mgr.send_exiting();
                 inner_mgr.staterestorer.send_exiting();
                 return Err(Error::shutting_down());
             }
@@ -439,7 +446,8 @@ where
         #[cfg(not(feature = "multi_machine"))]
         let centralized_hooks = tuple_list!(CentralizedLlmpHook::<I>::new()?);
 
-        let mut centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
+        #[allow(unused_mut)]
+        let centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
             llmp.shmem_provider.clone(),
             centralized_hooks,
             self.centralized_broker_port,
@@ -474,7 +482,8 @@ where
             brokers.add_auxiliary(Box::new(centralized_broker));
             brokers.add(Box::new(broker));
         } else {
-            centralized_broker.set_exit_after(exit_after);
+            // Keep centralized_broker alive across client restarts when the broadcast broker is
+            // hosted externally; shutdown is governed externally via signals.
             brokers.add(Box::new(centralized_broker));
         }
 

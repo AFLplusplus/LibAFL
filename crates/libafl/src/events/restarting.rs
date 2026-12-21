@@ -270,7 +270,7 @@ where
     SP: ShMemProvider,
 {
     fn drop(&mut self) {
-        if self.has_oom_token {
+        if self.has_oom_token && !self.staterestorer.wants_to_exit() {
             self.staterestorer.reset();
         }
     }
@@ -749,15 +749,26 @@ where
                     return Err(Error::shutting_down());
                 }
                 backend.pre_fork()?;
-                shmem_provider.pre_fork()?;
+                if let Err(err) = shmem_provider.pre_fork() {
+                    let _ = backend.post_fork(false);
+                    return Err(err);
+                }
                 // SAFETY: `pre_fork`/`post_fork` synchronize backend and shared-memory state
                 // around the fork, while `sigterm_guard` prevents SIGTERM races around tracking.
-                match unsafe { fork() }? {
+                let fork_res = match unsafe { fork() } {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = backend.post_fork(false);
+                        let _ = shmem_provider.post_fork(false);
+                        return Err(err);
+                    }
+                };
+                match fork_res {
                     ForkResult::Parent(handle) => {
                         let _active = ActiveChildGuard::track(handle.pid);
-                        drop(sigterm_guard);
                         let backend_post = backend.post_fork(false);
                         let shmem_post = shmem_provider.post_fork(false);
+                        drop(sigterm_guard);
                         let exit = wait_child_pid(handle.pid);
                         backend_post?;
                         shmem_post?;
