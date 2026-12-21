@@ -23,6 +23,7 @@ use crate::{
     },
     fuzzer::EvaluatorObservers,
     inputs::{Input, InputConverter, NopInput},
+    monitors::NopMonitor,
     state::{
         HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported, HasLastReportTime,
         HasSolutions, MaybeHasClientPerfMonitor, NopState, Stoppable,
@@ -47,7 +48,6 @@ pub(crate) const _LLMP_TAG_NO_RESTART: Tag = Tag(0x57A7EE71);
 /// The minimum buffer size at which to compress LLMP IPC messages.
 #[cfg(feature = "llmp_compression")]
 pub const COMPRESS_THRESHOLD: usize = 1024;
-use crate::events::ShouldSaveState;
 
 /// A manager-like llmp client that converts between input types
 pub struct LlmpEventConverter<I, IC, ICB, S, SHM, SP> {
@@ -237,8 +237,8 @@ pub struct LlmpEventManager<EMH, I, S, SHM, SP> {
     /// from nodes with other configurations.
     configuration: EventConfig,
     event_buffer: Vec<u8>,
-    /// Decide if the state restorer must save the serialized state
-    save_state: ShouldSaveState,
+    #[cfg(feature = "std")]
+    last_oom_rx_cursor: Option<(libafl_bolts::shmem::ShMemId, libafl_bolts::llmp::MessageId)>,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -255,7 +255,6 @@ where
         llmp: LlmpClient<SHM, SP>,
         hooks: EMH,
         configuration: EventConfig,
-        save_state: ShouldSaveState,
     ) -> Result<Self, Error> {
         Ok(Self {
             throttle: None,
@@ -266,36 +265,12 @@ where
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
             event_buffer: Vec::with_capacity(1024),
-            save_state,
+            #[cfg(feature = "std")]
+            last_oom_rx_cursor: None,
             phantom: PhantomData,
         })
     }
 
-    /// Create a new [`LlmpEventManager`] from a `LlmpClient`
-    pub fn with_client(
-        llmp: LlmpClient<SHM, SP>,
-        hooks: EMH,
-        configuration: EventConfig,
-        save_state: ShouldSaveState,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            throttle: None,
-            last_sent: Duration::from_secs(0),
-            hooks,
-            llmp,
-            #[cfg(feature = "llmp_compression")]
-            compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
-            configuration,
-            event_buffer: Vec::with_capacity(1024),
-            save_state,
-            phantom: PhantomData,
-        })
-    }
-
-    /// Check if we should save the state
-    pub fn save_state(&self) -> ShouldSaveState {
-        self.save_state
-    }
     /// Describe the client event mgr's llmp parts in a restorable fashion
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
         self.llmp.describe()
@@ -406,34 +381,33 @@ where
 }
 
 #[cfg(feature = "std")]
-impl<EMH, I, S, SHM, SP> crate::events::Restorable<S, SP> for LlmpEventManager<EMH, I, S, SHM, SP>
+impl<EMH, I, S, SHM, SP> crate::events::Restorable for LlmpEventManager<EMH, I, S, SHM, SP>
 where
-    S: Serialize + HasCurrentStageId,
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
     type RestartState = LlmpClientDescription;
 
-    fn on_restart(&mut self, state: &mut S) -> Result<(bool, Self::RestartState), Error> {
-        state.on_restart()?;
-
-        let should_save = self.save_state.on_restart();
-        let desc = self.llmp.describe()?;
-
-        log::info!("Waiting for broker...");
-
-        Ok((should_save, desc))
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        self.llmp.describe()
     }
 
-    fn on_fire(
-        &mut self,
-        staterestorer: &mut libafl_bolts::staterestore::StateRestorer<SHM, SP>,
-    ) -> Result<(), Error> {
-        if self.save_state.oom_safe() {
-            staterestorer.reset();
-            staterestorer.save(&(None::<S>, &self.llmp.describe()?))?;
+    fn oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        // Wait until the broker has mapped the current sender page so an abrupt SIGKILL cannot
+        // cause a served shared-memory provider (e.g. macOS) to reclaim the page before reattach.
+        self.llmp.await_safe_to_unmap_blocking();
+        self.last_oom_rx_cursor = Some(self.llmp.receiver().recv_cursor());
+        Ok(Some(self.llmp.snapshot_description()?))
+    }
+
+    fn oom_restart_state_on_receive(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        let cursor = self.llmp.receiver().recv_cursor();
+        if self.last_oom_rx_cursor == Some(cursor) {
+            return Ok(None);
         }
-        Ok(())
+        self.llmp.await_safe_to_unmap_blocking();
+        self.last_oom_rx_cursor = Some(cursor);
+        Ok(Some(self.llmp.snapshot_description()?))
     }
 }
 
@@ -556,130 +530,192 @@ where
     }
 }
 
-/// Builder for `LlmpEventManager`
-#[derive(Debug)]
-pub struct LlmpEventManagerBuilder<EMH> {
-    throttle: Option<Duration>,
-    save_state: ShouldSaveState,
-    hooks: EMH,
+impl LlmpEventManager<(), (), (), (), ()> {
+    /// Create a builder for [`LlmpEventManager`].
+    #[must_use]
+    pub fn builder() -> LlmpEventManagerBuilder {
+        LlmpEventManagerBuilder::new()
+    }
 }
 
-impl Default for LlmpEventManagerBuilder<()> {
+/// Builder for [`LlmpEventManager`].
+///
+/// Use [`Self::build_from_client`] (or the `std` connection helpers) to construct a manager
+/// directly, or under `std` pass the configured builder to [`crate::events::Launcher::launch`]
+/// (optionally calling [`Self::restarting`] for crash and timeout recovery).
+#[derive(Debug)]
+pub struct LlmpEventManagerBuilder<EMH = (), MT = NopMonitor, SP = ()> {
+    pub(crate) throttle: Option<Duration>,
+    pub(crate) hooks: EMH,
+    pub(crate) shmem_provider: SP,
+    pub(crate) configuration: EventConfig,
+    pub(crate) monitor: Option<MT>,
+    #[cfg(feature = "std")]
+    pub(crate) broker: LlmpBrokerOptions,
+}
+
+impl Default for LlmpEventManagerBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LlmpEventManagerBuilder<()> {
-    /// Create a new `LlmpEventManagerBuilder`
+impl LlmpEventManagerBuilder {
+    /// Create a new [`LlmpEventManagerBuilder`].
     #[must_use]
     pub fn new() -> Self {
         Self {
             throttle: None,
-            save_state: ShouldSaveState::OnRestart,
             hooks: (),
+            shmem_provider: (),
+            configuration: EventConfig::AlwaysUnique,
+            monitor: None,
+            #[cfg(feature = "std")]
+            broker: LlmpBrokerOptions::default(),
         }
     }
 }
 
-impl LlmpEventManagerBuilder<()> {
-    /// Add hooks to it
-    pub fn hooks<EMH>(self, hooks: EMH) -> LlmpEventManagerBuilder<EMH> {
+impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
+    /// Attach event manager hooks to each built client.
+    #[must_use]
+    pub fn hooks<NewEMH>(self, hooks: NewEMH) -> LlmpEventManagerBuilder<NewEMH, MT, SP> {
         LlmpEventManagerBuilder {
             throttle: self.throttle,
-            save_state: self.save_state,
             hooks,
+            shmem_provider: self.shmem_provider,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            #[cfg(feature = "std")]
+            broker: self.broker,
         }
     }
-}
 
-impl<EMH> LlmpEventManagerBuilder<EMH> {
-    /// Change the sampling rate
+    /// Set the shared-memory provider used by LLMP pages and clients.
     #[must_use]
-    pub fn throttle(mut self, throttle: Duration) -> Self {
+    pub fn shmem_provider<NewSP>(
+        self,
+        shmem_provider: NewSP,
+    ) -> LlmpEventManagerBuilder<EMH, MT, NewSP> {
+        LlmpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            shmem_provider,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            #[cfg(feature = "std")]
+            broker: self.broker,
+        }
+    }
+
+    /// Set the monitor used when this builder spawns a broker.
+    #[must_use]
+    pub fn monitor<NewMT>(self, monitor: NewMT) -> LlmpEventManagerBuilder<EMH, NewMT, SP> {
+        LlmpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            shmem_provider: self.shmem_provider,
+            configuration: self.configuration,
+            monitor: Some(monitor),
+            #[cfg(feature = "std")]
+            broker: self.broker,
+        }
+    }
+
+    /// Set the fuzzer configuration tag used to match compatible nodes.
+    #[must_use]
+    pub const fn configuration(mut self, configuration: EventConfig) -> Self {
+        self.configuration = configuration;
+        self
+    }
+
+    /// Change the minimum interval between outgoing events.
+    #[must_use]
+    pub const fn throttle(mut self, throttle: Duration) -> Self {
         self.throttle = Some(throttle);
         self
     }
 
-    /// Change save state policy
-    #[must_use]
-    pub fn save_state(mut self, save_state: ShouldSaveState) -> Self {
-        self.save_state = save_state;
-        self
-    }
-
-    /// Create a manager from a raw LLMP client
-    pub fn build_from_client<I, S, SHM, SP>(
-        self,
-        llmp: LlmpClient<SHM, SP>,
+    fn finish_client<CSP, I, S, SHM>(
+        llmp: LlmpClient<SHM, CSP>,
+        hooks: EMH,
         configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+        throttle: Option<Duration>,
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
-        LlmpEventManager::new(llmp, self.hooks, configuration, self.save_state)
+        let mut mgr = LlmpEventManager::new(llmp, hooks, configuration)?;
+        mgr.throttle = throttle;
+        Ok(mgr)
     }
 
-    /// Create an LLMP event manager on a port.
-    /// It expects a broker to exist on this port.
-    #[cfg(feature = "std")]
-    pub fn build_on_port<I, S, SHM, SP>(
+    /// Create a manager from a raw LLMP client using this builder's hooks, configuration, and
+    /// throttle.
+    pub fn build_from_client<CSP, I, S, SHM>(
         self,
-        shmem_provider: SP,
-        port: u16,
-        configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+        llmp: LlmpClient<SHM, CSP>,
+    ) -> Result<LlmpEventManager<EMH, I, S, SHM, CSP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
         SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
+        CSP: ShMemProvider<ShMem = SHM>,
     {
-        let llmp = LlmpClient::create_attach_to_tcp(shmem_provider, port)?;
-        Self::build_from_client(self, llmp, configuration)
+        Self::finish_client(llmp, self.hooks, self.configuration, self.throttle)
+    }
+}
+
+impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP>
+where
+    SP: ShMemProvider,
+{
+    /// Create an LLMP event manager connected to `self.broker_port` using `self.shmem_provider`.
+    /// It expects a broker to exist on that port.
+    #[cfg(feature = "std")]
+    pub fn build_on_port<I, S>(self) -> Result<LlmpEventManager<EMH, I, S, SP::ShMem, SP>, Error>
+    where
+        I: Input,
+        EMH: EventManagerHooksTuple<I, S>,
+        S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
+    {
+        let llmp = LlmpClient::create_attach_to_tcp(self.shmem_provider, self.broker.broker_port)?;
+        Self::finish_client(llmp, self.hooks, self.configuration, self.throttle)
     }
 
-    /// If a client respawns, it may reuse the existing connection, previously
-    /// stored by [`LlmpClient::to_env()`].
+    /// Reattach to an existing LLMP client previously stored by [`LlmpClient::to_env()`] using
+    /// `self.shmem_provider`.
     #[cfg(feature = "std")]
-    pub fn build_existing_client_from_env<I, S, SHM, SP>(
+    pub fn build_existing_client_from_env<I, S>(
         self,
-        shmem_provider: SP,
         env_name: &str,
-        configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SP::ShMem, SP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
-        SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
     {
-        let llmp = LlmpClient::on_existing_from_env(shmem_provider, env_name)?;
-        Self::build_from_client(self, llmp, configuration)
+        let llmp = LlmpClient::on_existing_from_env(self.shmem_provider, env_name)?;
+        Self::finish_client(llmp, self.hooks, self.configuration, self.throttle)
     }
 
-    /// Create an existing client from description
-    pub fn build_existing_client_from_description<I, S, SHM, SP>(
+    /// Reattach to an existing LLMP client from `description` using `self.shmem_provider`.
+    pub fn build_existing_client_from_description<I, S>(
         self,
-        shmem_provider: SP,
         description: &LlmpClientDescription,
-        configuration: EventConfig,
-    ) -> Result<LlmpEventManager<EMH, I, S, SHM, SP>, Error>
+    ) -> Result<LlmpEventManager<EMH, I, S, SP::ShMem, SP>, Error>
     where
         I: Input,
         EMH: EventManagerHooksTuple<I, S>,
         S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
-        SHM: ShMem,
-        SP: ShMemProvider<ShMem = SHM>,
     {
-        let llmp = LlmpClient::existing_client_from_description(shmem_provider, description)?;
-        Self::build_from_client(self, llmp, configuration)
+        let llmp = LlmpClient::existing_client_from_description(self.shmem_provider, description)?;
+        Self::finish_client(llmp, self.hooks, self.configuration, self.throttle)
     }
 }
 

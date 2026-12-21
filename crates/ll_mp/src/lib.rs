@@ -2068,6 +2068,13 @@ where
         self.id
     }
 
+    /// Borrow the underlying shared-memory provider.
+    #[must_use]
+    #[inline]
+    pub const fn shmem_provider(&self) -> &SP {
+        &self.shmem_provider
+    }
+
     /// Set the ID of this sender.
     pub fn set_id(&mut self, id: ClientId) {
         self.id = id;
@@ -2394,8 +2401,11 @@ where
         }
     }
 
-    /// Describe this [`LlmpClient`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Snapshot this [`LlmpSender`]'s descriptor without transferring ownership.
+    ///
+    /// Unlike [`Self::describe`], this leaves the live sender responsible for releasing its shared
+    /// memory on normal [`Drop`], making it suitable for periodic OOM-recovery checkpoints.
+    pub fn snapshot_description(&self) -> Result<LlmpDescription, Error> {
         #[cfg(feature = "std")]
         if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
             return Err(Error::illegal_state(
@@ -2408,13 +2418,19 @@ where
         } else {
             Some(unsafe { map.msg_to_offset(self.last_msg_sent) }?)
         };
-        self.handed_off.set(true);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
             #[cfg(feature = "std")]
             anchor: None,
         })
+    }
+
+    /// Describe this [`LlmpClient`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
+    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+        let desc = self.snapshot_description()?;
+        self.handed_off.set(true);
+        Ok(desc)
     }
 }
 
@@ -2532,7 +2548,32 @@ impl<SHM, SP> Drop for LlmpReceiver<SHM, SP> {
     }
 }
 
-/// Receiving end of an llmp channel
+impl<SHM, SP> LlmpReceiver<SHM, SP> {
+    /// Borrow the underlying shared-memory provider.
+    #[must_use]
+    #[inline]
+    pub const fn shmem_provider(&self) -> &SP {
+        &self.shmem_provider
+    }
+
+    /// Return the current broadcast page ID and the ID of the last consumed message.
+    #[must_use]
+    #[inline]
+    pub fn recv_cursor(&self) -> (ShMemId, MessageId)
+    where
+        SHM: ShMem,
+    {
+        let last_msg_id = if self.last_msg_recvd.is_null() {
+            MessageId(0)
+        } else {
+            // SAFETY: `self.last_msg_recvd` is either null or points to a validated `LlmpMsg`
+            // inside `self.current_recv_shmem` (same invariant as `recv_checked`).
+            unsafe { (*self.last_msg_recvd).message_id }
+        };
+        (self.current_recv_shmem.shmem.id(), last_msg_id)
+    }
+}
+
 impl<SHM, SP> LlmpReceiver<SHM, SP>
 where
     SHM: ShMem,
@@ -3030,11 +3071,11 @@ where
         Ok(())
     }
 
-    /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`].
+    /// Snapshot this [`LlmpReceiver`]'s descriptor without transferring its page join slot.
     ///
-    /// Transfers this receiver's join slot on the current page to the future restored receiver,
-    /// so this receiver will not decrement the current page's receiver count on drop or EOP.
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Unlike [`Self::describe`], this keeps `leave_on_drop` enabled so a live receiver continues
+    /// to release its join slot on EOP transitions and clean drops.
+    pub fn snapshot_description(&self) -> Result<LlmpDescription, Error> {
         let map = &self.current_recv_shmem;
         let last_message_offset = if self.last_msg_recvd.is_null() {
             None
@@ -3043,13 +3084,22 @@ where
         };
         #[cfg(feature = "std")]
         let anchor = self.anchor_description();
-        self.mode.set_leave_on_drop(false);
         Ok(LlmpDescription {
             shmem: map.description(),
             last_message_offset,
             #[cfg(feature = "std")]
             anchor,
         })
+    }
+
+    /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`].
+    ///
+    /// Transfers this receiver's join slot on the current page to the future restored receiver,
+    /// so this receiver will not decrement the current page's receiver count on drop or EOP.
+    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+        let desc = self.snapshot_description()?;
+        self.mode.set_leave_on_drop(false);
+        Ok(desc)
     }
 }
 
@@ -3729,8 +3779,8 @@ where
 #[cfg(feature = "std")]
 #[derive(Default)]
 pub struct Brokers {
-    /// the brokers
-    llmp_brokers: Vec<Box<dyn Broker>>,
+    /// Registered brokers paired with whether each broker is primary (`true`) or auxiliary (`false`).
+    llmp_brokers: Vec<(Box<dyn Broker>, bool)>,
 }
 
 #[cfg(feature = "std")]
@@ -3920,9 +3970,14 @@ impl Brokers {
         }
     }
 
-    /// Add another broker
+    /// Add a primary broker.
     pub fn add(&mut self, broker: Box<dyn Broker>) {
-        self.llmp_brokers.push(broker);
+        self.llmp_brokers.push((broker, true));
+    }
+
+    /// Add an auxiliary broker that stops once all primary brokers have exited.
+    pub fn add_auxiliary(&mut self, broker: Box<dyn Broker>) {
+        self.llmp_brokers.push((broker, false));
     }
 
     /// Loops until the last client quits the last broker,
@@ -3937,11 +3992,12 @@ impl Brokers {
         #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
         setup_shutdown_handlers();
 
+        let has_primary = self.llmp_brokers.iter().any(|(_, primary)| *primary);
         let timeout = timeout.as_millis() as u64;
         let mut end_time = current_milliseconds() + timeout;
 
         loop {
-            self.llmp_brokers.retain_mut(|broker| {
+            self.llmp_brokers.retain_mut(|(broker, _)| {
                 if broker.is_shutting_down() {
                     broker.send_buf(LLMP_TAG_EXITING, &[]).expect(
                         "Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.",
@@ -3985,7 +4041,9 @@ impl Brokers {
                 true
             });
 
-            if self.llmp_brokers.is_empty() {
+            if self.llmp_brokers.is_empty()
+                || (has_primary && !self.llmp_brokers.iter().any(|(_, primary)| *primary))
+            {
                 break;
             }
 
@@ -5535,6 +5593,15 @@ where
         Ok(())
     }
 
+    /// Snapshot this client's descriptor without transferring sender/receiver ownership.
+    ///
+    /// Suitable for periodic OOM-recovery checkpoints on a live client.
+    pub fn snapshot_description(&self) -> Result<LlmpClientDescription, Error> {
+        let receiver = self.receiver.snapshot_description()?;
+        let sender = self.sender.snapshot_description()?;
+        Ok(LlmpClientDescription { sender, receiver })
+    }
+
     /// Describe this client in a way that it can be recreated, for example after crash
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
         let prev_leave = self.receiver.mode.leave_on_drop();
@@ -5552,6 +5619,13 @@ impl<SHM, SP> LlmpClient<SHM, SP> {
     #[must_use]
     pub fn sender(&self) -> &LlmpSender<SHM, SP> {
         &self.sender
+    }
+
+    /// Borrow the underlying shared-memory provider.
+    #[must_use]
+    #[inline]
+    pub const fn shmem_provider(&self) -> &SP {
+        &self.sender.shmem_provider
     }
 
     /// Outgoing channel to the broker (mut)
@@ -6603,5 +6677,27 @@ mod tests {
             c1.recv_buf().unwrap().unwrap(),
             (ClientId(1), Tag(0xBEEF), b"hi".as_slice())
         );
+    }
+
+    #[test]
+    fn test_recv_cursor_tracks_consumed_messages() {
+        let sp = StdShMemProvider::new().unwrap();
+        let mut client = LlmpClient::new_p2p(sp, ClientId(1)).unwrap();
+
+        client.send_buf(Tag(1), b"a").unwrap();
+        client.send_buf(Tag(2), b"b").unwrap();
+        client.send_buf(Tag(3), b"c").unwrap();
+
+        let c0 = client.receiver().recv_cursor();
+        assert_eq!(client.recv_buf().unwrap().unwrap().1, Tag(1));
+        let c1 = client.receiver().recv_cursor();
+        assert_eq!(client.recv_buf().unwrap().unwrap().1, Tag(2));
+        let c2 = client.receiver().recv_cursor();
+        assert_eq!(client.recv_buf().unwrap().unwrap().1, Tag(3));
+        let c3 = client.receiver().recv_cursor();
+
+        assert_ne!(c0, c1, "cursor must advance after first message");
+        assert_ne!(c1, c2, "cursor must advance after second message in burst");
+        assert_ne!(c2, c3, "cursor must advance after third message in burst");
     }
 }

@@ -202,6 +202,12 @@ path = "tests/corpus_metadata_offload_fork.rs"
 harness = false
 required-features = ["std"]
 
+[[test]]
+name = "launcher_restarting"
+path = "tests/launcher_restarting.rs"
+harness = false
+required-features = ["std"]
+
 [build-dependencies]
 rustversion = { workspace = true }
 
@@ -312,6 +318,7 @@ windows = { workspace = true, features = [
   "Win32_System_Kernel",
   "Win32_System_Memory",
   "Win32_Security",
+  "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
 ] }
 winapi = { version = "0.3.9", features = [

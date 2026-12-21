@@ -84,7 +84,9 @@ use nix::sys::signal::Signal;
 use {
     corpus::remove_main_node_file,
     libafl::{
-        events::{CentralizedLauncher, ClientDescription, EventConfig},
+        events::{
+            CentralizedEventManager, ClientDescription, EventConfig, Launcher, LlmpEventManager,
+        },
         monitors::MultiMonitor,
     },
     libafl_bolts::shmem::{ShMemProvider, StdShMemProvider},
@@ -137,13 +139,17 @@ fn main() {
     #[cfg(not(feature = "fuzzbench"))]
     let res = {
         let cores = opt.cores.clone().expect("invariant; should never occur");
-        CentralizedLauncher::builder()
+        let llmp = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
-            .broker_port(opt.broker_port.unwrap_or(1337))
             .configuration(EventConfig::from_name("default"))
             .monitor(monitor)
-            .main_run_client(
-                |state: Option<_>, mgr: _, client_description: ClientDescription| {
+            .broker_port(opt.broker_port.unwrap_or(1337))
+            .restarting();
+        let backend = CentralizedEventManager::builder().inner(llmp);
+        Launcher::builder().cores(&cores).build().launch(
+            backend,
+            |state: Option<_>, mgr: _, client_description: ClientDescription| {
+                if client_description.id() == 1 {
                     println!(
                         "run primary client with id {} on core {}",
                         client_description.id(),
@@ -161,10 +167,7 @@ fn main() {
                     );
                     let _ = remove_main_node_file(&fuzzer_dir);
                     res
-                },
-            )
-            .secondary_run_client(
-                |state: Option<_>, mgr: _, client_description: ClientDescription| {
+                } else {
                     println!(
                         "run secondary client with id {} on core {}",
                         client_description.id(),
@@ -182,11 +185,9 @@ fn main() {
                         &opt,
                         false,
                     )
-                },
-            )
-            .cores(&cores)
-            .build()
-            .launch_centralized()
+                }
+            },
+        )
     };
     #[cfg(feature = "fuzzbench")]
     let res = {

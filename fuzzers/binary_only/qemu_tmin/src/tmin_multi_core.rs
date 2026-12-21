@@ -8,7 +8,8 @@ use clap::{builder::Str, Parser};
 use libafl::{
     corpus::{Corpus, CorpusId, HasCurrentCorpusId, InMemoryCorpus, InMemoryOnDiskCorpus},
     events::{
-        launcher::Launcher, ClientDescription, EventConfig, LlmpRestartingEventManager, SendExiting,
+        launcher::Launcher, ClientDescription, EventConfig, LlmpEventManager,
+        LlmpRestartingEventManager, SendExiting,
     },
     executors::ExitKind,
     feedbacks::MaxMapFeedback,
@@ -359,15 +360,17 @@ pub fn fuzz() {
     // one runs the run_client closure which performs the work.
     // It links the forks to a MultiMonitor which just prints out the events
     // it receives.
-    match Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider.clone())
         .broker_port(options.port)
         .configuration(EventConfig::from_build_id())
         .monitor(MultiMonitor::new(|s| log::info!("{s}")))
-        .run_client(&mut run_client)
+        .restarting();
+
+    match Launcher::builder()
         .cores(&options.cores)
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => {

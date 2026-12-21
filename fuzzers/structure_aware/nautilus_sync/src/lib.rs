@@ -9,7 +9,7 @@ use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 use clap::Parser;
 use libafl::{
     corpus::{InMemoryCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, llmp::LlmpEventConverter, EventConfig},
+    events::{launcher::Launcher, llmp::LlmpEventConverter, EventConfig, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback, NautilusChunksMetadata, NautilusFeedback},
@@ -263,17 +263,19 @@ pub extern "C" fn libafl_main() {
         Ok(())
     };
 
-    match Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("nautilus"))
         .monitor(monitor)
-        .run_client(&mut run_client)
-        .cores(&cores)
         .broker_port(broker_port)
         .remote_broker_addr(opt.remote_broker_addr)
+        .restarting();
+
+    match Launcher::builder()
+        .cores(&cores)
         .stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),
