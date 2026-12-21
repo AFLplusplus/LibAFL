@@ -2242,9 +2242,10 @@ pub mod win32_shmem {
                     if let Err(err) = CloseHandle(handle) {
                         log::warn!("Failed to close file mapping handle: {err}");
                     }
+                    let name = id.id.split(|&b| b == 0).next().unwrap_or(&id.id);
                     return Err(Error::unknown(format!(
                         "Cannot map shared memory {}",
-                        String::from_utf8_lossy(&id.id)
+                        String::from_utf8_lossy(name)
                     )));
                 }
                 Ok(Self {
@@ -2723,24 +2724,21 @@ mod tests {
         provider.release_shmem(&mut shmem);
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod win32_id_tests {
+    use core::ffi::CStr;
+
+    use fast_rands::{Rand, StdRand};
+
+    use crate::format_win32_shmem_id;
 
     #[test]
     fn test_format_win32_shmem_id() {
-        use core::ffi::CStr;
-
-        use fast_rands::{Rand, StdRand};
-
-        use crate::format_win32_shmem_id;
-
         let id = format_win32_shmem_id(0x1234_5678_9abc_def0);
         let bytes = id.as_array();
-        assert_eq!(&bytes[..7], b"libafl_");
-        assert!(
-            bytes[7..19]
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        );
-        assert_eq!(bytes[19], 0);
+        assert_eq!(bytes, b"libafl_0fedcba98765\0");
         let cstr = CStr::from_bytes_until_nul(bytes).unwrap();
         assert_eq!(cstr.to_bytes().len(), 19);
 
