@@ -656,11 +656,17 @@ where
             },
         }
 
-        let min_page_size = (LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE + LLMP_CFG_ALIGNNMENT)
-            .checked_next_power_of_two()
-            .unwrap_or(LLMP_CFG_INITIAL_MAP_SIZE);
+        const MIN_PAGE_SIZE: usize =
+            (LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE + LLMP_CFG_ALIGNNMENT).next_power_of_two();
+        if config.initial_map_size < MIN_PAGE_SIZE {
+            return Err(Error::illegal_argument(format!(
+                "initial_map_size ({}) must be at least {MIN_PAGE_SIZE}",
+                config.initial_map_size
+            )));
+        }
         let mut config = config;
-        config.initial_map_size = max(config.initial_map_size, min_page_size)
+        config.initial_map_size = config
+            .initial_map_size
             .checked_next_power_of_two()
             .ok_or_else(|| Error::illegal_argument("initial_map_size overflowed usize"))?;
 
@@ -762,10 +768,12 @@ where
     #[cfg(feature = "std")]
     pub fn on_existing_from_env(mut shmem_provider: SP, env_name: &str) -> Result<Self, Error> {
         let msg_sent_offset = msg_offset_from_env(env_name)?;
-        let client_id = Self::client_id_from_env(env_name)?.unwrap_or_default();
+        let client_id = Self::client_id_from_env(env_name)?;
         let existing = shmem_provider.existing_from_env(env_name)?;
         let mut ret = Self::on_existing_shmem(shmem_provider, existing, msg_sent_offset)?;
-        ret.id = client_id;
+        if let Some(client_id) = client_id {
+            ret.id = client_id;
+        }
         #[cfg(feature = "llmp_debug")]
         log::info!(
             "PID: {:#?} Initializing LlmpSender from on_existing_from_env {:#?}",

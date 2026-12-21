@@ -46,6 +46,12 @@ fn local_hostname() -> alloc::string::String {
     }
 }
 
+fn shutdown_stream_both(stream: &TcpStream) {
+    if let Err(err) = stream.shutdown(std::net::Shutdown::Both) {
+        log::trace!("B2B stream shutdown returned: {err}");
+    }
+}
+
 /// Per-listener-thread state bundled so handshake helpers take no sprawling argument lists.
 struct ListenerWorker<SHM, SP> {
     broker_hello: TcpResponse,
@@ -120,13 +126,15 @@ where
             }
             TcpRequest::RemoteBrokerHello { hostname } => {
                 let Some(mut tcp_stream) = tcp_stream_for_b2b else {
-                    let _ = send_stream_msg_with_buf(
+                    if let Err(err) = send_stream_msg_with_buf(
                         &mut stream,
                         &TcpResponse::Error {
                             description: "B2B requires a TCP stream".to_string(),
                         },
                         &mut self.send_buf,
-                    );
+                    ) {
+                        log::debug!("Failed to send UDS B2B rejection response: {err}");
+                    }
                     return;
                 };
                 log::info!("B2B new client: {hostname}");
@@ -134,32 +142,33 @@ where
                     LlmpBrokerInner::<SHM, SP>::reserve_client_id(&self.next_client_id);
                 let broker_id = BrokerId(assigned_id.0);
 
-                if send_stream_msg(
+                if let Err(err) = send_stream_msg(
                     &mut tcp_stream,
                     &TcpResponse::RemoteBrokerAccepted { broker_id },
-                )
-                .is_err()
-                {
-                    log::info!("Error accepting broker, ignoring.");
+                ) {
+                    log::warn!("Error accepting broker: {err}");
                     return;
                 }
 
-                if let Ok((shmem_description, _attach_tx)) =
-                    LlmpBrokerInner::<SHM, SP>::b2b_thread_on(
-                        tcp_stream,
-                        assigned_id,
-                        broker_id,
-                        &self.broker_shmem_description,
-                        Arc::clone(&self.tracker),
-                    )
-                    && LlmpBrokerInner::announce_new_client(
-                        &mut self.sender,
-                        assigned_id,
-                        &shmem_description,
-                    )
-                    .is_err()
-                {
-                    log::info!("B2B: Error announcing client {shmem_description:?}");
+                match LlmpBrokerInner::<SHM, SP>::b2b_thread_on(
+                    tcp_stream,
+                    assigned_id,
+                    broker_id,
+                    &self.broker_shmem_description,
+                    Arc::clone(&self.tracker),
+                ) {
+                    Ok((shmem_description, _attach_tx)) => {
+                        if let Err(err) = LlmpBrokerInner::announce_new_client(
+                            &mut self.sender,
+                            assigned_id,
+                            &shmem_description,
+                        ) {
+                            log::warn!("B2B: Error announcing client {shmem_description:?}: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("B2B: Error starting proxy threads for {hostname}: {err}");
+                    }
                 }
             }
         }
@@ -176,7 +185,9 @@ where
                         return true;
                     }
                 };
-                let _ = stream.set_nodelay(true);
+                if let Err(err) = stream.set_nodelay(true) {
+                    log::debug!("Failed to enable TCP_NODELAY: {err}");
+                }
                 if let Err(err) = stream.set_read_timeout(Some(timeout)) {
                     log::warn!("Failed to set TCP listener read timeout: {err}");
                     return true;
@@ -210,8 +221,14 @@ where
                         return true;
                     }
                 };
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                if let Err(err) = stream.set_read_timeout(Some(timeout)) {
+                    log::warn!("Failed to set UDS listener read timeout: {err}");
+                    return true;
+                }
+                if let Err(err) = stream.set_write_timeout(Some(timeout)) {
+                    log::warn!("Failed to set UDS listener write timeout: {err}");
+                    return true;
+                }
 
                 let Some(req) = self.exchange_hello(&mut stream, "UDS") else {
                     return true;
@@ -284,9 +301,11 @@ where
     {
         const B2B_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
         let mut stream = TcpStream::connect(addr)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(B2B_HANDSHAKE_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(B2B_HANDSHAKE_TIMEOUT));
+        if let Err(err) = stream.set_nodelay(true) {
+            log::debug!("Failed to enable TCP_NODELAY: {err}");
+        }
+        stream.set_read_timeout(Some(B2B_HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(B2B_HANDSHAKE_TIMEOUT))?;
         log::info!("B2B: Connected to {stream:?}");
 
         match recv_stream_msg(&mut stream)?.try_into()? {
@@ -456,20 +475,20 @@ where
                         {
                             log::info!("B2B TX: forward error ({err}), exiting");
                             peer_disconnected.store(true, Ordering::Release);
-                            let _ = write_stream.shutdown(std::net::Shutdown::Both);
+                            shutdown_stream_both(&write_stream);
                             return;
                         }
                     }
                     Err(Error::ShuttingDown) => {
                         log::info!("B2B TX: local broker shutting down, exiting");
                         peer_disconnected.store(true, Ordering::Release);
-                        let _ = write_stream.shutdown(std::net::Shutdown::Both);
+                        shutdown_stream_both(&write_stream);
                         return;
                     }
                     Err(err) => {
                         log::error!("B2B TX: error reading local page: {err}");
                         peer_disconnected.store(true, Ordering::Release);
-                        let _ = write_stream.shutdown(std::net::Shutdown::Both);
+                        shutdown_stream_both(&write_stream);
                         return;
                     }
                 }
@@ -491,14 +510,19 @@ where
         tracker: &ListenerTracker,
         peer_disconnected: &AtomicBool,
         send: &Sender<Result<ShMemDescription, Error>>,
-        attach_rx: &std::sync::mpsc::Receiver<()>,
+        attach_rx: &std::sync::mpsc::Receiver<core::convert::Infallible>,
     ) {
         let shmem_provider_bg = match SP::new() {
             Ok(sp) => sp,
             Err(err) => {
-                let _ = send.send(Err(err));
+                if let Err(send_err) = send.send(Err(err)) {
+                    log::error!(
+                        "B2B RX startup failed after caller dropped receiver: {:?}",
+                        send_err.0
+                    );
+                }
                 peer_disconnected.store(true, Ordering::Release);
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                shutdown_stream_both(&stream);
                 return;
             }
         };
@@ -510,9 +534,14 @@ where
         ) {
             Ok(s) => s,
             Err(err) => {
-                let _ = send.send(Err(err));
+                if let Err(send_err) = send.send(Err(err)) {
+                    log::error!(
+                        "B2B RX startup failed after caller dropped receiver: {:?}",
+                        send_err.0
+                    );
+                }
                 peer_disconnected.store(true, Ordering::Release);
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                shutdown_stream_both(&stream);
                 return;
             }
         };
@@ -522,7 +551,7 @@ where
             .is_err()
         {
             peer_disconnected.store(true, Ordering::Release);
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            shutdown_stream_both(&stream);
             return;
         }
 
@@ -569,10 +598,12 @@ where
         }
         // Wait for `connect_b2b` to attach (or abort) before dropping `new_sender` and unlinking
         // its initial shared-memory page on immediate disconnect / invalid-tag rejection.
-        let _ = attach_rx.recv();
-        let _ = new_sender.send_exiting();
+        let Err(std::sync::mpsc::RecvError) = attach_rx.recv();
+        if let Err(err) = new_sender.send_exiting() {
+            log::warn!("B2B RX: failed to send exiting notice to local broker: {err}");
+        }
         peer_disconnected.store(true, Ordering::Release);
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        shutdown_stream_both(&stream);
     }
 
     fn b2b_thread_on(
@@ -581,9 +612,11 @@ where
         remote_broker_id: BrokerId,
         broker_shmem_description: &ShMemDescription,
         tracker: Arc<ListenerTracker>,
-    ) -> Result<(ShMemDescription, Sender<()>), Error> {
+    ) -> Result<(ShMemDescription, Sender<core::convert::Infallible>), Error> {
         let broker_shmem_description = *broker_shmem_description;
-        let _ = stream.set_nodelay(true);
+        if let Err(err) = stream.set_nodelay(true) {
+            log::debug!("Failed to enable TCP_NODELAY: {err}");
+        }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
 
@@ -600,7 +633,7 @@ where
         let tracker_w = Arc::clone(&tracker);
 
         let (send, recv) = channel::<Result<ShMemDescription, Error>>();
-        let (attach_tx, attach_rx) = channel::<()>();
+        let (attach_tx, attach_rx) = channel::<core::convert::Infallible>();
 
         thread::Builder::new()
             .name("llmp_b2b_tx".into())
@@ -635,7 +668,7 @@ where
         {
             // Ensure the already-spawned TX thread terminates cleanly instead of leaking.
             peer_disconnected_on_err.store(true, Ordering::Release);
-            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+            shutdown_stream_both(&shutdown_stream);
             return Err(err.into());
         }
 

@@ -1160,7 +1160,7 @@ fn test_uds_broker_and_full_duplex_b2b_latency() {
     }
     assert!(received, "expected message via UDS broker");
     drop(uds_broker);
-    let _ = std::fs::remove_file(&uds_path);
+    assert!(!uds_path.exists(), "UDS broker drop should unlink socket");
 
     // 2. Full-duplex B2B forwarding must complete in milliseconds (not the old 3s stall!).
     let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1289,8 +1289,7 @@ fn test_broker_poll_slot_refreshed_on_hook_error_after_eop() {
             .unwrap(),
         crate::page::ExpectedPage::Unanchored,
     )
-    .ok()
-    .unwrap();
+    .unwrap_or_else(|r| panic!("failed to attach client map: {}", r.err));
     broker.inner_mut().register_client(client_map);
 
     // Fill the initial 4 KiB page to force EOP rollover, then trigger a hook error on the new page.
@@ -1368,7 +1367,7 @@ fn test_b2b_rejects_forged_control_tag() {
             },
         )
         .unwrap();
-        let _ = send_stream_msg(
+        let follow_up = send_stream_msg(
             &mut stream,
             &TcpRemoteNewMessageRef {
                 client_id: ClientId(1),
@@ -1376,6 +1375,10 @@ fn test_b2b_rejects_forged_control_tag() {
                 flags: Flags(0),
                 payload: b"after-evil",
             },
+        );
+        assert!(
+            matches!(follow_up, Ok(()) | Err(libafl_core::Error::OsError(..))),
+            "unexpected follow-up send error: {follow_up:?}"
         );
     });
 
@@ -1430,7 +1433,7 @@ fn test_uds_bind_safety_and_drop_unlink() {
     std::fs::write(&reg_file, b"keep").unwrap();
     assert!(uds_bind(&reg_file).is_err());
     assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep");
-    let _ = std::fs::remove_file(&reg_file);
+    std::fs::remove_file(&reg_file).unwrap();
 
     // 2. Refuse to hijack an active UDS broker, and unlink socket on drop.
     let sp = StdShMemProvider::new().unwrap();
@@ -1455,5 +1458,5 @@ fn test_uds_bind_safety_and_drop_unlink() {
     assert!(sock_path.exists());
     let rebound = uds_bind(&sock_path).unwrap();
     drop(rebound);
-    let _ = std::fs::remove_file(&sock_path);
+    std::fs::remove_file(&sock_path).unwrap();
 }

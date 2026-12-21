@@ -392,7 +392,9 @@ pub(crate) fn tcp_connect_broker(port: u16) -> Result<BrokerHandshake<TcpStream>
             Err(err) => return Err(Error::illegal_state(err.to_string())),
         }
     };
-    let _ = stream.set_nodelay(true);
+    if let Err(err) = stream.set_nodelay(true) {
+        log::debug!("Failed to enable TCP_NODELAY: {err}");
+    }
     log::info!("Connected to port {port}");
     receive_broker_hello(stream)
 }

@@ -464,7 +464,7 @@ fn setup_shutdown_handlers() {
     {
         let handler_ptr = core::ptr::NonNull::<LlmpShutdownSignalHandler>::dangling().as_ptr();
         if let Err(e) = unsafe { setup_signal_handler(handler_ptr) } {
-            log::info!("Failed to setup signal handlers: {e}");
+            log::warn!("Failed to setup signal handlers: {e}");
         } else {
             log::info!("Successfully setup signal handlers");
         }
@@ -474,7 +474,7 @@ fn setup_shutdown_handlers() {
     {
         let handler_ptr = core::ptr::NonNull::<LlmpShutdownSignalHandler>::dangling().as_ptr();
         if let Err(e) = unsafe { setup_ctrl_handler(handler_ptr) } {
-            log::info!("Failed to setup control handlers: {e}");
+            log::warn!("Failed to setup control handlers: {e}");
         } else {
             log::info!(
                 "{}: Broker successfully setup control handlers",
@@ -894,7 +894,7 @@ where
                 ))),
                 LLMP_TAG_CLIENT_EXIT => {
                     if checked_len < size_of::<LlmpClientExitInfo>() {
-                        log::info!(
+                        log::warn!(
                             "Ignoring broken CLIENT_EXIT msg due to incorrect size. Expected {} but got {checked_len}",
                             size_of::<LlmpClientExitInfo>(),
                         );
@@ -919,11 +919,11 @@ where
                 LLMP_TAG_NEW_SHM_CLIENT => {
                     #[cfg(feature = "std")]
                     if !self.inner.listeners.contains(&client_id) {
-                        log::info!("Ignoring CLIENT_ADDED msg from non-listener {client_id:?}");
+                        log::warn!("Ignoring CLIENT_ADDED msg from non-listener {client_id:?}");
                         return Ok(());
                     }
                     if checked_len < size_of::<LlmpNewClientInfo>() {
-                        log::info!(
+                        log::warn!(
                             "Ignoring broken CLIENT_ADDED msg due to incorrect size. Expected {} but got {checked_len}",
                             size_of::<LlmpNewClientInfo>(),
                         );
@@ -950,7 +950,7 @@ where
                     #[cfg(not(feature = "std"))]
                     let unreserved = false;
                     if duplicate || unreserved {
-                        log::info!(
+                        log::warn!(
                             "Ignoring invalid CLIENT_ADDED msg for {reserved_id:?} (duplicate={duplicate}, unreserved={unreserved})"
                         );
                         #[cfg(not(feature = "std"))]
@@ -979,14 +979,14 @@ where
                                 }
                                 Err(rejected) => {
                                     let e = rejected.release_into(&mut client_provider);
-                                    log::info!("Rejected invalid client map: {e:?}");
+                                    log::warn!("Rejected invalid client map: {e:?}");
                                     #[cfg(not(feature = "std"))]
                                     return Err(e);
                                 }
                             }
                         }
                         Err(e) => {
-                            log::info!("Error adding client! Ignoring: {e:?}");
+                            log::warn!("Error adding client! Ignoring: {e:?}");
                             #[cfg(not(feature = "std"))]
                             return Err(Error::unknown(format!(
                                 "Error adding client! PANIC! {e:?}"
