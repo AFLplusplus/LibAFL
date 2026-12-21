@@ -119,7 +119,7 @@ where
         for current_id in state.corpus().ids() {
             let mut old = state.corpus().get(current_id)?.borrow_mut();
             let factor = F::compute(state, &mut *old)?;
-            if let Some(old_map) = old.metadata_map_mut().get_mut::<M>() {
+            if let Some(old_map) = old.metadata_map().get::<M>() {
                 let mut e_iter = entries.iter();
                 let mut map_iter = old_map.as_iter(); // ASSERTION: guaranteed to be in order?
 
@@ -170,11 +170,12 @@ where
 
             for (entry, (_, new_id)) in map_iter {
                 let mut new = state.corpus().get(*new_id)?.borrow_mut();
-                let new_meta = new.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                    Error::key_not_found(format!(
+                let new_meta = new.metadata_mut::<M>().map_err(|err| match err {
+                    Error::KeyNotFound(_, _) => Error::key_not_found(format!(
                         "{} needed for MinimizerScheduler not found in testcase #{new_id}",
                         type_name::<M>()
-                    ))
+                    )),
+                    other => other,
                 })?;
                 *new_meta.refcnt_mut() += 1;
                 meta.map.insert(*entry, *new_id);
@@ -256,10 +257,11 @@ where
         {
             let mut entry = state.corpus().get(id)?.borrow_mut();
             let factor = F::compute(state, &mut *entry)?;
-            let meta = entry.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                Error::key_not_found(format!(
+            let meta = entry.metadata_mut::<M>().map_err(|err| match err {
+                Error::KeyNotFound(_, _) => Error::key_not_found(format!(
                     "Metadata needed for MinimizerScheduler not found in testcase #{id}"
-                ))
+                )),
+                other => other,
             })?;
             let top_rateds = state.metadata_map().get::<TopRatedsMetadata>().unwrap();
             for elem in meta.as_iter() {
@@ -276,18 +278,19 @@ where
                             }
 
                             let must_remove = {
-                                let old_meta = old.metadata_map_mut().get_mut::<M>().ok_or_else(|| {
-                                Error::key_not_found(format!(
-                                    "{} needed for MinimizerScheduler not found in testcase #{old_id}",
-                                    type_name::<M>()
-                                ))
-                            })?;
+                                let old_meta = old.metadata_mut::<M>().map_err(|err| match err {
+                                    Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                                        "{} needed for MinimizerScheduler not found in testcase #{old_id}",
+                                        type_name::<M>()
+                                    )),
+                                    other => other,
+                                })?;
                                 *old_meta.refcnt_mut() -= 1;
                                 old_meta.refcnt() <= 0
                             };
 
                             if must_remove && self.remove_metadata {
-                                drop(old.metadata_map_mut().remove::<M>());
+                                drop(old.remove_metadata::<M>());
                             }
                         }
                         Err(Error::KeyNotFound(_, _)) => {
@@ -305,14 +308,7 @@ where
         }
 
         if new_favoreds.is_empty() && self.remove_metadata {
-            drop(
-                state
-                    .corpus()
-                    .get(id)?
-                    .borrow_mut()
-                    .metadata_map_mut()
-                    .remove::<M>(),
-            );
+            drop(state.corpus().get(id)?.borrow_mut().remove_metadata::<M>());
             return Ok(());
         }
 
@@ -357,7 +353,9 @@ where
                             acc.insert(*elem);
                         }
 
-                        entry.add_metadata(IsFavoredMetadata {});
+                        if !entry.has_metadata::<IsFavoredMetadata>() {
+                            entry.add_metadata(IsFavoredMetadata {});
+                        }
                     }
                     Err(Error::KeyNotFound(_, _)) => {
                         // Fallback for disabled and removed testcases.

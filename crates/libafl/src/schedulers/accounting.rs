@@ -201,17 +201,20 @@ where
 
                         let mut old = state.corpus().get_from_all(*old_id)?.borrow_mut();
                         let must_remove = {
-                            let old_meta = old.metadata_map_mut().get_mut::<AccountingIndexesMetadata>().ok_or_else(|| {
-                                Error::key_not_found(format!(
-                                    "AccountingIndexesMetadata, needed by CoverageAccountingScheduler, not found in testcase #{old_id}"
-                                ))
-                            })?;
+                            let old_meta =
+                                old.metadata_mut::<AccountingIndexesMetadata>()
+                                    .map_err(|err| match err {
+                                        Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                                            "AccountingIndexesMetadata, needed by CoverageAccountingScheduler, not found in testcase #{old_id}"
+                                        )),
+                                        other => other,
+                                    })?;
                             *old_meta.refcnt_mut() -= 1;
                             old_meta.refcnt() <= 0
                         };
 
                         if must_remove {
-                            drop(old.metadata_map_mut().remove::<AccountingIndexesMetadata>());
+                            drop(old.remove_metadata::<AccountingIndexesMetadata>());
                         }
                     }
                 }
@@ -274,7 +277,9 @@ where
                 continue;
             }
 
-            entry.add_metadata(IsFavoredMetadata {});
+            if !entry.has_metadata::<IsFavoredMetadata>() {
+                entry.add_metadata(IsFavoredMetadata {});
+            }
         }
 
         Ok(())
