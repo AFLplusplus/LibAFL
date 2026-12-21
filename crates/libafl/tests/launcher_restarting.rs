@@ -985,6 +985,30 @@ mod unix_suite {
         }
     }
 
+    fn wait_for_file(path: &Path, timeout: Duration, label: &str) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !path.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            path.exists(),
+            "timed out waiting for {label} ({})",
+            path.display()
+        );
+    }
+
+    fn scenario_llmp_external_broker() {
+        use libafl_bolts::llmp::LlmpBroker;
+
+        let dir = read_env_path();
+        let port = read_env_port(PORT_ENV);
+        let sp = StdShMemProvider::new().expect("external broker shmem");
+        let mut broker = LlmpBroker::create_attach_to_tcp(sp, tuple_list!(), port)
+            .expect("external broker bind");
+        fs::write(dir.join("ext_broker.ready"), "1").expect("write ext_broker.ready");
+        broker.loop_with_timeouts(Duration::from_millis(50), Some(Duration::from_millis(5)));
+    }
+
     fn scenario_centralized_external_broker_survives() {
         use libafl::events::{CentralizedEventManager, LlmpEventManager};
 
@@ -995,14 +1019,18 @@ mod unix_suite {
         // Host the primary broadcast LLMP broker in a separate process so we never fork after spawning threads.
         let ext_broker_bin = env::current_exe().expect("current_exe");
         let mut ext_broker = Command::new(ext_broker_bin)
-            .env(SCENARIO_ENV, "llmp_standalone_broker")
+            .env(SCENARIO_ENV, "llmp_external_broker")
             .env(DIR_ENV, &dir)
             .env(PORT_ENV, port.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn external broker");
-        thread::sleep(Duration::from_millis(150));
+        wait_for_file(
+            &dir.join("ext_broker.ready"),
+            Duration::from_secs(10),
+            "external broker ready",
+        );
 
         let done_path = dir.join("ext_survives.done");
         let crashed_path = dir.join("ext_crashed");
@@ -1047,15 +1075,24 @@ mod unix_suite {
             unsafe { libc::_exit(0) };
         }
 
-        let deadline = std::time::Instant::now() + SCENARIO_TIMEOUT;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !done_path.exists() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            done_path.exists(),
-            "centralized client did not restart and finish with spawn_broker(false); res={:?}",
-            fs::read_to_string(dir.join("ext_launch.res")).ok()
-        );
+        if !done_path.exists() {
+            // SAFETY: `pid` is our direct child process.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status: libc::c_int = 0;
+                libc::waitpid(pid, &raw mut status, 0);
+            }
+            let _ = ext_broker.kill();
+            let _ = ext_broker.wait();
+            panic!(
+                "centralized client did not restart and finish with spawn_broker(false); res={:?}",
+                fs::read_to_string(dir.join("ext_launch.res")).ok()
+            );
+        }
 
         // Give the broker a moment to observe client exit, then verify it is still alive.
         // Note: on macOS, `StdShMemProvider` uses `ServedShMemProvider`, so a fresh provider
@@ -1090,8 +1127,24 @@ mod unix_suite {
         // SAFETY: `pid` is our live direct child process.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
-            let mut status: libc::c_int = 0;
-            libc::waitpid(pid, &raw mut status, 0);
+        }
+        let term_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        while std::time::Instant::now() < term_deadline {
+            // SAFETY: `pid` is our direct child process.
+            let w = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+            if w == pid || w < 0 {
+                reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !reaped {
+            // SAFETY: `pid` is our direct child process that did not exit after SIGTERM.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &raw mut status, 0);
+            }
         }
         let _ = ext_broker.kill();
         let _ = ext_broker.wait();
@@ -1112,14 +1165,18 @@ mod unix_suite {
 
         let ext_broker_bin = env::current_exe().expect("current_exe");
         let mut ext_broker = Command::new(ext_broker_bin)
-            .env(SCENARIO_ENV, "llmp_standalone_broker")
+            .env(SCENARIO_ENV, "llmp_external_broker")
             .env(DIR_ENV, &dir)
             .env(PORT_ENV, port.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn external broker");
-        thread::sleep(Duration::from_millis(150));
+        wait_for_file(
+            &dir.join("ext_broker.ready"),
+            Duration::from_secs(10),
+            "external broker ready",
+        );
 
         // Bind a listener on cport in a forked child so this process stays single-threaded before fork.
         let listener = TcpListener::bind(("127.0.0.1", cport)).expect("bind cport");
@@ -1375,6 +1432,7 @@ mod unix_suite {
                 ),
                 "llmp_oom_progress_sigkill" => scenario_llmp_oom_progress_sigkill(),
                 "launcher_broker_err_cleanup" => scenario_launcher_broker_err_cleanup(),
+                "llmp_external_broker" => scenario_llmp_external_broker(),
                 "llmp_standalone_broker" | "llmp_standalone_client" => scenario_llmp_standalone(),
                 "centralized_multicore_crash" => scenario_centralized_multicore_crash(),
                 "centralized_external_broker_survives" => {

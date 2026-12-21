@@ -130,7 +130,7 @@ pub struct CentralizedEventManagerBuilder<B = (), SP = ()> {
     centralized_broker_port: u16,
     centralized_page_retention: PageRetention,
     #[cfg(feature = "multi_machine")]
-    multi_machine_node_descriptor: NodeDescriptor<SocketAddr>,
+    multi_machine_node_descriptor: Option<NodeDescriptor<SocketAddr>>,
 }
 
 impl Default for CentralizedEventManagerBuilder {
@@ -150,7 +150,7 @@ impl CentralizedEventManagerBuilder {
             centralized_broker_port: DEFAULT_CENTRALIZED_BROKER_PORT,
             centralized_page_retention: DEFAULT_BROKER_PAGE_RETENTION,
             #[cfg(feature = "multi_machine")]
-            multi_machine_node_descriptor: NodeDescriptor::builder().parent_addr(None).build(),
+            multi_machine_node_descriptor: None,
         }
     }
 
@@ -225,7 +225,7 @@ impl<B, SP> CentralizedEventManagerBuilder<B, SP> {
     #[cfg(feature = "multi_machine")]
     #[must_use]
     pub fn multi_machine_node_descriptor(mut self, desc: NodeDescriptor<SocketAddr>) -> Self {
-        self.multi_machine_node_descriptor = desc;
+        self.multi_machine_node_descriptor = Some(desc);
         self
     }
 }
@@ -359,7 +359,7 @@ where
             }
         }
         #[cfg(feature = "multi_machine")]
-        if !llmp.broker.spawn_broker {
+        if self.multi_machine_node_descriptor.is_some() && !llmp.broker.spawn_broker {
             return Err(Error::illegal_argument(
                 "Multi-machine mode requires spawn_broker to be enabled.",
             ));
@@ -424,32 +424,65 @@ where
     fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
         let llmp = self.inner.into_inner();
         let exit_after = llmp.broker.exit_cleanly_after.unwrap_or(expected_clients);
-
-        #[cfg(feature = "multi_machine")]
-        // SAFETY: The shared-memory region backing incoming messages outlives the async worker.
-        let TcpMultiMachineHooks {
-            sender: multi_machine_sender_hook,
-            receiver: multi_machine_receiver_hook,
-        } = unsafe {
-            TcpMultiMachineHooks::builder()
-                .node_descriptor(self.multi_machine_node_descriptor)
-                .build::<I>()?
-        };
-
         let mut brokers = Brokers::new();
 
         #[cfg(feature = "multi_machine")]
-        let centralized_hooks = tuple_list!(
-            CentralizedLlmpHook::<I>::new()?,
-            multi_machine_receiver_hook
-        );
-        #[cfg(not(feature = "multi_machine"))]
-        let centralized_hooks = tuple_list!(CentralizedLlmpHook::<I>::new()?);
+        if let Some(node_descriptor) = self.multi_machine_node_descriptor {
+            if !llmp.broker.spawn_broker {
+                return Err(Error::illegal_argument(
+                    "Multi-machine mode requires spawn_broker to be enabled.",
+                ));
+            }
+            let monitor = llmp.monitor.ok_or_else(|| {
+                Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
+            })?;
+            // SAFETY: The shared-memory region backing incoming messages outlives the async worker.
+            let TcpMultiMachineHooks {
+                sender: multi_machine_sender_hook,
+                receiver: multi_machine_receiver_hook,
+            } = unsafe {
+                TcpMultiMachineHooks::builder()
+                    .node_descriptor(node_descriptor)
+                    .build::<I>()?
+            };
 
-        #[allow(unused_mut)]
+            let centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
+                llmp.shmem_provider.clone(),
+                tuple_list!(
+                    CentralizedLlmpHook::<I>::new()?,
+                    multi_machine_receiver_hook
+                ),
+                self.centralized_broker_port,
+                self.centralized_page_retention,
+            )?;
+            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+                llmp.shmem_provider,
+                tuple_list!(
+                    StdLlmpEventHook::<I, MT>::new(monitor)?,
+                    multi_machine_sender_hook,
+                ),
+                llmp.broker.broker_port,
+                llmp.broker.page_retention,
+            )?;
+            if let Some(remote_broker_addr) = llmp.broker.remote_broker_addr {
+                log::info!("B2b: Connecting to {remote_broker_addr:?}");
+                broker.inner_mut().connect_b2b(remote_broker_addr)?;
+            }
+            broker.set_exit_after(exit_after);
+            // Keep centralized_broker alive across client restarts; the primary broadcast broker
+            // governs clean exit once all expected workers have exited.
+            brokers.add_auxiliary(Box::new(centralized_broker));
+            brokers.add(Box::new(broker));
+
+            brokers.loop_with_timeouts(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP));
+            #[cfg(feature = "llmp_debug")]
+            log::info!("The last client quit. Exiting.");
+            return Err(Error::shutting_down());
+        }
+
         let centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
             llmp.shmem_provider.clone(),
-            centralized_hooks,
+            tuple_list!(CentralizedLlmpHook::<I>::new()?),
             self.centralized_broker_port,
             self.centralized_page_retention,
         )?;
@@ -458,17 +491,9 @@ where
             let monitor = llmp.monitor.ok_or_else(|| {
                 Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
             })?;
-            #[cfg(not(feature = "multi_machine"))]
-            let llmp_hook = tuple_list!(StdLlmpEventHook::<I, MT>::new(monitor)?);
-            #[cfg(feature = "multi_machine")]
-            let llmp_hook = tuple_list!(
-                StdLlmpEventHook::<I, MT>::new(monitor)?,
-                multi_machine_sender_hook,
-            );
-
             let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
                 llmp.shmem_provider,
-                llmp_hook,
+                tuple_list!(StdLlmpEventHook::<I, MT>::new(monitor)?),
                 llmp.broker.broker_port,
                 llmp.broker.page_retention,
             )?;
