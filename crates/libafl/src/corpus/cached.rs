@@ -324,7 +324,9 @@ where
     fn cloned_input_for_id(&self, id: CorpusId) -> Result<I, Error> {
         let mut testcase = self.inner.get(id)?.borrow_mut();
         self.cache_testcase_input(&mut testcase)?;
-        Ok(testcase.input().as_ref().unwrap().clone())
+        testcase.input().clone().ok_or_else(|| {
+            Error::illegal_state(format!("Input for testcase {id:?} missing after caching"))
+        })
     }
 }
 
