@@ -578,6 +578,11 @@ where
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
         let inner_res = self.inner.post_fork(is_child);
         let shmem_res = self.shmem_provider.post_fork(is_child);
+        if inner_res.is_err()
+            && let Err(shmem_err) = &shmem_res
+        {
+            log::warn!("Additional shmem post_fork error: {shmem_err}");
+        }
         inner_res.and(shmem_res)
     }
 
@@ -896,10 +901,14 @@ where
                 let mut child = cmd.spawn()?;
                 #[cfg(unix)]
                 let child_pid = libc::pid_t::try_from(child.id()).map_err(|err| {
-                    Error::illegal_state(format!(
-                        "Spawned child PID {} out of range: {err}",
-                        child.id()
-                    ))
+                    let pid = child.id();
+                    if let Err(kill_err) = child.kill() {
+                        log::warn!("Failed to kill child process {pid}: {kill_err}");
+                    }
+                    if let Err(wait_err) = child.wait() {
+                        log::warn!("Failed to reap child process {pid}: {wait_err}");
+                    }
+                    Error::illegal_state(format!("Spawned child PID {pid} out of range: {err}"))
                 })?;
                 #[cfg(unix)]
                 let _active = ActiveChildGuard::track(child_pid);

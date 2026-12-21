@@ -430,7 +430,7 @@ impl Launcher<'_> {
         let clients = self.selected_clients()?;
         let expected_clients = NonZeroUsize::try_from(clients.len())
             .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
-        let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
+        let debug_output = std::env::var_os(LIBAFL_DEBUG_OUTPUT).is_some();
         let (opened_stdout, opened_stderr) = if debug_output {
             (None, None)
         } else {
@@ -524,7 +524,7 @@ impl Launcher<'_> {
         let clients = self.selected_clients()?;
         let expected_clients = NonZeroUsize::try_from(clients.len())
             .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
-        let debug_output = std::env::var(LIBAFL_DEBUG_OUTPUT).is_ok();
+        let debug_output = std::env::var_os(LIBAFL_DEBUG_OUTPUT).is_some();
         let spawn_broker = backend.spawns_broker();
 
         log::info!(
@@ -642,7 +642,7 @@ impl Launcher<'_> {
         if kill_children {
             #[cfg(unix)]
             {
-                for handle in &*handles {
+                for handle in &mut *handles {
                     match libc::pid_t::try_from(handle.id()) {
                         Ok(pid) => {
                             // Send SIGTERM first so RestartingMgr supervisors cleanly shut down and
@@ -654,11 +654,22 @@ impl Launcher<'_> {
                                     log::warn!(
                                         "Failed to send SIGTERM to child process {pid}: {err}"
                                     );
+                                    if let Err(kill_err) = handle.kill() {
+                                        log::warn!(
+                                            "Failed to kill child process {pid}: {kill_err}"
+                                        );
+                                    }
                                 }
                             }
                         }
                         Err(err) => {
                             log::warn!("Child PID {} out of range for SIGTERM: {err}", handle.id());
+                            if let Err(kill_err) = handle.kill() {
+                                log::warn!(
+                                    "Failed to kill child process {}: {kill_err}",
+                                    handle.id()
+                                );
+                            }
                         }
                     }
                 }

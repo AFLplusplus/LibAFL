@@ -438,13 +438,15 @@ mod unix_suite {
                             .event_mgr(&mut mgr)
                             .timeout(Duration::from_secs(2))
                             .build()?;
-                        let _ = executor.run_target(
+                        let res = executor.run_target(
                             &mut fuzzer,
                             &mut st,
                             &mut mgr,
                             &BytesInput::from(vec![0xCC]),
+                        )?;
+                        panic!(
+                            "expected crash handler to abort before run_target returned {res:?}"
                         );
-                        unreachable!();
                     }
                     let mut st = state.expect("main state must be restored after crash");
                     assert!(
@@ -502,7 +504,13 @@ mod unix_suite {
             let pid = unsafe { libc::fork() };
             if pid == 0 {
                 let mut input = [0_u8; 64];
-                let n = io::stdin().read(&mut input).unwrap_or(0);
+                let n = loop {
+                    match io::stdin().read(&mut input) {
+                        Ok(n) => break n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => panic!("read stdin in forkserver target: {err}"),
+                    }
+                };
                 let bucket = if n > 0 {
                     usize::from(input[0]) % FORKSERVER_MAP_SIZE
                 } else {
@@ -786,13 +794,13 @@ mod unix_suite {
                         .event_mgr(&mut mgr)
                         .timeout(Duration::from_secs(2))
                         .build()?;
-                    let _ = executor.run_target(
+                    let res = executor.run_target(
                         &mut fuzzer,
                         &mut st,
                         &mut mgr,
                         &BytesInput::from(vec![0xAA]),
-                    );
-                    unreachable!();
+                    )?;
+                    panic!("expected crash handler to abort before run_target returned {res:?}");
                 }
 
                 if !stage3.exists() {
@@ -822,13 +830,13 @@ mod unix_suite {
                         .event_mgr(&mut mgr)
                         .timeout(Duration::from_millis(100))
                         .build()?;
-                    let _ = executor.run_target(
+                    let res = executor.run_target(
                         &mut fuzzer,
                         &mut st,
                         &mut mgr,
                         &BytesInput::from(vec![0xBB]),
-                    );
-                    unreachable!();
+                    )?;
+                    panic!("expected timeout handler to exit before run_target returned {res:?}");
                 }
 
                 assert!(
@@ -924,13 +932,15 @@ mod unix_suite {
                         .event_mgr(&mut mgr)
                         .build()
                         .expect("build executor");
-                    let _ = executor.run_target(
-                        &mut fuzzer,
-                        &mut st,
-                        &mut mgr,
-                        &BytesInput::from(vec![0xCC]),
-                    );
-                    unreachable!();
+                    let res = executor
+                        .run_target(
+                            &mut fuzzer,
+                            &mut st,
+                            &mut mgr,
+                            &BytesInput::from(vec![0xCC]),
+                        )
+                        .expect("run_target");
+                    panic!("expected crash handler to abort before run_target returned {res:?}");
                 }
                 let mut st = state.expect("in-process crash must restore full state");
                 assert!(
@@ -964,8 +974,8 @@ mod unix_suite {
                 fs::write(&attempt_marker, "1").expect("write attempt marker");
                 // Constrain `I` and `S` without turbofish by exercising `try_receive`.
                 let mut st = state.unwrap_or_else(make_initial_state);
-                let _: Result<Option<(libafl::events::EventWithStats<BytesInput>, bool)>, Error> =
-                    mgr.try_receive(&mut st);
+                let _: Option<(libafl::events::EventWithStats<BytesInput>, bool)> =
+                    mgr.try_receive(&mut st).expect("try_receive");
                 drop(mgr);
                 std::process::exit(1);
             }
@@ -1070,7 +1080,8 @@ mod unix_suite {
                     mgr.send_exiting()?;
                     Ok(())
                 });
-            let _ = fs::write(dir_child.join("ext_launch.res"), format!("{res:?}"));
+            fs::write(dir_child.join("ext_launch.res"), format!("{res:?}"))
+                .expect("write ext_launch.res");
             // SAFETY: Exit forked launcher child immediately.
             unsafe { libc::_exit(0) };
         }
@@ -1133,9 +1144,20 @@ mod unix_suite {
         while std::time::Instant::now() < term_deadline {
             // SAFETY: `pid` is our direct child process.
             let w = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-            if w == pid || w < 0 {
+            if w == pid {
                 reaped = true;
                 break;
+            }
+            if w < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    reaped = true;
+                    break;
+                }
+                panic!("waitpid({pid}, WNOHANG) failed: {err}");
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -1184,9 +1206,8 @@ mod unix_suite {
         let fake_c_pid = unsafe { libc::fork() };
         assert!(fake_c_pid >= 0, "fork fake_c failed");
         if fake_c_pid == 0 {
-            if let Ok((stream, _)) = listener.accept() {
-                drop(stream);
-            }
+            let (stream, _) = listener.accept().expect("accept in mock broker");
+            drop(stream);
             // SAFETY: Exit forked mock-broker child immediately.
             unsafe { libc::_exit(0) };
         }
@@ -1243,8 +1264,8 @@ mod unix_suite {
         match drop_res {
             Ok((state, mut mgr)) => {
                 let mut st = state.unwrap_or_else(make_initial_state);
-                let _: Result<Option<(libafl::events::EventWithStats<BytesInput>, bool)>, Error> =
-                    mgr.try_receive(&mut st);
+                let _: Option<(libafl::events::EventWithStats<BytesInput>, bool)> =
+                    mgr.try_receive(&mut st).expect("try_receive");
                 mgr.send_exiting().expect("send_exiting");
                 drop(mgr);
                 std::process::exit(0);
@@ -1373,7 +1394,12 @@ mod unix_suite {
 
     pub fn main() {
         ensure_metadata_registered();
-        if let Ok(scenario) = env::var(SCENARIO_ENV) {
+        let scenario = match env::var(SCENARIO_ENV) {
+            Ok(scenario) => Some(scenario),
+            Err(env::VarError::NotPresent) => None,
+            Err(err) => panic!("failed to read {SCENARIO_ENV}: {err}"),
+        };
+        if let Some(scenario) = scenario {
             let mon_log = || read_env_path().join("monitor.log");
             match scenario.as_str() {
                 "nop_multicore" => scenario_nop_multicore(),

@@ -610,12 +610,22 @@ where
         // endless OOM-safe respawn loop.
         let inner_res = self.inner.send_exiting();
         let link_res = self.link.sender_mut().send_exiting();
+        if inner_res.is_err()
+            && let Err(link_err) = &link_res
+        {
+            log::warn!("Additional centralized send_exiting error: {link_err}");
+        }
         inner_res.and(link_res)
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
         let inner_res = self.inner.on_shutdown();
         let link_res = self.link.sender_mut().send_exiting();
+        if inner_res.is_err()
+            && let Err(link_err) = &link_res
+        {
+            log::warn!("Additional centralized on_shutdown send_exiting error: {link_err}");
+        }
         inner_res.and(link_res)
     }
 }
