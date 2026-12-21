@@ -213,10 +213,10 @@ where
 
                 // Protocol: the new client communicate its old ClientId or -1 if new
                 let mut this_client_id = [0; 4];
-                if read.read_exact(&mut this_client_id).await.is_err() {
+                if let Err(err) = read.read_exact(&mut this_client_id).await {
                     // The peer disconnected before sending its client id - ignore and
                     // keep accepting other connections instead of tearing down the broker.
-                    log::info!("Client disconnected before sending its client id");
+                    log::info!("Client disconnected before sending its client id: {err}");
                     continue;
                 }
                 let this_client_id = ClientId(u32::from_le_bytes(this_client_id));
@@ -226,7 +226,16 @@ where
                         (UNDEFINED_CLIENT_ID, false) // Dumb id
                     } else {
                         // ClientIds for this broker start at 0.
-                        (ClientId(clients.len().try_into().unwrap()), false)
+                        match u32::try_from(clients.len()) {
+                            Ok(id) if ClientId(id) != UNDEFINED_CLIENT_ID => (ClientId(id), false),
+                            _ => {
+                                log::error!(
+                                    "Rejecting TCP client: ClientId space exhausted ({} clients)",
+                                    clients.len()
+                                );
+                                continue;
+                            }
+                        }
                     }
                 } else if (this_client_id.0 as usize) >= clients.len() {
                     log::warn!("Rejecting unknown returning TCP client id {this_client_id:?}");

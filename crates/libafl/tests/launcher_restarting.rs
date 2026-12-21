@@ -12,7 +12,7 @@ mod unix_suite {
         net::TcpListener,
         os::fd::FromRawFd,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
         thread,
     };
 
@@ -701,11 +701,12 @@ mod unix_suite {
 
     fn run_and_wait(name: &str, dir: &Path, port: Option<u16>, port2: Option<u16>) {
         let mut child = spawn_scenario(name, dir, port, port2);
-        let read_logs = || {
-            let out = fs::read_to_string(dir.join(format!("{name}.stdout"))).unwrap_or_default();
-            let err = fs::read_to_string(dir.join(format!("{name}.stderr"))).unwrap_or_default();
-            (out, err)
+        let read_log = |ext: &str| {
+            let path = dir.join(format!("{name}.{ext}"));
+            fs::read_to_string(&path)
+                .unwrap_or_else(|err| format!("<failed to read {}: {err}>", path.display()))
         };
+        let read_logs = || (read_log("stdout"), read_log("stderr"));
         if let Some(status) = child.wait_timeout(SCENARIO_TIMEOUT).expect("wait_timeout") {
             if !status.success() {
                 let (out, err) = read_logs();
@@ -723,6 +724,16 @@ mod unix_suite {
                 "scenario `{name}` timed out after {SCENARIO_TIMEOUT:?}\nstdout:\n{out}\nstderr:\n{err}"
             );
         }
+    }
+
+    /// Abruptly `SIGKILL`s the current process, panicking if the signal could not be sent.
+    fn sigkill_self() -> ! {
+        // SAFETY: Terminates only this (child) process.
+        let rc = unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        panic!(
+            "SIGKILL to self returned {rc}: {}",
+            io::Error::last_os_error()
+        );
     }
 
     fn assert_non_empty(path: &Path) {
@@ -766,11 +777,8 @@ mod unix_suite {
                     // RestartingEventManager must refresh the OOM token so respawn reattaches.
                     mgr.report_progress(&mut st)?;
                     fs::write(&stage1, "1").expect("write stage1");
-                    // SAFETY: Terminates only this child process to simulate an abrupt OOM SIGKILL.
-                    unsafe {
-                        libc::kill(libc::getpid(), libc::SIGKILL);
-                    }
-                    unreachable!();
+                    // Simulate an abrupt OOM SIGKILL.
+                    sigkill_self();
                 }
 
                 if !stage2.exists() {
@@ -984,11 +992,11 @@ mod unix_suite {
                     "expected supervisor error after non-graceful client exit, not ShuttingDown"
                 );
             }
-            Err(_) => {
+            Err(err) => {
                 assert_eq!(
                     fs::read_to_string(&attempt_marker).expect("read attempt marker"),
                     "1",
-                    "client must execute exactly once"
+                    "client must execute exactly once (supervisor error: {err})"
                 );
                 fs::write(dir.join("oom_err.done"), "ok").expect("write oom_err marker");
             }
@@ -1005,6 +1013,64 @@ mod unix_suite {
             "timed out waiting for {label} ({})",
             path.display()
         );
+    }
+
+    /// Sends `sig` to the direct child `pid`, treating an already-exited child (`ESRCH`) as done.
+    fn signal_child(pid: libc::pid_t, sig: libc::c_int) {
+        // SAFETY: `pid` is a direct child of this process.
+        if unsafe { libc::kill(pid, sig) } != 0 {
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ESRCH),
+                "kill({pid}, {sig}) failed: {err}"
+            );
+        }
+    }
+
+    /// Calls `waitpid(pid, flags)`, retrying on `EINTR`; returns `true` once `pid` is reaped.
+    fn waitpid_child(pid: libc::pid_t, status: &mut libc::c_int, flags: libc::c_int) -> bool {
+        loop {
+            // SAFETY: `pid` is a direct child of this process and `status` is a valid out-pointer.
+            match unsafe { libc::waitpid(pid, status, flags) } {
+                w if w == pid => return true,
+                0 => return false,
+                _ => {
+                    let err = io::Error::last_os_error();
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted,
+                        "waitpid({pid}, {flags}) failed: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `SIGKILL`s the direct child `pid` and blocks until it is reaped.
+    fn kill_and_reap(pid: libc::pid_t) {
+        signal_child(pid, libc::SIGKILL);
+        let mut status: libc::c_int = 0;
+        assert!(
+            waitpid_child(pid, &mut status, 0),
+            "waitpid({pid}) did not reap"
+        );
+    }
+
+    /// Kills and reaps a spawned helper process.
+    fn stop_child(child: &mut Child) {
+        child.kill().expect("kill helper process");
+        child.wait().expect("wait on helper process");
+    }
+
+    /// Reads the launcher result written by the forked launcher child, if any.
+    fn read_launch_res(dir: &Path) -> String {
+        let path = dir.join("ext_launch.res");
+        match fs::read_to_string(&path) {
+            Ok(res) => res,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => "<not written>".to_owned(),
+            Err(err) => panic!("failed to read {}: {err}", path.display()),
+        }
     }
 
     fn scenario_llmp_external_broker() {
@@ -1091,17 +1157,11 @@ mod unix_suite {
             thread::sleep(Duration::from_millis(20));
         }
         if !done_path.exists() {
-            // SAFETY: `pid` is our direct child process.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                let mut status: libc::c_int = 0;
-                libc::waitpid(pid, &raw mut status, 0);
-            }
-            let _ = ext_broker.kill();
-            let _ = ext_broker.wait();
+            kill_and_reap(pid);
+            stop_child(&mut ext_broker);
             panic!(
-                "centralized client did not restart and finish with spawn_broker(false); res={:?}",
-                fs::read_to_string(dir.join("ext_launch.res")).ok()
+                "centralized client did not restart and finish with spawn_broker(false); res={}",
+                read_launch_res(&dir)
             );
         }
 
@@ -1110,13 +1170,10 @@ mod unix_suite {
         // in the parent cannot attach to shmem descriptions served by the forked broker child.
         thread::sleep(Duration::from_millis(150));
         let mut status: libc::c_int = 0;
-        // SAFETY: `pid` is our direct child process.
-        let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-        assert_eq!(
-            waited,
-            0,
-            "centralized broker process with spawn_broker(false) exited unexpectedly; status={status}, res={:?}",
-            fs::read_to_string(dir.join("ext_launch.res")).ok()
+        assert!(
+            !waitpid_child(pid, &mut status, libc::WNOHANG),
+            "centralized broker process with spawn_broker(false) exited unexpectedly; status={status}, res={}",
+            read_launch_res(&dir)
         );
         let probe = std::net::TcpStream::connect(("127.0.0.1", cport));
         assert!(
@@ -1125,51 +1182,24 @@ mod unix_suite {
         );
         drop(probe);
         thread::sleep(Duration::from_millis(50));
-        // SAFETY: `pid` is our direct child process.
-        let waited_after = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-        assert_eq!(
-            waited_after,
-            0,
-            "centralized broker process exited after TCP probe; status={status}, res={:?}",
-            fs::read_to_string(dir.join("ext_launch.res")).ok()
+        assert!(
+            !waitpid_child(pid, &mut status, libc::WNOHANG),
+            "centralized broker process exited after TCP probe; status={status}, res={}",
+            read_launch_res(&dir)
         );
 
         // Shut down the centralized launcher and external broker cleanly.
-        // SAFETY: `pid` is our live direct child process.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
+        signal_child(pid, libc::SIGTERM);
         let term_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut reaped = false;
-        while std::time::Instant::now() < term_deadline {
-            // SAFETY: `pid` is our direct child process.
-            let w = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-            if w == pid {
-                reaped = true;
-                break;
-            }
-            if w < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ECHILD) {
-                    reaped = true;
-                    break;
-                }
-                panic!("waitpid({pid}, WNOHANG) failed: {err}");
-            }
+        let mut reaped = waitpid_child(pid, &mut status, libc::WNOHANG);
+        while !reaped && std::time::Instant::now() < term_deadline {
             thread::sleep(Duration::from_millis(10));
+            reaped = waitpid_child(pid, &mut status, libc::WNOHANG);
         }
         if !reaped {
-            // SAFETY: `pid` is our direct child process that did not exit after SIGTERM.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &raw mut status, 0);
-            }
+            kill_and_reap(pid);
         }
-        let _ = ext_broker.kill();
-        let _ = ext_broker.wait();
+        stop_child(&mut ext_broker);
     }
 
     fn scenario_centralized_oom_shutting_down() {
@@ -1238,14 +1268,8 @@ mod unix_suite {
             "build_client must fail when centralized broker closes"
         );
 
-        // SAFETY: `fake_c_pid` is our direct child process.
-        unsafe {
-            libc::kill(fake_c_pid, libc::SIGKILL);
-            let mut status: libc::c_int = 0;
-            libc::waitpid(fake_c_pid, &raw mut status, 0);
-        }
-        let _ = ext_broker.kill();
-        let _ = ext_broker.wait();
+        kill_and_reap(fake_c_pid);
+        stop_child(&mut ext_broker);
 
         // Clear ENV_FUZZER_SENDER while single-threaded before running the Drop guard check.
         // SAFETY: Single-threaded test scenario process.
@@ -1345,11 +1369,8 @@ mod unix_suite {
                     }
                     assert!(saw_sentinel, "client 2 did not receive cursor-sentinel");
                     fs::write(&rx_seen, "1").expect("write rx.seen");
-                    // SAFETY: Abrupt SIGKILL simulating OOM after try_receive advanced recv_cursor.
-                    unsafe {
-                        libc::kill(libc::getpid(), libc::SIGKILL);
-                    }
-                    unreachable!();
+                    // Simulate an OOM SIGKILL after try_receive advanced recv_cursor.
+                    sigkill_self();
                 } else {
                     assert!(!had_state, "SIGKILL must respawn with state = None");
                     for _ in 0..20 {
