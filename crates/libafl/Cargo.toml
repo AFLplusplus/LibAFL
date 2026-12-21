@@ -197,6 +197,12 @@ path = "./examples/tui_mock/main.rs"
 required-features = ["std", "tui_monitor"]
 
 [[test]]
+name = "corpus_metadata_offload_fork"
+path = "tests/corpus_metadata_offload_fork.rs"
+harness = false
+required-features = ["std"]
+
+[[test]]
 name = "launcher_restarting"
 path = "tests/launcher_restarting.rs"
 harness = false

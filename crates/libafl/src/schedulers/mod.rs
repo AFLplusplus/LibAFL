@@ -152,12 +152,14 @@ where
             return Ok(());
         }
 
-        let tcmeta = testcase.metadata_mut::<SchedulerTestcaseMetadata>()?;
-
-        if tcmeta.handicap() >= 4 {
-            tcmeta.set_handicap(tcmeta.handicap() - 4);
-        } else if tcmeta.handicap() > 0 {
-            tcmeta.set_handicap(tcmeta.handicap() - 1);
+        let handicap = testcase.metadata::<SchedulerTestcaseMetadata>()?.handicap();
+        if handicap > 0 {
+            let tcmeta = testcase.metadata_mut::<SchedulerTestcaseMetadata>()?;
+            if handicap >= 4 {
+                tcmeta.set_handicap(handicap - 4);
+            } else {
+                tcmeta.set_handicap(handicap - 1);
+            }
         }
     }
 

@@ -8,10 +8,17 @@
 use alloc::string::String;
 use core::{
     cell::{Ref, RefCell, RefMut},
+    num::NonZeroUsize,
     time::Duration,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
 
+#[cfg(feature = "gzip")]
+use libafl_bolts::compress::GzipCompressor;
 use libafl_bolts::serdeany::SerdeAnyMap;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +29,7 @@ use crate::{
 };
 
 /// Options for the the format of the on-disk metadata
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnDiskMetadataFormat {
     /// A binary-encoded postcard
     Postcard,
@@ -36,6 +43,51 @@ pub enum OnDiskMetadataFormat {
     JsonGzip,
 }
 
+impl OnDiskMetadataFormat {
+    pub(crate) fn write_to_path(self, path: &Path, meta: &OnDiskMetadata<'_>) -> Result<(), Error> {
+        let json_error = |err| Error::serialize(format!("Failed to json-ify metadata: {err:?}"));
+        match self {
+            Self::Postcard => {
+                let serialized = postcard::to_allocvec(meta)?;
+                fs::write(path, &serialized)?;
+            }
+            Self::Json => {
+                let mut writer = BufWriter::new(File::create(path)?);
+                serde_json::to_writer(&mut writer, meta).map_err(json_error)?;
+                writer.flush()?;
+            }
+            Self::JsonPretty => {
+                let mut writer = BufWriter::new(File::create(path)?);
+                serde_json::to_writer_pretty(&mut writer, meta).map_err(json_error)?;
+                writer.flush()?;
+            }
+            #[cfg(feature = "gzip")]
+            Self::JsonGzip => {
+                let json = serde_json::to_vec_pretty(meta).map_err(json_error)?;
+                let compressed = GzipCompressor::new().compress(&json);
+                fs::write(path, &compressed)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_metadata_from_path(self, path: &Path) -> Result<SerdeAnyMap, Error> {
+        let json_error =
+            |err| Error::serialize(format!("Failed to deserialize metadata json: {err:?}"));
+        let bytes = fs::read(path)?;
+        let owned: OwnedOnDiskMetadata = match self {
+            Self::Postcard => postcard::from_bytes(&bytes)?,
+            Self::Json | Self::JsonPretty => serde_json::from_slice(&bytes).map_err(json_error)?,
+            #[cfg(feature = "gzip")]
+            Self::JsonGzip => {
+                let decompressed = GzipCompressor::new().decompress(&bytes)?;
+                serde_json::from_slice(&decompressed).map_err(json_error)?
+            }
+        };
+        Ok(owned.metadata)
+    }
+}
+
 /// The [`Testcase`] metadata that'll be stored to disk
 #[derive(Debug, Serialize)]
 pub struct OnDiskMetadata<'a> {
@@ -47,14 +99,24 @@ pub struct OnDiskMetadata<'a> {
     pub executions: &'a u64,
 }
 
+/// Owned counterpart of [`OnDiskMetadata`] matching its exact field layout for deserialization.
+/// `exec_time` and `executions` stay resident on [`Testcase`] and are only parsed to keep the
+/// wire layout identical for non-self-describing formats such as `postcard`.
+#[derive(Debug, Deserialize)]
+struct OwnedOnDiskMetadata {
+    metadata: SerdeAnyMap,
+    #[serde(rename = "exec_time")]
+    _exec_time: Option<Duration>,
+    #[serde(rename = "executions")]
+    _executions: u64,
+}
+
 /// A corpus able to store [`Testcase`]s to disk, and load them from disk, when they are being used.
 ///
 /// Metadata is written to a `.<filename>.metadata` file in the same folder by default.
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 pub struct OnDiskCorpus<I> {
-    /// The root directory backing this corpus
-    dir_path: PathBuf,
-    /// We wrapp a cached corpus and set its size to 1.
+    /// We wrap a cached corpus and set its size to 1.
     inner: CachedOnDiskCorpus<I>,
 }
 
@@ -173,6 +235,11 @@ where
     fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
         self.inner.store_input_from(testcase)
     }
+
+    #[inline]
+    fn cloned_input_for_id(&self, id: CorpusId) -> Result<I, Error> {
+        self.inner.cloned_input_for_id(id)
+    }
 }
 
 impl<I> HasTestcase<I> for OnDiskCorpus<I>
@@ -211,6 +278,11 @@ impl<I> OnDiskCorpus<I> {
     /// By default, it stores metadata for each [`Testcase`] as prettified json.
     /// Metadata will be written to a file named `.<testcase>.metadata`
     /// The metadata may include objective reason, specific information for a fuzz job, and more.
+    ///
+    /// By default, only a single [`Testcase`] metadata map is kept resident in memory (using
+    /// [`OnDiskMetadataFormat::JsonPretty`] offloading). Call
+    /// [`OnDiskCorpus::with_metadata_cache_max_len`]`(None)` to opt out and keep all metadata
+    /// resident in memory.
     ///
     /// To pick a different metadata format, use [`OnDiskCorpus::with_meta_format`].
     ///
@@ -265,30 +337,66 @@ impl<I> OnDiskCorpus<I> {
         Self::with_meta_format_and_prefix(dir_path.as_ref(), None, None, true)
     }
 
-    /// Creates a new corpus at the given (non-generic) path with the given optional `meta_format`
+    /// Creates a new corpus at the given path with the given optional `meta_format`
     /// and `prefix`.
     ///
     /// Will error, if [`std::fs::create_dir_all()`] failed for `dir_path`.
-    pub fn with_meta_format_and_prefix(
-        dir_path: &Path,
+    pub fn with_meta_format_and_prefix<P>(
+        dir_path: P,
         meta_format: Option<OnDiskMetadataFormat>,
         prefix: Option<String>,
         locking: bool,
+    ) -> Result<Self, Error>
+    where
+        P: AsRef<Path>,
+    {
+        let mut inner = CachedOnDiskCorpus::with_meta_format_and_prefix(
+            dir_path,
+            1,
+            meta_format,
+            prefix,
+            locking,
+        )?;
+        if meta_format.is_some() && locking {
+            inner = inner.with_metadata_cache_max_len(Some(NonZeroUsize::MIN))?;
+        }
+        Ok(OnDiskCorpus { inner })
+    }
+
+    /// Configure the maximum number of [`Testcase`] metadata maps kept resident in memory.
+    ///
+    /// Defaults to `Some(1)` when both `meta_format` is `Some` and `locking` is `true`. Pass `None`
+    /// to keep all metadata maps resident in memory (for example when using [`OnDiskCorpus`] as a
+    /// frequently scanned main corpus or storing metadata that does not round-trip through JSON).
+    pub fn with_metadata_cache_max_len(
+        mut self,
+        max_len: Option<NonZeroUsize>,
     ) -> Result<Self, Error> {
-        Ok(OnDiskCorpus {
-            dir_path: dir_path.into(),
-            inner: CachedOnDiskCorpus::with_meta_format_and_prefix(
-                dir_path,
-                1,
-                meta_format,
-                prefix,
-                locking,
-            )?,
-        })
+        self.inner = self.inner.with_metadata_cache_max_len(max_len)?;
+        Ok(self)
+    }
+
+    /// Returns the configured maximum number of resident [`Testcase`] metadata maps, if bounded.
+    #[must_use]
+    #[inline]
+    pub const fn metadata_cache_max_len(&self) -> Option<NonZeroUsize> {
+        self.inner.metadata_cache_max_len()
+    }
+
+    /// Flushes all dirty in-memory [`Testcase`] metadata maps to disk without evicting them.
+    pub fn flush_metadata(&self) -> Result<(), Error> {
+        self.inner.flush_metadata()
+    }
+
+    /// Flushes and evicts all unborrowed resident [`Testcase`] metadata maps to disk.
+    ///
+    /// Does nothing when metadata offloading is disabled (`metadata_cache_max_len` is `None`).
+    pub fn evict_all_metadata(&self) -> Result<(), Error> {
+        self.inner.evict_all_metadata()
     }
 
     /// Path to the corpus directory associated with this corpus
     pub fn dir_path(&self) -> &PathBuf {
-        &self.dir_path
+        self.inner.inner().dir_path()
     }
 }
