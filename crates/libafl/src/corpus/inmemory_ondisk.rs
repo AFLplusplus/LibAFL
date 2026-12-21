@@ -113,79 +113,8 @@ where
 
     /// Replaces the testcase at the given idx
     #[inline]
-    fn replace(&mut self, id: CorpusId, mut testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
-        Self::ensure_metadata_resident(&testcase)?;
-        let new_file_name = self.target_filename(&testcase, Some(id))?;
-        let (same_filename, existing_had_input, existing_was_offloaded) = {
-            let mut existing = self.inner.get(id)?.borrow_mut();
-            let same = existing.filename().as_deref() == Some(new_file_name.as_str());
-            let had_input = existing.input().is_some();
-            let was_offloaded = existing.is_metadata_offloaded();
-            if same {
-                self.load_metadata_into(&mut existing)?;
-                if !had_input {
-                    // Keep the existing input in memory so we can restore it on disk if saving fails.
-                    self.load_input_into(&mut existing)?;
-                }
-            }
-            (same, had_input, was_offloaded)
-        };
-
-        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let entry = if same_filename {
-            let mut old = self.inner.replace(id, testcase)?;
-            let mut restore_on_disk = false;
-            let save_res = self.remove_testcase(&old).and_then(|()| {
-                restore_on_disk = true;
-                let mut new_tc = self.get(id)?.borrow_mut();
-                self.save_testcase_with_name(&mut new_tc, new_file_name.clone())
-                    .map(|()| *new_tc.input_mut() = None)
-            });
-            if let Err(err) = save_res {
-                if restore_on_disk {
-                    let old_name = old.filename().clone().unwrap_or(new_file_name);
-                    if let Err(restore_err) = self.save_testcase_with_name(&mut old, old_name) {
-                        log::warn!(
-                            "Failed to restore replaced testcase {id:?} on disk: {restore_err}"
-                        );
-                    }
-                }
-                if !existing_had_input {
-                    *old.input_mut() = None;
-                }
-                if existing_was_offloaded && old.metadata_path().is_some() {
-                    let _ = self.evict_metadata_from(&mut old);
-                }
-                let _ = self.inner.replace(id, old);
-                return Err(err);
-            }
-            if !existing_had_input {
-                *old.input_mut() = None;
-            }
-            old
-        } else {
-            self.save_testcase_with_name(&mut testcase, new_file_name.clone())?;
-            *testcase.input_mut() = None;
-            let load_res = {
-                let mut existing = self.inner.get(id)?.borrow_mut();
-                self.load_metadata_into(&mut existing)
-            };
-            if let Err(err) = load_res {
-                if let Err(cleanup_err) =
-                    self.remove_testcase_files(&new_file_name, testcase.metadata_path().as_deref())
-                {
-                    log::warn!(
-                        "Failed to clean up newly saved testcase {id:?} after metadata load error: {cleanup_err}"
-                    );
-                }
-                return Err(err);
-            }
-            let old = self.inner.replace(id, testcase)?;
-            self.remove_testcase(&old)?;
-            old
-        };
-        entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        Ok(entry)
+    fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
+        self.replace_inner(id, testcase).0
     }
 
     /// Removes an entry from the corpus, returning it if it was present; considers both enabled and disabled corpus
@@ -297,16 +226,25 @@ where
 {
     #[inline]
     fn disable(&mut self, id: CorpusId) -> Result<(), Error> {
-        self.inner.disable(id)?;
-        let mut testcase = self.get_from_all(id)?.borrow_mut();
-        self.flush_metadata_if_dirty(&mut testcase)
+        {
+            let mut testcase = self.inner.get(id)?.borrow_mut();
+            self.flush_metadata_if_dirty(&mut testcase)?;
+        }
+        self.inner.disable(id)
     }
 
     #[inline]
     fn enable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.enable(id)?;
-        let mut testcase = self.get_from_all(id)?.borrow_mut();
-        self.flush_metadata_if_dirty(&mut testcase)
+        let flush_res = {
+            let mut testcase = self.get_from_all(id)?.borrow_mut();
+            self.flush_metadata_if_dirty(&mut testcase)
+        };
+        if let Err(err) = flush_res {
+            let _ = self.inner.disable(id);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -487,6 +425,123 @@ impl<I> InMemoryOnDiskCorpus<I> {
             let _ = self.evict_metadata_from(testcase);
         }
         self.remove_testcase_files(&old_filename, old_metadata_path.as_deref())
+    }
+
+    pub(crate) fn replace_inner(
+        &mut self,
+        id: CorpusId,
+        mut testcase: Testcase<I>,
+    ) -> (Result<Testcase<I>, Error>, bool)
+    where
+        I: Input,
+    {
+        if let Err(err) = Self::ensure_metadata_resident(&testcase) {
+            return (Err(err), false);
+        }
+        let new_file_name = match self.target_filename(&testcase, Some(id)) {
+            Ok(name) => name,
+            Err(err) => return (Err(err), false),
+        };
+        let (same_filename, existing_had_input, existing_was_offloaded) = {
+            let mut existing = match self.inner.get(id) {
+                Ok(cell) => cell.borrow_mut(),
+                Err(err) => return (Err(err), false),
+            };
+            let same = existing.filename().as_deref() == Some(new_file_name.as_str());
+            let had_input = existing.input().is_some();
+            let was_offloaded = existing.is_metadata_offloaded();
+            if same {
+                if let Err(err) = self.load_metadata_into(&mut existing) {
+                    return (Err(err), false);
+                }
+                if !had_input {
+                    // Keep the existing input in memory so we can restore it on disk if saving fails.
+                    if let Err(err) = self.load_input_into(&mut existing) {
+                        if was_offloaded && existing.metadata_path().is_some() {
+                            let _ = self.evict_metadata_from(&mut existing);
+                        }
+                        return (Err(err), false);
+                    }
+                }
+            }
+            (same, had_input, was_offloaded)
+        };
+
+        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+        let entry = if same_filename {
+            let mut old = match self.inner.replace(id, testcase) {
+                Ok(old) => old,
+                Err(err) => return (Err(err), false),
+            };
+            let mut restore_on_disk = false;
+            let save_res = self.remove_testcase(&old).and_then(|()| {
+                restore_on_disk = true;
+                let mut new_tc = self.get(id)?.borrow_mut();
+                self.save_testcase_with_name(&mut new_tc, new_file_name.clone())
+                    .map(|()| *new_tc.input_mut() = None)
+            });
+            if let Err(err) = save_res {
+                let mut disk_restored = !restore_on_disk;
+                if restore_on_disk {
+                    let old_name = old.filename().clone().unwrap_or(new_file_name);
+                    match self.save_testcase_with_name(&mut old, old_name) {
+                        Ok(()) => disk_restored = true,
+                        Err(restore_err) => {
+                            log::warn!(
+                                "Failed to restore replaced testcase {id:?} on disk: {restore_err}"
+                            );
+                        }
+                    }
+                }
+                if disk_restored {
+                    if !existing_had_input {
+                        *old.input_mut() = None;
+                    }
+                    if existing_was_offloaded && old.metadata_path().is_some() {
+                        let _ = self.evict_metadata_from(&mut old);
+                    }
+                }
+                let restored = self.inner.replace(id, old).is_ok();
+                return (Err(err), !restored);
+            }
+            if !existing_had_input {
+                *old.input_mut() = None;
+            }
+            old
+        } else {
+            if let Err(err) = self.save_testcase_with_name(&mut testcase, new_file_name.clone()) {
+                return (Err(err), false);
+            }
+            *testcase.input_mut() = None;
+            let load_res = {
+                let mut existing = match self.inner.get(id) {
+                    Ok(cell) => cell.borrow_mut(),
+                    Err(err) => return (Err(err), false),
+                };
+                self.load_metadata_into(&mut existing)
+            };
+            if let Err(err) = load_res {
+                if let Err(cleanup_err) =
+                    self.remove_testcase_files(&new_file_name, testcase.metadata_path().as_deref())
+                {
+                    log::warn!(
+                        "Failed to clean up newly saved testcase {id:?} after metadata load error: {cleanup_err}"
+                    );
+                }
+                return (Err(err), false);
+            }
+            let old = match self.inner.replace(id, testcase) {
+                Ok(old) => old,
+                Err(err) => return (Err(err), false),
+            };
+            if let Err(err) = self.remove_testcase(&old) {
+                old.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+                return (Err(err), true);
+            }
+            old
+        };
+        entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+        (Ok(entry), true)
     }
 
     fn add_inner(&mut self, testcase: Testcase<I>, disabled: bool) -> Result<CorpusId, Error>
@@ -709,13 +764,13 @@ impl<I> InMemoryOnDiskCorpus<I> {
         metafile_path: &Path,
         testcase: &Testcase<I>,
     ) -> Result<(), Error> {
-        let metafile_name = metafile_path
+        let mut tmpfile_name = metafile_path
             .file_name()
             .ok_or_else(|| Error::illegal_argument("Metadata path has no file name"))?
-            .to_string_lossy();
+            .to_os_string();
         let seq = METADATA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmpfile_path = metafile_path
-            .with_file_name(format!("{metafile_name}.{}.{seq}.tmp", std::process::id()));
+        tmpfile_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmpfile_path = metafile_path.with_file_name(tmpfile_name);
         let ondisk_meta = OnDiskMetadata {
             metadata: testcase.metadata_map(),
             exec_time: testcase.exec_time(),
@@ -775,13 +830,24 @@ impl<I> InMemoryOnDiskCorpus<I> {
         if self.meta_format.is_none() {
             return Ok(());
         }
+        let mut first_err = None;
         let count = self.inner.count_all();
         for idx in 0..count {
             let id = self.inner.nth_from_all(idx);
-            let cell = self.inner.get_from_all(id)?;
-            self.flush_cell_if_dirty(id, cell)?;
+            let res = self
+                .inner
+                .get_from_all(id)
+                .and_then(|cell| self.flush_cell_if_dirty(id, cell));
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn load_metadata_into(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
@@ -928,5 +994,60 @@ mod tests {
         }
         drop(f);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn rename_offloaded_testcase_preserves_metadata_and_moves_files() {
+        use super::{InMemoryOnDiskCorpus, OnDiskMetadataFormat, Testcase};
+        use crate::{HasMetadata, corpus::SchedulerTestcaseMetadata};
+
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        {
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                // SAFETY: Registered once before constructing/serializing any test `SerdeAnyMap`.
+                unsafe {
+                    libafl_bolts::serdeany::RegistryBuilder::register::<SchedulerTestcaseMetadata>(
+                    );
+                }
+            });
+        }
+
+        let dir = env::temp_dir().join(format!("libafl_rename_offload_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let corpus = InMemoryOnDiskCorpus::<crate::inputs::BytesInput>::with_meta_format(
+            &dir,
+            Some(OnDiskMetadataFormat::Postcard),
+        )
+        .unwrap();
+        let mut tc = Testcase::with_filename(
+            crate::inputs::BytesInput::from(vec![1, 2, 3, 4]),
+            "orig".into(),
+        );
+        tc.add_metadata(SchedulerTestcaseMetadata::new(42));
+        corpus.save_testcase(&mut tc, None).unwrap();
+        *tc.input_mut() = None;
+        corpus.evict_metadata_from(&mut tc).unwrap();
+        assert!(tc.is_metadata_offloaded());
+
+        let old_file = tc.file_path().clone().unwrap();
+        let old_meta = tc.metadata_path().clone().unwrap();
+        corpus
+            .rename_testcase(&mut tc, "renamed".into(), None)
+            .unwrap();
+        assert!(tc.is_metadata_offloaded());
+        assert!(tc.input().is_none());
+        assert!(!old_file.exists());
+        assert!(!old_meta.exists());
+        assert!(tc.file_path().as_ref().unwrap().exists());
+        assert!(tc.metadata_path().as_ref().unwrap().exists());
+
+        corpus.load_metadata_into(&mut tc).unwrap();
+        assert_eq!(
+            tc.metadata::<SchedulerTestcaseMetadata>().unwrap().depth(),
+            42
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

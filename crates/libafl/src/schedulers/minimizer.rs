@@ -170,7 +170,13 @@ where
 
             for (entry, (_, new_id)) in map_iter {
                 let mut new = state.corpus().get(*new_id)?.borrow_mut();
-                let new_meta = new.metadata_mut::<M>()?;
+                let new_meta = new.metadata_mut::<M>().map_err(|err| match err {
+                    Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                        "{} needed for MinimizerScheduler not found in testcase #{new_id}",
+                        type_name::<M>()
+                    )),
+                    other => other,
+                })?;
                 *new_meta.refcnt_mut() += 1;
                 meta.map.insert(*entry, *new_id);
             }
@@ -251,7 +257,12 @@ where
         {
             let mut entry = state.corpus().get(id)?.borrow_mut();
             let factor = F::compute(state, &mut *entry)?;
-            let meta = entry.metadata_mut::<M>()?;
+            let meta = entry.metadata_mut::<M>().map_err(|err| match err {
+                Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                    "Metadata needed for MinimizerScheduler not found in testcase #{id}"
+                )),
+                other => other,
+            })?;
             let top_rateds = state.metadata_map().get::<TopRatedsMetadata>().unwrap();
             for elem in meta.as_iter() {
                 if let Some(old_id) = top_rateds.map.get(&*elem) {
@@ -267,7 +278,13 @@ where
                             }
 
                             let must_remove = {
-                                let old_meta = old.metadata_mut::<M>()?;
+                                let old_meta = old.metadata_mut::<M>().map_err(|err| match err {
+                                    Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                                        "{} needed for MinimizerScheduler not found in testcase #{old_id}",
+                                        type_name::<M>()
+                                    )),
+                                    other => other,
+                                })?;
                                 *old_meta.refcnt_mut() -= 1;
                                 old_meta.refcnt() <= 0
                             };

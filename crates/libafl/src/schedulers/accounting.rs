@@ -201,7 +201,14 @@ where
 
                         let mut old = state.corpus().get_from_all(*old_id)?.borrow_mut();
                         let must_remove = {
-                            let old_meta = old.metadata_mut::<AccountingIndexesMetadata>()?;
+                            let old_meta =
+                                old.metadata_mut::<AccountingIndexesMetadata>()
+                                    .map_err(|err| match err {
+                                        Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                                            "AccountingIndexesMetadata, needed by CoverageAccountingScheduler, not found in testcase #{old_id}"
+                                        )),
+                                        other => other,
+                                    })?;
                             *old_meta.refcnt_mut() -= 1;
                             old_meta.refcnt() <= 0
                         };

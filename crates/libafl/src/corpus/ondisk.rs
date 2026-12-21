@@ -279,6 +279,11 @@ impl<I> OnDiskCorpus<I> {
     /// Metadata will be written to a file named `.<testcase>.metadata`
     /// The metadata may include objective reason, specific information for a fuzz job, and more.
     ///
+    /// By default, only a single [`Testcase`] metadata map is kept resident in memory (using
+    /// [`OnDiskMetadataFormat::JsonPretty`] offloading). Call
+    /// [`OnDiskCorpus::with_metadata_cache_max_len`]`(None)` to opt out and keep all metadata
+    /// resident in memory.
+    ///
     /// To pick a different metadata format, use [`OnDiskCorpus::with_meta_format`].
     ///
     /// Will error, if [`std::fs::create_dir_all()`] failed for `dir_path`.

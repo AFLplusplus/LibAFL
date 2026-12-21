@@ -351,6 +351,7 @@ mod unix_restart {
         // Child 1: trigger a real in-process crash (SIGABRT) with offloaded + dirty corpus entries
         // and default-offloaded OnDiskCorpus solutions.
         shmem_provider.pre_fork().expect("pre_fork crash");
+        // SAFETY: `harness = false` process with `pre_fork`/`post_fork`; child exits via SIGKILL or `_exit`.
         match unsafe { fork() }.expect("fork crash") {
             ForkResult::Child => run_in_forked_child(|| {
                 shmem_provider.post_fork(true).expect("post_fork crash");
@@ -430,6 +431,7 @@ mod unix_restart {
         // Child 2: restore post-crash state, verify dirty + offloaded metadata and solution, then
         // trigger a real in-process timeout (SIGALRM).
         shmem_provider.pre_fork().expect("pre_fork timeout");
+        // SAFETY: `harness = false` process with `pre_fork`/`post_fork`; child exits via SIGALRM or `_exit`.
         match unsafe { fork() }.expect("fork timeout") {
             ForkResult::Child => run_in_forked_child(|| {
                 shmem_provider.post_fork(true).expect("post_fork timeout");

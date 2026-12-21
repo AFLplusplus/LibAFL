@@ -44,13 +44,20 @@ impl<I: Serialize> Serialize for CachedOnDiskCorpus<I> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.evict_cached_inputs();
         self.evict_clean_metadata();
+        let Self {
+            inner,
+            cached_indexes,
+            cache_max_len,
+            cached_metadata,
+            metadata_cache_max_len,
+        } = self;
         let mut state =
             serializer.serialize_struct("CachedOnDiskCorpus", CACHED_ON_DISK_CORPUS_FIELDS)?;
-        state.serialize_field("inner", &self.inner)?;
-        state.serialize_field("cached_indexes", &self.cached_indexes)?;
-        state.serialize_field("cache_max_len", &self.cache_max_len)?;
-        state.serialize_field("cached_metadata", &self.cached_metadata)?;
-        state.serialize_field("metadata_cache_max_len", &self.metadata_cache_max_len)?;
+        state.serialize_field("inner", inner)?;
+        state.serialize_field("cached_indexes", cached_indexes)?;
+        state.serialize_field("cache_max_len", cache_max_len)?;
+        state.serialize_field("cached_metadata", cached_metadata)?;
+        state.serialize_field("metadata_cache_max_len", metadata_cache_max_len)?;
         state.end()
     }
 }
@@ -195,15 +202,7 @@ where
     /// Inner save clears the in-memory input, drop `id` from `cached_indexes` so the RAM cache list matches.
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         let was_meta_tracked = self.is_metadata_tracked(id);
-        let res = self.inner.replace(id, testcase);
-        let slot_replaced = match &res {
-            Ok(_) => true,
-            Err(_) => self.inner.get(id).is_ok_and(|cell| {
-                let tc = cell.borrow();
-                tc.metadata_cache_flag() == MetadataCacheFlag::Untracked
-                    && !tc.is_metadata_offloaded()
-            }),
-        };
+        let (res, slot_replaced) = self.inner.replace_inner(id, testcase);
         if slot_replaced {
             self.cached_indexes.borrow_mut().retain(|e| *e != id);
             if was_meta_tracked {
@@ -344,8 +343,8 @@ where
 {
     #[inline]
     fn disable(&mut self, id: CorpusId) -> Result<(), Error> {
-        self.cached_indexes.borrow_mut().retain(|e| *e != id);
         self.inner.disable(id)?;
+        self.cached_indexes.borrow_mut().retain(|e| *e != id);
         if self.metadata_cache_max_len.is_some() {
             let was_tracked = {
                 let mut tc = self.inner.get_from_all(id)?.borrow_mut();
@@ -363,8 +362,9 @@ where
 
     #[inline]
     fn enable(&mut self, id: CorpusId) -> Result<(), Error> {
+        self.inner.enable(id)?;
         self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        self.inner.enable(id)
+        Ok(())
     }
 }
 
@@ -613,7 +613,8 @@ impl<I> CachedOnDiskCorpus<I> {
         });
     }
 
-    /// Drops clean, unborrowed resident metadata maps without performing disk I/O or allocating.
+    /// Drops clean, unborrowed resident metadata maps without performing disk I/O or allocating
+    /// (dropping the buffers still deallocates them).
     ///
     /// Dirty and currently borrowed entries stay resident and tracked so snapshots preserve
     /// unflushed mutations without touching the filesystem (e.g. from a crash handler).
@@ -703,12 +704,38 @@ mod tests {
     }
 
     #[cfg(not(miri))]
-    fn fresh_temp_dir(name: &str) -> std::path::PathBuf {
+    struct TempDirGuard(std::path::PathBuf);
+
+    #[cfg(not(miri))]
+    impl core::ops::Deref for TempDirGuard {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    #[cfg(not(miri))]
+    impl AsRef<std::path::Path> for TempDirGuard {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(not(miri))]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn fresh_temp_dir(name: &str) -> TempDirGuard {
         let dir = std::env::temp_dir().join(format!("libafl_{name}_{}", std::process::id()));
         if dir.exists() {
             fs::remove_dir_all(&dir).expect("clean stale temp dir");
         }
-        dir
+        TempDirGuard(dir)
     }
 
     #[cfg(not(miri))]
@@ -1087,6 +1114,84 @@ mod tests {
         assert!(!dir.join("dup").exists());
         assert!(!dir.join(".dup").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn failed_replace_preserves_cache_tracking_without_heuristic() {
+        use core::num::NonZeroUsize;
+
+        use crate::corpus::{ondisk::OnDiskMetadataFormat, testcase::MetadataCacheFlag};
+
+        // Case 1: metadata_cache_max_len == None; failing replace on missing filename/input must
+        // keep `id` in `cached_indexes`.
+        let dir_none = fresh_temp_dir("meta_rep_none");
+        let mut corpus_none = CachedOnDiskCorpus::<BytesInput>::with_meta_format(
+            &dir_none,
+            2,
+            Some(OnDiskMetadataFormat::Postcard),
+        )
+        .unwrap();
+        let id = corpus_none.add(make_tc(1, 1, vec![1])).unwrap();
+        let _ = corpus_none.cloned_input_for_id(id).unwrap();
+        assert!(corpus_none.cached_indexes.borrow().contains(&id));
+        // Replacement testcase has neither filename nor input -> target_filename fails before swap.
+        let mut bad_tc = Testcase::new(BytesInput::from(vec![2]));
+        *bad_tc.input_mut() = None;
+        assert!(corpus_none.replace(id, bad_tc).is_err());
+        assert!(corpus_none.cached_indexes.borrow().contains(&id));
+
+        // Case 2: metadata_cache_max_len == Some(1) with evicted entry whose metadata is empty;
+        // failing replace must not drop `id` from `cached_indexes` or misclassify the slot.
+        let dir_evicted = fresh_temp_dir("meta_rep_evicted");
+        let mut corpus = CachedOnDiskCorpus::<BytesInput>::with_meta_format(
+            &dir_evicted,
+            2,
+            Some(OnDiskMetadataFormat::Postcard),
+        )
+        .unwrap()
+        .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
+        .unwrap();
+        let id1 = corpus
+            .add(Testcase::new(BytesInput::from(vec![10])))
+            .unwrap();
+        let _ = corpus.cloned_input_for_id(id1).unwrap();
+        let _id2 = corpus
+            .add(Testcase::new(BytesInput::from(vec![20])))
+            .unwrap();
+        assert!(corpus.cached_indexes.borrow().contains(&id1));
+        assert!(
+            !corpus
+                .inner()
+                .get(id1)
+                .unwrap()
+                .borrow()
+                .is_metadata_offloaded()
+        );
+        assert_eq!(
+            corpus
+                .inner()
+                .get(id1)
+                .unwrap()
+                .borrow()
+                .metadata_cache_flag(),
+            MetadataCacheFlag::Untracked
+        );
+        assert!(!corpus.cached_metadata.borrow().contains(&id1));
+
+        let mut bad_tc = Testcase::new(BytesInput::from(vec![30]));
+        *bad_tc.input_mut() = None;
+        assert!(corpus.replace(id1, bad_tc).is_err());
+        assert!(corpus.cached_indexes.borrow().contains(&id1));
+        assert!(!corpus.cached_metadata.borrow().contains(&id1));
+        assert_eq!(
+            corpus
+                .inner()
+                .get(id1)
+                .unwrap()
+                .borrow()
+                .metadata_cache_flag(),
+            MetadataCacheFlag::Untracked
+        );
     }
 }

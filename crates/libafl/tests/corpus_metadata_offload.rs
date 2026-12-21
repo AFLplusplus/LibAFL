@@ -281,10 +281,6 @@ fn snapshot_evicts_clean_preserves_dirty_and_fits_small_staterestorer() {
             .last(),
         Some(&dirty_sentinel)
     );
-
-    eprintln!(
-        "snapshot sizes: standalone_1={standalone_len}B dirty_1_of_6={dirty_snapshot_len}B all_clean_6={clean_snapshot_len}B"
-    );
 }
 
 #[test]
@@ -620,9 +616,7 @@ fn metadata_offload_format_and_cache_hit_sanity() {
         }
         let hit_elapsed = t_hit.elapsed();
 
-        eprintln!(
-            "perf[{label}]: add({ENTRIES})={add_elapsed:?} reload_miss({ENTRIES})={miss_elapsed:?} hit({HIT_ITERS})={hit_elapsed:?}"
-        );
+        let _ = (add_elapsed, miss_elapsed, hit_elapsed);
     }
 }
 
