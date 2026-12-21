@@ -166,14 +166,28 @@ impl BrokerConfig {
 struct LlmpNewClientInfo {
     pub map_info: LlmpPayloadSharedMapInfo,
     pub client_id: ClientId,
+    /// Explicit zero padding on 64-bit targets so `write_unaligned` never writes uninit bytes.
+    #[cfg(target_pointer_width = "64")]
+    pub _pad: [u8; 4],
 }
+
+const _: () = assert!(
+    size_of::<LlmpNewClientInfo>()
+        == size_of::<LlmpPayloadSharedMapInfo>()
+            + size_of::<ClientId>()
+            + if size_of::<usize>() == 8 { 4 } else { 0 }
+);
 
 /// Message payload when a client exit is announced over TCP/UDS.
 #[derive(Debug, Copy, Clone)]
 #[repr(C, align(8))]
 struct LlmpClientExitInfo {
     pub client_id: ClientId,
+    /// Explicit zero padding so `write_unaligned` never writes uninit bytes.
+    pub _pad: [u8; 4],
 }
+
+const _: () = assert!(size_of::<LlmpClientExitInfo>() == size_of::<ClientId>() + 4);
 
 /// Compact 16-byte hot polling entry kept in parallel with `llmp_clients` so idle scans
 /// touch only 16 bytes per client instead of striding across full `LlmpReceiver` structs.
@@ -295,6 +309,18 @@ impl<SHM, SP> Drop for LlmpBrokerInner<SHM, SP> {
                 ShutdownOutcome::TimedOut => {
                     log::warn!(
                         "LLMP background thread did not exit within {LLMP_LISTENER_SHUTDOWN_WAIT:?}; detaching"
+                    );
+                }
+            }
+            #[cfg(unix)]
+            for target in wake_targets {
+                if let WakeTarget::Unix(path) = target
+                    && let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!(
+                        "Failed to remove UDS socket {} on broker drop: {err}",
+                        path.display()
                     );
                 }
             }
@@ -764,20 +790,19 @@ where
         let mut i = first_active;
         loop {
             let client_id = self.inner.llmp_clients[i].id;
+            let prev_out = (
+                self.inner.llmp_out.active_page,
+                self.inner.llmp_out.current_msg_id,
+            );
             let res = unsafe { self.handle_client_msgs(i, client_id) };
-            match res {
-                Ok(has_messages) => {
-                    new_messages |= has_messages;
-                }
-                Err(Error::ShuttingDown) => {
-                    self.inner.clients_to_remove.push(client_id);
-                }
-                Err(err) => {
-                    self.inner.llmp_out.flush();
-                    return Err(err);
-                }
+            if (
+                self.inner.llmp_out.active_page,
+                self.inner.llmp_out.current_msg_id,
+            ) != prev_out
+            {
+                new_messages = true;
             }
-            if self
+            let next_i = if self
                 .inner
                 .llmp_clients
                 .get(i)
@@ -785,7 +810,7 @@ where
             {
                 self.inner.poll_slots[i] =
                     ClientPollSlot::from_receiver(&self.inner.llmp_clients[i]);
-                i += 1;
+                i + 1
             } else {
                 let next_i = self
                     .inner
@@ -801,8 +826,21 @@ where
                     self.inner.poll_slots[next_i - 1] =
                         ClientPollSlot::from_receiver(&self.inner.llmp_clients[next_i - 1]);
                 }
-                i = next_i;
+                next_i
+            };
+            match res {
+                Ok(has_messages) => {
+                    new_messages |= has_messages;
+                }
+                Err(Error::ShuttingDown) => {
+                    self.inner.clients_to_remove.push(client_id);
+                }
+                Err(err) => {
+                    self.inner.llmp_out.flush();
+                    return Err(err);
+                }
             }
+            i = next_i;
 
             let Some(next_active) = find_first_active_slot(&self.inner.poll_slots, i) else {
                 break;
@@ -928,11 +966,24 @@ where
                         info.map_info.map_size,
                     ) {
                         Ok(new_shmem) => {
-                            self.inner.register_client_with_id(
-                                reserved_id,
-                                LlmpSharedMap::existing(new_shmem),
-                                client_provider,
-                            );
+                            match LlmpSharedMap::try_existing_matching(
+                                new_shmem,
+                                crate::page::ExpectedPage::Unanchored,
+                            ) {
+                                Ok(validated) => {
+                                    self.inner.register_client_with_id(
+                                        reserved_id,
+                                        validated,
+                                        client_provider,
+                                    );
+                                }
+                                Err(rejected) => {
+                                    let e = rejected.release_into(&mut client_provider);
+                                    log::info!("Rejected invalid client map: {e:?}");
+                                    #[cfg(not(feature = "std"))]
+                                    return Err(e);
+                                }
+                            }
                         }
                         Err(e) => {
                             log::info!("Error adding client! Ignoring: {e:?}");
@@ -1000,15 +1051,23 @@ where
             self.staging_buf.clear();
             self.staging_buf.extend_from_slice(payload);
 
-            debug_assert_eq!(self.new_msgs_buf.len(), 0);
-            if let LlmpMsgHookResult::ForwardToClients = self.hooks.on_new_message_all(
+            self.new_msgs_buf.clear();
+            let hook_res = self.hooks.on_new_message_all(
                 &mut self.inner,
                 client_id,
                 &mut local_tag,
                 &mut local_flags,
                 &mut self.staging_buf,
                 &mut self.new_msgs_buf,
-            )? {
+            );
+            let hook_result = match hook_res {
+                Ok(res) => res,
+                Err(err) => {
+                    self.new_msgs_buf.clear();
+                    return Err(err);
+                }
+            };
+            if let LlmpMsgHookResult::ForwardToClients = hook_result {
                 self.inner.forward_msg(
                     orig_sender,
                     orig_broker,
@@ -1094,16 +1153,22 @@ where
                             let payload =
                                 slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
 
-                            debug_assert_eq!(new_msgs_buf.len(), 0);
-                            if let LlmpMsgHookResult::ForwardToClients = hooks
-                                .on_new_message_ro_all(
-                                    client_id,
-                                    &mut local_tag,
-                                    &mut local_flags,
-                                    payload,
-                                    new_msgs_buf,
-                                )?
-                            {
+                            new_msgs_buf.clear();
+                            let hook_res = hooks.on_new_message_ro_all(
+                                client_id,
+                                &mut local_tag,
+                                &mut local_flags,
+                                payload,
+                                new_msgs_buf,
+                            );
+                            let hook_result = match hook_res {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    new_msgs_buf.clear();
+                                    return Err(err);
+                                }
+                            };
+                            if let LlmpMsgHookResult::ForwardToClients = hook_result {
                                 llmp_out.forward_buf_inner(
                                     orig_sender,
                                     orig_broker,

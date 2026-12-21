@@ -1206,3 +1206,254 @@ fn test_uds_broker_and_full_duplex_b2b_latency() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn test_sender_size_used_persisted_without_describe() {
+    use crate::{LlmpReceiver, LlmpSender, PageRetention, SenderConfig};
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut sender = LlmpSender::with_config(
+        sp.clone(),
+        ClientId(1),
+        SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(64 * 1024),
+    )
+    .unwrap();
+    let desc = sender.initial_shmem_description();
+    let rx_shm = sp.shmem_from_description(desc).unwrap();
+    let mut rx = LlmpReceiver::on_existing_shmem(sp.clone(), rx_shm, None).unwrap();
+
+    // Send messages without calling `describe()` or `to_env()`.
+    sender.send_buf(Tag(1), b"one").unwrap();
+    sender.send_buf(Tag(2), b"two").unwrap();
+    {
+        let mut batch = sender.batch();
+        batch.send_buf(Tag(3), b"three").unwrap();
+    }
+    // Simulate crash/OOM recovery: forget without describe(), reattach via `on_existing_shmem`.
+    let reattach_shm = sp.shmem_from_description(desc).unwrap();
+    core::mem::forget(sender);
+    let mut recovered = LlmpSender::on_existing_shmem(sp, reattach_shm, None).unwrap();
+    recovered.send_buf(Tag(4), b"four").unwrap();
+
+    for (expected_tag, expected_payload) in [
+        (Tag(1), &b"one"[..]),
+        (Tag(2), &b"two"[..]),
+        (Tag(3), &b"three"[..]),
+        (Tag(4), &b"four"[..]),
+    ] {
+        let (_, tag, _, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!((tag, buf), (expected_tag, expected_payload));
+    }
+    assert!(rx.recv_buf_with_flags().unwrap().is_none());
+}
+
+#[test]
+fn test_broker_poll_slot_refreshed_on_hook_error_after_eop() {
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerConfig, LlmpBroker, LlmpMsgHookResult, LlmpReceiver, LlmpSender, PageRetention,
+        ReadOnlyHookFn, SenderConfig,
+    };
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let hook = ReadOnlyHookFn::new(|_cid, tag, _flags, _payload: &[u8]| {
+        if *tag == Tag(0xEE) {
+            Err(libafl_core::Error::illegal_state("injected hook error"))
+        } else {
+            Ok(LlmpMsgHookResult::ForwardToClients)
+        }
+    });
+    let mut broker = LlmpBroker::with_config(
+        sp.clone(),
+        tuple_list!(hook),
+        BrokerConfig::new(PageRetention::KeepForever).with_signal_handlers(false),
+    )
+    .unwrap();
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(broker.inner().initial_shmem_description())
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let mut client = LlmpSender::with_config(
+        sp.clone(),
+        ClientId(1),
+        SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(4096),
+    )
+    .unwrap();
+    let client_map = LlmpSharedMap::try_existing_matching(
+        sp.shmem_from_description(client.initial_shmem_description())
+            .unwrap(),
+        crate::page::ExpectedPage::Unanchored,
+    )
+    .ok()
+    .unwrap();
+    broker.inner_mut().register_client(client_map);
+
+    // Fill the initial 4 KiB page to force EOP rollover, then trigger a hook error on the new page.
+    let filler = vec![0xAAu8; 3000];
+    client.send_buf(Tag(1), &filler).unwrap();
+    client.send_buf(Tag(0xEE), b"boom").unwrap();
+    client.send_buf(Tag(2), b"after-err").unwrap();
+
+    assert!(broker.broker_once().is_err());
+    assert!(broker.broker_once().unwrap());
+
+    let mut saw_after_err = false;
+    while let Some((_, tag, _, buf)) = rx.recv_buf_with_flags().unwrap() {
+        if tag == Tag(2) {
+            assert_eq!(buf, b"after-err");
+            saw_after_err = true;
+        }
+    }
+    assert!(saw_after_err, "broker must poll new page after EOP + error");
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_rejects_forged_control_tag() {
+    use std::net::TcpListener;
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerConfig, BrokerId, Flags, LLMP_TAG_UNSET, LlmpBroker, LlmpReceiver, LlmpSender,
+        PageRetention, SenderConfig,
+        transport::{
+            TcpRemoteNewMessageRef, TcpRequest, TcpResponse, recv_stream_msg, send_stream_msg,
+        },
+    };
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_sp = sp.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let dummy = LlmpSender::with_config(
+            server_sp,
+            ClientId(99),
+            SenderConfig::new(PageRetention::PruneWhenDrained).with_initial_map_size(64 * 1024),
+        )
+        .unwrap();
+        send_stream_msg(
+            &mut stream,
+            &TcpResponse::BrokerConnectHello {
+                broker_shmem_description: dummy.initial_shmem_description(),
+                hostname: "mock-peer".into(),
+            },
+        )
+        .unwrap();
+        let _req: TcpRequest = recv_stream_msg(&mut stream).unwrap().try_into().unwrap();
+        send_stream_msg(
+            &mut stream,
+            &TcpResponse::RemoteBrokerAccepted {
+                broker_id: BrokerId(7),
+            },
+        )
+        .unwrap();
+        // Send a forged receiver-control tag followed by a normal tag that must NOT be forwarded.
+        send_stream_msg(
+            &mut stream,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(1),
+                tag: LLMP_TAG_UNSET,
+                flags: Flags(0),
+                payload: b"evil",
+            },
+        )
+        .unwrap();
+        let _ = send_stream_msg(
+            &mut stream,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(1),
+                tag: Tag(0x77),
+                flags: Flags(0),
+                payload: b"after-evil",
+            },
+        );
+    });
+
+    let mut broker = LlmpBroker::with_config(
+        sp.clone(),
+        tuple_list!(),
+        BrokerConfig::new(PageRetention::KeepForever).with_signal_handlers(false),
+    )
+    .unwrap();
+    broker.inner_mut().connect_b2b(("127.0.0.1", port)).unwrap();
+    server.join().unwrap();
+
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(broker.inner().initial_shmem_description())
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        broker.broker_once().unwrap();
+        assert!(
+            rx.recv_buf_with_flags().unwrap().is_none(),
+            "forged B2B control tag and subsequent frame must be rejected"
+        );
+        sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_uds_bind_safety_and_drop_unlink() {
+    use tuple_list::tuple_list;
+
+    use crate::{BrokerConfig, LlmpBroker, PageRetention, transport::uds_bind};
+
+    let base = std::env::temp_dir().join(format!(
+        "llmp_uds_safety_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let reg_file = base.with_extension("reg");
+    let sock_path = base.with_extension("sock");
+
+    // 1. Refuse to overwrite a regular file.
+    std::fs::write(&reg_file, b"keep").unwrap();
+    assert!(uds_bind(&reg_file).is_err());
+    assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep");
+    let _ = std::fs::remove_file(&reg_file);
+
+    // 2. Refuse to hijack an active UDS broker, and unlink socket on drop.
+    let sp = StdShMemProvider::new().unwrap();
+    let broker = LlmpBroker::create_attach_to_uds(
+        sp,
+        tuple_list!(),
+        &sock_path,
+        BrokerConfig::new(PageRetention::KeepForever).with_signal_handlers(false),
+    )
+    .unwrap();
+    assert!(sock_path.exists());
+    assert!(uds_bind(&sock_path).is_err());
+    drop(broker);
+    assert!(
+        !sock_path.exists(),
+        "broker drop should unlink owned UDS socket"
+    );
+
+    // 3. Rebind succeeds after cleaning up a stale socket file.
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    drop(listener);
+    assert!(sock_path.exists());
+    let rebound = uds_bind(&sock_path).unwrap();
+    drop(rebound);
+    let _ = std::fs::remove_file(&sock_path);
+}

@@ -264,7 +264,12 @@ impl AtomicPageLink {
         }
         LlmpPageLink {
             page_seq,
-            map: LlmpPayloadSharedMapInfo { map_size, shm_str },
+            map: LlmpPayloadSharedMapInfo {
+                map_size,
+                shm_str,
+                #[cfg(target_pointer_width = "64")]
+                _pad: [0; 4],
+            },
         }
     }
 }
@@ -733,7 +738,12 @@ mod tests {
             (step.wrapping_mul(0x0001_0000_0000_0001) as usize).wrapping_add(LLMP_ANCHOR_MAP_SIZE);
         LlmpPageLink {
             page_seq,
-            map: LlmpPayloadSharedMapInfo { map_size, shm_str },
+            map: LlmpPayloadSharedMapInfo {
+                map_size,
+                shm_str,
+                #[cfg(target_pointer_width = "64")]
+                _pad: [0; 4],
+            },
         }
     }
 

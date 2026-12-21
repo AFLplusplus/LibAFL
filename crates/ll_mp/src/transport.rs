@@ -216,8 +216,42 @@ pub(crate) fn tcp_bind_ip(ip: IpAddr, port: u16) -> Result<TcpListener, Error> {
 /// Bind a Unix domain socket listener at `path`, removing any stale socket file first.
 #[cfg(all(unix, feature = "std"))]
 pub(crate) fn uds_bind(path: &Path) -> Result<UnixListener, Error> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(Error::illegal_state(format!(
+                    "Refusing to overwrite non-socket path {}",
+                    path.display()
+                )));
+            }
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(Error::illegal_state(format!(
+                        "UDS socket {} is already in use by an active broker",
+                        path.display()
+                    )));
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path).map_err(|rm_err| {
+                        let msg =
+                            format!("Failed to remove stale UDS {}: {rm_err}", path.display());
+                        Error::os_error(rm_err, msg)
+                    })?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let msg = format!("Failed to probe existing UDS {}: {err}", path.display());
+                    return Err(Error::os_error(err, msg));
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let msg = format!("Failed to inspect UDS path {}: {err}", path.display());
+            return Err(Error::os_error(err, msg));
+        }
     }
     UnixListener::bind(path).map_err(|err| {
         let msg = format!("Failed to bind UDS {}: {err}", path.display());
@@ -366,7 +400,9 @@ pub(crate) fn tcp_connect_broker(port: u16) -> Result<BrokerHandshake<TcpStream>
 #[cfg(all(unix, feature = "std"))]
 pub(crate) fn uds_connect_broker(path: &Path) -> Result<BrokerHandshake<UnixStream>, Error> {
     const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+    const MAX_CONNECT_WAIT: Duration = Duration::from_secs(30);
 
+    let start = std::time::Instant::now();
     let stream = loop {
         match UnixStream::connect(path) {
             Ok(stream) => break stream,
@@ -376,6 +412,13 @@ pub(crate) fn uds_connect_broker(path: &Path) -> Result<BrokerHandshake<UnixStre
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                 ) =>
             {
+                if start.elapsed() >= MAX_CONNECT_WAIT {
+                    let msg = format!(
+                        "Timed out waiting for UDS broker {} after {MAX_CONNECT_WAIT:?}: {err}",
+                        path.display()
+                    );
+                    return Err(Error::os_error(err, msg));
+                }
                 log::debug!(
                     "UDS connect to {} refused/not found. Retrying...",
                     path.display()

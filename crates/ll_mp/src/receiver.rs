@@ -458,7 +458,10 @@ where
         self.set_active_page(next_recv_shmem.page, next_recv_shmem.map_size);
 
         let mut old = core::mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
-        if keep_old_in_cache && let ReceiverMode::Refcounted { cached_maps, .. } = &mut self.mode {
+        if keep_old_in_cache
+            && old.map_size <= crate::LLMP_CFG_INITIAL_MAP_SIZE
+            && let ReceiverMode::Refcounted { cached_maps, .. } = &mut self.mode
+        {
             if cached_maps.len() >= MAX_RECEIVER_CACHED_MAPS {
                 let mut evicted = cached_maps.remove(0);
                 self.shmem_provider.release_shmem(&mut evicted.shmem);

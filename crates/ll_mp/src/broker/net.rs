@@ -144,18 +144,20 @@ where
                     return;
                 }
 
-                if let Ok(shmem_description) = LlmpBrokerInner::<SHM, SP>::b2b_thread_on(
-                    tcp_stream,
-                    assigned_id,
-                    broker_id,
-                    &self.broker_shmem_description,
-                    Arc::clone(&self.tracker),
-                ) && LlmpBrokerInner::announce_new_client(
-                    &mut self.sender,
-                    assigned_id,
-                    &shmem_description,
-                )
-                .is_err()
+                if let Ok((shmem_description, _attach_tx)) =
+                    LlmpBrokerInner::<SHM, SP>::b2b_thread_on(
+                        tcp_stream,
+                        assigned_id,
+                        broker_id,
+                        &self.broker_shmem_description,
+                        Arc::clone(&self.tracker),
+                    )
+                    && LlmpBrokerInner::announce_new_client(
+                        &mut self.sender,
+                        assigned_id,
+                        &shmem_description,
+                    )
+                    .is_err()
                 {
                     log::info!("B2B: Error announcing client {shmem_description:?}");
                 }
@@ -280,8 +282,11 @@ where
     where
         A: ToSocketAddrs,
     {
+        const B2B_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
         let mut stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(B2B_HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(B2B_HANDSHAKE_TIMEOUT));
         log::info!("B2B: Connected to {stream:?}");
 
         match recv_stream_msg(&mut stream)?.try_into()? {
@@ -313,7 +318,7 @@ where
         };
 
         let b2b_client_id = self.reserve_next_client_id();
-        let map_description = Self::b2b_thread_on(
+        let (map_description, attach_tx) = Self::b2b_thread_on(
             stream,
             b2b_client_id,
             broker_id,
@@ -322,7 +327,9 @@ where
         )?;
 
         let mut client_provider = self.shmem_provider.clone();
-        let raw_shmem = client_provider.shmem_from_description(map_description)?;
+        let raw_shmem = client_provider.shmem_from_description(map_description);
+        drop(attach_tx);
+        let raw_shmem = raw_shmem?;
         let new_shmem = LlmpSharedMap::try_existing_matching(raw_shmem, ExpectedPage::Unanchored)
             .map_err(|rejected| rejected.release_into(&mut client_provider))?;
 
@@ -360,6 +367,8 @@ where
             LlmpNewClientInfo {
                 map_info: LlmpPayloadSharedMapInfo::from_description(*shmem_description),
                 client_id,
+                #[cfg(target_pointer_width = "64")]
+                _pad: [0; 4],
             },
         )
     }
@@ -368,7 +377,13 @@ where
         sender: &mut LlmpSender<SHM, SP>,
         client_id: ClientId,
     ) -> Result<(), Error> {
-        sender.send_control_struct(LLMP_TAG_CLIENT_EXIT, LlmpClientExitInfo { client_id })
+        sender.send_control_struct(
+            LLMP_TAG_CLIENT_EXIT,
+            LlmpClientExitInfo {
+                client_id,
+                _pad: [0; 4],
+            },
+        )
     }
 
     /// Full-duplex B2B writer thread (local broadcast shmem -> remote TCP).
@@ -422,9 +437,10 @@ where
                                 slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len),
                             )
                         };
-                        // Prevent echo loops back to the originating peer/broker.
+                        // Prevent echo and multi-hop cycle loops back across B2B links.
                         if client_id == b2b_client_id
                             || (!orig_broker.is_local() && orig_broker == remote_broker_id)
+                            || (flags & LLMP_FLAG_FROM_B2B) == LLMP_FLAG_FROM_B2B
                         {
                             continue;
                         }
@@ -453,6 +469,7 @@ where
                     Err(err) => {
                         log::error!("B2B TX: error reading local page: {err}");
                         peer_disconnected.store(true, Ordering::Release);
+                        let _ = write_stream.shutdown(std::net::Shutdown::Both);
                         return;
                     }
                 }
@@ -474,12 +491,14 @@ where
         tracker: &ListenerTracker,
         peer_disconnected: &AtomicBool,
         send: &Sender<Result<ShMemDescription, Error>>,
+        attach_rx: &std::sync::mpsc::Receiver<()>,
     ) {
         let shmem_provider_bg = match SP::new() {
             Ok(sp) => sp,
             Err(err) => {
                 let _ = send.send(Err(err));
                 peer_disconnected.store(true, Ordering::Release);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
         };
@@ -493,6 +512,7 @@ where
             Err(err) => {
                 let _ = send.send(Err(err));
                 peer_disconnected.store(true, Ordering::Release);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
         };
@@ -502,6 +522,7 @@ where
             .is_err()
         {
             peer_disconnected.store(true, Ordering::Release);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             return;
         }
 
@@ -516,6 +537,16 @@ where
                             break;
                         }
                     };
+                    if msg.tag.is_reserved_for_user()
+                        || msg.tag.is_receiver_control()
+                        || msg.tag.is_broker_control()
+                    {
+                        log::warn!(
+                            "B2B RX: rejected forbidden control tag {:?} from remote broker {remote_broker_id:?}, disconnecting",
+                            msg.tag
+                        );
+                        break;
+                    }
                     if let Err(err) = new_sender.forward_buf_inner(
                         b2b_client_id,
                         remote_broker_id,
@@ -536,7 +567,12 @@ where
                 }
             }
         }
+        // Wait for `connect_b2b` to attach (or abort) before dropping `new_sender` and unlinking
+        // its initial shared-memory page on immediate disconnect / invalid-tag rejection.
+        let _ = attach_rx.recv();
+        let _ = new_sender.send_exiting();
         peer_disconnected.store(true, Ordering::Release);
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
     fn b2b_thread_on(
@@ -545,13 +581,14 @@ where
         remote_broker_id: BrokerId,
         broker_shmem_description: &ShMemDescription,
         tracker: Arc<ListenerTracker>,
-    ) -> Result<ShMemDescription, Error> {
+    ) -> Result<(ShMemDescription, Sender<()>), Error> {
         let broker_shmem_description = *broker_shmem_description;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
 
         let write_stream = stream.try_clone()?;
+        let shutdown_stream = stream.try_clone()?;
         let read_exit_guard = tracker.enter_thread()?;
         let write_exit_guard = tracker.enter_thread()?;
         let read_stream_guard = tracker.track_stream(&stream)?;
@@ -559,9 +596,11 @@ where
 
         let peer_disconnected = Arc::new(AtomicBool::new(false));
         let peer_disconnected_w = Arc::clone(&peer_disconnected);
+        let peer_disconnected_on_err = Arc::clone(&peer_disconnected);
         let tracker_w = Arc::clone(&tracker);
 
         let (send, recv) = channel::<Result<ShMemDescription, Error>>();
+        let (attach_tx, attach_rx) = channel::<()>();
 
         thread::Builder::new()
             .name("llmp_b2b_tx".into())
@@ -578,7 +617,7 @@ where
                 );
             })?;
 
-        thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("llmp_b2b_rx".into())
             .spawn(move || {
                 let _exit_guard = read_exit_guard;
@@ -590,11 +629,19 @@ where
                     &tracker,
                     &peer_disconnected,
                     &send,
+                    &attach_rx,
                 );
-            })?;
+            })
+        {
+            // Ensure the already-spawned TX thread terminates cleanly instead of leaking.
+            peer_disconnected_on_err.store(true, Ordering::Release);
+            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+            return Err(err.into());
+        }
 
         match recv.recv() {
-            Ok(res) => res,
+            Ok(Ok(desc)) => Ok((desc, attach_tx)),
+            Ok(Err(err)) => Err(err),
             Err(err) => Err(Error::unknown(format!(
                 "Error launching background thread for b2b communication: {err:?}"
             ))),

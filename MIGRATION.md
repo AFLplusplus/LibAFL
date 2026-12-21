@@ -23,7 +23,10 @@
 - `LlmpMsg::try_as_slice` and `LlmpMsg::try_as_slice_mut` are now `unsafe` and tie the returned slice lifetime to the `LlmpSharedMap` argument.
 - `LlmpSharedMap` no longer implements `Clone`, and `LlmpShutdownSignalHandler` is now a unit struct.
 - `LlmpReceiver` now implements `Drop` to release its page join slot; `LlmpReceiver::describe` and `LlmpReceiver::to_env` transfer that slot on the current page to the restored receiver (so the original receiver skips leaving that page on drop or EOP). `LlmpReceiver::on_existing_shmem` registers a fresh join slot, while `on_existing_from_env`, `on_existing_from_description`, and `LlmpClient::on_existing_shmem` inherit one.
-- `LlmpSender::mark_safe_to_unmap` now increments both the joined and left receiver counts so the page can be pruned; `LlmpSender::alloc_next` returns an error for requests above `LLMP_MAX_ALLOC_BUF_LEN`.
+- `LlmpSender::mark_safe_to_unmap` now increments both the joined and left receiver counts so the page can be pruned.
+- The legacy two-step send APIs `LlmpSender::{alloc_next, cancel_send, shrink_alloced}`, `LlmpClient::{alloc_next, cancel_send, shrink_alloced, send}`, and `LlmpBrokerInner::alloc_next` have been removed in favor of the RAII zero-copy [`SendGrant`] (`reserve` / `send_with` / `send_serialized`) and [`SendBatch`] (`batch`) APIs. `LlmpSender::describe` and `LlmpSender::to_env` now return `Err` if called with an unflushed batch.
+- `LlmpHookTuple` adds associated consts `HAS_HOOKS` / `IS_READ_ONLY` and required method `on_new_message_ro_all` to support monomorphized zero-copy read-only broker hooks (`LlmpHook::IS_READ_ONLY` / `LlmpHook::on_new_message_ro`, defaulting to `false` / delegating to `on_new_message`).
+- `LlmpPage` is now cache-line isolated across 3 cache lines (`CACHE_LINE_SIZE * 3`: 384 bytes on x86_64/aarch64/ppc64, 192 bytes elsewhere), increasing the minimum valid shared-memory page size.
 - `Brokers::loop_forever` now exits cleanly once `num_clients_seen - nb_listeners >= exit_cleanly_after` (previously `>`).
 
 ### LibAFL Frida

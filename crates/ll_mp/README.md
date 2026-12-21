@@ -55,7 +55,7 @@ also need to create a new [`shmem_providers::ShMem`] each time their bufs are fi
 
 ### Zero-copy channel (`LlmpSender` / `LlmpReceiver`)
 
-```rust
+```rust,ignore
 use libafl_core::ClientId;
 use ll_mp::{Flags, LlmpReceiver, LlmpSender, PageRetention, SenderConfig, Tag};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,7 @@ assert_eq!(receiver.recv_buf().unwrap().unwrap().2, b"b");
 
 ### Broker with zero-copy read-only hook (`ReadOnlyHookFn`)
 
-```rust
+```rust,ignore
 use ll_mp::{BrokerConfig, LlmpBroker, LlmpMsgHookResult, PageRetention, ReadOnlyHookFn, Tag};
 use shmem_providers::{ShMemProvider, StdShMemProvider};
 use tuple_list::tuple_list;

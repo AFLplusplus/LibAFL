@@ -549,6 +549,11 @@ impl<SHM, SP> LlmpSender<SHM, SP> {
             self.next_msg_ptr = msg.byte_add(alloc_padded);
             self.max_alloc_size = max(self.max_alloc_size, alloc_padded);
             self.last_msg_sent = msg;
+            // Persist cursor header fields before the Release publish so crash/OOM recovery via
+            // `on_existing_shmem` never restarts from a stale `size_used` offset.
+            let page = self.active_page;
+            (*page).size_used = self.size_used_bytes();
+            (*page).max_alloc_size = self.max_alloc_size;
             self.finish_publish(mid, publish);
         }
     }
@@ -560,8 +565,7 @@ impl<SHM, SP> LlmpSender<SHM, SP> {
             .wrapping_sub(LLMP_PAGE_HEADER_LEN)
     }
 
-    /// Persist sender-local `size_used` and `max_alloc_size` into the active page header
-    /// (called lazily on `describe`, `to_env`, and EOP rollover).
+    /// Persist sender-local `size_used` and `max_alloc_size` into the active page header.
     #[inline]
     pub(crate) fn sync_page_header(&self) {
         if !self.out_shmems.is_empty() {
@@ -573,7 +577,7 @@ impl<SHM, SP> LlmpSender<SHM, SP> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     pub(crate) fn sync_active_page_for_test(&mut self, size_used: usize) {
         let (page, map_size) = {
             let map = self.out_shmems.last().unwrap();
@@ -812,7 +816,8 @@ where
                 "Corrupted LLMP sender page size_used ({size_used} / {expected_size_total})"
             )));
         }
-        let config = SenderConfig::new(PageRetention::PruneWhenDrained);
+        let config = SenderConfig::new(PageRetention::PruneWhenDrained)
+            .with_initial_map_size(out_shmem.map_size);
         let mut sender = Self::from_parts(
             client_id,
             shmem_provider,
@@ -841,7 +846,10 @@ where
     pub fn flush(&mut self) {
         if self.has_unflushed_batch {
             unsafe {
-                (*self.active_page)
+                let page = self.active_page;
+                (*page).size_used = self.size_used_bytes();
+                (*page).max_alloc_size = self.max_alloc_size;
+                (*page)
                     .current_msg_id
                     .store(self.current_msg_id, Ordering::Release);
             }
@@ -900,12 +908,14 @@ where
     }
 
     /// Write a `repr(C)` control struct directly into shared memory using `write_unaligned`
-    /// (avoiding creating `&[u8]` over any uninitialized struct padding bytes).
+    /// after zero-initializing the slot so recycled pages never retain uninitialized padding.
     #[cfg(feature = "std")]
     pub(crate) fn send_control_struct<T>(&mut self, tag: Tag, val: T) -> Result<(), Error> {
         let mut grant = self.reserve_inner(size_of::<T>(), PublishMode::Immediate)?;
         unsafe {
-            grant.as_mut_ptr().cast::<T>().write_unaligned(val);
+            let dst = grant.as_mut_ptr();
+            ptr::write_bytes(dst, 0, size_of::<T>());
+            dst.cast::<T>().write_unaligned(val);
             grant.commit_unchecked(size_of::<T>(), tag, LLMP_FLAG_INITIALIZED);
         }
         Ok(())
@@ -1345,7 +1355,9 @@ where
                 .alloc_eop()
                 .inspect_err(|_| self.shmem_provider.release_shmem(&mut new_map_shmem.shmem))?;
 
-            llmp_msg_buf_mut_ptr(out)
+            let eop_dst = llmp_msg_buf_mut_ptr(out);
+            ptr::write_bytes(eop_dst, 0, size_of::<LlmpPageLink>());
+            eop_dst
                 .cast::<LlmpPageLink>()
                 .write_unaligned(LlmpPageLink::from_description(
                     new_page_seq,
@@ -1608,7 +1620,9 @@ where
                 "Cannot export an UnlinkAfter LlmpSender to env for restart",
             ));
         }
-        debug_assert!(!self.has_unflushed_batch, "Call flush() before to_env()");
+        if self.has_unflushed_batch {
+            return Err(Error::illegal_state("Call flush() before to_env()"));
+        }
         unsafe {
             self.sync_page_header();
             let current_out_shmem = self.out_shmems.last().unwrap();
@@ -1709,7 +1723,9 @@ where
                 "Cannot describe an UnlinkAfter LlmpSender for restart",
             ));
         }
-        debug_assert!(!self.has_unflushed_batch, "Call flush() before describe()");
+        if self.has_unflushed_batch {
+            return Err(Error::illegal_state("Call flush() before describe()"));
+        }
         // Sync sender-local cursor fields into page header for `on_existing_shmem`.
         self.sync_page_header();
         let map = self.out_shmems.last().unwrap();

@@ -417,7 +417,15 @@ pub(crate) struct LlmpPayloadSharedMapInfo {
     pub map_size: usize,
     /// The id of this map, as a NUL-terminated C string
     pub shm_str: [u8; ShMemId::LEN],
+    /// Explicit zero padding on 64-bit targets so `write_unaligned` never writes uninit bytes.
+    #[cfg(target_pointer_width = "64")]
+    pub _pad: [u8; 4],
 }
+
+const _: () = assert!(
+    size_of::<LlmpPayloadSharedMapInfo>()
+        == size_of::<usize>() + ShMemId::LEN + if size_of::<usize>() == 8 { 4 } else { 0 }
+);
 
 impl LlmpPayloadSharedMapInfo {
     #[inline]
@@ -426,6 +434,8 @@ impl LlmpPayloadSharedMapInfo {
         Self {
             map_size: desc.size,
             shm_str: *desc.id.as_array(),
+            #[cfg(target_pointer_width = "64")]
+            _pad: [0; 4],
         }
     }
 }
@@ -439,6 +449,9 @@ pub(crate) struct LlmpPageLink {
     /// Target shared-memory descriptor.
     pub map: LlmpPayloadSharedMapInfo,
 }
+
+const _: () =
+    assert!(size_of::<LlmpPageLink>() == size_of::<u64>() + size_of::<LlmpPayloadSharedMapInfo>());
 
 impl LlmpPageLink {
     #[inline]
