@@ -987,7 +987,6 @@ mod unix_suite {
 
     fn scenario_centralized_external_broker_survives() {
         use libafl::events::{CentralizedEventManager, LlmpEventManager};
-        use libafl_bolts::llmp::LlmpClient;
 
         let dir = read_env_path();
         let port = read_env_port(PORT_ENV);
@@ -1059,14 +1058,33 @@ mod unix_suite {
         );
 
         // Give the broker a moment to observe client exit, then verify it is still alive.
+        // Note: on macOS, `StdShMemProvider` uses `ServedShMemProvider`, so a fresh provider
+        // in the parent cannot attach to shmem descriptions served by the forked broker child.
         thread::sleep(Duration::from_millis(150));
-        let probe_sp = StdShMemProvider::new().expect("probe shmem");
-        let probe = LlmpClient::create_attach_to_tcp(probe_sp, cport);
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is our direct child process.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+        assert_eq!(
+            waited,
+            0,
+            "centralized broker process with spawn_broker(false) exited unexpectedly; status={status}, res={:?}",
+            fs::read_to_string(dir.join("ext_launch.res")).ok()
+        );
+        let probe = std::net::TcpStream::connect(("127.0.0.1", cport));
         assert!(
             probe.is_ok(),
-            "centralized broker with spawn_broker(false) must remain alive after client exit"
+            "centralized broker with spawn_broker(false) stopped listening on cport: {probe:?}"
         );
         drop(probe);
+        thread::sleep(Duration::from_millis(50));
+        // SAFETY: `pid` is our direct child process.
+        let waited_after = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+        assert_eq!(
+            waited_after,
+            0,
+            "centralized broker process exited after TCP probe; status={status}, res={:?}",
+            fs::read_to_string(dir.join("ext_launch.res")).ok()
+        );
 
         // Shut down the centralized launcher and external broker cleanly.
         // SAFETY: `pid` is our live direct child process.
@@ -1219,6 +1237,8 @@ mod unix_suite {
                             corpus_size: 1,
                             client_config: EventConfig::AlwaysUnique,
                             forward_id: None,
+                            #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+                            node_id: None,
                         },
                         ExecStats::new(Duration::ZERO, 0),
                     );
