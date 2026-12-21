@@ -221,7 +221,11 @@ where
                         }
                     }
                     Err(err) if res.is_ok() => return Err(err),
-                    Err(_) => {}
+                    Err(get_err) => {
+                        log::warn!(
+                            "Failed to look up replaced testcase {id:?} after error: {get_err}"
+                        );
+                    }
                 }
             }
         }
@@ -514,15 +518,20 @@ impl<I> CachedOnDiskCorpus<I> {
             let mut i = 0;
             while i < queue.len() {
                 let id = queue[i];
-                let Ok(cell) = self.inner.get_from_all_raw(id) else {
-                    log::warn!("Dropping stale testcase {id:?} from metadata cache");
-                    queue.remove(i);
-                    continue;
+                let cell = match self.inner.get_from_all_raw(id) {
+                    Ok(cell) => cell,
+                    Err(err) => {
+                        log::warn!("Dropping stale testcase {id:?} from metadata cache: {err}");
+                        queue.remove(i);
+                        continue;
+                    }
                 };
-                if let Err(err) = self.inner.flush_cell_if_dirty(id, cell)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                if let Err(err) = self.inner.flush_cell_if_dirty(id, cell) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    } else {
+                        log::warn!("Additional metadata flush error for {id:?}: {err}");
+                    }
                 }
                 i += 1;
             }
@@ -557,16 +566,22 @@ impl<I> CachedOnDiskCorpus<I> {
             let Some(victim_id) = queue.pop_front() else {
                 break;
             };
-            let Ok(cell) = self.inner.get_from_all_raw(victim_id) else {
-                log::warn!("Dropping stale testcase {victim_id:?} from metadata cache");
-                continue;
+            let cell = match self.inner.get_from_all_raw(victim_id) {
+                Ok(cell) => cell,
+                Err(err) => {
+                    log::warn!("Dropping stale testcase {victim_id:?} from metadata cache: {err}");
+                    continue;
+                }
             };
             let Ok(mut victim) = cell.try_borrow_mut() else {
                 skipped.push(victim_id);
                 continue;
             };
             match victim.metadata_cache_flag() {
-                MetadataCacheFlag::Untracked => continue,
+                MetadataCacheFlag::Untracked => {
+                    log::warn!("Unexpected untracked testcase {victim_id:?} in metadata cache");
+                    continue;
+                }
                 MetadataCacheFlag::Referenced => {
                     victim.set_metadata_cache_flag(MetadataCacheFlag::Resident);
                     queue.push_back(victim_id);
@@ -580,6 +595,8 @@ impl<I> CachedOnDiskCorpus<I> {
                 skipped.push(victim_id);
                 if first_err.is_none() {
                     first_err = Some(err);
+                } else {
+                    log::warn!("Additional metadata eviction error for {victim_id:?}: {err}");
                 }
                 continue;
             }
@@ -729,7 +746,11 @@ mod tests {
     #[cfg(not(miri))]
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove temp dir {}: {err}", self.0.display());
+            }
         }
     }
 

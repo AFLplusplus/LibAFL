@@ -413,12 +413,13 @@ mod unix_restart {
                     .timeout(Duration::from_secs(2))
                     .build()
                     .unwrap();
-                let _ = executor.run_target(
+                let res = executor.run_target(
                     &mut fuzzer,
                     &mut state,
                     &mut mgr,
                     &BytesInput::from(vec![0xAA]),
                 );
+                panic!("expected crash handler to exit child, but run_target returned {res:?}");
             }),
             ForkResult::Parent(child) => {
                 shmem_provider.post_fork(false).expect("post_fork crash");
@@ -493,12 +494,13 @@ mod unix_restart {
                     .timeout(Duration::from_millis(100))
                     .build()
                     .unwrap();
-                let _ = executor.run_target(
+                let res = executor.run_target(
                     &mut fuzzer,
                     &mut state,
                     &mut mgr,
                     &BytesInput::from(vec![0xBB]),
                 );
+                panic!("expected timeout handler to exit child, but run_target returned {res:?}");
             }),
             ForkResult::Parent(child) => {
                 shmem_provider.post_fork(false).expect("post_fork timeout");

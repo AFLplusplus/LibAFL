@@ -646,7 +646,26 @@ impl<I> InMemoryOnDiskCorpus<I> {
         {
             // Unlink while holding the exclusive lock so concurrent waiters see nlink == 0 / inode
             // mismatch and retry on a fresh lockfile.
-            remove_file_if_exists(lockfile_path, "lockfile");
+            match fs::remove_file(lockfile_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(remove_err) => {
+                    if let Err(trunc_err) = lockfile.set_len(0) {
+                        log::warn!(
+                            "Failed to reset lockfile {} after unlink error: {trunc_err}",
+                            lockfile_path.display()
+                        );
+                    }
+                    if let Err(unlock_err) = FileExt::unlock(&lockfile) {
+                        log::warn!(
+                            "Failed to unlock lockfile {} after unlink error: {unlock_err}",
+                            lockfile_path.display()
+                        );
+                    }
+                    drop(lockfile);
+                    return Err(Error::from(remove_err));
+                }
+            }
             FileExt::unlock(&lockfile)?;
             drop(lockfile);
         }
@@ -861,10 +880,12 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 .inner
                 .get_from_all(id)
                 .and_then(|cell| self.flush_cell_if_dirty(id, cell));
-            if let Err(err) = res
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                } else {
+                    log::warn!("Additional metadata flush error for {id:?}: {err}");
+                }
             }
         }
         match first_err {
@@ -1038,7 +1059,9 @@ mod tests {
         }
 
         let dir = env::temp_dir().join(format!("libafl_rename_offload_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
         let corpus = InMemoryOnDiskCorpus::<crate::inputs::BytesInput>::with_meta_format(
             &dir,
             Some(OnDiskMetadataFormat::Postcard),
@@ -1071,6 +1094,6 @@ mod tests {
             tc.metadata::<SchedulerTestcaseMetadata>().unwrap().depth(),
             42
         );
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
