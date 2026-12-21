@@ -74,7 +74,7 @@ where
     /// Should not be created alone. Use [`TcpMultiMachineHooksBuilder`](crate::events::multi_machine::TcpMultiMachineHooksBuilder) instead.
     ///
     /// # Safety
-    /// For [`Self::on_new_message`], this struct assumes that the `msg` parameter
+    /// For [`Self::on_new_message_ro`], this struct assumes that the `msg` parameter
     /// (or rather, the memory it points to), lives sufficiently long
     /// for an async background task to process it.
     pub(crate) unsafe fn new(

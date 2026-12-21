@@ -160,7 +160,7 @@ pub struct NodeDescriptor<A> {
 ///
 /// # Safety
 /// The [`TcpMultiMachineLlmpReceiverHook`] assumes that the `msg` parameter
-/// passed to the `on_new_message` method (or rather, the memory it points to),
+/// passed to the `on_new_message_ro` method (or rather, the memory it points to),
 /// lives sufficiently long for an async background task to process it.
 #[derive(Debug)]
 pub struct TcpMultiMachineHooks<A, I> {
@@ -214,7 +214,7 @@ where
     ///
     /// # Safety
     /// The returned [`TcpMultiMachineLlmpReceiverHook`] assumes that the `msg` parameter
-    /// passed to the `on_new_message` method (or rather, the memory it points to),
+    /// passed to the `on_new_message_ro` method (or rather, the memory it points to),
     /// lives sufficiently long for an async background task to process it.
     pub unsafe fn build<I>(mut self) -> Result<TcpMultiMachineHooks<A, I>, Error>
     where

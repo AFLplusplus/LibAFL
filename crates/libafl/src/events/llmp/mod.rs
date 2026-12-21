@@ -268,7 +268,7 @@ where
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
             #[cfg(feature = "llmp_compression")]
-            event_buffer: Vec::with_capacity(1024),
+            event_buffer: Vec::new(),
             save_state,
             phantom: PhantomData,
         })
@@ -290,7 +290,7 @@ where
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
             configuration,
             #[cfg(feature = "llmp_compression")]
-            event_buffer: Vec::with_capacity(1024),
+            event_buffer: Vec::new(),
             save_state,
             phantom: PhantomData,
         })
@@ -367,7 +367,7 @@ where
                             Err(e) => return Err(Error::from(e)),
                         };
                         if let Some(comp_buf) = compressor.maybe_compress(&spare[..written_len])
-                            && comp_buf.len() <= spare.len()
+                            && comp_buf.len() < written_len
                         {
                             spare[..comp_buf.len()].copy_from_slice(&comp_buf);
                             Ok(Some((
@@ -395,14 +395,14 @@ where
                     .compressor
                     .maybe_compress(&self.event_buffer[..written_len])
                 {
-                    Some(comp_buf) => {
+                    Some(comp_buf) if comp_buf.len() < written_len => {
                         self.llmp.send_buf_with_flags(
                             LLMP_TAG_EVENT_TO_BOTH,
                             LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
                             &comp_buf,
                         )?;
                     }
-                    None => {
+                    _ => {
                         self.llmp
                             .send_buf(LLMP_TAG_EVENT_TO_BOTH, &self.event_buffer[..written_len])?;
                     }
@@ -938,5 +938,171 @@ where
         let serialized = postcard::to_allocvec(&converted_event)?;
         self.llmp.send_buf(LLMP_TAG_EVENT_TO_BOTH, &serialized)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use alloc::vec::Vec;
+
+    use libafl_bolts::{
+        ClientId,
+        rands::StdRand,
+        shmem::{ShMemProvider, StdShMem, StdShMemProvider},
+    };
+    use ll_mp::{LlmpHook, LlmpReceiver, LlmpSharedMap};
+    use tuple_list::tuple_list;
+
+    use super::*;
+    use crate::{
+        corpus::InMemoryCorpus,
+        events::{
+            Event, EventFirer,
+            broker_hooks::{CentralizedLlmpHook, StdLlmpEventHook},
+        },
+        inputs::BytesInput,
+        monitors::NopMonitor,
+        state::StdState,
+    };
+
+    #[test]
+    fn broker_hooks_are_read_only() {
+        const {
+            assert!(
+                <StdLlmpEventHook<BytesInput, NopMonitor> as LlmpHook<
+                    StdShMem,
+                    StdShMemProvider,
+                >>::IS_READ_ONLY
+            );
+            assert!(
+                <CentralizedLlmpHook<BytesInput> as LlmpHook<StdShMem, StdShMemProvider>>::IS_READ_ONLY
+            );
+        }
+    }
+
+    #[test]
+    fn llmp_event_manager_fire_zero_copy_and_compression() {
+        let mut sp = StdShMemProvider::new().unwrap();
+        let broker_shm = sp.new_shmem(64 * 1024).unwrap();
+        let broker_map = LlmpSharedMap::new(ClientId(0), broker_shm);
+        let client = LlmpClient::new(sp.clone(), broker_map, ClientId(1)).unwrap();
+
+        let rx_shm = sp
+            .shmem_from_description(client.sender().initial_shmem_description())
+            .unwrap();
+        let mut rx = LlmpReceiver::on_existing_shmem(sp, rx_shm, None).unwrap();
+
+        let mut mgr = LlmpEventManager::with_client(
+            client,
+            tuple_list!(),
+            EventConfig::AlwaysUnique,
+            ShouldSaveState::Never,
+        )
+        .unwrap();
+        let mut state: StdState<
+            InMemoryCorpus<BytesInput>,
+            BytesInput,
+            StdRand,
+            InMemoryCorpus<BytesInput>,
+        > = StdState::new(
+            StdRand::with_seed(1),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+
+        // 1. Small event (below COMPRESS_THRESHOLD).
+        let small = Event::Log {
+            severity_level: crate::events::LogSeverity::Info,
+            message: "hi".into(),
+            phantom: PhantomData,
+        };
+        mgr.fire(
+            &mut state,
+            EventWithStats::new(small, crate::events::ExecStats::new(Duration::ZERO, 0)),
+        )
+        .unwrap();
+        let (_, tag, flags, _buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
+        #[cfg(feature = "llmp_compression")]
+        assert_eq!(flags & LLMP_FLAG_COMPRESSED, ll_mp::Flags(0));
+        let _ = flags;
+
+        // 2. Highly compressible event (> 1024 bytes).
+        let compressible = Event::Log {
+            severity_level: crate::events::LogSeverity::Info,
+            message: "a".repeat(4096),
+            phantom: PhantomData,
+        };
+        mgr.fire(
+            &mut state,
+            EventWithStats::new(
+                compressible,
+                crate::events::ExecStats::new(Duration::ZERO, 0),
+            ),
+        )
+        .unwrap();
+        let (_, tag, flags, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
+        #[cfg(feature = "llmp_compression")]
+        {
+            assert_eq!(flags & LLMP_FLAG_COMPRESSED, LLMP_FLAG_COMPRESSED);
+            assert!(buf.len() < 4096);
+        }
+        let _ = (flags, buf);
+
+        // 3. Incompressible payload (> 1024 bytes) must NOT be sent compressed if gzip expands it.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let pseudo_random: Vec<u8> = (0..2048)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let incompressible = Event::NewTestcase {
+            input: BytesInput::new(pseudo_random),
+            client_config: EventConfig::AlwaysUnique,
+            exit_kind: crate::executors::ExitKind::Ok,
+            corpus_size: 1,
+            observers_buf: None,
+            forward_id: None,
+            #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+            node_id: None,
+        };
+        mgr.fire(
+            &mut state,
+            EventWithStats::new(
+                incompressible,
+                crate::events::ExecStats::new(Duration::ZERO, 0),
+            ),
+        )
+        .unwrap();
+        let (_, tag, flags, _buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
+        #[cfg(feature = "llmp_compression")]
+        assert_eq!(
+            flags & LLMP_FLAG_COMPRESSED,
+            ll_mp::Flags(0),
+            "incompressible payload should stay uncompressed in place"
+        );
+        let _ = flags;
+
+        // 4. Force EOP rollover fallback (exceed remaining page space).
+        let big = Event::Log {
+            severity_level: crate::events::LogSeverity::Info,
+            message: "b".repeat(80 * 1024),
+            phantom: PhantomData,
+        };
+        mgr.fire(
+            &mut state,
+            EventWithStats::new(big, crate::events::ExecStats::new(Duration::ZERO, 0)),
+        )
+        .unwrap();
+        let (_, tag, _flags, _buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
     }
 }
