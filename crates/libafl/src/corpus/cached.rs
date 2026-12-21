@@ -599,8 +599,12 @@ impl<I> CachedOnDiskCorpus<I> {
             return;
         };
         queue.retain(|&id| {
-            let Ok(cell) = self.inner.get_from_all_raw(id) else {
-                return false;
+            let cell = match self.inner.get_from_all_raw(id) {
+                Ok(cell) => cell,
+                Err(err) => {
+                    log::warn!("Dropping stale input cache entry {id:?}: {err}");
+                    return false;
+                }
             };
             let Ok(mut tc) = cell.try_borrow_mut() else {
                 return true;

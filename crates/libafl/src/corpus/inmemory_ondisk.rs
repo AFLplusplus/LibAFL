@@ -241,7 +241,9 @@ where
             self.flush_metadata_if_dirty(&mut testcase)
         };
         if let Err(err) = flush_res {
-            let _ = self.inner.disable(id);
+            if let Err(disable_err) = self.inner.disable(id) {
+                log::warn!("Failed to roll back enabled testcase {id:?}: {disable_err}");
+            }
             return Err(err);
         }
         Ok(())
@@ -413,8 +415,10 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if !had_input {
                 *testcase.input_mut() = None;
             }
-            if was_offloaded {
-                let _ = self.evict_metadata_from(testcase);
+            if was_offloaded && let Err(evict_err) = self.evict_metadata_from(testcase) {
+                log::warn!(
+                    "Failed to re-evict testcase metadata after rename failure: {evict_err}"
+                );
             }
             return Err(err);
         }
@@ -422,7 +426,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             *testcase.input_mut() = None;
         }
         if was_offloaded {
-            let _ = self.evict_metadata_from(testcase);
+            self.evict_metadata_from(testcase)?;
         }
         self.remove_testcase_files(&old_filename, old_metadata_path.as_deref())
     }
@@ -457,8 +461,13 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 if !had_input {
                     // Keep the existing input in memory so we can restore it on disk if saving fails.
                     if let Err(err) = self.load_input_into(&mut existing) {
-                        if was_offloaded && existing.metadata_path().is_some() {
-                            let _ = self.evict_metadata_from(&mut existing);
+                        if was_offloaded
+                            && existing.metadata_path().is_some()
+                            && let Err(evict_err) = self.evict_metadata_from(&mut existing)
+                        {
+                            log::warn!(
+                                "Failed to re-evict testcase {id:?} metadata after load failure: {evict_err}"
+                            );
                         }
                         return (Err(err), false);
                     }
@@ -483,8 +492,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if let Err(err) = save_res {
                 let mut disk_restored = !restore_on_disk;
                 if restore_on_disk {
-                    let old_name = old.filename().clone().unwrap_or(new_file_name);
-                    match self.save_testcase_with_name(&mut old, old_name) {
+                    match self.save_testcase_with_name(&mut old, new_file_name) {
                         Ok(()) => disk_restored = true,
                         Err(restore_err) => {
                             log::warn!(
@@ -497,11 +505,22 @@ impl<I> InMemoryOnDiskCorpus<I> {
                     if !existing_had_input {
                         *old.input_mut() = None;
                     }
-                    if existing_was_offloaded && old.metadata_path().is_some() {
-                        let _ = self.evict_metadata_from(&mut old);
+                    if existing_was_offloaded
+                        && old.metadata_path().is_some()
+                        && let Err(evict_err) = self.evict_metadata_from(&mut old)
+                    {
+                        log::warn!(
+                            "Failed to re-evict restored testcase {id:?} metadata: {evict_err}"
+                        );
                     }
                 }
-                let restored = self.inner.replace(id, old).is_ok();
+                let restored = match self.inner.replace(id, old) {
+                    Ok(_) => true,
+                    Err(replace_err) => {
+                        log::warn!("Failed to restore testcase {id:?} in memory: {replace_err}");
+                        false
+                    }
+                };
                 return (Err(err), !restored);
             }
             if !existing_had_input {
@@ -745,8 +764,12 @@ impl<I> InMemoryOnDiskCorpus<I> {
             }
             if ctr == 1
                 && let Some((lockfile, lockfile_path)) = lockfile_guard
+                && let Err(unlock_err) = Self::unlock_and_remove_lockfile(lockfile, &lockfile_path)
             {
-                let _ = Self::unlock_and_remove_lockfile(lockfile, &lockfile_path);
+                log::warn!(
+                    "Failed to clean up lockfile {}: {unlock_err}",
+                    lockfile_path.display()
+                );
             }
             return Err(err);
         }
