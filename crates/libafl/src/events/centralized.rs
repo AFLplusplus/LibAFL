@@ -408,7 +408,9 @@ where
         let link = match link_res {
             Ok(link) => link,
             Err(Error::ShuttingDown) => {
-                let _ = inner_mgr.send_exiting();
+                if let Err(err) = inner_mgr.send_exiting() {
+                    log::warn!("Failed to notify inner event manager of shutdown: {err}");
+                }
                 inner_mgr.staterestorer.send_exiting();
                 return Err(Error::shutting_down());
             }

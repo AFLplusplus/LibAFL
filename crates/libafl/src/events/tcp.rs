@@ -106,17 +106,33 @@ extern "C" fn tcp_broker_shutdown_handler(_sig: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_tcp_broker_shutdown_handlers() {
+fn install_tcp_broker_shutdown_handlers() -> Result<(), Error> {
     TCP_BROKER_SHUTDOWN.store(false, Ordering::Release);
     // SAFETY: Installs an async-signal-safe handler that only sets an AtomicBool.
     unsafe {
         let mut sa: libc::sigaction = core::mem::zeroed();
         sa.sa_sigaction = tcp_broker_shutdown_handler as *const () as usize;
-        libc::sigemptyset(&raw mut sa.sa_mask);
+        if libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigemptyset failed in TCP broker",
+            ));
+        }
         sa.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut());
+        if libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut()) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigaction(SIGINT) failed in TCP broker",
+            ));
+        }
+        if libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut()) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigaction(SIGTERM) failed in TCP broker",
+            ));
+        }
     }
+    Ok(())
 }
 
 impl<I, MT> TcpEventBroker<I, MT>
@@ -154,7 +170,7 @@ where
     #[expect(clippy::too_many_lines)]
     pub async fn broker_loop(&mut self) -> Result<(), Error> {
         #[cfg(unix)]
-        install_tcp_broker_shutdown_handlers();
+        install_tcp_broker_shutdown_handlers()?;
 
         let (tx_bc, rx) = broadcast::channel(65536);
         let (tx, mut rx_mpsc) = mpsc::channel(65536);
@@ -214,7 +230,9 @@ where
                     }
                 } else if (this_client_id.0 as usize) >= clients.len() {
                     log::warn!("Rejecting unknown returning TCP client id {this_client_id:?}");
-                    let _ = write.write_all(&UNDEFINED_CLIENT_ID.0.to_le_bytes()).await;
+                    if let Err(err) = write.write_all(&UNDEFINED_CLIENT_ID.0.to_le_bytes()).await {
+                        log::warn!("Failed to reject unknown TCP client {this_client_id:?}: {err}");
+                    }
                     continue;
                 } else {
                     (this_client_id, true)
@@ -248,8 +266,17 @@ where
                         let raw_len = u32::from_le_bytes(len_buf);
                         if raw_len == TCP_CLIENT_EXIT_LEN {
                             let mut buf = vec![0; 4];
-                            if read.read_exact(&mut buf).await.is_ok() {
-                                let _ = tx_inner.send(buf).await;
+                            match read.read_exact(&mut buf).await {
+                                Ok(_) => {
+                                    if let Err(err) = tx_inner.send(buf).await {
+                                        log::warn!(
+                                            "Failed to forward TCP client exit frame: {err}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!("Failed to read TCP client exit frame: {err}");
+                                }
                             }
                             return;
                         }
@@ -295,8 +322,16 @@ where
                     let client = &mut clients[client_idx];
                     client.recv.abort();
                     client.send.abort();
-                    let _ = (&mut client.recv).await;
-                    let _ = (&mut client.send).await;
+                    if let Err(err) = (&mut client.recv).await
+                        && !err.is_cancelled()
+                    {
+                        log::warn!("TCP client {this_client_id:?} recv task failed: {err}");
+                    }
+                    if let Err(err) = (&mut client.send).await
+                        && !err.is_cancelled()
+                    {
+                        log::warn!("TCP client {this_client_id:?} send task failed: {err}");
+                    }
                     Arc::clone(&client.rx)
                 } else {
                     Arc::new(tokio::sync::Mutex::new(rx.resubscribe()))
@@ -338,7 +373,10 @@ where
                             );
 
                             // subtract 4 since the client_id isn't part of the actual message.
-                            let len = u32::try_from(buf.len() - 4).unwrap();
+                            let Ok(len) = u32::try_from(buf.len() - 4) else {
+                                log::error!("TCP broadcast payload length overflow");
+                                continue;
+                            };
                             let len_buf: [u8; 4] = len.to_le_bytes();
 
                             // Write message length
@@ -382,7 +420,9 @@ where
                 Ok(None) => break,
                 Err(_elapsed) => {
                     if tokio_broker.is_finished() {
-                        tokio_broker.await.unwrap();
+                        tokio_broker.await.map_err(|err| {
+                            Error::unknown(format!("TCP broker task failed: {err}"))
+                        })?;
                         break;
                     }
                     continue;
@@ -420,13 +460,17 @@ where
                 event,
             )? {
                 BrokerEventResult::Forward => {
-                    let _ = tx_bc.send(buf);
+                    if let Err(err) = tx_bc.send(buf) {
+                        log::debug!("No active TCP receivers for broadcast event: {err}");
+                    }
                 }
                 BrokerEventResult::Handled => (),
             }
 
             if tokio_broker.is_finished() {
-                tokio_broker.await.unwrap();
+                tokio_broker
+                    .await
+                    .map_err(|err| Error::unknown(format!("TCP broker task failed: {err}")))?;
                 break;
             }
         }
@@ -811,7 +855,7 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
         self.exited = true;
         self.tcp.write_all(&TCP_CLIENT_EXIT_LEN.to_le_bytes())?;
         self.tcp.write_all(&self.client_id.0.to_le_bytes())?;
-        let _ = self.tcp.flush();
+        self.tcp.flush()?;
         Ok(())
     }
 
@@ -827,8 +871,16 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
             }
         };
         let restore = self.tcp.set_nonblocking(false);
+        let log_restore_err = |res: io::Result<()>| {
+            if let Err(restore_err) = res {
+                log::warn!("Failed to restore TCP blocking mode: {restore_err}");
+            }
+        };
         match first {
-            Ok(0) => Err(Error::shutting_down()),
+            Ok(0) => {
+                log_restore_err(restore);
+                Err(Error::shutting_down())
+            }
             Ok(n) => {
                 restore?;
                 if n < len_buf.len() {
@@ -846,8 +898,14 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
                 restore?;
                 Ok(None)
             }
-            Err(e) if is_tcp_disconnect(&e) => Err(Error::shutting_down()),
-            Err(e) => Err(Error::from(e)),
+            Err(e) if is_tcp_disconnect(&e) => {
+                log_restore_err(restore);
+                Err(Error::shutting_down())
+            }
+            Err(e) => {
+                log_restore_err(restore);
+                Err(Error::from(e))
+            }
         }
     }
 }

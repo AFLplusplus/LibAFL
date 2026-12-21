@@ -59,28 +59,55 @@ extern "C" fn respawn_supervisor_sigterm_handler(_sig: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_respawn_supervisor_handlers() {
+fn install_respawn_supervisor_handlers() -> Result<(), Error> {
     RESPAWN_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
     // SAFETY: Installs an async-signal-safe SIGTERM handler for this supervisor process and ignores
     // SIGINT so Ctrl-C is handled by the active child process.
     unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR {
+            return Err(Error::os_error(
+                std::io::Error::last_os_error(),
+                "Failed to ignore SIGINT in respawn supervisor",
+            ));
+        }
         let mut sa: libc::sigaction = core::mem::zeroed();
         sa.sa_sigaction = respawn_supervisor_sigterm_handler as *const () as usize;
-        libc::sigemptyset(&raw mut sa.sa_mask);
+        if libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
+            return Err(Error::os_error(
+                std::io::Error::last_os_error(),
+                "sigemptyset failed in respawn supervisor",
+            ));
+        }
         sa.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut());
+        if libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut()) != 0 {
+            return Err(Error::os_error(
+                std::io::Error::last_os_error(),
+                "sigaction(SIGTERM) failed in respawn supervisor",
+            ));
+        }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn reset_child_signal_handlers() {
+fn reset_child_signal_handlers() -> Result<(), Error> {
     // SAFETY: Restores default SIGINT/SIGTERM dispositions in a freshly forked child process.
     unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+            return Err(Error::os_error(
+                std::io::Error::last_os_error(),
+                "Failed to restore SIGINT in child process",
+            ));
+        }
+        if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
+            return Err(Error::os_error(
+                std::io::Error::last_os_error(),
+                "Failed to restore SIGTERM in child process",
+            ));
+        }
     }
+    Ok(())
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -88,6 +115,7 @@ enum ChildExit {
     Code(i32),
     #[cfg(unix)]
     Signal(i32),
+    Unknown,
 }
 
 impl ChildExit {
@@ -99,7 +127,7 @@ impl ChildExit {
                 return Self::Signal(sig);
             }
         }
-        Self::Code(status.code().unwrap_or(1))
+        status.code().map_or(Self::Unknown, Self::Code)
     }
 
     fn is_graceful_interrupt(self) -> bool {
@@ -107,26 +135,31 @@ impl ChildExit {
             Self::Code(code) => code == CTRL_C_EXIT,
             #[cfg(unix)]
             Self::Signal(sig) => sig == libc::SIGINT || sig == libc::SIGTERM,
+            Self::Unknown => false,
         }
     }
 }
 
 #[cfg(unix)]
-fn wait_child_pid(pid: libc::pid_t) -> ChildExit {
+fn wait_child_pid(pid: libc::pid_t) -> Result<ChildExit, Error> {
     let mut status: libc::c_int = 0;
     loop {
         // SAFETY: `pid` is a direct child process spawned by this supervisor.
         let res = unsafe { libc::waitpid(pid, &raw mut status, 0) };
         if res < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return ChildExit::Code(0);
+            return Err(Error::os_error(err, format!("waitpid({pid}) failed")));
         }
         if libc::WIFSIGNALED(status) {
-            return ChildExit::Signal(libc::WTERMSIG(status));
+            return Ok(ChildExit::Signal(libc::WTERMSIG(status)));
         }
-        return ChildExit::Code(libc::WEXITSTATUS(status));
+        if libc::WIFEXITED(status) {
+            return Ok(ChildExit::Code(libc::WEXITSTATUS(status)));
+        }
+        return Ok(ChildExit::Unknown);
     }
 }
 
@@ -496,7 +529,7 @@ where
             spawn_mode,
         } = self;
 
-        let inner = if std::env::var(ENV_FUZZER_SENDER).is_err() {
+        let inner = if std::env::var_os(ENV_FUZZER_SENDER).is_none() {
             inner.validate()?;
             match inner.try_run_broker_or_client()? {
                 Some(client_backend) => client_backend,
@@ -581,7 +614,7 @@ where
     SP: ShMemProvider,
 {
     let mut staterestorer: StateRestorer<SP::ShMem, SP> =
-        if std::env::var(ENV_FUZZER_SENDER).is_err() {
+        if std::env::var_os(ENV_FUZZER_SENDER).is_none() {
             let staterestorer = StateRestorer::new(shmem_provider.new_shmem(state_restorer_size)?);
             // SAFETY: Called before spawning/forking the restarting client child.
             unsafe {
@@ -602,7 +635,8 @@ where
     #[cfg(all(unix, not(miri)))]
     // SAFETY: Installs the process-wide signal handler for the fuzzing child.
     if let Err(err) = unsafe { setup_signal_handler(&raw mut EVENTMGR_SIGHANDLER_STATE) } {
-        log::error!("Failed to setup signal handlers: {err}");
+        staterestorer.reset();
+        return Err(err);
     }
 
     let restored = match staterestorer
@@ -669,8 +703,11 @@ impl ActiveChildGuard {
             RESPAWN_ACTIVE_CHILD_PID.store(pid, Ordering::Release);
             if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                 // SAFETY: `pid` is our active direct child process.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
+                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        log::warn!("Failed to forward SIGTERM to child process {pid}: {err}");
+                    }
                 }
             }
         }
@@ -692,16 +729,31 @@ struct SigTermBlockGuard {
 
 #[cfg(unix)]
 impl SigTermBlockGuard {
-    fn block() -> Self {
+    fn block() -> Result<Self, Error> {
         // SAFETY: Blocks SIGTERM around fork so the parent records the child PID before any
         // pending SIGTERM is delivered, and the child resets handlers before unblocking.
         unsafe {
             let mut set: libc::sigset_t = core::mem::zeroed();
             let mut prev: libc::sigset_t = core::mem::zeroed();
-            libc::sigemptyset(&raw mut set);
-            libc::sigaddset(&raw mut set, libc::SIGTERM);
-            libc::sigprocmask(libc::SIG_BLOCK, &raw const set, &raw mut prev);
-            Self { prev }
+            if libc::sigemptyset(&raw mut set) != 0 {
+                return Err(Error::os_error(
+                    std::io::Error::last_os_error(),
+                    "sigemptyset failed while blocking SIGTERM",
+                ));
+            }
+            if libc::sigaddset(&raw mut set, libc::SIGTERM) != 0 {
+                return Err(Error::os_error(
+                    std::io::Error::last_os_error(),
+                    "sigaddset(SIGTERM) failed while blocking SIGTERM",
+                ));
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &raw const set, &raw mut prev) != 0 {
+                return Err(Error::os_error(
+                    std::io::Error::last_os_error(),
+                    "sigprocmask(SIG_BLOCK, SIGTERM) failed",
+                ));
+            }
+            Ok(Self { prev })
         }
     }
 }
@@ -710,11 +762,17 @@ impl SigTermBlockGuard {
 impl Drop for SigTermBlockGuard {
     fn drop(&mut self) {
         // SAFETY: Restores the previous signal mask saved in `Self::block`.
-        unsafe {
+        if unsafe {
             libc::sigprocmask(
                 libc::SIG_SETMASK,
                 &raw const self.prev,
                 core::ptr::null_mut(),
+            )
+        } != 0
+        {
+            log::warn!(
+                "Failed to restore SIGTERM mask: {}",
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -731,7 +789,7 @@ where
     SP: ShMemProvider,
 {
     #[cfg(unix)]
-    install_respawn_supervisor_handlers();
+    install_respawn_supervisor_handlers()?;
 
     let mut ctr: u64 = 0;
     loop {
@@ -744,13 +802,17 @@ where
         let child_exit = match spawn_mode {
             #[cfg(unix)]
             SpawnMode::Fork => {
-                let sigterm_guard = SigTermBlockGuard::block();
+                let sigterm_guard = SigTermBlockGuard::block()?;
                 if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                     return Err(Error::shutting_down());
                 }
                 backend.pre_fork()?;
                 if let Err(err) = shmem_provider.pre_fork() {
-                    let _ = backend.post_fork(false);
+                    if let Err(post_err) = backend.post_fork(false) {
+                        log::warn!(
+                            "Failed to run backend post_fork after shmem pre_fork error: {post_err}"
+                        );
+                    }
                     return Err(err);
                 }
                 // SAFETY: `pre_fork`/`post_fork` synchronize backend and shared-memory state
@@ -758,8 +820,16 @@ where
                 let fork_res = match unsafe { fork() } {
                     Ok(res) => res,
                     Err(err) => {
-                        let _ = backend.post_fork(false);
-                        let _ = shmem_provider.post_fork(false);
+                        if let Err(post_err) = backend.post_fork(false) {
+                            log::warn!(
+                                "Failed to run backend post_fork after fork error: {post_err}"
+                            );
+                        }
+                        if let Err(post_err) = shmem_provider.post_fork(false) {
+                            log::warn!(
+                                "Failed to run shmem post_fork after fork error: {post_err}"
+                            );
+                        }
                         return Err(err);
                     }
                 };
@@ -772,10 +842,10 @@ where
                         let exit = wait_child_pid(handle.pid);
                         backend_post?;
                         shmem_post?;
-                        exit
+                        exit?
                     }
                     ForkResult::Child => {
-                        reset_child_signal_handlers();
+                        reset_child_signal_handlers()?;
                         drop(sigterm_guard);
                         if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                             // SAFETY: Supervisor already received SIGTERM before fork completed.
@@ -794,7 +864,7 @@ where
                 #[cfg(unix)]
                 let sigterm_guard = {
                     use std::os::unix::process::CommandExt;
-                    let guard = SigTermBlockGuard::block();
+                    let guard = SigTermBlockGuard::block()?;
                     if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                         return Err(Error::shutting_down());
                     }
@@ -802,16 +872,22 @@ where
                     // supervisor `SIGTERM`, or blocked `SIGTERM` mask across `exec`.
                     unsafe {
                         cmd.pre_exec(|| {
-                            libc::signal(libc::SIGINT, libc::SIG_DFL);
-                            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR
+                                || libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
                             let mut set: libc::sigset_t = core::mem::zeroed();
-                            libc::sigemptyset(&raw mut set);
-                            libc::sigaddset(&raw mut set, libc::SIGTERM);
-                            libc::sigprocmask(
-                                libc::SIG_UNBLOCK,
-                                &raw const set,
-                                core::ptr::null_mut(),
-                            );
+                            if libc::sigemptyset(&raw mut set) != 0
+                                || libc::sigaddset(&raw mut set, libc::SIGTERM) != 0
+                                || libc::sigprocmask(
+                                    libc::SIG_UNBLOCK,
+                                    &raw const set,
+                                    core::ptr::null_mut(),
+                                ) != 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
                             Ok(())
                         });
                     }
@@ -819,7 +895,14 @@ where
                 };
                 let mut child = cmd.spawn()?;
                 #[cfg(unix)]
-                let _active = ActiveChildGuard::track(i32::try_from(child.id()).unwrap_or(0));
+                let child_pid = libc::pid_t::try_from(child.id()).map_err(|err| {
+                    Error::illegal_state(format!(
+                        "Spawned child PID {} out of range: {err}",
+                        child.id()
+                    ))
+                })?;
+                #[cfg(unix)]
+                let _active = ActiveChildGuard::track(child_pid);
                 #[cfg(unix)]
                 drop(sigterm_guard);
                 ChildExit::from_exit_status(child.wait()?)
