@@ -380,6 +380,20 @@ pub trait MapObserver:
     fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
         None
     }
+
+    /// Copy this observer's contents into `out`, replacing any existing elements while reusing
+    /// `out`'s allocation when possible.
+    ///
+    /// After returning, `out` must have the exact same elements and length as [`Self::to_vec`].
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        if let Some(slice) = self.as_slice_if_contiguous() {
+            out.clear();
+            out.extend_from_slice(slice);
+        } else {
+            *out = self.to_vec();
+        }
+    }
 }
 
 /// The "real" length of the underlying map could change at any point in time.

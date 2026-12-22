@@ -157,6 +157,11 @@ where
     fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
         self.base.as_slice_if_contiguous()
     }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
+    }
 }
 
 impl<M, const N: usize> ConstLenMapObserver<N> for HitcountsMapObserver<M>
@@ -386,6 +391,11 @@ where
     fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
         self.base.as_slice_if_contiguous()
     }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
+    }
 }
 
 impl<M> Truncate for HitcountsIterableMapObserver<M>
@@ -447,7 +457,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNT_CLASS_LOOKUP, classify_counts};
+    use alloc::{vec, vec::Vec};
+
+    use super::{
+        COUNT_CLASS_LOOKUP, HitcountsIterableMapObserver, HitcountsMapObserver, classify_counts,
+    };
+    use crate::{
+        executors::ExitKind,
+        observers::{MapObserver, MultiMapObserver, Observer, StdMapObserver},
+    };
 
     #[test]
     fn test_classify_counts_unaligned_and_odd_lengths() {
@@ -504,5 +522,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_hitcounts_observers_forwarding_and_iterable_post_exec() {
+        let std_obs = StdMapObserver::owned("std", vec![0u8, 1, 2, 3, 4, 255]);
+        let hc = HitcountsMapObserver::new(std_obs);
+        assert_eq!(
+            hc.as_slice_if_contiguous(),
+            Some(&[0u8, 1, 2, 3, 4, 255][..])
+        );
+        let mut buf = Vec::with_capacity(32);
+        let ptr = buf.as_ptr();
+        hc.copy_into_vec(&mut buf);
+        assert_eq!(buf, vec![0, 1, 2, 3, 4, 255]);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        let std_obs = StdMapObserver::owned("std_iter", vec![0u8, 1, 2, 3]);
+        let hc_iter_contig = HitcountsIterableMapObserver::new(std_obs);
+        assert_eq!(
+            hc_iter_contig.as_slice_if_contiguous(),
+            Some(&[0u8, 1, 2, 3][..])
+        );
+
+        let multi = MultiMapObserver::owned("multi", vec![vec![0u8, 1, 2], vec![3, 4, 127, 255]]);
+        let mut hc_iter = HitcountsIterableMapObserver::new(multi);
+        assert_eq!(hc_iter.as_slice_if_contiguous(), None);
+        hc_iter.post_exec(&mut (), &(), &ExitKind::Ok).unwrap();
+        hc_iter.copy_into_vec(&mut buf);
+        assert_eq!(buf, vec![0, 1, 2, 4, 8, 64, 128]);
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }
