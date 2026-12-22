@@ -295,9 +295,7 @@ mod observers {
             }
             let initial = self.initial();
             for map in unsafe { &mut *counters_maps_ptr_mut() } {
-                for x in &mut **map {
-                    *x = initial;
-                }
+                map.fill(initial);
             }
             Ok(())
         }
@@ -307,11 +305,20 @@ mod observers {
         }
 
         fn to_vec(&self) -> Vec<Self::Entry> {
+            if !self.active {
+                return Vec::new();
+            }
             let cnt = self.usable_count();
             let mut res = Vec::with_capacity(cnt);
-            for i in 0..cnt {
-                res.push(self.get(i));
+            for map in unsafe { &*counters_maps_ptr() } {
+                let rem = cnt - res.len();
+                if rem == 0 {
+                    break;
+                }
+                let take = map.len().min(rem);
+                res.extend_from_slice(&map[..take]);
             }
+            debug_assert_eq!(res.len(), cnt);
             res
         }
 
@@ -458,20 +465,123 @@ mod observers {
     }
 
     impl<OTA, OTB, I, S> DifferentialObserver<OTA, OTB, I, S> for CountersMultiMapObserver<true> {}
+
+    #[cfg(test)]
+    mod observer_tests {
+        use alloc::{borrow::Cow, vec, vec::Vec};
+
+        use libafl::observers::MapObserver;
+        use meminterval::IntervalTree;
+
+        use super::CountersMultiMapObserver;
+        use crate::sancov_8bit::{
+            counters_maps_ptr,
+            tests::{CountersRangeGuard, lock_counters_maps},
+        };
+
+        #[test]
+        fn observer_to_vec_and_reset_map() {
+            let _lock = lock_counters_maps();
+            let mut buf1 = [0x11u8, 0x22, 0x33];
+            let mut buf2 = [0x44u8, 0x55, 0x66, 0x77];
+            let mut buf3 = [0x88u8, 0x99];
+            let (len1, len2, len3) = (buf1.len(), buf2.len(), buf3.len());
+
+            // # Safety
+            // `_lock` serializes `COUNTERS_MAPS` access, and each buffer outlives its guard without
+            // being accessed directly until the guard is dropped.
+            let mut expected: Vec<u8> = unsafe { &*counters_maps_ptr() }
+                .iter()
+                .flat_map(|map| map.iter().copied())
+                .collect();
+            let (start1, start2, start3) =
+                (buf1.as_mut_ptr(), buf2.as_mut_ptr(), buf3.as_mut_ptr());
+            let guard1 = unsafe { CountersRangeGuard::register(start1, start1.add(len1)) };
+            let guard2 = unsafe { CountersRangeGuard::register(start2, start2.add(len2)) };
+
+            let inactive = CountersMultiMapObserver::<false> {
+                intervals: IntervalTree::new(),
+                len: len1 + len2,
+                initial: 0,
+                name: Cow::Borrowed("inactive"),
+                active: false,
+            };
+            assert_eq!(inactive.to_vec(), b"");
+
+            let mut obs = unsafe { CountersMultiMapObserver::new("active") };
+            expected.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+            assert_eq!(obs.usable_count(), expected.len());
+            assert_eq!(obs.to_vec(), expected);
+
+            // A later-appended map (e.g. DSO load) must not exceed the `usable_count()` snapshot.
+            let guard3 = unsafe { CountersRangeGuard::register(start3, start3.add(len3)) };
+            assert_eq!(obs.to_vec(), expected);
+
+            obs.reset_map().unwrap();
+            assert_eq!(obs.to_vec(), vec![0u8; expected.len()]);
+
+            drop((obs, guard3, guard2, guard1));
+            assert_eq!(buf1, [0u8; 3]);
+            assert_eq!(buf2, [0u8; 4]);
+            assert_eq!(buf3, [0u8; 2]);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+
     use core::ptr;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
         __sanitizer_cov_8bit_counters_cleanup, __sanitizer_cov_8bit_counters_init,
         counters_maps_ptr, counters_maps_ptr_mut,
     };
 
+    static COUNTERS_MAPS_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(super) fn lock_counters_maps() -> MutexGuard<'static, ()> {
+        COUNTERS_MAPS_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) struct CountersRangeGuard {
+        start: *mut u8,
+        stop: *mut u8,
+    }
+
+    impl CountersRangeGuard {
+        /// # Safety
+        /// `[start, stop)` must stay valid and [`lock_counters_maps`] must be held until drop.
+        pub(super) unsafe fn new(start: *mut u8, stop: *mut u8) -> Self {
+            Self { start, stop }
+        }
+
+        /// # Safety
+        /// Same as [`Self::new`] and [`__sanitizer_cov_8bit_counters_init`].
+        #[cfg(feature = "observers")]
+        pub(super) unsafe fn register(start: *mut u8, stop: *mut u8) -> Self {
+            unsafe {
+                __sanitizer_cov_8bit_counters_init(start, stop);
+                Self::new(start, stop)
+            }
+        }
+    }
+
+    impl Drop for CountersRangeGuard {
+        fn drop(&mut self) {
+            unsafe { __sanitizer_cov_8bit_counters_cleanup(self.start, self.stop) };
+        }
+    }
+
     #[test]
     fn test_sancov_8bit_init_ignores_null_and_empty_ranges() {
         const BUF_LEN: usize = 16;
+        let _lock = lock_counters_maps();
         let mut buf = [0u8; BUF_LEN];
         let base_count = unsafe { (&*counters_maps_ptr()).len() };
 
@@ -483,6 +593,7 @@ mod tests {
 
             let mid = start.add(8);
             let stop = start.add(BUF_LEN);
+            let _guard = CountersRangeGuard::new(start, stop);
             __sanitizer_cov_8bit_counters_init(start, mid);
             __sanitizer_cov_8bit_counters_init(mid, stop);
             assert_eq!((&*counters_maps_ptr()).len(), base_count + 2);

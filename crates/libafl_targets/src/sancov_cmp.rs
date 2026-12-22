@@ -49,7 +49,7 @@ unsafe fn log_strn(
     n: usize,
     result: c_int,
 ) {
-    if result != 0 {
+    if unsafe { crate::CMPLOG_ENABLED != 0 } && result != 0 {
         unsafe {
             crate::cmps::__libafl_targets_cmplog_routines_strn(
                 cmplog_key(called_pc),
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn __sanitizer_weak_hook_memcmp(
     n: usize,
     result: c_int,
 ) {
-    if result != 0 {
+    if unsafe { crate::CMPLOG_ENABLED != 0 } && result != 0 {
         unsafe {
             crate::__libafl_targets_cmplog_routines_len(
                 cmplog_key(called_pc),
@@ -170,10 +170,28 @@ mod tests {
         unsafe {
             let map = CMPLOG_MAP_PTR;
             (*map).reset().unwrap();
-            CMPLOG_ENABLED = 1;
-
             let s1 = c"XXXXXXXX";
             let s2 = c"YYYYYYYY";
+
+            CMPLOG_ENABLED = 0;
+            let pc_disabled = 0x2468usize as *const c_void;
+            __sanitizer_weak_hook_strcmp(pc_disabled, s1.as_ptr(), s2.as_ptr(), -1);
+            __sanitizer_weak_hook_memcmp(
+                pc_disabled,
+                s1.as_ptr().cast(),
+                s2.as_ptr().cast(),
+                8,
+                -1,
+            );
+            assert_eq!((*map).executions_for(cmplog_key(pc_disabled)), 0);
+            // Pass null `cases` to prove the early return runs before reading `cases[0]`;
+            // `cmplog_instructions_checked` also checks `libafl_cmplog_enabled`, so a valid array
+            // would not catch a removed guard.
+            #[cfg(not(feature = "sancov_value_profile"))]
+            super::__sanitizer_cov_trace_switch(0x1234, ptr::null());
+
+            CMPLOG_ENABLED = 1;
+
             let pc_guard = 0x1234usize as *const c_void;
             __sanitizer_weak_hook_strncmp(pc_guard, s1.as_ptr(), s2.as_ptr(), 8, -1);
             __sanitizer_weak_hook_strcmp(pc_guard, s1.as_ptr(), s2.as_ptr(), -1);
