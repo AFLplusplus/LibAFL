@@ -5,7 +5,6 @@ use alloc::{
     sync::Arc,
 };
 use core::{
-    mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::AtomicU32,
     time::Duration,
@@ -22,11 +21,10 @@ use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
 
 use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo};
 use crate::{
-    BrokerId, ExpectedPage, LLMP_B2B_BLOCK_TIME, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_FLAG_FROM_B2B,
-    LLMP_TAG_CLIENT_EXIT, LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream,
-    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, PageRetention,
-    RetentionState, TcpRemoteNewMessage, TcpRequest, TcpResponse, llmp_msg_buf_mut_ptr,
-    recv_tcp_msg, send_tcp_msg,
+    BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_B2B_BLOCK_TIME, LLMP_CFG_INITIAL_MAP_SIZE,
+    LLMP_FLAG_FROM_B2B, LLMP_TAG_CLIENT_EXIT, LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream,
+    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, PageRetention, PageReuse,
+    RetentionState, TcpRemoteNewMessage, TcpRequest, TcpResponse, recv_tcp_msg, send_tcp_msg,
     transport::{ListenerTracker, tcp_bind},
 };
 
@@ -154,18 +152,17 @@ where
         client_id: ClientId,
         shmem_description: &ShMemDescription,
     ) -> Result<(), Error> {
+        // # Safety
+        // `LlmpNewClientInfo` is `#[repr(C)]` with explicit zero-initialized padding and no
+        // uninitialized bytes (verified by its compile-time `size_of` assertion).
         unsafe {
-            let msg = sender
-                .alloc_next(size_of::<LlmpNewClientInfo>())
-                .expect("Could not allocate a new message in shared map.");
-            (*msg).tag = LLMP_TAG_NEW_SHM_CLIENT;
-            llmp_msg_buf_mut_ptr(msg)
-                .cast::<LlmpNewClientInfo>()
-                .write_unaligned(LlmpNewClientInfo {
-                    map_info: LlmpPayloadSharedMapInfo::from_description(*shmem_description),
-                    client_id: client_id.0,
-                });
-            sender.send(msg, true)
+            sender.send_control_struct(
+                LLMP_TAG_NEW_SHM_CLIENT,
+                LlmpNewClientInfo::new(
+                    LlmpPayloadSharedMapInfo::from_description(*shmem_description),
+                    client_id.0,
+                ),
+            )
         }
     }
 
@@ -176,16 +173,16 @@ where
         client_id: u32,
     ) -> Result<(), Error> {
         // # Safety
-        // No user-provided potentially unsafe parameters.
+        // `LlmpClientExitInfo` is `#[repr(C, align(8))]` with explicit zero-initialized padding
+        // and no uninitialized bytes (verified by its compile-time `size_of` assertion).
         unsafe {
-            let msg = sender
-                .alloc_next(size_of::<LlmpClientExitInfo>())
-                .expect("Could not allocate a new message in shared map.");
-            (*msg).tag = LLMP_TAG_CLIENT_EXIT;
-            llmp_msg_buf_mut_ptr(msg)
-                .cast::<LlmpClientExitInfo>()
-                .write_unaligned(LlmpClientExitInfo { client_id });
-            sender.send(msg, true)
+            sender.send_control_struct(
+                LLMP_TAG_CLIENT_EXIT,
+                LlmpClientExitInfo {
+                    client_id,
+                    _pad: [0; 4],
+                },
+            )
         }
     }
 
@@ -466,10 +463,21 @@ where
         let tracker = Arc::clone(&self.listener_tracker);
         let exit_guard = tracker.enter_thread()?;
         let mut listener_provider = self.shmem_provider.clone();
-        let raw_shmem = listener_provider
-            .new_shmem(LLMP_CFG_INITIAL_MAP_SIZE.min(LLMP_TCP_LISTENER_MAP_SIZE))?;
+        let tcp_map_size = LLMP_CFG_INITIAL_MAP_SIZE.min(LLMP_TCP_LISTENER_MAP_SIZE);
+        let raw_shmem = listener_provider.new_shmem(tcp_map_size)?;
+        let tcp_reuse = if raw_shmem.map_size() == tcp_map_size {
+            PageReuse::Recyclable
+        } else {
+            PageReuse::OneShot
+        };
         let llmp_tcp_id = self.reserve_next_client_id();
-        let mut tcp_out_shmem = LlmpSharedMap::new(llmp_tcp_id, raw_shmem);
+        let mut tcp_out_shmem = LlmpSharedMap::new_with_identity(
+            llmp_tcp_id,
+            None,
+            FIRST_PAGE_SEQ,
+            tcp_reuse,
+            raw_shmem,
+        );
         let tcp_out_shmem_description = tcp_out_shmem.description();
         let next_client_id = Arc::clone(&self.next_client_id);
 
