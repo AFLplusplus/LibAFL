@@ -7,7 +7,7 @@ use std::{env, path::PathBuf, process};
 use libafl::state::HasExecutions;
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
-    events::{launcher::Launcher, EventConfig},
+    events::{launcher::Launcher, EventConfig, LlmpEventManager},
     executors::ShadowExecutor,
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -259,17 +259,19 @@ pub fn fuzz() {
     // let mut mgr = SimpleEventManager::new(monitor);
     // run_client(None, mgr, 0);
 
-    // Build and run a Launcher
-    match Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .broker_port(broker_port)
         .configuration(EventConfig::from_build_id())
         .monitor(monitor)
-        .run_client(&mut run_client)
+        .restarting();
+
+    // Build and run a Launcher
+    match Launcher::builder()
         .cores(&cores)
         // .stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

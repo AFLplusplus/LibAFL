@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use libafl::{
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus, Testcase},
-    events::{launcher::Launcher, ClientDescription, EventConfig},
+    events::{launcher::Launcher, ClientDescription, EventConfig, LlmpEventManager},
     feedbacks::{CrashFeedback, MaxMapFeedback},
     inputs::BytesInput,
     monitors::MultiMonitor,
@@ -74,16 +74,18 @@ fn main() {
         Ok(())
     };
 
-    match Launcher::builder()
+    let backend = LlmpEventManager::builder()
         .shmem_provider(shmem_provider)
         .configuration(EventConfig::from_name("default"))
         .monitor(monitor)
-        .run_client(&mut run_client)
-        .cores(&cores)
         .broker_port(broker_port)
+        .restarting();
+
+    match Launcher::builder()
+        .cores(&cores)
         // .stdout_file(Some("/dev/null"))
         .build()
-        .launch()
+        .launch(backend, &mut run_client)
     {
         Ok(()) => (),
         Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

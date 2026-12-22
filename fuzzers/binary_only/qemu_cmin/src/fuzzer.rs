@@ -9,7 +9,7 @@ use std::{env, fmt::Write, io, path::PathBuf, process, ptr::NonNull};
 use clap::{builder::Str, Parser};
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus, NopCorpus},
-    events::{SendExiting, SimpleRestartingEventManager},
+    events::{launcher::SpawnMode, SendExiting, SimpleEventManager},
     executors::ExitKind,
     feedbacks::MaxMapFeedback,
     fuzzer::StdFuzzer,
@@ -205,18 +205,21 @@ pub fn fuzz() -> Result<(), Error> {
     let stack_ptr = qemu.read_reg(Regs::Sp).unwrap();
 
     let monitor = SimpleMonitor::new(|s| log::info!("{s}"));
-    let (state, mut mgr) =
-        match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, false) {
-            Ok(res) => res,
-            Err(err) => match err {
-                Error::ShuttingDown => {
-                    return Ok(());
-                }
-                _ => {
-                    panic!("Failed to setup the restarter: {err}");
-                }
-            },
-        };
+    let (state, mut mgr) = match SimpleEventManager::new(monitor)
+        .restarting_with(shmem_provider.clone())
+        .spawn_mode(SpawnMode::Spawn)
+        .launch()
+    {
+        Ok(res) => res,
+        Err(err) => match err {
+            Error::ShuttingDown => {
+                return Ok(());
+            }
+            _ => {
+                panic!("Failed to setup the restarter: {err}");
+            }
+        },
+    };
 
     let mut feedback = MaxMapFeedback::new(&edges_observer);
 

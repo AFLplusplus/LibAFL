@@ -9,7 +9,7 @@ use std::{
 use libafl::{
     Error, HasScheduler, StdFuzzer,
     corpus::Corpus,
-    events::{SendExiting, SimpleRestartingEventManager},
+    events::{SendExiting, SimpleEventManager, SimpleRestartingEventManager},
     executors::{ExitKind, InProcessExecutor},
     feedback_and_fast, feedback_or_fast,
     feedbacks::{CrashFeedback, MinMapFeedback, TimeoutFeedback},
@@ -21,7 +21,6 @@ use libafl::{
 };
 use libafl_bolts::{
     rands::{Rand, StdRand},
-    shmem::{ShMemProvider, StdShMemProvider},
     tuples::tuple_list,
 };
 use libafl_targets::{OomFeedback, OomObserver, counters_maps_ptr_mut};
@@ -50,8 +49,6 @@ pub fn merge(
     let keep_observer = LibfuzzerKeepFeedback::new();
     let keep = keep_observer.keep();
 
-    let mut shmem_provider = StdShMemProvider::new().unwrap();
-
     #[cfg(unix)]
     let mut stderr = unsafe {
         let new_fd = libc::dup(std::io::stderr().as_raw_fd());
@@ -67,7 +64,7 @@ pub fn merge(
     let (state, mut mgr): (
         Option<StdState<_, _, _, _>>,
         SimpleRestartingEventManager<_, _, StdState<_, _, _, _>, _>,
-    ) = match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, true) {
+    ) = match SimpleEventManager::new(monitor).restarting()?.launch() {
         // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
         Ok(res) => res,
         Err(err) => match err {

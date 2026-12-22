@@ -105,16 +105,18 @@ let mut executor = NyxExecutor::new(&mut helper, tuple_list!(observer)).unwrap()
 Finally, open a `Launcher` as usual to start fuzzing:
 
 ```rust,ignore
-match Launcher::builder()
+let backend = LlmpEventManager::builder()
     .shmem_provider(shmem_provider)
     .configuration(EventConfig::from_name("default"))
     .monitor(monitor)
-    .run_client(&mut run_client)
-    .cores(&cores)
     .broker_port(broker_port)
+    .restarting();
+
+match Launcher::builder()
+    .cores(&cores)
     // .stdout_file(Some("/dev/null"))
     .build()
-    .launch()
+    .launch(backend, &mut run_client)
 {
     Ok(()) => (),
     Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

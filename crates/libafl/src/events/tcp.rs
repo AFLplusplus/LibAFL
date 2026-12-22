@@ -1,21 +1,24 @@
 //! TCP-backed event manager for scalable multi-processed fuzzing
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{marker::PhantomData, net::SocketAddr, num::NonZeroUsize, time::Duration};
+#[cfg(unix)]
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::{marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::{
     env,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
+    thread,
 };
 
+use hashbrown::HashSet;
 #[cfg(feature = "tcp_compression")]
 use libafl_bolts::compress::GzipCompressor;
 use libafl_bolts::{
     ClientId,
-    core_affinity::CoreId,
     shmem::{ShMemProvider, StdShMemProvider},
-    tuples::tuple_list,
 };
+use libafl_core::IP_LOCALHOST;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,35 +27,32 @@ use tokio::{
 };
 
 use super::{AwaitRestartSafe, SendExiting, std_maybe_report_progress, std_report_progress};
-
-/// The env var that tells the client that it is the initial client
-pub const ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = "_AFL_ENV_FUZZER_BROKER_CLIENT_INITIAL";
-/// Deprecated alias for [`ENV_FUZZER_BROKER_CLIENT_INITIAL`].
-#[deprecated(
-    since = "0.16.2",
-    note = "Use ENV_FUZZER_BROKER_CLIENT_INITIAL instead"
-)]
-pub const _ENV_FUZZER_BROKER_CLIENT_INITIAL: &str = ENV_FUZZER_BROKER_CLIENT_INITIAL;
-/// The env var that tells the client that it is a sender
-pub const ENV_FUZZER_SENDER: &str = super::restarting::ENV_FUZZER_SENDER;
-/// Deprecated alias for [`ENV_FUZZER_SENDER`].
-#[deprecated(since = "0.16.2", note = "Use ENV_FUZZER_SENDER instead")]
-pub const _ENV_FUZZER_SENDER: &str = ENV_FUZZER_SENDER;
-
 use crate::{
     Error, HasMetadata,
     events::{
-        BrokerEventResult, Event, EventConfig, EventFirer, EventManagerHooksTuple, EventManagerId,
-        EventReceiver, EventRestarter, EventWithStats, HasEventManagerId, ProgressReporter,
+        BrokerEventResult, DEFAULT_BROKER_PORT, Event, EventConfig, EventFirer,
+        EventManagerHooksTuple, EventManagerId, EventReceiver, EventRestarter, EventWithStats,
+        HasEventManagerId, ProgressReporter, RestartableEventManager, RestartingEventManager,
+        RestartingMgr, Restorable,
+        launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
         std_on_restart,
     },
     inputs::Input,
-    monitors::{Monitor, stats::ClientStatsManager},
+    monitors::{Monitor, NopMonitor, stats::ClientStatsManager},
     state::{
-        HasCorpus, HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported,
-        HasLastReportTime, HasSolutions, MaybeHasClientPerfMonitor, Stoppable,
+        HasCurrentStageId, HasCurrentTestcase, HasExecutions, HasImported, HasLastReportTime,
+        HasSolutions, MaybeHasClientPerfMonitor, Stoppable,
     },
 };
+
+/// Maximum number of connection attempts while waiting for a TCP broker to start listening.
+const TCP_CONNECT_MAX_RETRIES: usize = 200;
+
+/// Delay between TCP broker connection retries.
+const TCP_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Framing length sentinel sent by a client before its 4-byte `ClientId` to signal a clean exit.
+const TCP_CLIENT_EXIT_LEN: u32 = 0;
 
 /// Maximum size, in bytes, we are willing to allocate for a single incoming
 /// framed TCP message. Guards against a peer sending a bogus/huge size
@@ -66,6 +66,16 @@ fn create_nonblocking_listener<A: ToSocketAddrs>(addr: A) -> Result<TcpListener,
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+fn is_tcp_disconnect(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// An TCP-backed event manager for simple multi-processed fuzzing
@@ -86,6 +96,44 @@ where
 }
 
 const UNDEFINED_CLIENT_ID: ClientId = ClientId(0xffffffff);
+
+#[cfg(unix)]
+static TCP_BROKER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn tcp_broker_shutdown_handler(_sig: libc::c_int) {
+    TCP_BROKER_SHUTDOWN.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_tcp_broker_shutdown_handlers() -> Result<(), Error> {
+    TCP_BROKER_SHUTDOWN.store(false, Ordering::Release);
+    // SAFETY: Installs an async-signal-safe handler that only sets an AtomicBool.
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = tcp_broker_shutdown_handler as *const () as usize;
+        if libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigemptyset failed in TCP broker",
+            ));
+        }
+        sa.sa_flags = libc::SA_RESTART;
+        if libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut()) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigaction(SIGINT) failed in TCP broker",
+            ));
+        }
+        if libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut()) != 0 {
+            return Err(Error::os_error(
+                io::Error::last_os_error(),
+                "sigaction(SIGTERM) failed in TCP broker",
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl<I, MT> TcpEventBroker<I, MT>
 where
@@ -121,6 +169,9 @@ where
     #[tokio::main(flavor = "current_thread")]
     #[expect(clippy::too_many_lines)]
     pub async fn broker_loop(&mut self) -> Result<(), Error> {
+        #[cfg(unix)]
+        install_tcp_broker_shutdown_handlers()?;
+
         let (tx_bc, rx) = broadcast::channel(65536);
         let (tx, mut rx_mpsc) = mpsc::channel(65536);
 
@@ -133,13 +184,18 @@ where
         let listener = tokio::net::TcpListener::from_std(listener)?;
 
         let tokio_broker = spawn(async move {
-            let mut recv_handles: Vec<JoinHandle<_>> = vec![];
-            let mut receivers: Vec<Arc<tokio::sync::Mutex<broadcast::Receiver<_>>>> = vec![];
+            struct BrokerClient {
+                recv: JoinHandle<()>,
+                rx: Arc<tokio::sync::Mutex<broadcast::Receiver<Vec<u8>>>>,
+                send: JoinHandle<()>,
+            }
+
+            let mut clients: Vec<BrokerClient> = vec![];
 
             loop {
                 let mut reached_max = false;
                 if let Some(max_clients) = exit_cleanly_after
-                    && max_clients.get() <= recv_handles.len()
+                    && max_clients.get() <= clients.len()
                 {
                     // we waited for all the clients we wanted to see attached. Now wait for them to close their tcp connections.
                     reached_max = true;
@@ -157,10 +213,10 @@ where
 
                 // Protocol: the new client communicate its old ClientId or -1 if new
                 let mut this_client_id = [0; 4];
-                if read.read_exact(&mut this_client_id).await.is_err() {
+                if let Err(err) = read.read_exact(&mut this_client_id).await {
                     // The peer disconnected before sending its client id - ignore and
                     // keep accepting other connections instead of tearing down the broker.
-                    log::info!("Client disconnected before sending its client id");
+                    log::info!("Client disconnected before sending its client id: {err}");
                     continue;
                 }
                 let this_client_id = ClientId(u32::from_le_bytes(this_client_id));
@@ -170,8 +226,23 @@ where
                         (UNDEFINED_CLIENT_ID, false) // Dumb id
                     } else {
                         // ClientIds for this broker start at 0.
-                        (ClientId(recv_handles.len().try_into().unwrap()), false)
+                        match u32::try_from(clients.len()) {
+                            Ok(id) if ClientId(id) != UNDEFINED_CLIENT_ID => (ClientId(id), false),
+                            _ => {
+                                log::error!(
+                                    "Rejecting TCP client: ClientId space exhausted ({} clients)",
+                                    clients.len()
+                                );
+                                continue;
+                            }
+                        }
                     }
+                } else if (this_client_id.0 as usize) >= clients.len() {
+                    log::warn!("Rejecting unknown returning TCP client id {this_client_id:?}");
+                    if let Err(err) = write.write_all(&UNDEFINED_CLIENT_ID.0.to_le_bytes()).await {
+                        log::warn!("Failed to reject unknown TCP client {this_client_id:?}: {err}");
+                    }
+                    continue;
                 } else {
                     (this_client_id, true)
                 };
@@ -201,9 +272,25 @@ where
                             return;
                         }
 
-                        let len = u32::from_le_bytes(len_buf);
+                        let raw_len = u32::from_le_bytes(len_buf);
+                        if raw_len == TCP_CLIENT_EXIT_LEN {
+                            let mut buf = vec![0; 4];
+                            match read.read_exact(&mut buf).await {
+                                Ok(_) => {
+                                    if let Err(err) = tx_inner.send(buf).await {
+                                        log::warn!(
+                                            "Failed to forward TCP client exit frame: {err}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!("Failed to read TCP client exit frame: {err}");
+                                }
+                            }
+                            return;
+                        }
                         // we forward the sender id as well, so we add 4 bytes to the message length
-                        let Some(len) = len.checked_add(4) else {
+                        let Some(len) = raw_len.checked_add(4) else {
                             log::error!("TCP message length overflow");
                             return;
                         };
@@ -230,91 +317,143 @@ where
                         }
 
                         log::debug!("TCP Manager - len: {len:?} - {buf:?}");
-                        tx_inner.send(buf).await.expect("Could not send");
+                        if tx_inner.send(buf).await.is_err() {
+                            return;
+                        }
                     }
                 };
 
                 let client_idx = this_client_id.0 as usize;
 
-                // Keep all handles around.
-                if is_old {
-                    recv_handles[client_idx].abort();
-                    recv_handles[client_idx] = spawn(handle);
+                // Abort and drain stale tasks before spawning replacements on reconnect so a
+                // pre-crash task cannot consume broadcasts intended for the restarted client.
+                let rx_inner = if is_old {
+                    let client = &mut clients[client_idx];
+                    client.recv.abort();
+                    client.send.abort();
+                    if let Err(err) = (&mut client.recv).await
+                        && !err.is_cancelled()
+                    {
+                        log::warn!("TCP client {this_client_id:?} recv task failed: {err}");
+                    }
+                    if let Err(err) = (&mut client.send).await
+                        && !err.is_cancelled()
+                    {
+                        log::warn!("TCP client {this_client_id:?} send task failed: {err}");
+                    }
+                    Arc::clone(&client.rx)
                 } else {
-                    recv_handles.push(spawn(handle));
-                    // Get old messages only if new
-                    let rx_inner = Arc::new(tokio::sync::Mutex::new(rx.resubscribe()));
-                    receivers.push(rx_inner.clone());
-                }
+                    Arc::new(tokio::sync::Mutex::new(rx.resubscribe()))
+                };
 
-                let rx_inner = receivers[client_idx].clone();
+                let recv_handle = spawn(handle);
+                let send_handle = spawn({
+                    let rx_inner = Arc::clone(&rx_inner);
+                    async move {
+                        // In a loop, read data from the socket and write the data back.
+                        loop {
+                            let buf: Vec<u8> = match rx_inner.lock().await.recv().await {
+                                Ok(buf) => buf,
+                                Err(RecvError::Lagged(num)) => {
+                                    log::error!("Receiver lagged, skipping {num} messages");
+                                    continue;
+                                }
+                                Err(RecvError::Closed) => return,
+                            };
 
-                // The forwarding end. No need to keep a handle to this (TODO: unless they don't quit/get stuck?)
-                spawn(async move {
-                    // In a loop, read data from the socket and write the data back.
-                    loop {
-                        let buf: Vec<u8> = match rx_inner.lock().await.recv().await {
-                            Ok(buf) => buf,
-                            Err(RecvError::Lagged(num)) => {
-                                log::error!("Receiver lagged, skipping {num} messages");
+                            log::debug!("TCP Manager - {buf:?}");
+
+                            if buf.len() <= 4 {
+                                log::warn!(
+                                    "We got no contents (or only the length) in a broadcast"
+                                );
                                 continue;
                             }
-                            _ => panic!("Could not receive"),
-                        };
 
-                        log::debug!("TCP Manager - {buf:?}");
-
-                        if buf.len() <= 4 {
-                            log::warn!("We got no contents (or only the length) in a broadcast");
-                            continue;
-                        }
-
-                        if buf[..4] == this_client_id_bytes {
-                            log::debug!(
-                                "TCP Manager - Not forwarding message from this very client ({this_client_id:?})."
+                            if buf[..4] == this_client_id_bytes {
+                                log::debug!(
+                                    "TCP Manager - Not forwarding message from this very client ({this_client_id:?})."
+                                );
+                                continue;
+                            }
+                            log::info!(
+                                "TCP Manager - Forwarding message from {this_client_id:?} (buf starts with {:?})",
+                                &buf[..4]
                             );
-                            continue;
-                        }
-                        log::info!(
-                            "TCP Manager - Forwarding message from {this_client_id:?} (buf starts with {:?})",
-                            &buf[..4]
-                        );
 
-                        // subtract 4 since the client_id isn't part of the actual message.
-                        let len = u32::try_from(buf.len() - 4).unwrap();
-                        let len_buf: [u8; 4] = len.to_le_bytes();
+                            // subtract 4 since the client_id isn't part of the actual message.
+                            let Ok(len) = u32::try_from(buf.len() - 4) else {
+                                log::error!("TCP broadcast payload length overflow");
+                                continue;
+                            };
+                            let len_buf: [u8; 4] = len.to_le_bytes();
 
-                        // Write message length
-                        if write.write_all(&len_buf).await.is_err() {
-                            // The socket is closed, the client is restarting
-                            log::info!("Socket closed, client restarting");
-                            return;
-                        }
-                        // Write the rest
-                        if write.write_all(&buf).await.is_err() {
-                            // The socket is closed, the client is restarting
-                            log::info!("Socket closed, client restarting");
-                            return;
+                            // Write message length
+                            if write.write_all(&len_buf).await.is_err() {
+                                // The socket is closed, the client is restarting
+                                log::info!("Socket closed, client restarting");
+                                return;
+                            }
+                            // Write the rest
+                            if write.write_all(&buf).await.is_err() {
+                                // The socket is closed, the client is restarting
+                                log::info!("Socket closed, client restarting");
+                                return;
+                            }
                         }
                     }
                 });
+                if is_old {
+                    clients[client_idx].recv = recv_handle;
+                    clients[client_idx].send = send_handle;
+                } else {
+                    clients.push(BrokerClient {
+                        recv: recv_handle,
+                        rx: rx_inner,
+                        send: send_handle,
+                    });
+                }
             }
-
-            /*log::info!("Joining handles..");
-            // wait for all clients to exit/error out
-            for recv_handle in recv_handles {
-                drop(recv_handle.await);
-            }*/
         });
 
+        let mut exited_clients = HashSet::new();
         loop {
-            let buf = rx_mpsc.recv().await.expect("Could not receive");
+            #[cfg(unix)]
+            if TCP_BROKER_SHUTDOWN.load(Ordering::Acquire) {
+                tokio_broker.abort();
+                break;
+            }
+
+            let buf = match tokio::time::timeout(Duration::from_millis(50), rx_mpsc.recv()).await {
+                Ok(Some(buf)) => buf,
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    if tokio_broker.is_finished() {
+                        tokio_broker.await.map_err(|err| {
+                            Error::unknown(format!("TCP broker task failed: {err}"))
+                        })?;
+                        break;
+                    }
+                    continue;
+                }
+            };
 
             // read client ID.
             let mut client_id_buf = [0_u8; 4];
             client_id_buf.copy_from_slice(&buf[..4]);
 
             let client_id = ClientId(u32::from_le_bytes(client_id_buf));
+
+            if buf.len() == 4 {
+                exited_clients.insert(client_id);
+                if let Some(max_clients) = exit_cleanly_after
+                    && exited_clients.len() >= max_clients.get()
+                {
+                    tokio_broker.abort();
+                    break;
+                }
+                continue;
+            }
 
             // cut off the ID.
             let event_bytes = &buf[4..];
@@ -330,13 +469,17 @@ where
                 event,
             )? {
                 BrokerEventResult::Forward => {
-                    tx_bc.send(buf).expect("Could not send");
+                    if let Err(err) = tx_bc.send(buf) {
+                        log::debug!("No active TCP receivers for broadcast event: {err}");
+                    }
                 }
                 BrokerEventResult::Handled => (),
             }
 
             if tokio_broker.is_finished() {
-                tokio_broker.await.unwrap();
+                tokio_broker
+                    .await
+                    .map_err(|err| Error::unknown(format!("TCP broker task failed: {err}")))?;
                 break;
             }
         }
@@ -470,92 +613,158 @@ pub struct TcpEventManager<EMH, I, S> {
     /// A node will not re-use the observer values sent over TCP
     /// from nodes with other configurations.
     configuration: EventConfig,
-    /// If the state should be saved on restart
-    save_state: bool,
+    /// Tracks whether this client already sent its clean-exit frame to the broker.
+    exited: bool,
     phantom: PhantomData<(I, S)>,
 }
 
-impl<I, S> TcpEventManager<(), I, S> {
-    /// Create a builder for [`TcpEventManager`]
+impl TcpEventManager<(), (), ()> {
+    /// Create a builder for [`TcpEventManager`].
     #[must_use]
-    pub fn builder() -> TcpEventManagerBuilder<(), I, S> {
+    pub fn builder() -> TcpEventManagerBuilder {
         TcpEventManagerBuilder::new()
     }
 }
 
-/// Builder for `TcpEventManager`
+/// Builder for [`TcpEventManager`].
+///
+/// Call [`Self::build_on_port`] / [`Self::build_from_client`] directly, or pass the builder to
+/// [`crate::events::Launcher::launch`] (optionally wrapped via [`Self::restarting`]).
 #[derive(Debug, Copy, Clone)]
-pub struct TcpEventManagerBuilder<EMH, I, S> {
+pub struct TcpEventManagerBuilder<EMH = (), MT = NopMonitor> {
     throttle: Option<Duration>,
     hooks: EMH,
-    save_state: bool,
-    phantom: PhantomData<(I, S)>,
+    configuration: EventConfig,
+    monitor: Option<MT>,
+    broker_port: u16,
+    spawn_broker: bool,
+    exit_cleanly_after: Option<NonZeroUsize>,
 }
 
-impl<I, S> Default for TcpEventManagerBuilder<(), I, S> {
+impl Default for TcpEventManagerBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<I, S> TcpEventManagerBuilder<(), I, S> {
-    /// Set the constructor
+impl TcpEventManagerBuilder {
+    /// Create a new [`TcpEventManagerBuilder`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             throttle: None,
             hooks: (),
-            save_state: false,
-            phantom: PhantomData,
-        }
-    }
-
-    /// Set the hooks
-    #[must_use]
-    pub fn hooks<EMH>(self, hooks: EMH) -> TcpEventManagerBuilder<EMH, I, S> {
-        TcpEventManagerBuilder {
-            throttle: self.throttle,
-            hooks,
-            save_state: self.save_state,
-            phantom: PhantomData,
+            configuration: EventConfig::AlwaysUnique,
+            monitor: None,
+            broker_port: DEFAULT_BROKER_PORT,
+            spawn_broker: true,
+            exit_cleanly_after: None,
         }
     }
 }
 
-impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
-    /// Set the throttle
+impl<EMH, MT> TcpEventManagerBuilder<EMH, MT> {
+    /// Attach event manager hooks to each built client.
     #[must_use]
-    pub fn throttle(mut self, throttle: Duration) -> Self {
+    pub fn hooks<NewEMH>(self, hooks: NewEMH) -> TcpEventManagerBuilder<NewEMH, MT> {
+        TcpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks,
+            configuration: self.configuration,
+            monitor: self.monitor,
+            broker_port: self.broker_port,
+            spawn_broker: self.spawn_broker,
+            exit_cleanly_after: self.exit_cleanly_after,
+        }
+    }
+
+    /// Set the monitor used when this builder spawns a broker.
+    #[must_use]
+    pub fn monitor<NewMT>(self, monitor: NewMT) -> TcpEventManagerBuilder<EMH, NewMT> {
+        TcpEventManagerBuilder {
+            throttle: self.throttle,
+            hooks: self.hooks,
+            configuration: self.configuration,
+            monitor: Some(monitor),
+            broker_port: self.broker_port,
+            spawn_broker: self.spawn_broker,
+            exit_cleanly_after: self.exit_cleanly_after,
+        }
+    }
+
+    /// Set the fuzzer configuration tag used to match compatible nodes.
+    #[must_use]
+    pub const fn configuration(mut self, configuration: EventConfig) -> Self {
+        self.configuration = configuration;
+        self
+    }
+
+    /// Set the TCP port on which the broker listens.
+    #[must_use]
+    pub const fn broker_port(mut self, broker_port: u16) -> Self {
+        self.broker_port = broker_port;
+        self
+    }
+
+    /// Set whether this builder spawns a broker when launched.
+    #[must_use]
+    pub const fn spawn_broker(mut self, spawn_broker: bool) -> Self {
+        self.spawn_broker = spawn_broker;
+        self
+    }
+
+    /// Set an optional client count after which a standalone broker exits cleanly.
+    #[must_use]
+    pub const fn exit_cleanly_after(mut self, count: Option<NonZeroUsize>) -> Self {
+        self.exit_cleanly_after = count;
+        self
+    }
+
+    /// Set the minimum interval between outgoing events.
+    #[must_use]
+    pub const fn throttle(mut self, throttle: Duration) -> Self {
         self.throttle = Some(throttle);
         self
     }
 
-    /// Set if the state must be saved on restart
-    #[must_use]
-    pub fn save_state(mut self, save_state: bool) -> Self {
-        self.save_state = save_state;
-        self
+    /// Wrap this builder in a [`RestartingMgr`] backed by a fresh [`StdShMemProvider`].
+    pub fn restarting(self) -> Result<RestartingMgr<Self, StdShMemProvider>, Error> {
+        Ok(self.restarting_with(StdShMemProvider::new()?))
     }
 
-    /// Create a manager from a raw TCP client with hooks
-    pub fn build_from_client<A: ToSocketAddrs>(
+    /// Wrap this builder in a [`RestartingMgr`] using `shmem_provider` for state snapshots.
+    #[must_use]
+    pub fn restarting_with<SP>(self, shmem_provider: SP) -> RestartingMgr<Self, SP> {
+        RestartingMgr::builder()
+            .inner(self)
+            .shmem_provider(shmem_provider)
+            .build()
+    }
+
+    /// Create a manager connected to `addr` with the given `client_id`, using this builder's
+    /// hooks, configuration, and throttle.
+    pub fn build_from_client<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         client_id: ClientId,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        let mut tcp = TcpStream::connect(addr)?;
+        let mut tcp = connect_with_retry(addr)?;
 
+        let map_disconnect = |e: io::Error| {
+            if is_tcp_disconnect(&e) {
+                Error::shutting_down()
+            } else {
+                Error::from(e)
+            }
+        };
         let mut our_client_id_buf = client_id.0.to_le_bytes();
-        tcp.write_all(&our_client_id_buf)
-            .expect("Cannot write to the broker");
-
+        tcp.write_all(&our_client_id_buf).map_err(map_disconnect)?;
         tcp.read_exact(&mut our_client_id_buf)
-            .expect("Cannot read from the broker");
+            .map_err(map_disconnect)?;
         let client_id = ClientId(u32::from_le_bytes(our_client_id_buf));
 
-        if client_id.0 == 0xffffffff {
-            log::error!("Client ID is UNDEFINED in build_from_client!");
+        if client_id == UNDEFINED_CLIENT_ID {
+            return Err(Error::shutting_down());
         }
 
         let mgr = TcpEventManager {
@@ -566,39 +775,31 @@ impl<EMH, I, S> TcpEventManagerBuilder<EMH, I, S> {
             client_id,
             #[cfg(feature = "tcp_compression")]
             compressor: GzipCompressor::new(),
-            configuration,
-            save_state: self.save_state,
+            configuration: self.configuration,
+            exited: false,
             phantom: PhantomData,
         };
 
         Ok(mgr)
     }
 
-    /// Create an TCP event manager on a port specifying the client id with hooks
-    ///
-    /// If the port is not yet bound, it will act as a broker; otherwise, it
-    /// will act as a client.
-    pub fn build_on_port(
+    /// Create a TCP event manager connected to localhost on the configured `broker_port`.
+    pub fn build_on_port<I, S>(
         self,
-        port: u16,
         client_id: ClientId,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
-        Self::build_from_client(self, &("127.0.0.1", port), client_id, configuration)
+        let port = self.broker_port;
+        self.build_from_client(&(IP_LOCALHOST, port), client_id)
     }
 
-    /// Create an TCP event manager on a port specifying the client id from env with hooks
-    ///
-    /// If the port is not yet bound, it will act as a broker; otherwise, it
-    /// will act as a client.
-    pub fn build_existing_from_env<A: ToSocketAddrs>(
+    /// Create a TCP event manager reading its previous `ClientId` from `env_name`.
+    pub fn build_existing_client_from_env<A: ToSocketAddrs, I, S>(
         self,
         addr: &A,
         env_name: &str,
-        configuration: EventConfig,
     ) -> Result<TcpEventManager<EMH, I, S>, Error> {
         let this_id = ClientId(str::parse::<u32>(&env::var(env_name)?)?);
-        Self::build_from_client(self, addr, this_id, configuration)
+        self.build_from_client(addr, this_id)
     }
 }
 
@@ -617,7 +818,6 @@ impl<EMH, I, S> core::fmt::Debug for TcpEventManager<EMH, I, S> {
 }
 
 impl<EMH, I, S> Drop for TcpEventManager<EMH, I, S> {
-    /// TCP clients will have to wait until their pages are mapped by somebody.
     fn drop(&mut self) {
         self.await_restart_safe();
     }
@@ -639,19 +839,17 @@ where
     }
 }
 
-impl<EMH, I, S, SP> crate::events::Restorable<S, SP> for TcpEventManager<EMH, I, S>
-where
-    EMH: EventManagerHooksTuple<I, S>,
-    S: HasExecutions + HasCurrentStageId + Serialize,
-    SP: ShMemProvider,
-{
-    type RestartState = Option<ClientId>;
+impl<EMH, I, S> Restorable for TcpEventManager<EMH, I, S> {
+    type RestartState = ClientId;
 
-    fn on_restart(&mut self, _state: &mut S) -> Result<(bool, Self::RestartState), Error> {
-        let should_save = self.save_state;
-        let inner_state = Some(self.client_id);
+    fn restart_state(&mut self) -> Result<Self::RestartState, Error> {
+        Ok(self.client_id)
+    }
 
-        Ok((should_save, inner_state))
+    fn initial_oom_restart_state(&mut self) -> Result<Option<Self::RestartState>, Error> {
+        // `ClientId` is immutable for the lifetime of the client, so seed it once at startup
+        // without re-serializing on every `fire()`.
+        Ok(Some(self.client_id))
     }
 }
 
@@ -660,20 +858,64 @@ impl<EMH, I, S> TcpEventManager<EMH, I, S> {
     /// The other side may free up all allocated memory.
     /// We are no longer allowed to send anything afterwards.
     pub fn send_exiting(&mut self) -> Result<(), Error> {
+        if self.exited {
+            return Ok(());
+        }
+        self.exited = true;
+        self.tcp.write_all(&TCP_CLIENT_EXIT_LEN.to_le_bytes())?;
+        self.tcp.write_all(&self.client_id.0.to_le_bytes())?;
+        self.tcp.flush()?;
         Ok(())
     }
 
-    /// Restore the state from the restart state
-    pub fn on_restore(
-        &mut self,
-        _state: &mut S,
-        restart_state: &Option<ClientId>,
-    ) -> Result<(), Error> {
-        // TODO: Don't ignore state
-        if let Some(client_id) = restart_state {
-            self.client_id = *client_id;
+    /// Probes the socket for the next 4-byte little-endian frame length without leaving the
+    /// socket in non-blocking mode or losing a partially delivered header.
+    fn try_read_frame_len(&mut self) -> Result<Option<u32>, Error> {
+        let mut len_buf = [0_u8; 4];
+        self.tcp.set_nonblocking(true)?;
+        let first = loop {
+            match self.tcp.read(&mut len_buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                res => break res,
+            }
+        };
+        let restore = self.tcp.set_nonblocking(false);
+        let log_restore_err = |res: io::Result<()>| {
+            if let Err(restore_err) = res {
+                log::warn!("Failed to restore TCP blocking mode: {restore_err}");
+            }
+        };
+        match first {
+            Ok(0) => {
+                log_restore_err(restore);
+                Err(Error::shutting_down())
+            }
+            Ok(n) => {
+                restore?;
+                if n < len_buf.len() {
+                    self.tcp.read_exact(&mut len_buf[n..]).map_err(|e| {
+                        if is_tcp_disconnect(&e) {
+                            Error::shutting_down()
+                        } else {
+                            Error::from(e)
+                        }
+                    })?;
+                }
+                Ok(Some(u32::from_le_bytes(len_buf)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                restore?;
+                Ok(None)
+            }
+            Err(e) if is_tcp_disconnect(&e) => {
+                log_restore_err(restore);
+                Err(Error::shutting_down())
+            }
+            Err(e) => {
+                log_restore_err(restore);
+                Err(Error::from(e))
+            }
         }
-        Ok(())
     }
 }
 
@@ -699,10 +941,21 @@ where
         #[cfg(feature = "tcp_compression")]
         let serialized = self.compressor.compress(&serialized);
 
+        let map_disconnect = |e: io::Error| {
+            if is_tcp_disconnect(&e) {
+                Error::shutting_down()
+            } else {
+                Error::from(e)
+            }
+        };
         let size = u32::try_from(serialized.len())?;
-        self.tcp.write_all(&size.to_le_bytes())?;
-        self.tcp.write_all(&self.client_id.0.to_le_bytes())?;
-        self.tcp.write_all(&serialized)?;
+        self.tcp
+            .write_all(&size.to_le_bytes())
+            .map_err(map_disconnect)?;
+        self.tcp
+            .write_all(&self.client_id.0.to_le_bytes())
+            .map_err(map_disconnect)?;
+        self.tcp.write_all(&serialized).map_err(map_disconnect)?;
 
         self.last_sent = libafl_bolts::current_time();
         Ok(())
@@ -736,82 +989,75 @@ where
     fn try_receive(&mut self, state: &mut S) -> Result<Option<(EventWithStats<I>, bool)>, Error> {
         // TODO: Get around local event copy by moving handle_in_client
         let self_id = self.client_id;
-        let mut len_buf = [0_u8; 4];
-        self.tcp.set_nonblocking(true).expect("set to non-blocking");
         // read all pending messages
-        loop {
-            match self.tcp.read_exact(&mut len_buf) {
-                Ok(()) => {
-                    self.tcp.set_nonblocking(false).expect("set to blocking");
-                    let len = u32::from_le_bytes(len_buf);
-                    let mut buf = vec![0_u8; 4_usize + len as usize];
-                    self.tcp.read_exact(&mut buf)?;
+        while let Some(len) = self.try_read_frame_len()? {
+            if len > TCP_MAX_MSG_LEN {
+                return Err(Error::illegal_state(format!(
+                    "TCP message length {len} exceeds maximum allowed {TCP_MAX_MSG_LEN}"
+                )));
+            }
+            let total_len = 4_usize
+                .checked_add(len as usize)
+                .ok_or_else(|| Error::illegal_state("TCP message length overflow"))?;
+            let mut buf = vec![0_u8; total_len];
+            self.tcp.read_exact(&mut buf).map_err(|e| {
+                if is_tcp_disconnect(&e) {
+                    Error::shutting_down()
+                } else {
+                    Error::from(e)
+                }
+            })?;
 
-                    let mut client_id_buf = [0_u8; 4];
-                    client_id_buf.copy_from_slice(&buf[..4]);
+            let mut client_id_buf = [0_u8; 4];
+            client_id_buf.copy_from_slice(&buf[..4]);
 
-                    let other_client_id = ClientId(u32::from_le_bytes(client_id_buf));
+            let other_client_id = ClientId(u32::from_le_bytes(client_id_buf));
 
-                    self.tcp.set_nonblocking(true).expect("set to non-blocking");
+            assert_ne!(
+                self_id, other_client_id,
+                "Own ID should never have been sent by the broker"
+            );
 
-                    assert_ne!(
-                        self_id, other_client_id,
-                        "Own ID should never have been sent by the broker"
+            let buf = &buf[4..];
+            #[cfg(feature = "tcp_compression")]
+            let buf = &self.compressor.decompress(buf)?;
+
+            // make decompressed vec and slice compatible
+            let event: EventWithStats<I> = postcard::from_bytes(buf)?;
+
+            if !self.hooks.pre_receive_all(state, other_client_id, &event)? {
+                continue;
+            }
+            match event.event() {
+                Event::NewTestcase {
+                    client_config,
+                    observers_buf,
+                    forward_id,
+                    ..
+                } => {
+                    log::info!(
+                        "Received new Testcase from {other_client_id:?} ({client_config:?}, forward {forward_id:?})"
                     );
-
-                    let buf = &buf[4..];
-                    #[cfg(feature = "tcp_compression")]
-                    let buf = &self.compressor.decompress(buf)?;
-
-                    // make decompressed vec and slice compatible
-                    let event: EventWithStats<I> = postcard::from_bytes(buf)?;
-
-                    if !self.hooks.pre_receive_all(state, other_client_id, &event)? {
-                        continue;
+                    if client_config.match_with(&self.configuration) && observers_buf.is_some() {
+                        return Ok(Some((event, true)));
                     }
-                    match event.event() {
-                        Event::NewTestcase {
-                            client_config,
-                            observers_buf,
-                            forward_id,
-                            ..
-                        } => {
-                            log::info!(
-                                "Received new Testcase from {other_client_id:?} ({client_config:?}, forward {forward_id:?})"
-                            );
-                            if client_config.match_with(&self.configuration)
-                                && observers_buf.is_some()
-                            {
-                                return Ok(Some((event, true)));
-                            }
-                            return Ok(Some((event, false)));
-                        }
-                        Event::Objective { .. } => {
-                            log::info!("Received new Objective");
-                            return Ok(Some((event, false)));
-                        }
-                        Event::Stop => {
-                            state.request_stop();
-                        }
-                        _ => {
-                            return Err(Error::unknown(format!(
-                                "Received illegal message that message should not have arrived: {:?}.",
-                                event.event().name()
-                            )));
-                        }
-                    }
+                    return Ok(Some((event, false)));
                 }
-                #[allow(clippy::std_instead_of_core)]
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // no new data on the socket
-                    break;
+                Event::Objective { .. } => {
+                    log::info!("Received new Objective");
+                    return Ok(Some((event, false)));
                 }
-                Err(e) => {
-                    panic!("Unexpected error {e:?}");
+                Event::Stop => {
+                    state.request_stop();
+                }
+                _ => {
+                    return Err(Error::unknown(format!(
+                        "Received illegal message that message should not have arrived: {:?}.",
+                        event.event().name()
+                    )));
                 }
             }
         }
-        self.tcp.set_nonblocking(false).expect("set to blocking");
         Ok(None)
     }
 
@@ -821,19 +1067,14 @@ where
 }
 
 impl<EMH, I, S> AwaitRestartSafe for TcpEventManager<EMH, I, S> {
-    /// The TCP client needs to wait until a broker has mapped all pages before shutting down.
-    /// Otherwise, the OS may already have removed the shared maps.
     fn await_restart_safe(&mut self) {
-        // wait until we can drop the message safely.
-        //self.tcp.await_safe_to_unmap_blocking();
+        // TCP connections do not rely on shared-memory pages that must stay mapped until mapped by a broker.
     }
 }
 
 impl<EMH, I, S> SendExiting for TcpEventManager<EMH, I, S> {
     fn send_exiting(&mut self) -> Result<(), Error> {
-        //TODO: Should not be needed since TCP does that for us
-        //self.tcp.sender.send_exiting()
-        Ok(())
+        Self::send_exiting(self)
     }
 
     fn on_shutdown(&mut self) -> Result<(), Error> {
@@ -867,316 +1108,265 @@ impl<EMH, I, S> HasEventManagerId for TcpEventManager<EMH, I, S> {
     }
 }
 
-/// A manager that can restart on the fly, storing states in-between (in `on_restart`)
+fn connect_with_retry<A: ToSocketAddrs>(addr: &A) -> Result<TcpStream, io::Error> {
+    let mut attempts = 0_usize;
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if err.kind() == io::ErrorKind::ConnectionRefused
+                    && attempts < TCP_CONNECT_MAX_RETRIES =>
+            {
+                attempts += 1;
+                thread::sleep(TCP_CONNECT_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// A [`TcpEventManager`] wrapped in [`RestartingEventManager`] for crash and timeout recovery.
 pub type TcpRestartingEventManager<EMH, I, S, SP> =
-    crate::events::RestartingEventManager<TcpEventManager<EMH, I, S>, SP>;
+    RestartingEventManager<TcpEventManager<EMH, I, S>, SP>;
 
-/// The kind of manager we're creating right now
-#[derive(Debug, Copy, Clone)]
-pub enum TcpManagerKind {
-    /// Any kind will do
-    Any,
-    /// A client, getting messages from a local broker.
-    Client {
-        /// The CPU core ID of this client
-        cpu_core: Option<CoreId>,
-    },
-    /// A broker, forwarding all packets of local clients via TCP.
-    Broker,
-}
-
-/// Sets up a restarting fuzzer, using the [`StdShMemProvider`], and standard features.
-///
-/// The [`TcpRestartingEventManager`] is a combination of restarter and runner, that can be used on systems with and without `fork` support.
-/// The restarter will spawn a new process each time the child crashes or timeouts.
-#[allow(clippy::type_complexity)]
-pub fn setup_restarting_mgr_tcp<I, MT, S>(
-    monitor: MT,
-    broker_port: u16,
-    configuration: EventConfig,
-) -> Result<
-    (
-        Option<S>,
-        TcpRestartingEventManager<(), I, S, StdShMemProvider>,
-    ),
-    Error,
->
+impl<EMH, I, MT, S> LaunchableEventManager<I, S> for TcpEventManagerBuilder<EMH, MT>
 where
-    MT: Monitor,
-    S: HasExecutions
-        + HasMetadata
-        + HasImported
-        + HasSolutions<I>
-        + HasCurrentTestcase<I>
-        + DeserializeOwned
-        + Serialize
-        + Stoppable
-        + HasLastReportTime
-        + MaybeHasClientPerfMonitor
-        + HasCorpus<I>
-        + HasCurrentStageId,
-    I: Input,
-{
-    let shmem_provider = StdShMemProvider::new().expect("Failed to init shared memory");
-
-    setup_restarting_mgr_tcp_internal(
-        shmem_provider,
-        configuration,
-        Some(monitor),
-        broker_port,
-        TcpManagerKind::Any,
-        None,
-        true,
-        tuple_list!(),
-    )
-}
-
-/// Sets up a restarting fuzzer, using the [`StdShMemProvider`], and standard features.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::type_complexity)]
-#[allow(clippy::needless_pass_by_value)]
-pub fn setup_restarting_mgr_tcp_internal<EMH, I, MT, S, SP>(
-    shmem_provider: SP,
-    configuration: EventConfig,
-    mut monitor: Option<MT>,
-    broker_port: u16,
-    kind: TcpManagerKind,
-    exit_cleanly_after: Option<NonZeroUsize>,
-    serialize_state: bool,
-    hooks: EMH,
-) -> Result<(Option<S>, TcpRestartingEventManager<EMH, I, S, SP>), Error>
-where
-    EMH: EventManagerHooksTuple<I, S> + Copy + Clone,
+    EMH: EventManagerHooksTuple<I, S>,
     I: Input,
     MT: Monitor,
-    S: HasExecutions
-        + HasMetadata
-        + HasImported
-        + HasSolutions<I>
-        + HasCurrentTestcase<I>
-        + DeserializeOwned
-        + Serialize
-        + Stoppable
-        + HasLastReportTime
-        + MaybeHasClientPerfMonitor
-        + HasCorpus<I>
-        + HasCurrentStageId,
-    SP: ShMemProvider,
 {
-    // We start ourself as child process to actually fuzz
-    let (_mgr, _core_id) = if env::var(ENV_FUZZER_SENDER).is_err() {
-        let broker_things = |mut broker: TcpEventBroker<I, MT>,
-                             _remote_broker_addr: Option<SocketAddr>| {
-            if let Some(exit_cleanly_after) = exit_cleanly_after {
-                broker.set_exit_cleanly_after(exit_cleanly_after);
-            }
-            broker.broker_loop()
-        };
+    type Manager = TcpEventManager<EMH, I, S>;
 
-        // We get here if we are on Unix, or we are a broker on Windows (or without forks).
-        let (_mgr, _core_id) = match kind {
-            TcpManagerKind::Any => {
-                let connection = create_nonblocking_listener(("127.0.0.1", broker_port));
-                match connection {
-                    Ok(listener) => {
-                        let event_broker = TcpEventBroker::<I, MT>::with_listener(
-                            listener,
-                            monitor.take().unwrap(),
-                        );
+    fn validate(&self) -> Result<(), Error> {
+        if self.spawn_broker && self.monitor.is_none() {
+            return Err(Error::illegal_argument(
+                "Monitor must be provided when spawning a TCP broker",
+            ));
+        }
+        Ok(())
+    }
 
-                        // Yep, broker. Just loop here.
-                        log::info!(
-                            "Doing broker things. Run this tool again to start fuzzing in a client."
-                        );
+    fn spawns_broker(&self) -> bool {
+        self.spawn_broker
+    }
 
-                        broker_things(event_broker, None)?;
+    fn build_client(
+        self,
+        _client: &ClientDescription,
+        _spawn_mode: SpawnMode,
+    ) -> Result<(Option<S>, Self::Manager), Error> {
+        Ok((None, self.build_on_port(UNDEFINED_CLIENT_ID)?))
+    }
 
-                        return Err(Error::shutting_down());
-                    }
-                    Err(Error::OsError(..)) => {
-                        // port was likely already bound
-                        let mgr = TcpEventManagerBuilder::new()
-                            .hooks(hooks)
-                            .build_from_client(
-                                &("127.0.0.1", broker_port),
-                                UNDEFINED_CLIENT_ID,
-                                configuration,
-                            )?;
-                        (mgr, None)
-                    }
-                    Err(e) => {
-                        return Err(e);
-                    }
+    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
+        let monitor = self.monitor.ok_or_else(|| {
+            Error::illegal_argument("Monitor must be provided when spawning a TCP broker")
+        })?;
+        let mut broker = TcpEventBroker::<I, MT>::new((IP_LOCALHOST, self.broker_port), monitor)?;
+        broker.set_exit_cleanly_after(self.exit_cleanly_after.unwrap_or(expected_clients));
+        broker.broker_loop()?;
+        Err(Error::shutting_down())
+    }
+}
+
+impl<EMH, I, MT, S> RestartableEventManager<I, S> for TcpEventManagerBuilder<EMH, MT>
+where
+    EMH: EventManagerHooksTuple<I, S>,
+    I: Input,
+    MT: Monitor,
+{
+    fn build_restarting_client(
+        self,
+        restart_state: Option<ClientId>,
+    ) -> Result<Self::Manager, Error> {
+        self.build_on_port(restart_state.unwrap_or(UNDEFINED_CLIENT_ID))
+    }
+
+    fn try_run_broker_or_client(self) -> Result<Option<Self>, Error> {
+        if !self.spawn_broker {
+            return Ok(Some(self));
+        }
+        match create_nonblocking_listener((IP_LOCALHOST, self.broker_port)) {
+            Ok(listener) => {
+                let monitor = self.monitor.ok_or_else(|| {
+                    Error::illegal_argument("Monitor must be provided when spawning a TCP broker")
+                })?;
+                let mut broker = TcpEventBroker::<I, MT>::with_listener(listener, monitor);
+                if let Some(count) = self.exit_cleanly_after {
+                    broker.set_exit_cleanly_after(count);
                 }
-            }
-            TcpManagerKind::Broker => {
-                let event_broker = TcpEventBroker::<I, MT>::new(
-                    format!("127.0.0.1:{broker_port}"),
-                    monitor.take().unwrap(),
-                )?;
-
-                broker_things(event_broker, None)?;
-                unreachable!(
-                    "The broker may never return normally, only on errors or when shutting down."
+                log::info!(
+                    "Doing broker things. Run this tool again to start fuzzing in a client."
                 );
+                broker.broker_loop()?;
+                Ok(None)
             }
-            TcpManagerKind::Client { cpu_core } => {
-                // We are a client
-                let mgr = TcpEventManagerBuilder::new().hooks(hooks).build_on_port(
-                    broker_port,
-                    UNDEFINED_CLIENT_ID,
-                    configuration,
-                )?;
-
-                (mgr, cpu_core)
+            Err(Error::OsError(err, ..)) if err.kind() == io::ErrorKind::AddrInUse => {
+                log::info!(
+                    "Broker port {} already bound; launching as client.",
+                    self.broker_port
+                );
+                Ok(Some(self))
             }
-        };
-
-        if let Some(core_id) = _core_id {
-            let core_id: CoreId = core_id;
-            log::info!("Setting core affinity to {core_id:?}");
-            core_id.set_affinity()?;
+            Err(err) => Err(err),
         }
+    }
+}
 
-        // We are the fuzzer respawner in a tcp client
-        // # Safety
-        // There should only ever be one thread doing launcher things.
-        unsafe {
-            _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
-        }
-
-        (_mgr, _core_id)
-    } else {
-        // We are the newly started fuzzing instance (i.e. on Windows), first, connect to our own restore map.
-        // We get here *only on Windows*, if we were started by a restarting fuzzer.
-        // A staterestorer and a receiver for single communication
-        let _mgr = TcpEventManagerBuilder::new()
-            .hooks(hooks)
-            .build_existing_from_env(
-                &("127.0.0.1", broker_port),
-                ENV_FUZZER_BROKER_CLIENT_INITIAL,
-                configuration,
-            )?;
-
-        (_mgr, None)
+#[cfg(test)]
+mod tests {
+    use core::{marker::PhantomData, time::Duration};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Instant,
     };
 
-    // We start ourself as child process to actually fuzz
-    let restarting_mgr = crate::events::RestartingMgr::new(shmem_provider.clone());
-    #[cfg(unix)]
-    let mut restarting_mgr = restarting_mgr;
-    #[cfg(unix)]
-    restarting_mgr.fork(true);
+    #[cfg(feature = "tcp_compression")]
+    use libafl_bolts::compress::GzipCompressor;
+    use libafl_bolts::{ClientId, rands::StdRand};
 
-    crate::events::restarting::setup_generic_restarting_mgr(
-        restarting_mgr,
-        |state: Option<Option<ClientId>>| {
-            let this_id = state.flatten().unwrap_or(UNDEFINED_CLIENT_ID);
+    use super::{TCP_MAX_MSG_LEN, TcpEventManager};
+    use crate::{
+        Error,
+        corpus::InMemoryCorpus,
+        events::{Event, EventConfig, EventReceiver, EventWithStats, ExecStats},
+        feedbacks::ConstFeedback,
+        inputs::BytesInput,
+        state::StdState,
+    };
 
-            let (_mgr, _core_id) = if env::var(ENV_FUZZER_SENDER).is_err() {
-                let broker_things =
-                    |mut broker: TcpEventBroker<I, MT>, _remote_broker_addr: Option<SocketAddr>| {
-                        if let Some(exit_cleanly_after) = exit_cleanly_after {
-                            broker.set_exit_cleanly_after(exit_cleanly_after);
-                        }
-                        broker.broker_loop()
-                    };
+    type TestState =
+        StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
 
-                // We get here if we are on Unix, or we are a broker on Windows (or without forks).
-                let (_mgr, _core_id) = match kind {
-                    TcpManagerKind::Any => {
-                        let connection = create_nonblocking_listener(("127.0.0.1", broker_port));
-                        match connection {
-                            Ok(listener) => {
-                                let event_broker = TcpEventBroker::<I, MT>::with_listener(
-                                    listener,
-                                    monitor.take().unwrap(),
-                                );
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
 
-                                // Yep, broker. Just loop here.
-                                log::info!(
-                                    "Doing broker things. Run this tool again to start fuzzing in a client."
-                                );
+    fn test_manager(tcp: TcpStream) -> TcpEventManager<(), BytesInput, TestState> {
+        TcpEventManager {
+            throttle: None,
+            last_sent: Duration::ZERO,
+            hooks: (),
+            tcp,
+            client_id: ClientId(1),
+            #[cfg(feature = "tcp_compression")]
+            compressor: GzipCompressor::new(),
+            configuration: EventConfig::AlwaysUnique,
+            exited: false,
+            phantom: PhantomData,
+        }
+    }
 
-                                broker_things(event_broker, None)?;
+    fn test_state() -> TestState {
+        let rand = StdRand::with_seed(0);
+        let corpus = InMemoryCorpus::<BytesInput>::new();
+        let solutions = InMemoryCorpus::<BytesInput>::new();
+        let mut feedback = ConstFeedback::new(false);
+        let mut objective = ConstFeedback::new(false);
+        StdState::new(rand, corpus, solutions, &mut feedback, &mut objective).unwrap()
+    }
 
-                                return Err(Error::shutting_down());
-                            }
-                            Err(Error::OsError(..)) => {
-                                // port was likely already bound
-                                let mgr = TcpEventManagerBuilder::new()
-                                    .hooks(hooks)
-                                    .save_state(serialize_state)
-                                    .build_from_client(
-                                        &("127.0.0.1", broker_port),
-                                        this_id,
-                                        configuration,
-                                    )?;
+    /// Polls a non-blocking TCP probe until loopback data or EOF arrives, avoiding races where
+    /// `write_all` / `drop` has not yet been delivered to the peer receive queue under CI load.
+    fn poll_until_ready<T>(mut f: impl FnMut() -> Result<Option<T>, Error>) -> Result<T, Error> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match f() {
+                Ok(Some(val)) => return Ok(val),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                Ok(None) => panic!("timed out waiting for TCP loopback data or EOF"),
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
-                                (mgr, None)
-                            }
-                            Err(e) => {
-                                return Err(e);
-                            }
-                        }
-                    }
-                    TcpManagerKind::Broker => {
-                        let event_broker = TcpEventBroker::<I, MT>::new(
-                            format!("127.0.0.1:{broker_port}"),
-                            monitor.take().unwrap(),
-                        )?;
+    #[test]
+    fn try_read_frame_len_handles_partial_header_wouldblock_and_eof() {
+        let (client, mut server) = loopback_pair();
+        let mut mgr = test_manager(client);
 
-                        broker_things(event_broker, None)?;
-                        unreachable!(
-                            "The broker may never return normally, only on errors or when shutting down."
-                        );
-                    }
-                    TcpManagerKind::Client { cpu_core } => {
-                        // We are a client
-                        let mgr = TcpEventManagerBuilder::new()
-                            .hooks(hooks)
-                            .save_state(serialize_state)
-                            .build_on_port(broker_port, this_id, configuration)?;
+        assert!(mgr.try_read_frame_len().unwrap().is_none());
 
-                        (mgr, cpu_core)
-                    }
-                };
+        let header = 42_u32.to_le_bytes();
+        server.write_all(&header[..2]).unwrap();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            server.write_all(&header[2..]).unwrap();
+            server
+        });
+        assert_eq!(poll_until_ready(|| mgr.try_read_frame_len()).unwrap(), 42);
+        let server = sender.join().unwrap();
 
-                if let Some(core_id) = _core_id {
-                    let core_id: CoreId = core_id;
-                    log::info!("Setting core affinity to {core_id:?}");
-                    core_id.set_affinity()?;
-                }
+        drop(server);
+        assert!(matches!(
+            poll_until_ready(|| mgr.try_read_frame_len()),
+            Err(Error::ShuttingDown)
+        ));
+    }
 
-                // We are the fuzzer respawner in a tcp client
-                // # Safety
-                // There should only ever be one thread doing launcher things.
-                unsafe {
-                    _mgr.to_env(ENV_FUZZER_BROKER_CLIENT_INITIAL);
-                }
+    #[test]
+    fn try_receive_restores_blocking_rejects_oversized_and_handles_disconnect() {
+        let (client, mut server) = loopback_pair();
+        let mut mgr = test_manager(client);
+        let mut state = test_state();
 
-                (_mgr, _core_id)
-            } else {
-                // We are the newly started fuzzing instance (i.e. on Windows), first, connect to our own restore map.
-                // We get here *only on Windows*, if we were started by a restarting fuzzer.
-                // A staterestorer and a receiver for single communication
-                let mut _mgr = TcpEventManagerBuilder::new()
-                    .hooks(hooks)
-                    .save_state(serialize_state)
-                    .build_existing_from_env(
-                        &("127.0.0.1", broker_port),
-                        ENV_FUZZER_BROKER_CLIENT_INITIAL,
-                        configuration,
-                    )?;
+        let event = EventWithStats::new(
+            Event::Objective {
+                input: Some(BytesInput::new(vec![1, 2, 3])),
+                objective_size: 1,
+            },
+            ExecStats::new(Duration::ZERO, 1),
+        );
+        let payload = postcard::to_allocvec(&event).unwrap();
+        #[cfg(feature = "tcp_compression")]
+        let payload = GzipCompressor::new().compress(&payload);
 
-                if this_id.0 != 0 {
-                    _mgr.client_id = ClientId(this_id.0);
-                }
+        server
+            .write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
+            .unwrap();
+        server.write_all(&ClientId(0).0.to_le_bytes()).unwrap();
+        server.write_all(&payload).unwrap();
 
-                (_mgr, None)
-            };
+        let (received, execute) = poll_until_ready(|| mgr.try_receive(&mut state)).unwrap();
+        assert!(!execute);
+        assert!(matches!(
+            received.event(),
+            Event::Objective {
+                objective_size: 1,
+                ..
+            }
+        ));
 
-            Ok(_mgr)
-        },
-    )
+        // Verify `try_receive` restored blocking mode: a delayed byte must wait instead of
+        // returning `WouldBlock`.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            server.write_all(b"X").unwrap();
+            server
+        });
+        let mut byte = [0_u8; 1];
+        mgr.tcp.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"X");
+        let mut server = sender.join().unwrap();
+
+        server
+            .write_all(&(TCP_MAX_MSG_LEN + 1).to_le_bytes())
+            .unwrap();
+        assert!(matches!(
+            poll_until_ready(|| mgr.try_receive(&mut state)),
+            Err(Error::IllegalState(..))
+        ));
+
+        drop(server);
+        assert!(matches!(
+            poll_until_ready(|| mgr.try_receive(&mut state)),
+            Err(Error::ShuttingDown)
+        ));
+    }
 }
