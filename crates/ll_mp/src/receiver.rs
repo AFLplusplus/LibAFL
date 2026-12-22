@@ -1,5 +1,7 @@
 //! Receiving end of a unidirectional LLMP shared-memory channel.
 
+#[cfg(feature = "std")]
+use core::num::NonZeroU64;
 use core::{
     cell::Cell,
     hint,
@@ -7,12 +9,8 @@ use core::{
     ptr, slice,
     sync::atomic::{Ordering, fence},
 };
-#[cfg(feature = "std")]
-use core::{num::NonZeroU64, time::Duration};
 
 use libafl_core::{ClientId, Error, format};
-#[cfg(feature = "std")]
-use no_std_time::current_time;
 #[cfg(feature = "std")]
 use shmem_providers::ShMemDescription;
 use shmem_providers::{ShMem, ShMemId, ShMemProvider};
@@ -106,9 +104,6 @@ pub struct LlmpReceiver<SHM, SP> {
     pub(crate) id: ClientId,
     /// Pointer to the last message received
     pub(crate) last_msg_recvd: *const LlmpMsg,
-    /// Time we received the last message from this receiver
-    #[cfg(feature = "std")]
-    pub(crate) last_msg_time: Duration,
     /// The shmem provider
     shmem_provider: SP,
     /// current page. After EOP, this gets replaced with the new one
@@ -187,9 +182,6 @@ where
             highest_msg_id: MessageId(0),
             mode,
             release_fn: SP::release_shmem,
-            // We don't know the last received time, just assume the current time.
-            #[cfg(feature = "std")]
-            last_msg_time: current_time(),
         }
     }
 
@@ -410,7 +402,7 @@ where
     }
 
     // Never inline, to not get some strange effects
-    /// Read next message with its single-fetched [`Tag`] and validated length (without updating `last_msg_time`).
+    /// Read next message with its single-fetched [`Tag`] and validated length.
     #[inline(never)]
     pub(crate) unsafe fn recv_checked(
         &mut self,
@@ -507,8 +499,6 @@ where
 
     /// Read next message.
     /// Returns a pointer to the [`LlmpMsg`], `None` of no message exists, or an [`Error`].
-    ///
-    /// Will *not* update `self.last_msg_time`.
     #[inline]
     pub(crate) unsafe fn recv(&mut self) -> Result<Option<*mut LlmpMsg>, Error> {
         unsafe { Ok(self.recv_checked()?.map(|(msg, _, _)| msg)) }

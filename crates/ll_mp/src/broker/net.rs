@@ -1,6 +1,9 @@
 //! TCP listener and broker-to-broker (B2B) networking for [`LlmpBrokerInner`].
 
-use alloc::{string::ToString, sync::Arc};
+use alloc::{
+    string::{String, ToString},
+    sync::Arc,
+};
 use core::{
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -26,6 +29,20 @@ use crate::{
     recv_tcp_msg, send_tcp_msg,
     transport::{ListenerTracker, tcp_bind},
 };
+
+fn local_hostname() -> String {
+    #[cfg(any(unix, windows))]
+    {
+        hostname::get()
+            .unwrap_or_else(|_| "<unknown>".into())
+            .to_string_lossy()
+            .into()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "<unknown>".into()
+    }
+}
 
 impl<SHM, SP> LlmpBrokerInner<SHM, SP>
 where
@@ -80,10 +97,7 @@ where
             }
         }
 
-        let hostname = hostname::get()
-            .unwrap_or_else(|_| "<unknown>".into())
-            .to_string_lossy()
-            .into();
+        let hostname = local_hostname();
 
         send_tcp_msg(&mut stream, &TcpRequest::RemoteBrokerHello { hostname })?;
 
@@ -442,10 +456,7 @@ where
         };
 
         let broker_shmem_description = self.llmp_out.initial_shmem_description();
-        let hostname = hostname::get()
-            .unwrap_or_else(|_| "<unknown>".into())
-            .to_string_lossy()
-            .into();
+        let hostname = local_hostname();
         let broker_hello = TcpResponse::BrokerConnectHello {
             broker_shmem_description,
             hostname,

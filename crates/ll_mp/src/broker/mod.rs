@@ -20,7 +20,7 @@ use core::{mem::size_of, num::NonZeroUsize, slice, time::Duration};
 #[cfg(feature = "std")]
 use core::{net::SocketAddr, sync::atomic::AtomicU32};
 #[cfg(feature = "std")]
-use std::thread;
+use std::{thread, time::Instant};
 
 #[cfg(all(unix, feature = "alloc", not(miri)))]
 use exceptional::unix_signals::setup_signal_handler;
@@ -29,8 +29,6 @@ use exceptional::unix_signals::{Signal, SignalHandler, siginfo_t, ucontext_t};
 #[cfg(all(windows, feature = "std"))]
 use exceptional::windows_exceptions::{CtrlHandler, setup_ctrl_handler};
 use libafl_core::{ClientId, Error, format};
-#[cfg(feature = "std")]
-use no_std_time::current_time;
 use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
 #[cfg(feature = "std")]
@@ -346,14 +344,11 @@ impl Brokers {
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
-        use no_std_time::current_milliseconds;
-
         #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
         setup_shutdown_handlers();
 
         let has_primary = self.llmp_brokers.iter().any(|(_, primary)| *primary);
-        let timeout = timeout.as_millis() as u64;
-        let mut end_time = current_milliseconds() + timeout;
+        let mut last_activity = Instant::now();
 
         loop {
             self.llmp_brokers.retain_mut(|(broker, _)| {
@@ -365,18 +360,18 @@ impl Brokers {
                     return false;
                 }
 
-                if current_milliseconds() > end_time {
+                if last_activity.elapsed() >= timeout {
                     broker
                         .on_timeout()
                         .expect("An error occurred in broker timeout. Exiting.");
-                    end_time = current_milliseconds() + timeout;
+                    last_activity = Instant::now();
                 }
 
                 if broker
                     .broker_once()
                     .expect("An error occurred when brokering. Exiting.")
                 {
-                    end_time = current_milliseconds() + timeout;
+                    last_activity = Instant::now();
                 }
 
                 if let Some(exit_after_count) = broker.exit_after() {
@@ -530,27 +525,24 @@ where
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
-        use no_std_time::current_milliseconds;
-
         #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
         setup_shutdown_handlers();
 
-        let timeout = timeout.as_millis() as u64;
-        let mut end_time = current_milliseconds() + timeout;
+        let mut last_activity = Instant::now();
 
         while !self.inner.is_shutting_down() {
-            if current_milliseconds() > end_time {
+            if last_activity.elapsed() >= timeout {
                 self.hooks
                     .on_timeout_all()
                     .expect("An error occurred in broker timeout. Exiting.");
-                end_time = current_milliseconds() + timeout;
+                last_activity = Instant::now();
             }
 
             if self
                 .broker_once()
                 .expect("An error occurred when brokering. Exiting.")
             {
-                end_time = current_milliseconds() + timeout;
+                last_activity = Instant::now();
             }
 
             if let Some(exit_after_count) = self.inner.exit_cleanly_after {
@@ -679,12 +671,6 @@ where
                     let client = &mut self.inner.llmp_clients[pos];
                     let Some((msg, tag, checked_len)) = client.recv_checked()? else {
                         // We're done handling this client
-                        #[cfg(feature = "std")]
-                        if new_messages {
-                            // set the recv time
-                            // We don't do that in recv() to keep calls to `current_time` to a minimum.
-                            client.last_msg_time = current_time();
-                        }
                         return Ok(new_messages);
                     };
                     (msg, tag, checked_len)

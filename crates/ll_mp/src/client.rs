@@ -8,8 +8,6 @@ use libafl_core::format;
 use libafl_core::{ClientId, Error};
 use serde::{Deserialize, Serialize};
 use shmem_providers::{ShMem, ShMemProvider};
-#[cfg(feature = "std")]
-use tuple_list::tuple_list;
 
 #[cfg(doc)]
 use crate::LlmpBrokerInner;
@@ -65,8 +63,7 @@ where
                 // We got the port. We are the broker! :)
                 log::info!("We're the broker");
 
-                let mut broker =
-                    LlmpBroker::with_page_retention(shmem_provider, tuple_list!(), retention)?;
+                let mut broker = LlmpBroker::with_page_retention(shmem_provider, (), retention)?;
                 let listener_thread = broker
                     .inner_mut()
                     .launch_listener(Listener::Tcp(listener))?;
@@ -91,7 +88,7 @@ where
     #[cfg(feature = "std")]
     pub fn broker_on_port(shmem_provider: SP, port: u16) -> Result<Self, Error> {
         Ok(LlmpConnection::IsBroker {
-            broker: LlmpBroker::create_attach_to_tcp(shmem_provider, tuple_list!(), port)?,
+            broker: LlmpBroker::create_attach_to_tcp(shmem_provider, (), port)?,
         })
     }
 
