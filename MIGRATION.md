@@ -71,6 +71,12 @@
 - `CmpLogMap::values_of` returns `None` for wider/unknown comparison shapes instead of panicking, and `sanitizer_cov_pc_table` now iterates over a cloned snapshot of registered tables.
 - Under `pointer_maps`, `__sanitizer_cov_trace_pc_guard_init` caps `MAX_EDGES_FOUND` at `EDGES_MAP_ALLOCATED_SIZE` instead of wrapping it back down.
 
+### libafl (nautilus)
+
+- `RuleIdOrCustom` now derives `Hash`, and `NautilusInput::hash` now hashes only `self.tree().rules` (prefix-free with length prefix and enum discriminant, omitting the derived `paren` and `sizes` vectors). This changes deterministic `NautilusInput` hashes, including `Input::generate_name` corpus filenames and `BloomInputFilter` hashes.
+- `Mutator::mut_random_recursion` now returns `Ok(())` without invoking `tester` when `num_of_recursions == 0` (i.e. `recursion_len_total > max_len_of_recursions`), so `NautilusRecursionMutator::mutate` returns `MutationResult::Skipped` instead of `MutationResult::Mutated` for those no-op cases.
+- `Tree::calc_recursions` now reads `self.sizes` (panicking if `sizes.len() != rules.len()` or a subtree size exceeds `rules.len()`) and orders returned `RecursionInfo` groups by each nonterminal's first recursive occurrence rather than its first occurrence. `Context::get_rules_for_nt` now returns `&[RuleId]` instead of `&Vec<RuleId>`, and returns an empty slice (and `Context::choose_applicable_rule` returns `None`) instead of panicking for acquired nonterminals with no rules, and `Context::calc_min_len` saturates rule minimum lengths at `usize::MAX` instead of overflowing.
+
 ## 0.15.0 -> 0.16.0
 
 ### LibAFL

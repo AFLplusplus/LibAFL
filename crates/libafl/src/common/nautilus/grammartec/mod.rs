@@ -14,5 +14,8 @@ pub mod python_grammar_loader;
 pub mod recursion_info;
 /// Rule module
 pub mod rule;
+/// Maximum retained element capacity for reusable Nautilus scratch vectors between calls.
+pub(crate) const MAX_SCRATCH_CAP: usize = 4096;
+
 /// Tree module
 pub mod tree;
