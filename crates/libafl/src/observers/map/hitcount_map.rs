@@ -6,7 +6,9 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use libafl_bolts::{AsIter, AsIterMut, HasLen, Named, ToSlice, ToSliceMut, Truncate};
+use libafl_bolts::{
+    AsIter, AsIterMut, HasLen, Named, ToSlice, ToSliceMut, Truncate, simd::COUNT_CLASS_LOOKUP,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -17,55 +19,10 @@ use crate::{
     },
 };
 
-/// Hitcounts class lookup
-static COUNT_CLASS_LOOKUP: [u8; 256] = [
-    0, 1, 2, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    32, 32, 32, 32, 32, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-];
-
-/// Hitcounts class lookup for 16-byte values
-static COUNT_CLASS_LOOKUP_16: [u16; 256 * 256] = {
-    let mut seq = [0u16; 256 * 256];
-    let mut lo_bits = 0;
-    let mut hi_bits = 0;
-    while lo_bits < 256 {
-        while hi_bits < 256 {
-            seq[hi_bits << 8 | lo_bits] =
-                (COUNT_CLASS_LOOKUP[hi_bits] as u16) << 8 | COUNT_CLASS_LOOKUP[lo_bits] as u16;
-            hi_bits += 1;
-        }
-        hi_bits = 0;
-        lo_bits += 1;
-    }
-    seq
-};
-
 /// AFL-style classify counts
 #[inline]
 pub(crate) fn classify_counts(map: &mut [u8]) {
-    // # Safety
-    // `u16` has no padding or invalid bit patterns, so reinterpreting the aligned middle sub-slice
-    // of `map` as `&mut [u16]` and writing back classified `u16` values is sound for `&mut [u8]`.
-    let (prefix, aligned, suffix) = unsafe { map.align_to_mut::<u16>() };
-    for item in prefix {
-        *item = COUNT_CLASS_LOOKUP[*item as usize];
-    }
-    for item in aligned {
-        *item = COUNT_CLASS_LOOKUP_16[*item as usize];
-    }
-    for item in suffix {
-        *item = COUNT_CLASS_LOOKUP[*item as usize];
-    }
+    libafl_bolts::simd::std_classify_counts(map);
 }
 
 /// Map observer with AFL-like hitcounts postprocessing
@@ -194,6 +151,11 @@ where
 
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         self.base.how_many_set(indexes)
+    }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        self.base.as_slice_if_contiguous()
     }
 }
 
@@ -326,7 +288,10 @@ where
     #[inline]
     fn post_exec(&mut self, state: &mut S, input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
         for mut item in self.as_iter_mut() {
-            *item = unsafe { *COUNT_CLASS_LOOKUP.get_unchecked((*item) as usize) };
+            let v = *item;
+            if v > 2 {
+                *item = COUNT_CLASS_LOOKUP[v as usize];
+            }
         }
 
         self.base.post_exec(state, input, exit_kind)
@@ -415,6 +380,11 @@ where
 
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         self.base.how_many_set(indexes)
+    }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        self.base.as_slice_if_contiguous()
     }
 }
 

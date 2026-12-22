@@ -370,6 +370,16 @@ pub trait MapObserver:
 
     /// Get the number of set entries with the specified indexes
     fn how_many_set(&self, indexes: &[usize]) -> usize;
+
+    /// Returns the backing slice when this map observer is stored contiguously in memory.
+    ///
+    /// Implementations returning `Some(slice)` must ensure `slice` has the exact same elements
+    /// and length as [`Self::to_vec`].
+    #[must_use]
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        None
+    }
 }
 
 /// The "real" length of the underlying map could change at any point in time.
@@ -499,13 +509,7 @@ where
         let initial = self.initial();
         let cnt = self.usable_count();
         let map = &**self;
-        let mut res = 0;
-        for x in &map[0..cnt] {
-            if *x != initial {
-                res += 1;
-            }
-        }
-        res
+        libafl_bolts::simd::count_non_initial(&map[0..cnt], initial)
     }
 
     #[inline]
@@ -546,6 +550,11 @@ where
             }
         }
         res
+    }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        Some(self)
     }
 }
 
