@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut};
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
+use serde::{Serializer, ser::SerializeStruct};
 
 use super::{EnableDisableCorpus, HasTestcase};
 use crate::{
@@ -565,6 +567,162 @@ impl<I> InMemoryCorpus<I> {
             storage: TestcaseStorage::new(),
             current: None,
         }
+    }
+}
+
+/// Serializes an [`InMemoryCorpus`] while omitting the in-memory `input` of unborrowed testcases
+/// that are backed by a file on disk (`file_path.is_some()`), without evicting them from RAM.
+///
+/// Each testcase's input is moved onto the stack for the duration of its own `Serialize` call and
+/// restored immediately afterward via a RAII guard, keeping restart snapshots compact while
+/// avoiding heap allocations, deallocations, or cache evictions during periodic in-process
+/// serialization.
+#[cfg(feature = "std")]
+pub(crate) struct SerializeWithoutFileBackedInputs<'a, I>(pub(crate) &'a InMemoryCorpus<I>);
+
+#[cfg(feature = "std")]
+struct RestoreInputGuard<'a, I> {
+    cell: &'a RefCell<Testcase<I>>,
+    saved: Option<I>,
+}
+
+#[cfg(feature = "std")]
+impl<I> Drop for RestoreInputGuard<'_, I> {
+    fn drop(&mut self) {
+        if let Some(input) = self.saved.take()
+            && let Ok(mut tc) = self.cell.try_borrow_mut()
+        {
+            *tc.input_mut() = Some(input);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct StripFileBackedInput<'a, I>(&'a RefCell<Testcase<I>>);
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Serialize for StripFileBackedInput<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let saved = self.0.try_borrow_mut().ok().and_then(|mut tc| {
+            if tc.file_path().is_some() {
+                tc.input_mut().take()
+            } else {
+                None
+            }
+        });
+        let _guard = RestoreInputGuard {
+            cell: self.0,
+            saved,
+        };
+        self.0.serialize(serializer)
+    }
+}
+
+#[cfg(all(feature = "std", not(feature = "corpus_btreemap")))]
+struct StripStorageItem<'a, I>(&'a TestcaseStorageItem<I>);
+
+#[cfg(all(feature = "std", not(feature = "corpus_btreemap")))]
+impl<I: Serialize> Serialize for StripStorageItem<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let TestcaseStorageItem {
+            testcase,
+            prev,
+            next,
+        } = self.0;
+        let mut state = serializer.serialize_struct("TestcaseStorageItem", 3)?;
+        state.serialize_field("testcase", &StripFileBackedInput(testcase))?;
+        state.serialize_field("prev", prev)?;
+        state.serialize_field("next", next)?;
+        state.end()
+    }
+}
+
+#[cfg(feature = "std")]
+struct StripStorageEntries<'a, I>(&'a TestcaseStorageMap<I>);
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Serialize for StripStorageEntries<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(not(feature = "corpus_btreemap"))]
+        {
+            serializer.collect_map(
+                self.0
+                    .map
+                    .iter()
+                    .map(|(id, item)| (id, StripStorageItem(item))),
+            )
+        }
+        #[cfg(feature = "corpus_btreemap")]
+        {
+            serializer.collect_map(
+                self.0
+                    .map
+                    .iter()
+                    .map(|(id, cell)| (id, StripFileBackedInput(cell))),
+            )
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct StripStorageMap<'a, I>(&'a TestcaseStorageMap<I>);
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Serialize for StripStorageMap<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(not(feature = "corpus_btreemap"))]
+        {
+            let TestcaseStorageMap {
+                map: _,
+                keys,
+                first_id,
+                last_id,
+            } = self.0;
+            let mut state = serializer.serialize_struct("TestcaseStorageMap", 4)?;
+            state.serialize_field("map", &StripStorageEntries(self.0))?;
+            state.serialize_field("keys", keys)?;
+            state.serialize_field("first_id", first_id)?;
+            state.serialize_field("last_id", last_id)?;
+            state.end()
+        }
+        #[cfg(feature = "corpus_btreemap")]
+        {
+            let TestcaseStorageMap { map: _, keys } = self.0;
+            let mut state = serializer.serialize_struct("TestcaseStorageMap", 2)?;
+            state.serialize_field("map", &StripStorageEntries(self.0))?;
+            state.serialize_field("keys", keys)?;
+            state.end()
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct StripStorage<'a, I>(&'a TestcaseStorage<I>);
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Serialize for StripStorage<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let TestcaseStorage {
+            enabled,
+            disabled,
+            progressive_id,
+        } = self.0;
+        let mut state = serializer.serialize_struct("TestcaseStorage", 3)?;
+        state.serialize_field("enabled", &StripStorageMap(enabled))?;
+        state.serialize_field("disabled", &StripStorageMap(disabled))?;
+        state.serialize_field("progressive_id", progressive_id)?;
+        state.end()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Serialize for SerializeWithoutFileBackedInputs<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let InMemoryCorpus { storage, current } = self.0;
+        let mut state = serializer.serialize_struct("InMemoryCorpus", 2)?;
+        state.serialize_field("storage", &StripStorage(storage))?;
+        state.serialize_field("current", current)?;
+        state.end()
     }
 }
 
