@@ -4,7 +4,7 @@ use itertools::Itertools;
 use libafl_bolts::simd::{
     AndReducer, MaxReducer, MinReducer, OrReducer, Reducer, SimdAndReducer, SimdMaxReducer,
     SimdMinReducer, SimdOrReducer, SimdReducer, VectorType, covmap_is_interesting_naive,
-    covmap_is_interesting_simd, simplify_map_naive, simplify_map_simd,
+    covmap_is_interesting_simd_into, simplify_map_naive, simplify_map_simd,
 };
 use rand::{RngExt, rngs::ThreadRng};
 
@@ -106,6 +106,25 @@ impl SimplifyMapInput {
 
 type CovFuncPtr = unsafe fn(&[u8], &[u8], bool) -> (bool, Vec<usize>);
 
+fn covmap_is_interesting_simd_alloc<R, V>(
+    hist: &[u8],
+    map: &[u8],
+    collect_novelties: bool,
+) -> (bool, Vec<usize>)
+where
+    R: SimdReducer<V>,
+    V: VectorType + Eq + Copy,
+{
+    let mut novelties = Vec::new();
+    let interesting = covmap_is_interesting_simd_into::<R, V>(
+        hist,
+        map,
+        0,
+        collect_novelties.then_some(&mut novelties),
+    );
+    (interesting, novelties)
+}
+
 struct CovInput {
     name: String,
     func: CovFuncPtr,
@@ -125,7 +144,7 @@ impl CovInput {
     ) -> Self {
         CovInput {
             name: name.to_string(),
-            func: covmap_is_interesting_simd::<R, T>,
+            func: covmap_is_interesting_simd_alloc::<R, T>,
             naive: covmap_is_interesting_naive::<R::PrimitiveReducer>,
             hist: vec![0; cli.map],
             map: vec![0; cli.map],
