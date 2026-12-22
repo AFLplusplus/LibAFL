@@ -301,6 +301,9 @@ where
         let meta = state.metadata_map().get::<Tokens>().unwrap();
         let token_1 = &meta.tokens()[token_find];
         let token_2 = &meta.tokens()[token_replace];
+        if token_1.is_empty() {
+            return Ok(MutationResult::Skipped);
+        }
 
         let mut mutated = MutationResult::Skipped;
 
@@ -459,5 +462,111 @@ impl<I> GrimoireRandomDeleteMutator<I> {
             gap_indices: vec![],
             phantom: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libafl_bolts::rands::Rand;
+
+    use super::{GeneralizedInputMetadata, GrimoireStringReplacementMutator};
+    use crate::{
+        HasMetadata,
+        corpus::InMemoryCorpus,
+        inputs::BytesInput,
+        mutators::{MutationResult, Mutator, Tokens},
+        state::{HasRand, StdState},
+    };
+
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    fn register_metadata() {
+        #[cfg(not(feature = "std"))]
+        extern crate std;
+
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // # Safety
+            // Registered once before constructing any test `SerdeAnyMap` in this module;
+            // `no_std` test binaries without `serdeany_autoreg` must run single-threaded
+            // to avoid racing with other modules' registrations.
+            unsafe {
+                libafl_bolts::serdeany::RegistryBuilder::register::<Tokens>();
+            }
+        });
+    }
+
+    #[derive(Debug)]
+    struct SeqRand {
+        values: &'static [u64],
+        pos: usize,
+    }
+
+    impl SeqRand {
+        const fn new(values: &'static [u64]) -> Self {
+            Self { values, pos: 0 }
+        }
+    }
+
+    impl Rand for SeqRand {
+        fn set_seed(&mut self, _seed: u64) {}
+
+        fn next(&mut self) -> u64 {
+            let val = self.values[self.pos];
+            self.pos += 1;
+            val
+        }
+    }
+
+    #[test]
+    fn grimoire_string_replacement_skips_empty_search_token() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        register_metadata();
+
+        let mut mutator = GrimoireStringReplacementMutator::<BytesInput>::new();
+        let mut meta =
+            GeneralizedInputMetadata::generalized_from_options(&[Some(b'a'), Some(b'b')]);
+
+        // token_find = 0 (b""), token_replace = 1 (b"x"), stop_at_first = false, rand_idx = 0.
+        let mut state: StdState<_, BytesInput, SeqRand, InMemoryCorpus<BytesInput>> =
+            StdState::new(
+                SeqRand::new(&[0, u64::MAX, u64::MAX, 0]),
+                InMemoryCorpus::new(),
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+        let mut tokens = Tokens::new();
+        assert!(tokens.add_token(&vec![]));
+        assert!(tokens.add_token(&b"x".to_vec()));
+        state.add_metadata(tokens);
+
+        assert_eq!(
+            mutator.mutate(&mut state, &mut meta).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(meta.generalized_to_bytes(), b"ab");
+        assert_eq!(state.rand().pos, 4);
+
+        // Single empty token: token_find = 0, token_replace = 0 (retry 0), stop_at_first = false.
+        let mut state: StdState<_, BytesInput, SeqRand, InMemoryCorpus<BytesInput>> =
+            StdState::new(
+                SeqRand::new(&[0, 0, 0, u64::MAX, 0]),
+                InMemoryCorpus::new(),
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+        let mut tokens = Tokens::new();
+        assert!(tokens.add_token(&vec![]));
+        state.add_metadata(tokens);
+
+        assert_eq!(
+            mutator.mutate(&mut state, &mut meta).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(meta.generalized_to_bytes(), b"ab");
+        assert_eq!(state.rand().pos, 5);
     }
 }
