@@ -8,19 +8,15 @@ use core::{fmt::Debug, marker::PhantomData};
 
 use libafl_bolts::Named;
 
-#[cfg(feature = "introspection")]
-use crate::monitors::stats::PerfFeature;
 use crate::{
     Error, HasMetadata, HasNamedMetadata,
     corpus::HasCurrentCorpusId,
     executors::{Executor, HasObservers},
     fuzzer::Evaluator,
-    mark_feature_time,
-    mutators::{MutationResult, Mutator},
+    mutators::Mutator,
     schedulers::{TestcaseScore, testcase_score::CorpusPowerTestcaseScore},
     stages::{
-        MutationalStage, Restartable, RetryCountRestartHelper, Stage,
-        mutational::{MutatedTransform, MutatedTransformPost},
+        MutationalStage, Restartable, RetryCountRestartHelper, Stage, mutational::MutatedTransform,
     },
     start_timer,
     state::{HasCurrentTestcase, HasExecutions, HasRand, MaybeHasClientPerfMonitor},
@@ -155,36 +151,14 @@ where
             .saturating_sub(self.execs_since_progress_start(state)?);
         */
         let num = self.iterations(state)?;
-        let mut testcase = state.current_testcase_mut()?;
-
-        let Ok(input) = I::try_transform_from(&mut testcase, state) else {
-            return Ok(());
-        };
-        drop(testcase);
-        mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-
-        for _ in 0..num {
-            let mut input = input.clone();
-
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
-
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
-
-            let (untransformed, post) = input.try_transform_into(state)?;
-            let (_, corpus_id) =
-                fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
-        }
-
-        Ok(())
+        super::mutational::perform_mutational_iterations(
+            self.mutator_mut(),
+            fuzzer,
+            executor,
+            state,
+            manager,
+            num,
+        )
     }
 }
 

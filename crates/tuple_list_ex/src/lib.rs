@@ -72,6 +72,7 @@ use crate::seal::StackedExtract;
 
 /// Returns if the type `T` is equal to `U`, ignoring lifetimes.
 #[must_use]
+#[inline]
 pub fn type_eq<T: ?Sized, U: ?Sized>() -> bool {
     typeid::of::<T>() == typeid::of::<U>()
 }
@@ -443,9 +444,11 @@ pub trait MatchName {
 
 #[cfg(feature = "alloc")]
 impl MatchName for () {
+    #[inline]
     fn match_name<T>(&self, _name: &str) -> Option<&T> {
         None
     }
+    #[inline]
     fn match_name_mut<T>(&mut self, _name: &str) -> Option<&mut T> {
         None
     }
@@ -458,6 +461,7 @@ where
     Head: Named,
     Tail: MatchName,
 {
+    #[inline]
     fn match_name<T>(&self, name: &str) -> Option<&T> {
         if type_eq::<Head, T>() && name == self.0.name() {
             unsafe { (&raw const self.0 as *const T).as_ref() }
@@ -466,6 +470,7 @@ where
         }
     }
 
+    #[inline]
     fn match_name_mut<T>(&mut self, name: &str) -> Option<&mut T> {
         if type_eq::<Head, T>() && name == self.0.name() {
             unsafe { (&raw mut self.0 as *mut T).as_mut() }
@@ -584,10 +589,12 @@ impl<M> MatchNameRef for M
 where
     M: MatchName,
 {
+    #[inline]
     fn get<T>(&self, rf: &Handle<T>) -> Option<&T> {
         self.match_name::<T>(&rf.name)
     }
 
+    #[inline]
     fn get_mut<T>(&mut self, rf: &Handle<T>) -> Option<&mut T> {
         self.match_name_mut::<T>(&rf.name)
     }
@@ -818,6 +825,7 @@ impl<RM, M> From<RM> for RefIndexable<RM, M>
 where
     RM: Deref<Target = M>,
 {
+    #[inline]
     fn from(value: RM) -> Self {
         RefIndexable(value, PhantomData)
     }
@@ -830,6 +838,7 @@ where
 {
     type Target = RM::Target;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -840,6 +849,7 @@ impl<RM, M> DerefMut for RefIndexable<RM, M>
 where
     RM: DerefMut<Target = M>,
 {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -853,6 +863,7 @@ where
 {
     type Output = T;
 
+    #[inline]
     fn index(&self, index: &Handle<T>) -> &Self::Output {
         let Some(e) = self.get(index) else {
             panic!("Could not find entry matching {index:?}")
@@ -867,6 +878,7 @@ where
     RM: DerefMut<Target = M>,
     M: MatchName,
 {
+    #[inline]
     fn index_mut(&mut self, index: &Handle<T>) -> &mut Self::Output {
         let Some(e) = self.get_mut(index) else {
             panic!("Could not find entry matching {index:?}")
