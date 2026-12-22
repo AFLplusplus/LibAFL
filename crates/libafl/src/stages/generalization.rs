@@ -124,11 +124,12 @@ where
             let mut entry = state.corpus().get(corpus_id)?.borrow_mut();
             let input = entry.input_mut().as_mut().unwrap();
 
-            let payload: Vec<_> = input.mutator_bytes().iter().map(|&x| Some(x)).collect();
-
-            if payload.len() > MAX_GENERALIZED_LEN {
+            let bytes = input.mutator_bytes();
+            if bytes.len() > MAX_GENERALIZED_LEN {
                 return Ok(());
             }
+
+            let payload: Vec<_> = bytes.iter().map(|&x| Some(x)).collect();
 
             let original = input.clone();
             let meta = entry.metadata_map().get::<MapNoveltiesMetadata>().ok_or_else(|| {
@@ -428,13 +429,14 @@ where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
+        let mut candidate = BytesInput::new(Vec::with_capacity(payload.len()));
         let mut start = 0;
         while start < payload.len() {
             let mut end = find_next_index(payload, start, split_char);
             if end > payload.len() {
                 end = payload.len();
             }
-            let mut candidate = BytesInput::new(vec![]);
+            candidate.as_mut().clear();
             candidate.extend(payload[..start].iter().flatten());
             candidate.extend(payload[end..].iter().flatten());
 
@@ -467,6 +469,7 @@ where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
+        let mut candidate = BytesInput::new(Vec::new());
         let mut index = 0;
         while index < payload.len() {
             // Find start index
@@ -483,7 +486,9 @@ where
             while end > start {
                 if payload[end] == Some(closing_char) {
                     endings += 1;
-                    let mut candidate = BytesInput::new(vec![]);
+                    let buf = candidate.as_mut();
+                    buf.clear();
+                    buf.reserve(payload.len());
                     candidate.extend(payload[..start].iter().flatten());
                     candidate.extend(payload[end..].iter().flatten());
 

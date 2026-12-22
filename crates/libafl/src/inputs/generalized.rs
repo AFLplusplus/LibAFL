@@ -81,15 +81,21 @@ impl GeneralizedInputMetadata {
     /// Convert generalized to bytes
     #[must_use]
     pub fn generalized_to_bytes(&self) -> Vec<u8> {
-        self.generalized
+        let cap: usize = self
+            .generalized
             .iter()
-            .filter_map(|item| match item {
-                GeneralizedItem::Bytes(bytes) => Some(bytes),
-                GeneralizedItem::Gap => None,
+            .map(|item| match item {
+                GeneralizedItem::Bytes(bytes) => bytes.len(),
+                GeneralizedItem::Gap => 0,
             })
-            .flatten()
-            .copied()
-            .collect()
+            .sum();
+        let mut out = Vec::with_capacity(cap);
+        for item in &self.generalized {
+            if let GeneralizedItem::Bytes(bytes) = item {
+                out.extend_from_slice(bytes);
+            }
+        }
+        out
     }
 
     /// Get the generalized input
