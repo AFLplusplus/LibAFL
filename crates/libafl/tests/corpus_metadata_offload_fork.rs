@@ -323,7 +323,10 @@ mod unix_restart {
 
         use libafl::{
             StdFuzzer,
-            events::{SimpleEventManager, SimpleRestartingEventManager},
+            events::{
+                ShouldSaveState, SimpleEventManager, SimpleRestartState,
+                SimpleRestartingEventManager,
+            },
             executors::{Executor, ExitKind, InProcessExecutor},
             feedbacks::{CrashFeedback, TimeoutFeedback},
             monitors::NopMonitor,
@@ -331,13 +334,7 @@ mod unix_restart {
         };
         use libafl_bolts::tuples::tuple_list;
 
-        type RestoredTuple = (
-            Option<TestState>,
-            (
-                Duration,
-                hashbrown::HashMap<libafl_bolts::ClientId, libafl::monitors::stats::ClientStats>,
-            ),
-        );
+        type RestoredTuple = (Option<TestState>, SimpleRestartState);
 
         let root = TempDirGuard::new("meta_inproc_crash_timeout");
         let corpus_dir = root.path().join("corpus");
@@ -401,6 +398,7 @@ mod unix_restart {
                 let mut mgr = SimpleRestartingEventManager::new(
                     SimpleEventManager::new(NopMonitor::new()),
                     restorer,
+                    ShouldSaveState::OnRestart,
                 );
                 let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), CrashFeedback::new());
                 let mut harness = |_input: &BytesInput| -> ExitKind { std::process::abort() };
@@ -478,6 +476,7 @@ mod unix_restart {
                 let mut mgr = SimpleRestartingEventManager::new(
                     SimpleEventManager::new(NopMonitor::new()),
                     restorer,
+                    ShouldSaveState::OnRestart,
                 );
                 let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), TimeoutFeedback::new());
                 let mut harness = |_input: &BytesInput| -> ExitKind {
