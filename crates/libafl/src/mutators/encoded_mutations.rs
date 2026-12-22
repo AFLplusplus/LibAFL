@@ -202,6 +202,9 @@ impl<S: HasRand> Mutator<EncodedInput, S> for EncodedDeleteMutator {
         let len = state
             .rand_mut()
             .below(unsafe { NonZero::new_unchecked(size - off) });
+        if len == 0 {
+            return Ok(MutationResult::Skipped);
+        }
         input.codes_mut().drain(off..off + len);
 
         Ok(MutationResult::Mutated)
@@ -463,6 +466,9 @@ where
 {
     fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
         let size = input.codes().len();
+        if size < 2 {
+            return Ok(MutationResult::Skipped);
+        }
 
         let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
         // We don't want to use the testcase we're already using for splicing
@@ -488,10 +494,13 @@ where
             .below(unsafe { NonZero::new_unchecked(other_size) });
 
         // # Safety
-        // size > 0, other_size > from,
+        // size >= 2 (checked above), other_size > from
         let len = state
             .rand_mut()
             .below(unsafe { NonZero::new_unchecked(min(other_size - from, size)) });
+        if len == 0 {
+            return Ok(MutationResult::Skipped);
+        }
 
         // # Safety
         // size is non-zero, len is below min(size, ...), so the subtraction will always be positive.
@@ -558,4 +567,138 @@ pub fn encoded_mutations() -> tuple_list_type!(
         EncodedCrossoverInsertMutator::new(),
         EncodedCrossoverReplaceMutator::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use libafl_bolts::rands::Rand;
+
+    use super::{EncodedCrossoverReplaceMutator, EncodedDeleteMutator};
+    use crate::{
+        corpus::{Corpus, InMemoryCorpus, Testcase},
+        inputs::EncodedInput,
+        mutators::{MutationResult, Mutator},
+        state::{HasRand, StdState},
+    };
+
+    #[derive(Debug)]
+    struct SeqRand {
+        values: &'static [u64],
+        pos: usize,
+    }
+
+    impl SeqRand {
+        const fn new(values: &'static [u64]) -> Self {
+            Self { values, pos: 0 }
+        }
+    }
+
+    impl Rand for SeqRand {
+        fn set_seed(&mut self, _seed: u64) {}
+
+        fn next(&mut self) -> u64 {
+            let val = self.values[self.pos];
+            self.pos += 1;
+            val
+        }
+    }
+
+    fn make_state(
+        values: &'static [u64],
+        other: Option<&[u32]>,
+    ) -> StdState<InMemoryCorpus<EncodedInput>, EncodedInput, SeqRand, InMemoryCorpus<EncodedInput>>
+    {
+        let mut corpus = InMemoryCorpus::new();
+        if let Some(codes) = other {
+            corpus
+                .add(Testcase::new(EncodedInput::from(codes)))
+                .unwrap();
+        }
+        StdState::new(
+            SeqRand::new(values),
+            corpus,
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn encoded_crossover_replace_skips_empty_and_single_code() {
+        let mut state = make_state(&[], Some(&[10, 20, 30]));
+        let mut mutator = EncodedCrossoverReplaceMutator::new();
+
+        let mut empty = EncodedInput::new(vec![]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut empty).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(empty.codes(), [] as [u32; 0]);
+
+        let mut single = EncodedInput::new(vec![42]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut single).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(single.codes(), &[42]);
+        assert_eq!(state.rand().pos, 0);
+    }
+
+    #[test]
+    fn encoded_crossover_replace_skips_zero_len() {
+        let mut mutator = EncodedCrossoverReplaceMutator::new();
+
+        // id = 0, from = 0, len = 0 -> Skipped without sampling `to`.
+        let mut state = make_state(&[0, 0, 0], Some(&[10, 20, 30]));
+        let mut input = EncodedInput::new(vec![1, 2, 3]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(input.codes(), &[1, 2, 3]);
+        assert_eq!(state.rand().pos, 3);
+
+        // id = 0, from = other_size - 1 (2), len = below(1) = 0 -> Skipped.
+        let mut state = make_state(&[0, u64::MAX, u64::MAX], Some(&[10, 20, 30]));
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(input.codes(), &[1, 2, 3]);
+        assert_eq!(state.rand().pos, 3);
+
+        // id = 0, from = 0, len = 2, to = 0 -> Mutated.
+        let mut state = make_state(&[0, 0, u64::MAX, 0], Some(&[10, 20, 30]));
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Mutated
+        );
+        assert_eq!(input.codes(), &[10, 20, 3]);
+        assert_eq!(state.rand().pos, 4);
+    }
+
+    #[test]
+    fn encoded_delete_skips_zero_len() {
+        let mut mutator = EncodedDeleteMutator::new();
+
+        // off = 0, len = 0 -> Skipped.
+        let mut state = make_state(&[0, 0], None);
+        let mut input = EncodedInput::new(vec![1, 2, 3]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(input.codes(), &[1, 2, 3]);
+        assert_eq!(state.rand().pos, 2);
+
+        // off = 0, len = 2 -> Mutated.
+        let mut state = make_state(&[0, u64::MAX], None);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Mutated
+        );
+        assert_eq!(input.codes(), &[3]);
+        assert_eq!(state.rand().pos, 2);
+    }
 }
