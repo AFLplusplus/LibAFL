@@ -1,8 +1,5 @@
 //! Nautilus grammar mutator, see <https://github.com/nautilus-fuzz/nautilus>
-use alloc::{
-    borrow::Cow,
-    string::{String, ToString},
-};
+use alloc::{borrow::Cow, string::String};
 use core::fmt::Debug;
 use std::fs::create_dir_all;
 
@@ -11,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, HasMetadata,
-    common::nautilus::grammartec::{chunkstore::ChunkStore, context::Context},
+    common::nautilus::grammartec::{
+        chunkstore::{ChunkStore, chunks_dir},
+        context::Context,
+    },
     corpus::{Corpus, Testcase},
     feedbacks::{Feedback, StateInitializer},
     generators::NautilusContext,
@@ -42,8 +42,13 @@ impl NautilusChunksMetadata {
     /// Creates a new [`NautilusChunksMetadata`]
     #[must_use]
     pub fn new(work_dir: String) -> Self {
-        create_dir_all(format!("{work_dir}/outputs/chunks"))
-            .expect("Could not create folder in workdir");
+        let dir = chunks_dir(&work_dir);
+        create_dir_all(&dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create Nautilus chunks directory {}: {err}",
+                dir.display()
+            )
+        });
         Self {
             cks: ChunkStore::new(work_dir),
         }
@@ -72,12 +77,12 @@ impl<'a> NautilusFeedback<'a> {
         S: HasCorpus<NautilusInput> + HasMetadata,
     {
         state.corpus().load_input_into(testcase)?;
-        let input = testcase.input().as_ref().unwrap().clone();
+        let tree = &testcase.input().as_ref().unwrap().tree;
         let meta = state
             .metadata_map_mut()
             .get_mut::<NautilusChunksMetadata>()
             .expect("NautilusChunksMetadata not in the state");
-        meta.cks.add_tree(input.tree, self.ctx);
+        meta.cks.add_tree_ref(tree, self.ctx);
 
         Ok(())
     }
@@ -144,10 +149,11 @@ impl<EM, OT, S> Feedback<EM, NautilusInput, OT, S> for NautilusUnparseToMetadata
         _observers: &OT,
         testcase: &mut Testcase<NautilusInput>,
     ) -> Result<(), Error> {
-        let input = testcase.input().as_ref().unwrap().clone();
         let mut unparse_target = vec![];
+        let input = testcase.input().as_ref().unwrap();
         input.unparse(self.context, &mut unparse_target);
-        let unparsed = String::from_utf8_lossy(&unparse_target).to_string();
+        let unparsed = String::from_utf8(unparse_target)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         testcase.metadata_or_insert_with(|| NautilusUnparseMetadata { unparsed });
 
         Ok(())

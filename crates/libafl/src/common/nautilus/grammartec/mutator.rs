@@ -5,6 +5,7 @@ use hashbrown::HashSet;
 use libafl_bolts::{Error, rands::Rand};
 
 use crate::common::nautilus::grammartec::{
+    MAX_SCRATCH_CAP,
     chunkstore::ChunkStore,
     context::Context,
     newtypes::NodeId,
@@ -124,10 +125,8 @@ impl Mutator {
             }
             let n = NodeId::from(i);
             let old_rule_id = tree.get_rule_id(n);
-            let rule_ids = ctx
-                .get_rules_for_nt(ctx.get_nt(&RuleIdOrCustom::Rule(old_rule_id)))
-                .clone(); //TODO: Maybe find a better solution
-            for new_rule_id in rule_ids {
+            let rule_ids = ctx.get_rules_for_nt(ctx.get_nt(&RuleIdOrCustom::Rule(old_rule_id)));
+            for &new_rule_id in rule_ids {
                 if old_rule_id != new_rule_id {
                     let random_size = ctx.get_random_len_for_ruleid(&new_rule_id);
                     self.scratchpad
@@ -225,66 +224,38 @@ impl Mutator {
     {
         let max_len_of_recursions = 2 << rand.between(1, 10);
         if let Some(recursion_info) = rand.choose(recursions) {
-            let recursion = recursion_info.get_random_recursion_pair(rand);
-            let recursion_len_pre = recursion.1.to_i() - recursion.0.to_i();
-            let recursion_len_total =
-                tree.subtree_size(recursion.0) - tree.subtree_size(recursion.1);
+            let (rec0, rec1) = recursion_info.get_random_recursion_pair(rand);
+            let (r0, r1) = (rec0.to_i(), rec1.to_i());
+            let postfix = tree.subtree_size(rec1);
+            let recursion_len_pre = r1 - r0;
+            let recursion_len_total = tree.subtree_size(rec0) - postfix;
             let recursion_len_post = recursion_len_total - recursion_len_pre;
             let num_of_recursions = max_len_of_recursions / recursion_len_total;
-            //Insert pre recursion
-            let postfix = tree.subtree_size(recursion.1);
-            let mut rules_new = Vec::with_capacity(
-                recursion_len_pre * num_of_recursions
-                    + postfix
-                    + recursion_len_post * num_of_recursions,
-            );
-            let mut sizes_new = Vec::with_capacity(
-                recursion_len_pre * num_of_recursions
-                    + postfix
-                    + recursion_len_post * num_of_recursions,
-            );
-            for i in 0..num_of_recursions * recursion_len_pre {
-                rules_new.push(
-                    tree.get_rule_or_custom(recursion.0 + (i % recursion_len_pre))
-                        .clone(),
-                );
-                sizes_new.push(tree.sizes[recursion.0.to_i() + (i % recursion_len_pre)]);
+            if num_of_recursions == 0 {
+                return Ok(());
             }
-
-            //Append ending of original tree
-            for i in 0..postfix {
-                rules_new.push(tree.get_rule_or_custom(recursion.1 + i).clone());
-                sizes_new.push(tree.sizes[recursion.1.to_i() + i]);
+            self.scratchpad.truncate();
+            let rules_new = &mut self.scratchpad.rules;
+            rules_new.reserve(recursion_len_total * num_of_recursions + postfix);
+            for _ in 0..num_of_recursions {
+                rules_new.extend_from_slice(&tree.rules[r0..r1]);
             }
-
-            //Adjust the sizes
-            for (i, item) in sizes_new
-                .iter_mut()
-                .enumerate()
-                .take(num_of_recursions * recursion_len_pre)
-            {
-                if *item >= recursion_len_pre {
-                    *item += (num_of_recursions - i / recursion_len_pre - 1) * recursion_len_total;
+            rules_new.extend_from_slice(&tree.rules[r1..r1 + postfix]);
+            if recursion_len_post > 0 {
+                let post_rules = &tree.rules[r1 + postfix..r1 + postfix + recursion_len_post];
+                for _ in 0..num_of_recursions {
+                    rules_new.extend_from_slice(post_rules);
                 }
             }
-
-            //Append post recursion
-            for i in 0..num_of_recursions * recursion_len_post {
-                rules_new.push(
-                    tree.get_rule_or_custom(recursion.1 + postfix + (i % recursion_len_post))
-                        .clone(),
-                );
-                sizes_new.push(tree.sizes[recursion.1.to_i() + postfix + (i % recursion_len_post)]);
-            }
-
-            let recursion_tree = Tree {
-                rules: rules_new,
-                sizes: sizes_new,
-                paren: Vec::new(), /*paren_new*/
+            let repl = TreeMutation {
+                prefix: &tree.rules[..r1],
+                repl: rules_new,
+                postfix: &tree.rules[r1 + postfix..],
             };
-            let repl = tree.mutate_replace_from_tree(recursion.1, &recursion_tree, NodeId::from(0));
-
-            tester(&repl, ctx)?;
+            let res = tester(&repl, ctx);
+            rules_new.clear();
+            rules_new.shrink_to(MAX_SCRATCH_CAP);
+            res?;
         }
         Ok(())
     }
@@ -538,10 +509,12 @@ mod tests {
 
     #[test]
     fn deterministic_splice() {
-        let _ = std::fs::create_dir_all("/tmp/outputs/chunks");
+        let work_dir = crate::common::nautilus::grammartec::test_utils::TempWorkDir::new(
+            "libafl_nautilus_splice",
+        );
         let mut ctx = Context::new();
         let mut rand = StdRand::new();
-        let mut cks = ChunkStore::new("/tmp/".to_string());
+        let mut cks = ChunkStore::new(work_dir.as_str().to_string());
         let r1 = ctx.add_rule("A", b"a {A:a}");
         let _ = ctx.add_rule("A", b"b {A:a}");
         let r3 = ctx.add_rule("A", b"c {A:a}");

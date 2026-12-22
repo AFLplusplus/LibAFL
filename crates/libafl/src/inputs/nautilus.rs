@@ -1,5 +1,5 @@
 //! Input for the [`Nautilus`](https://github.com/RUB-SysSec/nautilus) grammar fuzzer methods
-use alloc::{rc::Rc, string::ToString, vec::Vec};
+use alloc::{rc::Rc, vec::Vec};
 use core::{
     cell::RefCell,
     hash::{Hash, Hasher},
@@ -83,17 +83,7 @@ impl NautilusInput {
 
 impl Hash for NautilusInput {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.tree().paren.hash(state);
-        for r in &self.tree().rules {
-            match r {
-                RuleIdOrCustom::Custom(a, b) => {
-                    a.hash(state);
-                    b.hash(state);
-                }
-                RuleIdOrCustom::Rule(a) => a.hash(state),
-            }
-        }
-        self.tree().sizes.hash(state);
+        self.tree().rules.hash(state);
     }
 }
 
@@ -128,7 +118,7 @@ impl<S> ToTargetBytesConverter<NautilusInput, S> for NautilusBytesConverter<'_> 
         _state: &mut S,
         input: &'a NautilusInput,
     ) -> OwnedSlice<'a, u8> {
-        let mut bytes = vec![];
+        let mut bytes = Vec::with_capacity(input.tree.size().saturating_mul(4));
         input.unparse(self.ctx, &mut bytes);
         OwnedSlice::from(bytes)
     }
@@ -214,12 +204,8 @@ impl<'a> NautilusParser<'a> {
                 }
                 Ok(Some((nodes, current_offset - offset)))
             }
-            #[cfg(feature = "regex")]
             Rule::RegExp(r) => {
-                let re_str = r.hir.to_string();
-                let re = regex::bytes::Regex::new(&re_str).map_err(|e| {
-                    libafl_bolts::Error::illegal_argument(format!("Invalid regex: {e}"))
-                })?;
+                let re = self.ctx.get_or_compile_regex(rule_id, r)?;
                 if let Some(m) = re.find_at(self.input, offset)
                     && m.start() == offset
                 {
@@ -229,10 +215,6 @@ impl<'a> NautilusParser<'a> {
                 }
                 Ok(None)
             }
-            #[cfg(not(feature = "regex"))]
-            Rule::RegExp(_) => Err(libafl_bolts::Error::unsupported(
-                "Nautilus grammar contains RegExp rules but the 'regex' feature is disabled",
-            )),
             #[cfg(feature = "nautilus_py")]
             Rule::Script(_) => Err(libafl_bolts::Error::unsupported(
                 "Nautilus Python script rules are not supported for reverse parsing",
@@ -299,5 +281,72 @@ mod tests {
         // Test invalid
         let bytes = b"aac";
         assert!(converter.convert_from_target_bytes(&mut (), bytes).is_err());
+    }
+
+    #[test]
+    fn test_nautilus_input_hash_prefix_free() {
+        use libafl_bolts::generic_hash_std;
+
+        use super::{NautilusInput, RuleId, RuleIdOrCustom, Tree};
+
+        let mk = |rules| {
+            NautilusInput::new(Tree {
+                rules,
+                sizes: vec![],
+                paren: vec![],
+            })
+        };
+        let (empty, r0) = (
+            NautilusInput::empty(),
+            RuleIdOrCustom::Rule(RuleId::from(0)),
+        );
+        let x = mk(vec![r0.clone()]);
+        assert_ne!(
+            generic_hash_std(&(&empty, &x)),
+            generic_hash_std(&(&x, &empty))
+        );
+        assert_ne!(
+            generic_hash_std(&mk(vec![RuleIdOrCustom::Custom(RuleId::from(0), vec![])])),
+            generic_hash_std(&mk(vec![r0.clone(), r0]))
+        );
+    }
+
+    #[test]
+    fn test_nautilus_parser_regex_cache() {
+        use core::{fmt::Debug, ptr};
+
+        use super::Context;
+
+        fn assert_traits<T: Debug + Clone + Send + Sync>() {}
+        fn assert_copy<T: Copy>() {}
+        assert_traits::<Context>();
+        assert_copy::<NautilusBytesConverter<'_>>();
+
+        let mut ctx = Context::new();
+        let start = ctx.add_rule("START", b"{ID}:{ID}");
+        let re_r = ctx.add_regex("ID", "[a-z]+");
+        ctx.initialize(10);
+        let mut nctx = NautilusContext { ctx };
+        assert!(nctx.ctx.cached_regex(re_r).is_none());
+
+        let mut conv = NautilusBytesConverter::new(&nctx);
+        assert!(conv.convert_from_target_bytes(&mut (), b"foo:bar").is_ok());
+        let pat = |c: &Context| c.cached_regex(re_r).unwrap().as_str().as_ptr();
+        let pat0 = pat(&nctx.ctx);
+        assert!(nctx.ctx.cached_regex(start).is_none());
+
+        // Copied converter reuses the cached regex; adding rules extends the cache in place.
+        let mut conv2 = conv;
+        assert!(conv2.convert_from_target_bytes(&mut (), b"baz:qux").is_ok());
+        assert!(ptr::eq(pat0, pat(&nctx.ctx)));
+
+        let num_r = nctx.ctx.add_regex("NUM", "[0-9]+");
+        nctx.ctx.add_rule("START", b"{NUM}");
+        assert!(nctx.ctx.cached_regex(num_r).is_none() && nctx.ctx.cached_regex(re_r).is_some());
+        nctx.ctx.initialize(10);
+        let mut conv3 = NautilusBytesConverter::new(&nctx);
+        let parsed = conv3.convert_from_target_bytes(&mut (), b"42").unwrap();
+        assert_eq!(&*conv3.convert_to_target_bytes(&mut (), &parsed), b"42");
+        assert!(nctx.ctx.cached_regex(num_r).is_some() && ptr::eq(pat0, pat(&nctx.ctx)));
     }
 }
