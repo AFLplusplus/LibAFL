@@ -62,6 +62,13 @@
 - `IfElseRuntime` evaluates its condition during initialization and keeps the selected branch for runtime lookup, execution hooks, and deinitialization.
 - Use `FridaRuntimeTuple::match_runtime_mut` to search initialized conditional branches. Custom runtime containers can override `find_runtime_mut` and `match_runtime_mut`; existing implementations retain their flat lookup through the default methods.
 
+### libafl (cmplog & redqueen)
+
+- `CmplogBytes` adds `pub const MAX_LEN: usize = 32` (also used by `libafl_targets::cmps::CMPLOG_RTN_LEN`). `CmplogBytes::from_buf_and_len` now panics in both debug and release builds when `len > 32` (previously `debug_assert!`) and zeroes trailing bytes in `buf[len..]`. `CmplogBytes`'s `Deserialize` implementation preserves the `{ buf, len }` wire format, rejects `len > 32` with a deserialization error, and zeroes trailing bytes. `CmplogBytes` equality therefore ignores trailing bytes beyond `len` while keeping derived `PartialEq`.
+- `CmpMap` adds `next_usable_idx(&self, range: core::ops::Range<usize>) -> Option<usize>` (with a default implementation), returning `None` when `range.is_empty()` and panicking when `!range.is_empty()` and `range.end > self.len()`.
+- `libafl_targets::cmps::observers::add_to_aflpp_cmp_metadata` now omits empty/unsupported-shape (e.g., `shape >= 8`) comparisons from `AflppCmpValuesMetadata::headers`, `orig_cmpvals`, and `new_cmpvals`, and omits loop-filtered comparisons from `headers` (they were already omitted from `orig_cmpvals` and `new_cmpvals`).
+- `CmpValuesMetadata::add_from` and `libafl_targets::cmps::observers::add_to_aflpp_cmp_metadata` now take the map by shared reference (`cmp_map: &CM` / `&AflppCmpLogMap`) since they never mutate it; callers passing `&mut map` keep compiling.
+
 ### LibAFL Targets
 
 - `FUNCTION_LIST` is now `pub static LazyLock<Mutex<HashMap<usize, usize>>>` instead of `pub static mut LazyCell<HashMap<usize, usize>>`.
