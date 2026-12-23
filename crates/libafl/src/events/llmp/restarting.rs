@@ -406,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_llmp_backend_page_retention_validation_and_defaults() {
         type TestState =
             StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
