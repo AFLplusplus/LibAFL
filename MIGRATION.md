@@ -71,6 +71,7 @@
 - `Tokens` rebuilds its index from the ordered list, ignoring empty and duplicate entries. Non-human-readable formats (such as Postcard, bincode, CBOR, and MessagePack) keep the previous two-field `Tokens` struct layout without allocating the discarded `tokens_set` on load; JSON writes only `tokens_vec` and still reads older snapshots containing `tokens_set`.
 - `libafl_targets::cmps::observers::add_to_aflpp_cmp_metadata` now omits empty/unsupported-shape (e.g., `shape >= 8`) comparisons from `AflppCmpValuesMetadata::headers`, `orig_cmpvals`, and `new_cmpvals`, and omits loop-filtered comparisons from `headers` (they were already omitted from `orig_cmpvals` and `new_cmpvals`).
 - `CmpValuesMetadata::add_from` and `libafl_targets::cmps::observers::add_to_aflpp_cmp_metadata` now take the map by shared reference (`cmp_map: &CM` / `&AflppCmpLogMap`) since they never mutate it; callers passing `&mut map` keep compiling.
+- `StdTMinMutationalStage` no longer requires `I: Hash`.
 
 ### LibAFL Targets
 
