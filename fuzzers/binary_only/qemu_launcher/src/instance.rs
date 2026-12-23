@@ -251,8 +251,7 @@ where
         let mut tokens = Tokens::new();
 
         for token in &self.extra_tokens {
-            let bytes = token.as_bytes().to_vec();
-            let _ = tokens.add_token(&bytes);
+            let _ = tokens.add_token(token.as_bytes());
         }
 
         if let Some(tokenfile) = &self.options.tokens {
