@@ -7,6 +7,8 @@
 // 3. The "main evaluator", the evaluator node that will evaluate all the testcases pass by the centralized event manager to see if the testcases are worth propagating
 // 4. The "main broker", the gathers the stats from the fuzzer clients and broadcast the newly found testcases from the main evaluator.
 
+#[cfg(feature = "llmp_compression")]
+use alloc::vec::Vec;
 use alloc::{boxed::Box, string::String};
 #[cfg(feature = "multi_machine")]
 use core::net::SocketAddr;
@@ -23,10 +25,7 @@ use libafl_bolts::{
     tuples::tuple_list,
 };
 #[cfg(feature = "llmp_compression")]
-use libafl_bolts::{
-    compress::GzipCompressor,
-    llmp::{LLMP_FLAG_COMPRESSED, LLMP_FLAG_INITIALIZED},
-};
+use libafl_bolts::{compress::GzipCompressor, llmp::LLMP_FLAG_COMPRESSED};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{AwaitRestartSafe, EventWithStats};
@@ -43,7 +42,7 @@ use crate::{
         LlmpEventManagerBuilder, LlmpRestartingEventManager, LogSeverity, ProgressReporter,
         RestartingMgr, SendExiting, StdLlmpEventHook,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
-        llmp::{BROKER_IDLE_SLEEP, BROKER_LOOP_TIMEOUT},
+        llmp::{BROKER_IDLE_SLEEP, BROKER_LOOP_TIMEOUT, send_event_with_stats},
         std_maybe_report_progress, std_report_progress,
     },
     inputs::Input,
@@ -105,6 +104,9 @@ pub struct CentralizedEventManager<EM, I, S, SHM, SP> {
     link: CentralizedLink<SHM, SP>,
     #[cfg(feature = "llmp_compression")]
     compressor: GzipCompressor,
+    /// Lazy fallback serialization buffer for `forward_to_main`, cleared and capped after send.
+    #[cfg(feature = "llmp_compression")]
+    event_buffer: Vec<u8>,
     phantom: PhantomData<(I, S)>,
 }
 
@@ -240,6 +242,8 @@ impl<SP> CentralizedEventManagerBuilder<(), SP> {
             link,
             #[cfg(feature = "llmp_compression")]
             compressor: GzipCompressor::with_threshold(COMPRESS_THRESHOLD),
+            #[cfg(feature = "llmp_compression")]
+            event_buffer: Vec::new(),
             phantom: PhantomData,
         }
     }
@@ -757,35 +761,16 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    #[cfg(feature = "llmp_compression")]
     fn forward_to_main(&mut self, event: &EventWithStats<I>) -> Result<(), Error> {
-        let serialized = postcard::to_allocvec(event)?;
-        let flags = LLMP_FLAG_INITIALIZED;
-
-        match self.compressor.maybe_compress(&serialized) {
-            Some(comp_buf) => {
-                self.link.sender_mut().send_buf_with_flags(
-                    LLMP_TAG_TO_MAIN,
-                    flags | LLMP_FLAG_COMPRESSED,
-                    &comp_buf,
-                )?;
-            }
-            None => {
-                self.link
-                    .sender_mut()
-                    .send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "llmp_compression"))]
-    fn forward_to_main(&mut self, event: &EventWithStats<I>) -> Result<(), Error> {
-        let serialized = postcard::to_allocvec(event)?;
-        self.link
-            .sender_mut()
-            .send_buf(LLMP_TAG_TO_MAIN, &serialized)?;
-        Ok(())
+        send_event_with_stats(
+            self.link.sender_mut(),
+            LLMP_TAG_TO_MAIN,
+            event,
+            #[cfg(feature = "llmp_compression")]
+            &self.compressor,
+            #[cfg(feature = "llmp_compression")]
+            &mut self.event_buffer,
+        )
     }
 
     fn receive_from_secondary(
@@ -817,12 +802,13 @@ where
                 msg
             };
             let event: EventWithStats<I> = postcard::from_bytes(event_bytes)?;
-            log::debug!(
-                "Processor received message {}",
-                event.event().name_detailed()
-            );
-
-            let event_name = event.event().name_detailed();
+            let event_name = if log::log_enabled!(log::Level::Debug) {
+                let name = event.event().name_detailed();
+                log::debug!("Processor received message {name}");
+                Some(name)
+            } else {
+                None
+            };
 
             match event.event() {
                 Event::NewTestcase {
@@ -831,15 +817,17 @@ where
                     forward_id,
                     ..
                 } => {
-                    log::debug!(
-                        "Received {event_name} from {client_id:?} ({client_config:?}, forward {forward_id:?})"
-                    );
+                    if let Some(event_name) = &event_name {
+                        log::debug!(
+                            "Received {event_name} from {client_id:?} ({client_config:?}, forward {forward_id:?})"
+                        );
 
-                    log::debug!(
-                        "[{}] Running fuzzer with event {}",
-                        process::id(),
-                        event_name
-                    );
+                        log::debug!(
+                            "[{}] Running fuzzer with event {}",
+                            process::id(),
+                            event_name
+                        );
+                    }
 
                     if client_config.match_with(config) && observers_buf.is_some() {
                         return Ok(Some((event, true)));
@@ -1138,6 +1126,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn centralized_backend_page_retention_validation_and_defaults() {
         use libafl_bolts::{core_affinity::Cores, rands::StdRand};
 
@@ -1204,5 +1193,109 @@ mod tests {
             );
             assert!(res_main.is_err());
         }
+    }
+
+    #[cfg(not(target_os = "haiku"))]
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore)]
+    fn centralized_forward_to_main_in_place_and_fallback() {
+        use libafl_bolts::{
+            ClientId,
+            llmp::{LlmpReceiver, LlmpSender, LlmpSharedMap},
+        };
+
+        use super::{CentralizedEventManagerBuilder, CentralizedLink, LLMP_TAG_TO_MAIN};
+
+        const MAP_SIZE: usize = 64 * 1024;
+        let mut sp = StdShMemProvider::new().unwrap();
+        let out_shm = sp.new_shmem(MAP_SIZE).unwrap();
+        let out_desc = out_shm.description();
+        drop(LlmpSharedMap::new(
+            ClientId(2),
+            sp.shmem_from_description(out_desc).unwrap(),
+        ));
+        let sender = LlmpSender::on_existing_shmem(sp.clone(), out_shm, None).unwrap();
+        let rx_shm = sp
+            .shmem_from_description(sender.initial_shmem_description())
+            .unwrap();
+        let mut rx = LlmpReceiver::on_existing_shmem(sp, rx_shm, None).unwrap();
+
+        let mut sec: CentralizedEventManager<
+            NopEventManager,
+            BytesInput,
+            NopState<BytesInput>,
+            _,
+            _,
+        > = CentralizedEventManagerBuilder::<(), ()>::build_from_link(
+            NopEventManager::new(),
+            CentralizedLink::Secondary(sender),
+        );
+
+        // Small event stays in-place without allocating `event_buffer`.
+        let small = EventWithStats::with_current_time(
+            Event::NewTestcase {
+                input: BytesInput::new(b"small".to_vec()),
+                observers_buf: None,
+                exit_kind: crate::executors::ExitKind::Ok,
+                corpus_size: 1,
+                client_config: EventConfig::AlwaysUnique,
+                forward_id: None,
+                #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+                node_id: None,
+            },
+            1,
+        );
+        sec.forward_to_main(&small).unwrap();
+        #[cfg(feature = "llmp_compression")]
+        assert_eq!(sec.event_buffer.capacity(), 0);
+        let (_, tag, _, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_TO_MAIN);
+        let decoded: EventWithStats<BytesInput> = postcard::from_bytes(buf).unwrap();
+        assert!(matches!(
+            decoded.event(),
+            Event::NewTestcase { input, .. } if *input == BytesInput::new(b"small".to_vec())
+        ));
+
+        // Compressible `observers_buf` larger than the 64 KiB page exercises the fallback path
+        // (compressing from the reusable `event_buffer` under `llmp_compression`, or rolling over).
+        let obs = alloc::vec![0x7A_u8; 80 * 1024];
+        let big = EventWithStats::with_current_time(
+            Event::NewTestcase {
+                input: BytesInput::new(b"big".to_vec()),
+                observers_buf: Some(obs.clone()),
+                exit_kind: crate::executors::ExitKind::Ok,
+                corpus_size: 2,
+                client_config: EventConfig::AlwaysUnique,
+                forward_id: None,
+                #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+                node_id: None,
+            },
+            2,
+        );
+        sec.forward_to_main(&big).unwrap();
+        let (_, tag, flags, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!(tag, LLMP_TAG_TO_MAIN);
+        #[cfg(feature = "llmp_compression")]
+        let decompressed = {
+            assert_eq!(
+                flags & libafl_bolts::llmp::LLMP_FLAG_COMPRESSED,
+                libafl_bolts::llmp::LLMP_FLAG_COMPRESSED
+            );
+            assert!(sec.event_buffer.len() >= obs.len());
+            sec.compressor.decompress(buf).unwrap()
+        };
+        #[cfg(feature = "llmp_compression")]
+        let raw = decompressed.as_slice();
+        #[cfg(not(feature = "llmp_compression"))]
+        let raw = {
+            let _ = flags;
+            buf
+        };
+        let decoded: EventWithStats<BytesInput> = postcard::from_bytes(raw).unwrap();
+        assert!(matches!(
+            decoded.event(),
+            Event::NewTestcase { observers_buf: Some(got), .. } if got.as_slice() == obs.as_slice()
+        ));
     }
 }
