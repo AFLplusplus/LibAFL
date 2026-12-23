@@ -215,21 +215,19 @@ where
 
         self.counters.clear();
         self.states.clear();
-        for i in 0..input.terminals().len() {
-            let s = input.terminals()[i].state;
-            match self.counters.get_mut(&s) {
-                Some(entry) => {
+        for (i, term) in input.terminals().iter().enumerate() {
+            let s = term.state;
+            self.counters
+                .entry(s)
+                .and_modify(|entry| {
                     if entry.0 == 1 {
                         // Keep track only of states with more than one node
                         self.states.push(s);
                     }
                     entry.0 += 1;
                     entry.2 = max(entry.2, i);
-                }
-                _ => {
-                    self.counters.insert(s, (1, i, i));
-                }
-            }
+                })
+                .or_insert((1, i, i));
         }
 
         if self.states.is_empty() {
@@ -237,7 +235,7 @@ where
         }
 
         let chosen = *state.rand_mut().choose(&self.states).unwrap();
-        let chosen_nums = self.counters.get(&chosen).unwrap().0;
+        let &(chosen_nums, first_idx, last_idx) = self.counters.get(&chosen).unwrap();
 
         let Some(minus_one) = NonZero::new(chosen_nums - 1) else {
             return Ok(MutationResult::Skipped);
@@ -251,8 +249,9 @@ where
 
         let mut idx_1 = 0;
         let mut idx_2 = 0;
-        for i in (self.counters.get(&chosen).unwrap().1)..=(self.counters.get(&chosen).unwrap().2) {
-            if input.terminals()[i].state == chosen {
+        for (offset, term) in input.terminals()[first_idx..=last_idx].iter().enumerate() {
+            if term.state == chosen {
+                let i = first_idx + offset;
                 if first == 0 {
                     idx_1 = i;
                 }
@@ -266,20 +265,32 @@ where
         }
         debug_assert!(idx_1 < idx_2);
 
-        self.suffix.clear();
-        self.suffix.extend_from_slice(&input.terminals()[idx_2..]);
-
-        self.feature.clear();
-        self.feature
-            .extend_from_slice(&input.terminals()[idx_1..idx_2]);
-
-        input.terminals_mut().truncate(idx_1);
-
-        for _ in 0..state.rand_mut().below(nonzero!(RECUR_THRESHOLD)) {
-            input.terminals_mut().extend_from_slice(&self.feature);
+        let repeats = state.rand_mut().below(nonzero!(RECUR_THRESHOLD));
+        match repeats {
+            0 => {
+                input.terminals_mut().drain(idx_1..idx_2);
+                return Ok(MutationResult::Mutated);
+            }
+            1 => return Ok(MutationResult::Mutated),
+            _ => {}
         }
 
-        input.terminals_mut().extend_from_slice(&self.suffix);
+        self.suffix.clear();
+        self.suffix.extend(input.terminals_mut().drain(idx_2..));
+        self.feature.clear();
+        self.feature.extend(input.terminals_mut().drain(idx_1..));
+
+        let terms = input.terminals_mut();
+        terms.reserve(
+            repeats
+                .saturating_mul(self.feature.len())
+                .saturating_add(self.suffix.len()),
+        );
+        for _ in 0..repeats - 1 {
+            terms.extend_from_slice(&self.feature);
+        }
+        terms.append(&mut self.feature);
+        terms.append(&mut self.suffix);
 
         Ok(MutationResult::Mutated)
     }
@@ -305,5 +316,85 @@ impl GramatronRecursionMutator {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec::Vec};
+
+    use libafl_bolts::rands::Rand;
+
+    use super::GramatronRecursionMutator;
+    use crate::{
+        corpus::InMemoryCorpus,
+        inputs::gramatron::{GramatronInput, Terminal},
+        mutators::{MutationResult, Mutator},
+        state::StdState,
+    };
+
+    #[derive(Debug)]
+    struct SeqRand {
+        values: [u64; 4],
+        pos: usize,
+    }
+
+    impl Rand for SeqRand {
+        fn set_seed(&mut self, _seed: u64) {}
+
+        fn next(&mut self) -> u64 {
+            let val = self.values[self.pos];
+            self.pos += 1;
+            val
+        }
+    }
+
+    fn sample_input() -> GramatronInput {
+        GramatronInput::new(vec![
+            Terminal::new(0, 0, "p".to_string()),
+            Terminal::new(1, 0, "a".to_string()),
+            Terminal::new(2, 0, "b".to_string()),
+            Terminal::new(1, 0, "c".to_string()),
+            Terminal::new(3, 0, "s".to_string()),
+        ])
+    }
+
+    #[test]
+    fn gramatron_recursion_repeats() {
+        let cases: &[(u64, &[u8], bool)] = &[
+            (0, b"pcs", false),
+            (u64::MAX / 4, b"pabcs", false),
+            (u64::MAX / 2, b"pababcs", true),
+            (u64::MAX, b"pababababcs", true),
+        ];
+        for &(repeat_raw, expected, uses_scratch) in cases {
+            let mut state: StdState<_, GramatronInput, SeqRand, InMemoryCorpus<GramatronInput>> =
+                StdState::new(
+                    SeqRand {
+                        values: [0, 0, 0, repeat_raw],
+                        pos: 0,
+                    },
+                    InMemoryCorpus::new(),
+                    InMemoryCorpus::new(),
+                    &mut (),
+                    &mut (),
+                )
+                .unwrap();
+            let mut mutator = GramatronRecursionMutator::new();
+            let mut input = sample_input();
+            assert_eq!(
+                mutator.mutate(&mut state, &mut input).unwrap(),
+                MutationResult::Mutated
+            );
+            let mut out = Vec::new();
+            input.unparse(&mut out);
+            assert_eq!(out, expected);
+            assert_eq!(mutator.feature, [] as [Terminal; 0]);
+            assert_eq!(mutator.suffix, [] as [Terminal; 0]);
+            if !uses_scratch {
+                assert_eq!(mutator.feature.capacity(), 0);
+                assert_eq!(mutator.suffix.capacity(), 0);
+            }
+        }
     }
 }
