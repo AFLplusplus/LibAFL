@@ -3,7 +3,6 @@ This shows how llmp can be used directly, without libafl abstractions
 */
 extern crate alloc;
 
-use core::marker::PhantomData;
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use core::num::NonZeroUsize;
 #[cfg(not(target_os = "haiku"))]
@@ -13,9 +12,9 @@ use std::{thread, time};
 
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use libafl_core::{ClientId, Error};
+use ll_mp::LlmpMsgHookResult;
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use ll_mp::{self, Flags, LlmpHook, Tag};
-use ll_mp::{LlmpBrokerInner, LlmpMsgHookResult};
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use shmem_providers::{ShMemProvider, StdShMemProvider};
 use tuple_list::tuple_list;
@@ -89,37 +88,29 @@ fn large_msg_loop(port: u16) -> Result<(), Box<dyn core::error::Error>> {
     }
 }
 
-pub struct LlmpExampleHook<SP> {
-    phantom: PhantomData<SP>,
-}
+pub struct LlmpExampleHook;
 
-impl<SP> LlmpExampleHook<SP> {
+impl LlmpExampleHook {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            phantom: PhantomData,
-        }
+        Self
     }
 }
 
-impl<SP> Default for LlmpExampleHook<SP> {
+impl Default for LlmpExampleHook {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
-impl<SHM, SP> LlmpHook<SHM, SP> for LlmpExampleHook<SP>
-where
-    SP: ShMemProvider<ShMem = SHM> + 'static,
-{
+impl LlmpHook for LlmpExampleHook {
     fn on_new_message(
         &mut self,
-        _broker_inner: &mut LlmpBrokerInner<SHM, SP>,
         client_id: ClientId,
         msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
-        msg: &mut [u8],
+        msg: &[u8],
         _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         match *msg_tag {

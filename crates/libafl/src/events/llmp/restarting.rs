@@ -143,7 +143,7 @@ impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
     ) -> Result<(), Error>
     where
         SP: ShMemProvider,
-        HT: libafl_bolts::llmp::LlmpHookTuple<SP::ShMem, SP>,
+        HT: libafl_bolts::llmp::LlmpHookTuple,
     {
         if let Some(addr) = remote_broker_addr {
             log::info!("B2b: Connecting to {addr:?}");

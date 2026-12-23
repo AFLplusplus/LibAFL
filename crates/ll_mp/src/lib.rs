@@ -230,6 +230,17 @@ pub(crate) const LLMP_BIND_ADDR: &str = "127.0.0.1";
 #[cfg(feature = "std")]
 pub(crate) const NULL_ENV_STR: &str = "_NULL";
 
+/// Internal broker-side control message tags decoded by [`Tag::as_broker_control`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum BrokerControlTag {
+    /// Client gave up because the broker was too slow.
+    SlowReceiverPanic,
+    /// Client requested disconnection from the broker.
+    ClientExit,
+    /// A new shared-memory client was announced to the broker.
+    NewShmClient,
+}
+
 /// TAGs used throughout llmp
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -258,14 +269,22 @@ impl Tag {
         )
     }
 
+    /// Decodes `self` into a [`BrokerControlTag`] if it is an internal broker control message.
+    #[inline]
+    pub(crate) const fn as_broker_control(self) -> Option<BrokerControlTag> {
+        match self {
+            LLMP_SLOW_RECEIVER_PANIC => Some(BrokerControlTag::SlowReceiverPanic),
+            LLMP_TAG_CLIENT_EXIT => Some(BrokerControlTag::ClientExit),
+            LLMP_TAG_NEW_SHM_CLIENT => Some(BrokerControlTag::NewShmClient),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if `self` is an internal broker control message.
     #[cfg(feature = "std")]
     #[inline]
     pub(crate) const fn is_broker_control(self) -> bool {
-        matches!(
-            self,
-            LLMP_SLOW_RECEIVER_PANIC | LLMP_TAG_CLIENT_EXIT | LLMP_TAG_NEW_SHM_CLIENT
-        )
+        self.as_broker_control().is_some()
     }
 }
 
