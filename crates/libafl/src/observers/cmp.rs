@@ -1,7 +1,7 @@
 //! The `CmpObserver` provides access to the logged values of CMP instructions
 use alloc::{borrow::Cow, vec::Vec};
 use core::{
-    fmt::{self, Debug, Display, Formatter},
+    fmt::Debug,
     ops::{Deref, DerefMut, Range},
 };
 
@@ -29,25 +29,12 @@ struct RawCmplogBytes {
     len: u8,
 }
 
-struct InvalidCmplogBytesLen(u8);
-
-impl Display for InvalidCmplogBytesLen {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "CmplogBytes len too big: {}, max: {}",
-            self.0,
-            CmplogBytes::MAX_LEN
-        )
-    }
-}
-
 impl TryFrom<RawCmplogBytes> for CmplogBytes {
-    type Error = InvalidCmplogBytesLen;
+    type Error = &'static str;
 
     fn try_from(raw: RawCmplogBytes) -> Result<Self, Self::Error> {
         if usize::from(raw.len) > Self::MAX_LEN {
-            return Err(InvalidCmplogBytesLen(raw.len));
+            return Err("CmplogBytes len exceeds MAX_LEN (32)");
         }
         Ok(Self::from_buf_and_len(raw.buf, raw.len))
     }
@@ -73,6 +60,28 @@ impl CmplogBytes {
         );
         buf[len as usize..].fill(0);
         CmplogBytes { buf, len }
+    }
+
+    /// Creates a new [`CmplogBytes`] object by copying `slice` into a zero-padded buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slice.len() > Self::MAX_LEN`.
+    #[inline]
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        assert!(
+            slice.len() <= Self::MAX_LEN,
+            "Len too big: {}, max: {}",
+            slice.len(),
+            Self::MAX_LEN
+        );
+        let mut buf = [0u8; Self::MAX_LEN];
+        buf[..slice.len()].copy_from_slice(slice);
+        CmplogBytes {
+            buf,
+            len: slice.len() as u8,
+        }
     }
 }
 
@@ -197,39 +206,54 @@ impl CmpValuesMetadata {
     where
         CM: CmpMap,
     {
-        // First detect loops without storing anything, so the counters stay in registers.
-        let mut increasing_v0 = 0;
-        let mut increasing_v1 = 0;
-        let mut decreasing_v0 = 0;
-        let mut decreasing_v1 = 0;
+        // We check for execs-2 because the logged execs may wrap and have something like
+        // 8 9 10 3 4 5 6 7.
+        let threshold = execs - 2;
+
+        // First detect loops without storing anything, bailing out as soon as reaching `threshold`
+        // becomes impossible (at `j == 1` for routine rows, or `j == 2` for non-loop numeric rows).
+        // For routine rows (where `j == 0` and `j == 1` are non-numeric), reuse the two already-
+        // decoded values so routine entries are never decoded twice.
+        let mut counts = [0usize; 4]; // [inc_v0, inc_v1, dec_v0, dec_v1]
         let mut last: Option<(u64, u64, bool)> = None;
+        let mut saved0: Option<CmpValues> = None;
+
         for j in 0..execs {
-            let cur = cmp_map.values_of(idx, j).and_then(|val| val.to_u64_tuple());
+            let val = cmp_map.values_of(idx, j);
+            let cur = val.as_ref().and_then(CmpValues::to_u64_tuple);
             if let (Some(l), Some(v)) = (last, cur) {
-                increasing_v0 += usize::from(l.0.wrapping_add(1) == v.0);
-                increasing_v1 += usize::from(l.1.wrapping_add(1) == v.1);
-                decreasing_v0 += usize::from(l.0.wrapping_sub(1) == v.0);
-                decreasing_v1 += usize::from(l.1.wrapping_sub(1) == v.1);
+                counts[0] += usize::from(l.0.wrapping_add(1) == v.0);
+                counts[1] += usize::from(l.1.wrapping_add(1) == v.1);
+                counts[2] += usize::from(l.0.wrapping_sub(1) == v.0);
+                counts[3] += usize::from(l.1.wrapping_sub(1) == v.1);
+            } else if cur.is_none() && last.is_none() && j <= 1 {
+                if j == 0 {
+                    saved0 = val;
+                    continue;
+                }
+                // `j == 1` and neither of the first two slots was numeric: at most `execs - 3`
+                // adjacent numeric pairs remain, so `threshold = execs - 2` is unreachable.
+                self.list.reserve(execs);
+                self.list.extend(saved0);
+                self.list.extend(val);
+                self.list
+                    .extend((2..execs).filter_map(|k| cmp_map.values_of(idx, k)));
+                return;
             }
-            if cur.is_some() {
+            if val.is_some() {
                 last = cur;
             }
+            let best = counts[0].max(counts[1]).max(counts[2]).max(counts[3]);
+            if best + (execs - 1 - j) < threshold {
+                break;
+            }
         }
-        // We check for execs-2 because the logged execs may wrap and have something like
-        // 8 9 10 3 4 5 6 7
-        if increasing_v0 >= execs - 2
-            || increasing_v1 >= execs - 2
-            || decreasing_v0 >= execs - 2
-            || decreasing_v1 >= execs - 2
-        {
+        if counts.iter().any(|&c| c >= threshold) {
             return;
         }
         self.list.reserve(execs);
-        for j in 0..execs {
-            if let Some(val) = cmp_map.values_of(idx, j) {
-                self.list.push(val);
-            }
-        }
+        self.list
+            .extend((0..execs).filter_map(|j| cmp_map.values_of(idx, j)));
     }
 }
 
@@ -532,80 +556,117 @@ mod tests {
             buf: [u8; MAX_LEN],
             len: u8,
         }
-
         let mk = |fill: u8, len: u8| {
             let mut buf = [fill; MAX_LEN];
             buf[..4].copy_from_slice(b"test");
             (buf, CmplogBytes::from_buf_and_len(buf, len))
         };
         let (dirty, a) = mk(0xAA, 4);
-        let (_, b) = mk(0x55, 4);
-        assert_eq!(a, b);
-        assert_eq!(a.to_slice(), b"test");
-        assert!(a.buf[4..].iter().all(|&byte| byte == 0));
-        assert!(b.buf[4..].iter().all(|&byte| byte == 0));
-        // Same zero-padded bytes with a different length must remain unequal.
+        assert_eq!((a, a.to_slice()), (mk(0x55, 4).1, b"test".as_slice()));
+        assert!(a.buf[4..].iter().all(|&x| x == 0));
         assert_ne!(a, mk(0, 5).1);
 
-        let empty = CmplogBytes::from_buf_and_len([0xFF; MAX_LEN], 0);
-        assert_eq!(
-            (empty.to_slice(), empty.buf),
-            (b"".as_slice(), [0; MAX_LEN])
-        );
-        assert_eq!(
-            CmplogBytes::from_buf_and_len([0x42; MAX_LEN], MAX_LEN_U8).to_slice(),
-            &[0x42; MAX_LEN]
+        for s in [&b""[..], b"test", &[0x55; MAX_LEN]] {
+            let v = CmplogBytes::from_slice(s);
+            assert_eq!(v.to_slice(), s);
+            assert!(v.buf[s.len()..].iter().all(|&x| x == 0));
+        }
+        assert!(
+            std::panic::catch_unwind(|| CmplogBytes::from_buf_and_len([1; MAX_LEN], 200)).is_err()
         );
 
-        // Wire format matches `{ buf: [u8; MAX_LEN], len: u8 }` and zeroes trailing bytes.
-        let clean_wire = Wire { buf: a.buf, len: 4 };
-        let encoded_pc = postcard::to_allocvec(&a).unwrap();
-        assert_eq!(encoded_pc.len(), MAX_LEN + 1);
-        assert_eq!(encoded_pc, postcard::to_allocvec(&clean_wire).unwrap());
+        let clean = Wire { buf: a.buf, len: 4 };
+        let pc = postcard::to_allocvec(&a).unwrap();
+        assert_eq!(pc.len(), MAX_LEN + 1);
+        assert_eq!(pc, postcard::to_allocvec(&clean).unwrap());
         assert_eq!(
             serde_json::to_string(&a).unwrap(),
-            serde_json::to_string(&clean_wire).unwrap()
+            serde_json::to_string(&clean).unwrap()
         );
 
-        let dirty_wire = Wire { buf: dirty, len: 4 };
-        let dec_pc: CmplogBytes =
-            postcard::from_bytes(&postcard::to_allocvec(&dirty_wire).unwrap()).unwrap();
-        let dec_json: CmplogBytes =
-            serde_json::from_str(&serde_json::to_string(&dirty_wire).unwrap()).unwrap();
-        assert_eq!((dec_pc, dec_json), (a, a));
-        assert!(dec_pc.buf[4..].iter().all(|&byte| byte == 0));
-        assert!(dec_json.buf[4..].iter().all(|&byte| byte == 0));
-
-        for len in [0u8, MAX_LEN_U8] {
-            let wire = Wire {
-                buf: [0x7E; MAX_LEN],
-                len,
-            };
-            let from_pc: CmplogBytes =
-                postcard::from_bytes(&postcard::to_allocvec(&wire).unwrap()).unwrap();
-            let from_json: CmplogBytes =
-                serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
-            assert_eq!(from_pc, CmplogBytes::from_buf_and_len([0x7E; MAX_LEN], len));
-            assert_eq!(from_json, from_pc);
+        let de_pc =
+            |w: &Wire| postcard::from_bytes::<CmplogBytes>(&postcard::to_allocvec(w).unwrap());
+        let de_js =
+            |w: &Wire| serde_json::from_str::<CmplogBytes>(&serde_json::to_string(w).unwrap());
+        for (buf, len) in [
+            (dirty, 4),
+            ([0x7E; MAX_LEN], 0),
+            ([0x7E; MAX_LEN], MAX_LEN_U8),
+        ] {
+            let w = Wire { buf, len };
+            let exp = CmplogBytes::from_buf_and_len(buf, len);
+            let (p, j) = (de_pc(&w).unwrap(), de_js(&w).unwrap());
+            assert_eq!((p, j), (exp, exp));
+            assert!(p.buf[len as usize..].iter().all(|&x| x == 0));
         }
-
         for len in [MAX_LEN_U8 + 1, u8::MAX] {
-            let wire = Wire {
+            let w = Wire {
                 buf: [0x11; MAX_LEN],
                 len,
             };
-            assert!(
-                postcard::from_bytes::<CmplogBytes>(&postcard::to_allocvec(&wire).unwrap())
-                    .is_err()
-            );
-            assert!(
-                serde_json::from_str::<CmplogBytes>(&serde_json::to_string(&wire).unwrap())
-                    .is_err()
-            );
+            assert!(de_pc(&w).is_err() && de_js(&w).is_err());
         }
-        assert!(
-            std::panic::catch_unwind(|| CmplogBytes::from_buf_and_len([1u8; MAX_LEN], 200))
-                .is_err()
-        );
+    }
+
+    #[test]
+    fn test_cmp_values_metadata_loop_filter_and_single_decode() {
+        use alloc::{vec, vec::Vec};
+        use core::cell::Cell;
+
+        #[derive(Debug)]
+        struct Map(Vec<Vec<Option<CmpValues>>>, Cell<usize>);
+        impl CmpMap for Map {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn executions_for(&self, i: usize) -> usize {
+                self.0[i].len()
+            }
+            fn usable_executions_for(&self, i: usize) -> usize {
+                self.0[i].len()
+            }
+            fn values_of(&self, i: usize, e: usize) -> Option<CmpValues> {
+                self.1.set(self.1.get() + 1);
+                self.0[i][e].clone()
+            }
+            fn reset(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let u32v = |v| Some(CmpValues::U32((v, 0, false)));
+        let u64s = |xs: &[u64]| {
+            xs.iter()
+                .map(|&v| Some(CmpValues::U64((v, 100, false))))
+                .collect()
+        };
+        let bv = |a: &[u8], b: &[u8]| {
+            Some(CmpValues::Bytes((
+                CmplogBytes::from_slice(a),
+                CmplogBytes::from_slice(b),
+            )))
+        };
+
+        let rtn = (0..12u8)
+            .map(|i| bv(&[b'a' + i, b'b'], &[b'x' + i, b'y']))
+            .collect();
+        let map = Map(vec![rtn], Cell::new(0));
+        let mut meta = CmpValuesMetadata::new();
+        meta.add_from(1, &map);
+        assert_eq!((meta.list.len(), map.1.get()), (12, 12));
+
+        // Wrapped/None-padded loops (dropped), non-loop (12), interior Bytes (6), num+2 Bytes (5).
+        let (b1, b2, b3) = (bv(b"ab", b"cd"), bv(b"ef", b"gh"), bv(b"ij", b"kl"));
+        let rows = vec![
+            u64s(&[8, 9, 10, 3, 4, 5, 6, 7]),
+            u64s(&[10, 99, 42, 7, 1, 2, 3, 4, 5, 6, 8, 9]),
+            vec![None, u32v(1), u32v(2), u32v(3), u32v(4), u32v(5), u32v(6)],
+            vec![u32v(1), u32v(2), None, u32v(3), u32v(4), u32v(5)],
+            vec![u32v(1), u32v(2), b1, u32v(3), u32v(4), u32v(5)],
+            vec![u32v(1), b2, b3, u32v(2), u32v(3)],
+        ];
+        meta.add_from(rows.len(), &Map(rows.clone(), Cell::new(0)));
+        let tail: Vec<_> = rows[5].iter().filter_map(Clone::clone).collect();
+        assert_eq!((meta.list.len(), &meta.list[18..]), (23, tail.as_slice()));
     }
 }

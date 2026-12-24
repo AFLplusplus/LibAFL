@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cmplog_extended_instrumentation")]
 use crate::cmps::CMPLOG_ENABLED;
-use crate::cmps::{AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS};
+use crate::cmps::{AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS};
 
 /* From AFL++ cmplog.h
 
@@ -186,32 +186,16 @@ impl<'a> AflppCmpLogObserver<'a> {
     where
         S: HasMetadata,
     {
-        #[expect(clippy::option_if_let_else)] // we can't mutate state in a closure
-        let meta = if let Some(meta) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>()
-        {
-            meta
-        } else {
-            state.add_metadata(AflppCmpValuesMetadata::new());
-            state
-                .metadata_map_mut()
-                .get_mut::<AflppCmpValuesMetadata>()
-                .unwrap()
-        };
+        let meta = state.metadata_or_insert_with(AflppCmpValuesMetadata::new);
 
         if self.original {
-            // If this observer is for original input, then we have run the un-mutated input
-            // Clear orig_cmpvals
             meta.orig_cmpvals.clear();
-            // Clear headers
             meta.headers.clear();
         } else {
-            // If this observer is for the mutated input
             meta.new_cmpvals.clear();
         }
 
-        let usable_count = self.usable_count();
-        let original = self.original;
-        add_to_aflpp_cmp_metadata(meta, usable_count, self.cmp_map(), original);
+        add_to_aflpp_cmp_metadata(meta, self.usable_count(), self.cmp_map(), self.original);
     }
 }
 
@@ -228,41 +212,41 @@ pub fn add_to_aflpp_cmp_metadata(
         let header = cmp_map.headers[i];
         let execs = cmp_map.usable_executions_for(i);
         let cmp_values: Vec<CmpValues> = if header.type_().value() == CMPLOG_KIND_INS {
-            // Decode the shape once per comparison instead of once per logged execution.
+            // Decode the shape once per comparison and drop loop counters before allocating.
             let ops = &cmp_map.values().operands()[i][..execs];
-            let shape = header.shape().value();
-            let mask = match shape {
-                0 => u64::from(u8::MAX),
-                1 => u64::from(u16::MAX),
-                2..=3 => u64::from(u32::MAX),
-                4..=7 => u64::MAX,
+            macro_rules! decode_ins {
+                ($mask:expr, $map:expr) => {{
+                    if execs > 4 && is_loop_counter(ops, $mask) {
+                        continue;
+                    }
+                    ops.iter().map($map).collect()
+                }};
+            }
+            match header.shape().value() {
+                0 => decode_ins!(u64::from(u8::MAX), |o| CmpValues::U8((
+                    o.v0() as u8,
+                    o.v1() as u8,
+                    false
+                ))),
+                1 => decode_ins!(u64::from(u16::MAX), |o| CmpValues::U16((
+                    o.v0() as u16,
+                    o.v1() as u16,
+                    false
+                ))),
+                2..=3 => decode_ins!(u64::from(u32::MAX), |o| CmpValues::U32((
+                    o.v0() as u32,
+                    o.v1() as u32,
+                    false
+                ))),
+                4..=7 => decode_ins!(u64::MAX, |o| CmpValues::U64((o.v0(), o.v1(), false))),
                 // Wider comparisons are not supported (see `AflppCmpLogMap::values_of`).
                 _ => continue,
-            };
-            // Recognize loop counters and discard them before allocating anything.
-            if execs > 4 && is_loop_counter(ops, mask) {
-                continue;
-            }
-            match shape {
-                0 => ops
-                    .iter()
-                    .map(|o| CmpValues::U8((o.v0() as u8, o.v1() as u8, false)))
-                    .collect(),
-                1 => ops
-                    .iter()
-                    .map(|o| CmpValues::U16((o.v0() as u16, o.v1() as u16, false)))
-                    .collect(),
-                2..=3 => ops
-                    .iter()
-                    .map(|o| CmpValues::U32((o.v0() as u32, o.v1() as u32, false)))
-                    .collect(),
-                _ => ops
-                    .iter()
-                    .map(|o| CmpValues::U64((o.v0(), o.v1(), false)))
-                    .collect(),
             }
         } else {
-            (0..execs).filter_map(|j| cmp_map.values_of(i, j)).collect()
+            cmp_map.values().fn_operands()[i][..execs]
+                .iter()
+                .map(AflppCmpLogFnOperands::decode)
+                .collect()
         };
         if original {
             meta.headers.push((i, header));
@@ -276,19 +260,24 @@ pub fn add_to_aflpp_cmp_metadata(
 /// Returns `true` if the (`mask`-truncated) operands of `ops` look like a monotonic loop counter.
 #[inline]
 fn is_loop_counter(ops: &[AflppCmpLogOperands], mask: u64) -> bool {
+    // We check for len - 2 because the logged execs may wrap and have something like
+    // 8 9 10 3 4 5 6 7
+    let threshold = ops.len() - 2;
     let (mut inc_v0, mut inc_v1, mut dec_v0, mut dec_v1) = (0usize, 0usize, 0usize, 0usize);
     let mut last = (ops[0].v0() & mask, ops[0].v1() & mask);
-    for o in &ops[1..] {
+    let rest = &ops[1..];
+    for (idx, o) in rest.iter().enumerate() {
         let cur = (o.v0() & mask, o.v1() & mask);
         inc_v0 += usize::from(last.0.wrapping_add(1) == cur.0);
         inc_v1 += usize::from(last.1.wrapping_add(1) == cur.1);
         dec_v0 += usize::from(last.0.wrapping_sub(1) == cur.0);
         dec_v1 += usize::from(last.1.wrapping_sub(1) == cur.1);
         last = cur;
+        let rem = rest.len() - 1 - idx;
+        if inc_v0.max(inc_v1).max(dec_v0).max(dec_v1) + rem < threshold {
+            return false;
+        }
     }
-    // We check for len - 2 because the logged execs may wrap and have something like
-    // 8 9 10 3 4 5 6 7
-    let threshold = ops.len() - 2;
     inc_v0 >= threshold || inc_v1 >= threshold || dec_v0 >= threshold || dec_v1 >= threshold
 }
 
@@ -296,6 +285,7 @@ fn is_loop_counter(ops: &[AflppCmpLogOperands], mask: u64) -> bool {
 mod tests {
     use alloc::vec::Vec;
 
+    use fast_rands::{Rand, StdRand};
     use libafl::observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpMap, CmpValues};
 
     use super::add_to_aflpp_cmp_metadata;
@@ -306,71 +296,40 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_add_to_aflpp_cmp_metadata_filters() {
-        if CMPLOG_MAP_W < 4 || CMPLOG_MAP_H < 8 {
-            return;
-        }
+    fn test_add_to_aflpp_cmp_metadata_filters_and_parity() {
         let mut map = AflppCmpLogMap::boxed();
-        let hdr =
-            |hits: u16, shape: u16| AflppCmpLogHeader::new_with_raw_value(hits | (shape << 6));
-
-        // 0: unsupported shape (shape >= 8) -> omitted.
-        map.headers_mut()[0] = hdr(4, 8);
-        // 1: loop-counter comparison -> omitted, warms `scratch` to cap >= 8.
-        let loop_execs = CMPLOG_MAP_H.min(32);
-        map.headers_mut()[1] = hdr(loop_execs as u16, 3);
-        for j in 0..loop_execs {
-            map.values_mut().operands_mut()[1][j] = AflppCmpLogOperands::new(j as u64, 100);
-        }
-        // 2: 1-entry comparison after discarded loop -> kept.
-        map.headers_mut()[2] = hdr(1, 3);
-        map.values_mut().operands_mut()[2][0] = AflppCmpLogOperands::new(0x1234, 0x5678);
-
-        let mut meta = AflppCmpValuesMetadata::new();
-        add_to_aflpp_cmp_metadata(&mut meta, 4, &map, true);
-
-        assert_eq!(meta.headers.len(), 1);
-        assert_eq!(meta.headers[0].0, 2);
-        assert!(!meta.orig_cmpvals.contains_key(&0));
-        assert!(!meta.orig_cmpvals.contains_key(&1));
-        let kept = &meta.orig_cmpvals[&2];
-        assert_eq!(kept.as_slice(), &[CmpValues::U32((0x1234, 0x5678, false))]);
-    }
-
-    /// The shape-specialized extraction must match a plain per-execution `values_of` reference
-    /// (with the `to_u64_tuple` loop filter) for every shape, routines, and loop counters.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_add_to_aflpp_cmp_metadata_matches_values_of() {
-        type Tuple = (u64, u64, bool);
-
-        let n = CMPLOG_MAP_W.min(1024);
-        let mut map = AflppCmpLogMap::boxed();
-        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut rnd = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
+        let hdr = |hits: u16, shape: u16, rtn: bool| {
+            AflppCmpLogHeader::new_with_raw_value(hits | (shape << 6) | (u16::from(rtn) << 11))
         };
+        let n = CMPLOG_MAP_W.min(512);
+        let mut rng = StdRand::with_seed(0x9e37_79b9_7f4a_7c15);
+
+        // Slots 0..3 cover deterministic filtering (unsupported shape 8, loop, kept U32); rest randomized.
         for i in 0..n {
-            let hits = (rnd() % 70) as u16 & 0x3f;
-            let shape = (rnd() % 10) as u16;
-            let rtn = i % 7 == 3;
-            let raw = hits | (shape << 6) | (u16::from(rtn) << 11);
-            map.headers_mut()[i] = AflppCmpLogHeader::new_with_raw_value(raw);
-            let start = rnd();
+            let (hits, shape, rtn) = match i {
+                0 => (4, 8, false),
+                1 => (CMPLOG_MAP_H.min(32) as u16, 3, false),
+                2 => (1, 3, false),
+                _ => (
+                    (rng.next() % 70) as u16 & 0x3f,
+                    (rng.next() % 10) as u16,
+                    i % 7 == 3,
+                ),
+            };
+            map.headers_mut()[i] = hdr(hits, shape, rtn);
+            let start = rng.next();
             for j in 0..CMPLOG_MAP_H {
                 if rtn {
-                    let b = rnd().to_ne_bytes();
-                    map.values_mut().fn_operands_mut()[i][j] =
-                        AflppCmpLogFnOperands::new(&b[..=(j % 8)], &b);
+                    let b = rng.next().to_ne_bytes();
+                    let op = AflppCmpLogFnOperands::new(&b[..=(j % 8)], &b);
+                    map.values_mut().fn_operands_mut()[i][j] = op;
                 } else {
-                    // Every 4th comparison is an (unmasked, wrapping) loop counter.
-                    let (v0, v1) = match i % 4 {
-                        0 => (start.wrapping_add(j as u64), rnd()),
-                        1 => (rnd(), start.wrapping_sub(j as u64)),
-                        _ => (rnd(), rnd()),
+                    let (v0, v1) = match i {
+                        1 => (j as u64, 100),
+                        2 => (0x1234, 0x5678),
+                        _ if i % 4 == 0 => (start.wrapping_add(j as u64), rng.next()),
+                        _ if i % 4 == 1 => (rng.next(), start.wrapping_sub(j as u64)),
+                        _ => (rng.next(), rng.next()),
                     };
                     map.values_mut().operands_mut()[i][j] = AflppCmpLogOperands::new(v0, v1);
                 }
@@ -380,19 +339,17 @@ mod tests {
         let mut expected = AflppCmpValuesMetadata::new();
         for i in 0..n {
             let execs = map.usable_executions_for(i);
-            let vals: Vec<CmpValues> = (0..execs).filter_map(|j| map.values_of(i, j)).collect();
+            let vals: Vec<_> = (0..execs).filter_map(|j| map.values_of(i, j)).collect();
             if vals.is_empty() {
                 continue;
             }
             if map.headers()[i].type_().value() == CMPLOG_KIND_INS && execs > 4 {
                 let t: Vec<_> = vals.iter().map(|v| v.to_u64_tuple().unwrap()).collect();
-                let count = |f: &dyn Fn(&Tuple, &Tuple) -> bool| {
-                    t.windows(2).filter(|w| f(&w[0], &w[1])).count()
+                let is_loop = |f: fn(u64, u64) -> bool| {
+                    t.windows(2).filter(|w| f(w[0].0, w[1].0)).count() >= execs - 2
+                        || t.windows(2).filter(|w| f(w[0].1, w[1].1)).count() >= execs - 2
                 };
-                if count(&|l, v| l.0.wrapping_add(1) == v.0) >= execs - 2
-                    || count(&|l, v| l.1.wrapping_add(1) == v.1) >= execs - 2
-                    || count(&|l, v| l.0.wrapping_sub(1) == v.0) >= execs - 2
-                    || count(&|l, v| l.1.wrapping_sub(1) == v.1) >= execs - 2
+                if is_loop(|a, b| a.wrapping_add(1) == b) || is_loop(|a, b| a.wrapping_sub(1) == b)
                 {
                     continue;
                 }
@@ -405,10 +362,15 @@ mod tests {
         let mut meta = AflppCmpValuesMetadata::new();
         add_to_aflpp_cmp_metadata(&mut meta, n, &map, true);
         add_to_aflpp_cmp_metadata(&mut meta, n, &map, false);
-        assert_eq!(
-            meta.headers.iter().map(|h| h.0).collect::<Vec<_>>(),
-            expected.headers.iter().map(|h| h.0).collect::<Vec<_>>()
-        );
+        if n >= 3 && CMPLOG_MAP_H >= 8 {
+            assert!(!meta.orig_cmpvals.contains_key(&0) && !meta.orig_cmpvals.contains_key(&1));
+            assert_eq!(
+                meta.orig_cmpvals[&2],
+                [CmpValues::U32((0x1234, 0x5678, false))]
+            );
+        }
+        let ids = |m: &AflppCmpValuesMetadata| m.headers.iter().map(|h| h.0).collect::<Vec<_>>();
+        assert_eq!(ids(&meta), ids(&expected));
         assert_eq!(meta.orig_cmpvals, expected.orig_cmpvals);
         assert_eq!(meta.new_cmpvals, expected.orig_cmpvals);
     }
