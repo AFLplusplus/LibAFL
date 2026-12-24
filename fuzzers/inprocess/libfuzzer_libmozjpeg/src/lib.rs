@@ -8,7 +8,7 @@ use std::{env, path::PathBuf};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{setup_restarting_mgr_std, EventConfig},
+    events::{EventConfig, LlmpEventManager},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or,
     feedbacks::{CrashFeedback, DifferentIsNovel, MapFeedback, MaxMapFeedback},
@@ -28,6 +28,7 @@ use libafl::{
 };
 use libafl_bolts::{
     rands::StdRand,
+    shmem::{ShMemProvider, StdShMemProvider},
     simd::MaxReducer,
     tuples::{tuple_list, Merge},
 };
@@ -65,17 +66,23 @@ fn fuzz(corpus_dirs: &[PathBuf], objective_dir: PathBuf, broker_port: u16) -> Re
     let monitor = SimpleMonitor::new(|s| println!("{s}"));
 
     // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-    let (state, mut restarting_mgr) =
-        match setup_restarting_mgr_std(monitor, broker_port, EventConfig::from_name("default")) {
-            Ok(tuple) => tuple,
-            Err(Error::ShuttingDown) => {
-                println!("\nFinished fuzzing. Good bye.");
-                return Ok(());
-            }
-            Err(err) => {
-                panic!("Failed to setup the restarter: {err:?}");
-            }
-        };
+    let (state, mut restarting_mgr) = match LlmpEventManager::builder()
+        .shmem_provider(StdShMemProvider::new()?)
+        .configuration(EventConfig::from_name("default"))
+        .monitor(monitor)
+        .broker_port(broker_port)
+        .restarting()
+        .launch()
+    {
+        Ok(tuple) => tuple,
+        Err(Error::ShuttingDown) => {
+            println!("\nFinished fuzzing. Good bye.");
+            return Ok(());
+        }
+        Err(err) => {
+            panic!("Failed to setup the restarter: {err:?}");
+        }
+    };
 
     // Create an observation channel using the coverage map
     let edges_observer = unsafe { std_edges_map_observer("edges") };

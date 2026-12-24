@@ -3062,11 +3062,11 @@ dependencies = [
 
 [[package]]
 name = "libproc"
-version = "0.14.11"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a54ad7278b8bc5301d5ffd2a94251c004feb971feba96c971ea4063645990757"
+checksum = "564c269d134dc8276288e18bf00b30e7fe2136ff8f0974f9bf65477cd5ad82fe"
 dependencies = [
- "bindgen 0.72.1",
+ "bindgen 0.73.2",
  "errno",
  "libc",
 ]
@@ -3172,11 +3172,8 @@ dependencies = [
  "hostname",
  "libafl_core",
  "log",
- "miniz_oxide",
  "nix 0.32.0",
- "no_std_time",
  "postcard",
- "rustversion",
  "serde",
  "serial_test",
  "shmem_providers",
@@ -3260,12 +3257,6 @@ checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "mach2"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mach2"
@@ -4133,15 +4124,15 @@ dependencies = [
 
 [[package]]
 name = "proc-maps"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "221de5f6ef11b9be9d59b330c5b81799b3e7c51b18af84c1f235ef88998b00e1"
+checksum = "15a4d75471aa2cbcf56b03d7f9890745fba2546e6223ef3160a7f70451b39f1b"
 dependencies = [
  "anyhow",
- "bindgen 0.72.1",
+ "bindgen 0.73.2",
  "libc",
  "libproc",
- "mach2 0.6.0",
+ "mach2 0.8.1",
  "winapi",
 ]
 
@@ -5000,7 +4991,6 @@ dependencies = [
  "rustversion",
  "serde",
  "serial_test",
- "uuid",
  "windows 0.101.0",
 ]
 

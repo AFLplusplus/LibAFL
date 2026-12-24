@@ -14,7 +14,7 @@ use std::{
 use clap::{Arg, Command};
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
-    events::SimpleRestartingEventManager,
+    events::SimpleEventManager,
     executors::{ExitKind, ShadowExecutor},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback},
@@ -42,7 +42,6 @@ use libafl_bolts::{
     current_time,
     ownedref::OwnedMutSlice,
     rands::StdRand,
-    shmem::{ShMemProvider, StdShMemProvider},
     tuples::{tuple_list, Merge},
 };
 use libafl_qemu::{
@@ -270,21 +269,18 @@ fn fuzz(
         writeln!(log.borrow_mut(), "{:?} {}", current_time(), s).unwrap();
     });
 
-    let mut shmem_provider = StdShMemProvider::new()?;
-
-    let (state, mut mgr) =
-        match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, true) {
-            // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-            Ok(res) => res,
-            Err(err) => match err {
-                Error::ShuttingDown => {
-                    return Ok(());
-                }
-                _ => {
-                    panic!("Failed to setup the restarter: {err}");
-                }
-            },
-        };
+    let (state, mut mgr) = match SimpleEventManager::new(monitor).restarting()?.launch() {
+        // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
+        Ok(res) => res,
+        Err(err) => match err {
+            Error::ShuttingDown => {
+                return Ok(());
+            }
+            _ => {
+                panic!("Failed to setup the restarter: {err}");
+            }
+        },
+    };
 
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");

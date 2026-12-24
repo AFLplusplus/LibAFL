@@ -9,7 +9,10 @@ use std::{fs, path::PathBuf};
 use libafl::{
     HasMetadata,
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
-    events::{EventConfig, EventRestarter, LlmpRestartingEventManager, launcher::Launcher},
+    events::{
+        EventConfig, EventRestarter, LlmpEventManager, LlmpRestartingEventManager,
+        launcher::Launcher,
+    },
     executors::{ExitKind, ShadowExecutor},
     feedback_and_fast, feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -163,9 +166,9 @@ where
         // Create an observation channel to keep track of the execution time
         let time_observer = TimeObserver::new("time");
 
-        let mut run_client = |state: Option<_>,
-                              mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
-                              _core_id| {
+        let run_client = |state: Option<_>,
+                          mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
+                          _core_id| {
             let time_observer = time_observer.clone();
 
             // Create an observation channel using the coverage map
@@ -508,25 +511,23 @@ where
             Ok(())
         };
 
-        let launcher = Launcher::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(conf)
             .monitor(monitor)
-            .run_client(&mut run_client)
-            .cores(self.cores)
             .broker_port(self.broker_port)
-            .remote_broker_addr(self.remote_broker_addr);
+            .remote_broker_addr(self.remote_broker_addr)
+            .restarting();
+        let launcher = Launcher::builder().cores(self.cores);
 
         #[cfg(unix)]
-        if self.enable_stdout.unwrap_or(false) {
-            launcher.build().launch().expect("Launcher failed");
-        } else {
-            let launcher = launcher.stdout_file(Some("/dev/null"));
-            launcher.build().launch().expect("Launcher failed");
-        }
+        let launcher =
+            launcher.stdout_file((!self.enable_stdout.unwrap_or(false)).then_some("/dev/null"));
 
-        #[cfg(not(unix))]
-        launcher.build().launch().expect("Launcher failed");
+        launcher
+            .build()
+            .launch(backend, run_client)
+            .expect("Launcher failed");
     }
 }
 

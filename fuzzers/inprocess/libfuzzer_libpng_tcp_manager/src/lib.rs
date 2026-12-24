@@ -7,7 +7,7 @@ use std::{env, path::PathBuf};
 
 use libafl::{
     corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
-    events::{tcp::setup_restarting_mgr_tcp, EventConfig, EventRestarter},
+    events::{tcp::TcpEventManager, EventConfig, EventRestarter},
     executors::{inprocess::InProcessExecutor, ExitKind},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -64,18 +64,24 @@ pub extern "C" fn libafl_main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1337);
 
-    let (state, mut restarting_mgr) =
-        match setup_restarting_mgr_tcp(monitor, broker_port, EventConfig::AlwaysUnique) {
-            Ok(res) => res,
-            Err(err) => match err {
-                Error::ShuttingDown => {
-                    return;
-                }
-                _ => {
-                    panic!("Failed to setup the restarter: {err}");
-                }
-            },
-        };
+    let (state, mut restarting_mgr) = match TcpEventManager::builder()
+        .configuration(EventConfig::AlwaysUnique)
+        .monitor(monitor)
+        .broker_port(broker_port)
+        .restarting()
+        .expect("Failed to init shared memory")
+        .launch()
+    {
+        Ok(res) => res,
+        Err(err) => match err {
+            Error::ShuttingDown => {
+                return;
+            }
+            _ => {
+                panic!("Failed to setup the restarter: {err}");
+            }
+        },
+    };
 
     // Create an observation channel using the coverage map
     // TODO: This will break soon, fix me! See https://github.com/AFLplusplus/LibAFL/issues/2786

@@ -18,7 +18,7 @@ use clap::{Arg, Command};
 use libafl::{
     Error, HasMetadata,
     corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
-    events::SimpleRestartingEventManager,
+    events::SimpleEventManager,
     executors::{ExitKind, ShadowExecutor, inprocess::InProcessExecutor},
     feedback_or,
     feedbacks::{CrashFeedback, MaxMapFeedback},
@@ -45,7 +45,6 @@ use libafl_bolts::{
     current_time,
     os::dup2,
     rands::StdRand,
-    shmem::{ShMemProvider, StdShMemProvider},
     tuples::{Merge, tuple_list},
 };
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -242,21 +241,18 @@ fn fuzz(
 
     // We need a shared map to store our state before a crash.
     // This way, we are able to continue fuzzing afterwards.
-    let mut shmem_provider = StdShMemProvider::new()?;
-
-    let (state, mut mgr) =
-        match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, true) {
-            // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-            Ok(res) => res,
-            Err(err) => match err {
-                Error::ShuttingDown => {
-                    return Ok(());
-                }
-                _ => {
-                    panic!("Failed to setup the restarter: {err}");
-                }
-            },
-        };
+    let (state, mut mgr) = match SimpleEventManager::new(monitor).restarting()?.launch() {
+        // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
+        Ok(res) => res,
+        Err(err) => match err {
+            Error::ShuttingDown => {
+                return Ok(());
+            }
+            _ => {
+                panic!("Failed to setup the restarter: {err}");
+            }
+        },
+    };
 
     // Create an observation channel using the coverage map
     // We don't use the hitcounts (see the Cargo.toml, we use pcguard_edges)

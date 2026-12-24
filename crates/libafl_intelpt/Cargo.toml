@@ -19,7 +19,7 @@ export_raw = []
 
 [dev-dependencies]
 static_assertions = { workspace = true }
-proc-maps = "0.5.0"
+proc-maps = "0.6.0"
 env_logger = "0.11.13"
 
 [target.'cfg(target_os = "linux" )'.dev-dependencies]

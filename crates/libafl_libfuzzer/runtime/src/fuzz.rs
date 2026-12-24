@@ -22,7 +22,10 @@ use libafl::{
 };
 #[cfg(unix)]
 use libafl::{
-    events::{EventConfig, SimpleRestartingEventManager, launcher::Launcher},
+    events::{
+        EventConfig, LlmpEventManager, SimpleRestartingEventManager,
+        launcher::{Launcher, SpawnMode},
+    },
     monitors::Monitor,
 };
 #[cfg(unix)]
@@ -128,7 +131,7 @@ where
 fn fuzz_single_forking<M>(
     options: &LibfuzzerOptions,
     harness: &extern "C" fn(*const u8, usize) -> c_int,
-    mut shmem_provider: StdShMemProvider,
+    shmem_provider: StdShMemProvider,
     monitor: M,
 ) -> Result<(), Error>
 where
@@ -139,11 +142,11 @@ where
         let (state, mgr): (
             Option<StdState<_, _, _, _>>,
             SimpleRestartingEventManager<_, _, StdState<_, _, _, _>, _>,
-        ) = match SimpleRestartingEventManager::launch(
-            monitor,
-            &mut shmem_provider,
-            cfg!(feature = "fork"),
-        ) {
+        ) = match SimpleEventManager::new(monitor)
+            .restarting_with(shmem_provider)
+            .spawn_mode(SpawnMode::from_fork(cfg!(feature = "fork")))
+            .launch()
+        {
             // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
             Ok(res) => res,
             Err(err) => match err {
@@ -186,20 +189,20 @@ where
                 port
             })
         })?;
-    fuzz_with!(options, harness, do_fuzz, |mut run_client| {
+    fuzz_with!(options, harness, do_fuzz, |run_client| {
         let cores = Cores::from((0..forks).collect::<Vec<_>>());
 
-        match Launcher::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(EventConfig::from_name(options.fuzzer_name()))
             .monitor(monitor)
-            .run_client(&mut run_client)
-            .cores(&cores)
             .broker_port(broker_port)
-            // TODO .remote_broker_addr(opt.remote_broker_addr)
+            .restarting();
+        match Launcher::builder()
+            .cores(&cores)
             .stdout_file(Some("/dev/null"))
             .build()
-            .launch()
+            .launch(backend, run_client)
         {
             Ok(()) => (),
             Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),

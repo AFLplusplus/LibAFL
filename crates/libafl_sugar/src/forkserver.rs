@@ -6,7 +6,7 @@ use std::{fs, path::PathBuf};
 use libafl::{
     Error, HasMetadata,
     corpus::{CachedOnDiskCorpus, Corpus, OnDiskCorpus},
-    events::{EventConfig, LlmpRestartingEventManager, launcher::Launcher},
+    events::{EventConfig, LlmpEventManager, LlmpRestartingEventManager, launcher::Launcher},
     executors::{
         StdChildArgs,
         forkserver::{AFL_MAP_SIZE_ENV_VAR, ForkserverExecutor, SHM_CMPLOG_ENV_VAR},
@@ -119,9 +119,9 @@ impl ForkserverBytesCoverageSugar<'_> {
         // Create an observation channel to keep track of the execution time
         let time_observer = TimeObserver::new("time");
 
-        let mut run_client = |state: Option<_>,
-                              mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
-                              _core_id| {
+        let run_client = |state: Option<_>,
+                          mut mgr: LlmpRestartingEventManager<_, _, _, _, _>,
+                          _core_id| {
             let time_observer = time_observer.clone();
 
             // Create an empty set of tokens, first populated by the target program
@@ -328,18 +328,18 @@ impl ForkserverBytesCoverageSugar<'_> {
             Ok(())
         };
 
-        let launcher = Launcher::builder()
+        let backend = LlmpEventManager::builder()
             .shmem_provider(shmem_provider)
             .configuration(conf)
             .monitor(monitor)
-            .run_client(&mut run_client)
-            .cores(self.cores)
             .broker_port(self.broker_port)
-            .remote_broker_addr(self.remote_broker_addr);
+            .remote_broker_addr(self.remote_broker_addr)
+            .restarting();
+        let launcher = Launcher::builder().cores(self.cores);
 
         #[cfg(unix)]
         let launcher = launcher.stdout_file(Some("/dev/null"));
-        match launcher.build().launch() {
+        match launcher.build().launch(backend, run_client) {
             Ok(()) => (),
             Err(Error::ShuttingDown) => log::info!("\nFuzzing stopped by user. Good Bye."),
             Err(err) => panic!("Fuzzingg failed {err:?}"),
