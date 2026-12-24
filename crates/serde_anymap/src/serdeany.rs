@@ -122,7 +122,7 @@ pub mod serdeany_registry {
 
     use hashbrown::{
         DefaultHashBuilder, HashMap,
-        hash_map::{Values, ValuesMut},
+        hash_map::{RawEntryMut, Values, ValuesMut},
     };
     use libafl_core::{Error, format};
     use serde::{Deserialize, Serialize, de};
@@ -248,9 +248,46 @@ pub mod serdeany_registry {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn panic_unregistered(type_name: &str) -> ! {
+        panic!(
+            "Type {type_name} was inserted without registration! Call RegistryBuilder::register::<{type_name}>() or use serdeany_autoreg."
+        );
+    }
+
+    fn assert_registered(
+        #[cfg(feature = "stable_anymap")] type_repr: &str,
+        #[cfg(not(feature = "stable_anymap"))] type_repr: &TypeRepr,
+        #[cfg(not(feature = "stable_anymap"))] type_name: &'static str,
+    ) {
+        let registry = &raw const REGISTRY;
+        // # Safety
+        // `RegistryBuilder::register` and `finalize` must not run concurrently with registry reads.
+        let is_registered = unsafe {
+            (*registry)
+                .deserializers
+                .as_ref()
+                .expect(super::ERR_EMPTY_TYPES_REGISTER)
+                .contains_key(type_repr)
+        };
+        if !is_registered {
+            #[cfg(feature = "stable_anymap")]
+            let type_name = type_repr;
+            panic_unregistered(type_name);
+        }
+    }
+
+    #[inline]
+    fn assert_registered_type<T: 'static>() {
+        #[cfg(feature = "stable_anymap")]
+        assert_registered(type_repr::<T>());
+        #[cfg(not(feature = "stable_anymap"))]
+        assert_registered(&type_repr::<T>(), core::any::type_name::<T>());
+    }
+
     /// A (de)serializable anymap containing (de)serializable trait objects registered
     /// in the registry
-    #[expect(clippy::unsafe_derive_deserialize)]
     #[derive(Debug, Serialize, Deserialize)]
     pub struct SerdeAnyMap {
         map: HashMap<TypeRepr, Box<dyn SerdeAny>>,
@@ -325,6 +362,10 @@ pub mod serdeany_registry {
         }
 
         /// Insert an element into the map if it doesn't exist, else return error.
+        ///
+        /// # Panics
+        /// Panics if the slot is vacant and `T` has not been registered with
+        /// [`RegistryBuilder::register`] (or via `serdeany_autoreg`), or if the registry is empty.
         #[inline]
         pub fn try_insert<T>(&mut self, t: T) -> Result<(), Error>
         where
@@ -339,40 +380,32 @@ pub mod serdeany_registry {
         where
             T: crate::serdeany::SerdeAny,
         {
-            self.raw_entry_mut::<T>()
-                .insert(type_repr_owned::<T>(), value);
+            let type_repr = type_repr::<T>();
+            #[cfg(not(feature = "stable_anymap"))]
+            let type_repr = &type_repr;
+
+            match self.map.raw_entry_mut().from_key(type_repr) {
+                RawEntryMut::Occupied(mut entry) => {
+                    // Assumes the stored value matches the outer key: `BoxDynVisitor` validates
+                    // only the value's own `TypeRepr`, not the enclosing map key (and
+                    // `raw_entry_mut` can also introduce mismatched entries).
+                    debug_assert!(entry.get().as_any().is::<T>());
+                    entry.insert(value);
+                }
+                RawEntryMut::Vacant(entry) => {
+                    assert_registered_type::<T>();
+                    entry.insert(type_repr_owned::<T>(), value);
+                }
+            }
         }
 
         /// Insert a boxed element into the map if it doesn't exist, else return error.
+        ///
+        /// # Panics
+        /// Panics if the slot is vacant and `T` has not been registered with
+        /// [`RegistryBuilder::register`] (or via `serdeany_autoreg`), or if the registry is empty.
         #[inline]
         pub fn try_insert_boxed<T>(&mut self, value: Box<T>) -> Result<(), Error>
-        where
-            T: crate::serdeany::SerdeAny,
-        {
-            match self.map.try_insert(type_repr_owned::<T>(), value) {
-                Ok(_) => (), // then it's fine
-                Err(hashbrown::hash_map::OccupiedError { entry: _, value }) => {
-                    return Err(Error::key_exists(format!(
-                        "Tried to add a metadata of type {:?}. But this will overwrite the existing metadata value {:?}",
-                        core::any::type_name::<T>(),
-                        value
-                    )));
-                }
-            }
-            Ok(())
-        }
-
-        /// Get an entry to an element in this map.
-        #[inline]
-        #[expect(unused_qualifications)]
-        pub fn raw_entry_mut<T>(
-            &mut self,
-        ) -> hashbrown::hash_map::RawEntryMut<
-            '_,
-            TypeRepr,
-            Box<dyn SerdeAny + 'static>,
-            DefaultHashBuilder,
-        >
         where
             T: crate::serdeany::SerdeAny,
         {
@@ -380,24 +413,39 @@ pub mod serdeany_registry {
             #[cfg(not(feature = "stable_anymap"))]
             let type_repr = &type_repr;
 
-            let registry = &raw const REGISTRY;
-            assert!(
-                unsafe {
-                    (*registry)
-                        .deserializers
-                        .as_ref()
-                        .expect(super::ERR_EMPTY_TYPES_REGISTER)
-                        .get(type_repr)
-                        .is_some()
-                },
-                "Type {} was inserted without registration! Call RegistryBuilder::register::<{}>() or use serdeany_autoreg.",
-                core::any::type_name::<T>(),
-                core::any::type_name::<T>()
-            );
+            match self.map.raw_entry_mut().from_key(type_repr) {
+                RawEntryMut::Vacant(entry) => {
+                    assert_registered_type::<T>();
+                    entry.insert(type_repr_owned::<T>(), value);
+                    Ok(())
+                }
+                RawEntryMut::Occupied(_) => Err(Error::key_exists(format!(
+                    "Tried to add a metadata of type {:?}. But this will overwrite the existing metadata value {:?}",
+                    core::any::type_name::<T>(),
+                    value
+                ))),
+            }
+        }
+
+        /// Get an entry to an element in this map.
+        #[inline]
+        #[expect(unused_qualifications)]
+        pub fn raw_entry_mut<T>(
+            &mut self,
+        ) -> RawEntryMut<'_, TypeRepr, Box<dyn SerdeAny + 'static>, DefaultHashBuilder>
+        where
+            T: crate::serdeany::SerdeAny,
+        {
+            let type_repr = type_repr::<T>();
+            #[cfg(not(feature = "stable_anymap"))]
+            let type_repr = &type_repr;
+
+            assert_registered_type::<T>();
             self.map.raw_entry_mut().from_key(type_repr)
         }
 
         /// Gets a value by type, or inserts it using the given construction function `default`
+        #[inline]
         pub fn get_or_insert_with<T>(&mut self, default: impl FnOnce() -> T) -> &mut T
         where
             T: SerdeAny,
@@ -406,14 +454,23 @@ pub mod serdeany_registry {
         }
 
         /// Gets a value by type, or inserts it using the given construction function `default` (returning a boxed value)
+        #[inline]
         pub fn get_or_insert_with_boxed<T>(&mut self, default: impl FnOnce() -> Box<T>) -> &mut T
         where
             T: SerdeAny + 'static,
         {
-            let ret = self
-                .raw_entry_mut::<T>()
-                .or_insert_with(|| (type_repr_owned::<T>(), default()));
-            ret.1.as_any_mut().downcast_mut::<T>().unwrap()
+            let type_repr = type_repr::<T>();
+            #[cfg(not(feature = "stable_anymap"))]
+            let type_repr = &type_repr;
+
+            let ret = match self.map.raw_entry_mut().from_key(type_repr) {
+                RawEntryMut::Occupied(entry) => entry.into_mut(),
+                RawEntryMut::Vacant(entry) => {
+                    assert_registered_type::<T>();
+                    entry.insert(type_repr_owned::<T>(), default()).1
+                }
+            };
+            ret.as_any_mut().downcast_mut::<T>().unwrap()
         }
 
         /// Returns the count of elements in this map.
@@ -459,7 +516,6 @@ pub mod serdeany_registry {
     }
 
     /// A serializable [`HashMap`] wrapper for [`crate::serdeany::SerdeAny`] types, addressable by name.
-    #[expect(clippy::unsafe_derive_deserialize)]
     #[expect(unused_qualifications)]
     #[derive(Debug, Serialize, Deserialize)]
     pub struct NamedSerdeAnyMap {
@@ -630,7 +686,14 @@ pub mod serdeany_registry {
         where
             T: crate::serdeany::SerdeAny,
         {
-            self.entry::<T>(name.into()).insert(Box::new(val));
+            match self.outer_map_mut::<T>().raw_entry_mut().from_key(name) {
+                RawEntryMut::Occupied(mut entry) => {
+                    entry.insert(Box::new(val));
+                }
+                RawEntryMut::Vacant(entry) => {
+                    entry.insert(name.to_string(), Box::new(val));
+                }
+            }
         }
 
         /// Insert an element into the map if it doesn't exist, else return error.
@@ -667,71 +730,37 @@ pub mod serdeany_registry {
             let type_repr = type_repr::<T>();
             #[cfg(not(feature = "stable_anymap"))]
             let type_repr = &type_repr;
-            let registry = &raw const REGISTRY;
-            assert!(
-                unsafe {
-                    (*registry)
-                        .deserializers
-                        .as_ref()
-                        .expect(super::ERR_EMPTY_TYPES_REGISTER)
-                        .get(type_repr)
-                        .is_some()
-                },
-                "Type {} was inserted without registration! Call RegistryBuilder::register::<{}>() or use serdeany_autoreg.",
-                core::any::type_name::<T>(),
-                core::any::type_name::<T>()
-            );
-            self.map
-                .raw_entry_mut()
-                .from_key(type_repr)
-                .or_insert_with(|| (type_repr_owned::<T>(), HashMap::default()))
-                .1
-        }
-
-        /// Get an entry to an element into this map.
-        /// Prefer [`Self::raw_entry_mut`] as it won't need an owned key.
-        #[inline]
-        #[expect(unused_qualifications)]
-        fn entry<T>(
-            &mut self,
-            name: String,
-        ) -> hashbrown::hash_map::Entry<'_, String, Box<dyn SerdeAny + 'static>, DefaultHashBuilder>
-        where
-            T: crate::serdeany::SerdeAny,
-        {
-            self.outer_map_mut::<T>().entry(name)
-        }
-
-        /// Get a raw entry to an element into this map.
-        #[inline]
-        #[expect(unused_qualifications)]
-        fn raw_entry_mut<T>(
-            &mut self,
-            name: &str,
-        ) -> hashbrown::hash_map::RawEntryMut<
-            '_,
-            String,
-            Box<dyn SerdeAny + 'static>,
-            DefaultHashBuilder,
-        >
-        where
-            T: crate::serdeany::SerdeAny,
-        {
-            self.outer_map_mut::<T>().raw_entry_mut().from_key(name)
+            match self.map.raw_entry_mut().from_key(type_repr) {
+                RawEntryMut::Occupied(entry) => {
+                    let inner = entry.into_mut();
+                    // A deserialized map may carry an empty inner map (e.g. retained after
+                    // `remove`) without having invoked `BoxDynVisitor`. For non-empty maps,
+                    // `BoxDynVisitor` validates only each value's own `TypeRepr`, not the
+                    // enclosing outer key (and `for_each_mut` can replace values), so skipping
+                    // the check assumes well-formed entries matching `T`.
+                    if inner.is_empty() {
+                        assert_registered_type::<T>();
+                    }
+                    inner
+                }
+                RawEntryMut::Vacant(entry) => {
+                    assert_registered_type::<T>();
+                    entry.insert(type_repr_owned::<T>(), HashMap::default()).1
+                }
+            }
         }
 
         /// Gets a value by name, or inserts it using the given construction function `default`
+        #[inline]
         pub fn get_or_insert_with<T>(&mut self, name: &str, default: impl FnOnce() -> T) -> &mut T
         where
             T: SerdeAny,
         {
-            let ret = self
-                .raw_entry_mut::<T>(name)
-                .or_insert_with(|| (name.to_string(), Box::new(default())));
-            ret.1.as_any_mut().downcast_mut::<T>().unwrap()
+            self.get_or_insert_with_boxed(name, || Box::new(default()))
         }
 
         /// Gets a value by name, or inserts it using the given construction function `default` (returning a boxed value)
+        #[inline]
         pub fn get_or_insert_with_boxed<T>(
             &mut self,
             name: &str,
@@ -741,7 +770,9 @@ pub mod serdeany_registry {
             T: SerdeAny + 'static,
         {
             let ret = self
-                .raw_entry_mut::<T>(name)
+                .outer_map_mut::<T>()
+                .raw_entry_mut()
+                .from_key(name)
                 .or_insert_with(|| (name.to_string(), default()));
             ret.1.as_any_mut().downcast_mut::<T>().unwrap()
         }
@@ -982,6 +1013,9 @@ macro_rules! impl_serdeany {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+
     use serde::{Deserialize, Serialize};
 
     use crate::serdeany::RegistryBuilder;
@@ -998,12 +1032,27 @@ mod tests {
         impl_serdeany!(MyType);
     }
 
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Unregistered(u8);
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    impl_serdeany!(Unregistered);
+
+    fn register_test_types() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // # Safety
+            // Synchronized via `Once` so concurrent tests never race on `REGISTRY`.
+            unsafe {
+                RegistryBuilder::register::<MyType>();
+                RegistryBuilder::register::<inner::MyType>();
+            }
+        });
+    }
+
     #[test]
     fn test_deserialize_serialize() {
-        unsafe {
-            RegistryBuilder::register::<MyType>();
-            RegistryBuilder::register::<inner::MyType>();
-        }
+        register_test_types();
 
         let val = MyType(1);
         let serialized = postcard::to_allocvec(&val).unwrap();
@@ -1013,5 +1062,82 @@ mod tests {
             val.0
         );
         assert!(postcard::from_bytes::<inner::MyType>(&serialized).is_err());
+    }
+
+    #[test]
+    fn test_get_or_insert_with_and_overwrite() {
+        register_test_types();
+        let mut map = super::SerdeAnyMap::new();
+        assert!(map.try_insert(MyType(7)).is_ok());
+        assert!(map.try_insert(MyType(8)).is_err());
+        assert_eq!(map.get_or_insert_with(|| MyType(99)).0, 7);
+        map.insert(MyType(11));
+        assert_eq!(map.get::<MyType>().unwrap().0, 11);
+        assert_eq!(map.remove::<MyType>().unwrap().0, 11);
+        assert_eq!(map.get_or_insert_with(|| MyType(5)).0, 5);
+
+        let mut named = super::NamedSerdeAnyMap::new();
+        assert_eq!(named.get_or_insert_with("k", || MyType(1)).0, 1);
+        assert_eq!(named.get_or_insert_with("k", || MyType(2)).0, 1);
+        named.insert("k", MyType(42));
+        assert_eq!(named.get::<MyType>("k").unwrap().0, 42);
+        assert_eq!(named.remove::<MyType>("k").unwrap().0, 42);
+        assert!(!named.contains::<MyType>("k"));
+        assert!(named.contains_type::<MyType>());
+        assert!(!named.is_empty());
+        assert_eq!(named.get_or_insert_with("k", || MyType(9)).0, 9);
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    #[should_panic(expected = "inserted without registration")]
+    fn test_get_or_insert_with_unregistered_panics() {
+        register_test_types();
+        let mut map = super::SerdeAnyMap::new();
+        let _ = map.get_or_insert_with(|| Unregistered(1));
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    #[should_panic(expected = "inserted without registration")]
+    fn test_insert_unregistered_panics() {
+        register_test_types();
+        let mut map = super::SerdeAnyMap::new();
+        map.insert(Unregistered(1));
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    #[should_panic(expected = "inserted without registration")]
+    fn test_try_insert_unregistered_panics() {
+        register_test_types();
+        let mut map = super::SerdeAnyMap::new();
+        let _ = map.try_insert(Unregistered(1));
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    #[should_panic(expected = "inserted without registration")]
+    fn test_named_empty_inner_map_deserialized_unregistered_panics() {
+        use alloc::string::String;
+
+        use hashbrown::HashMap;
+
+        #[derive(Serialize)]
+        struct RawNamedMap {
+            map: HashMap<super::TypeRepr, HashMap<String, ()>>,
+        }
+
+        register_test_types();
+        let mut raw = RawNamedMap {
+            map: HashMap::default(),
+        };
+        raw.map
+            .insert(super::type_repr_owned::<Unregistered>(), HashMap::default());
+        let bytes = postcard::to_allocvec(&raw).unwrap();
+        let mut named: super::NamedSerdeAnyMap = postcard::from_bytes(&bytes).unwrap();
+        assert!(named.contains_type::<Unregistered>());
+        assert!(!named.contains::<Unregistered>("k"));
+        named.insert("k", Unregistered(1));
     }
 }

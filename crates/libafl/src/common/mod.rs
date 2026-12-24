@@ -62,7 +62,7 @@ pub trait HasMetadata {
     where
         M: SerdeAny,
     {
-        self.metadata_map().get::<M>().is_some()
+        self.metadata_map().contains::<M>()
     }
 
     /// To get metadata

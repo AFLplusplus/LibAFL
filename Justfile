@@ -50,7 +50,8 @@ test feature='' ignore='':
 
 # Runs tests without default features (for no_std)
 test-no-std:
-    cd {{ LIBAFL_DIR }} && cargo test --no-default-features
+    # Run serially: no_std (non-serdeany_autoreg) tests call RegistryBuilder::register on the unsynchronized global REGISTRY
+    cd {{ LIBAFL_DIR }} && cargo test --no-default-features -- --test-threads 1
     cd {{ LIBAFL_BOLTS_DIR }} && cargo test --no-default-features
     cd {{ LIBAFL_TARGETS_DIR }} && cargo test --no-default-features
     cd {{ FUZZERS_DIR }}/fuzz_anything/baby_no_std && cargo +nightly run || test $? -ne 0 || exit 1
