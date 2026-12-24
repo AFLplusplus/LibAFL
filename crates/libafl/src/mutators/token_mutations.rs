@@ -613,6 +613,9 @@ fn i2s_replace_fixed<const N: usize>(
     v2: [u8; N],
     v1_is_const: bool,
 ) -> MutationResult {
+    if v1 == v2 {
+        return MutationResult::Skipped;
+    }
     let slice = &mut bytes[off..];
     if slice.len() < N {
         return MutationResult::Skipped;
@@ -654,34 +657,119 @@ fn i2s_replace_fixed<const N: usize>(
 }
 
 #[inline]
-fn i2s_replace_bytes(bytes: &mut [u8], off: usize, v0: &[u8], v1: &[u8]) -> MutationResult {
-    if v0.is_empty() || v1.is_empty() {
-        return MutationResult::Skipped;
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// If `matched_len` matched every non-NUL byte of a NUL-terminated operand (for example, a
+/// `strcmp` operand matched against non-NUL text), strip the trailing NUL from `matched` (and
+/// from `repl` when also NUL-terminated) so unequal-length replacements neither miss nor inject
+/// a stray NUL byte.
+#[inline]
+fn strip_unmatched_cstr_nul<'a>(
+    matched: &'a [u8],
+    repl: &'a [u8],
+    matched_len: usize,
+) -> (&'a [u8], &'a [u8]) {
+    if matched_len > 0 && matched.last() == Some(&0) && matched_len == matched.len() - 1 {
+        (
+            &matched[..matched_len],
+            repl.strip_suffix(&[0]).unwrap_or(repl),
+        )
+    } else {
+        (matched, repl)
     }
-    let len = bytes.len();
-    let (f0, f1) = (v0[0], v1[0]);
-    for i in off..len {
-        if bytes[i] == f0 {
-            let size = v0
-                .iter()
-                .zip(&bytes[i..len])
-                .take_while(|(a, b)| a == b)
-                .count();
-            let copy_len = size.min(v1.len());
-            bytes[i..i + copy_len].copy_from_slice(&v1[..copy_len]);
-            return MutationResult::Mutated;
-        } else if bytes[i] == f1 {
-            let size = v1
-                .iter()
-                .zip(&bytes[i..len])
-                .take_while(|(a, b)| a == b)
-                .count();
-            let copy_len = size.min(v0.len());
-            bytes[i..i + copy_len].copy_from_slice(&v0[..copy_len]);
-            return MutationResult::Mutated;
+}
+
+#[inline]
+fn try_apply_i2s_bytes<I>(
+    input: &mut I,
+    max_size: usize,
+    pos: usize,
+    matched: &[u8],
+    repl: &[u8],
+    matched_len: usize,
+) -> bool
+where
+    I: ResizableMutator<u8> + HasMutatorBytes,
+{
+    let (eff_matched, eff_repl) = strip_unmatched_cstr_nul(matched, repl, matched_len);
+    if eff_repl.is_empty() {
+        return false;
+    }
+    if matched_len == eff_matched.len() && eff_repl.len() != eff_matched.len() {
+        let new_len = input.mutator_bytes().len() - eff_matched.len() + eff_repl.len();
+        if new_len <= max_size {
+            input.splice(pos..pos + eff_matched.len(), eff_repl.iter().copied());
+            return true;
         }
     }
-    MutationResult::Skipped
+    let copy_len = matched_len.min(eff_repl.len());
+    let bytes = input.mutator_bytes_mut();
+    if copy_len == 0 || bytes[pos..pos + copy_len] == eff_repl[..copy_len] {
+        return false;
+    }
+    bytes[pos..pos + copy_len].copy_from_slice(&eff_repl[..copy_len]);
+    true
+}
+
+#[inline]
+fn i2s_replace_bytes<I>(
+    input: &mut I,
+    max_size: usize,
+    off: usize,
+    v0: &[u8],
+    v1: &[u8],
+) -> MutationResult
+where
+    I: ResizableMutator<u8> + HasMutatorBytes,
+{
+    if v0.is_empty() || v1.is_empty() || v0 == v1 {
+        return MutationResult::Skipped;
+    }
+    let (f0, f1) = (v0[0], v1[0]);
+    let mut pos = off;
+    loop {
+        let (next_pos, len0, len1) = {
+            let bytes = input.mutator_bytes();
+            let Some(tail) = bytes.get(pos..) else {
+                return MutationResult::Skipped;
+            };
+            let rel = if f0 == f1 {
+                tail.iter().position(|&b| b == f0)
+            } else {
+                tail.iter().position(|&b| b == f0 || b == f1)
+            };
+            let Some(rel) = rel else {
+                return MutationResult::Skipped;
+            };
+            let i = pos + rel;
+            let rest = &bytes[i..];
+            let l0 = if rest[0] == f0 {
+                common_prefix_len(v0, rest)
+            } else {
+                0
+            };
+            let l1 = if rest[0] == f1 {
+                common_prefix_len(v1, rest)
+            } else {
+                0
+            };
+            (i, l0, l1)
+        };
+        let (first, second) = if len1 > len0 {
+            ((v1, v0, len1), (v0, v1, len0))
+        } else {
+            ((v0, v1, len0), (v1, v0, len1))
+        };
+        let mutated = try_apply_i2s_bytes(input, max_size, next_pos, first.0, first.1, first.2)
+            || (second.2 > 0
+                && try_apply_i2s_bytes(input, max_size, next_pos, second.0, second.1, second.2));
+        if mutated {
+            return MutationResult::Mutated;
+        }
+        pos = next_pos + 1;
+    }
 }
 
 /// A `I2SRandReplace` [`Mutator`] replaces a random matching input-2-state comparison operand with the other.
@@ -707,24 +795,40 @@ where
         };
         let idx = state.rand_mut().below(cmps_len);
         let off = state.rand_mut().below(size);
+        let max_size = state.max_size();
 
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
         log::trace!("meta: {meta:x?}");
-        let bytes = input.mutator_bytes_mut();
         let cmp_values = &meta.list[idx];
 
         let result = match cmp_values {
-            CmpValues::U8((v1, v2, c)) => i2s_replace_fixed(bytes, off, [*v1], [*v2], *c),
-            CmpValues::U16((v1, v2, c)) => {
-                i2s_replace_fixed(bytes, off, v1.to_ne_bytes(), v2.to_ne_bytes(), *c)
+            CmpValues::U8((v1, v2, c)) => {
+                i2s_replace_fixed(input.mutator_bytes_mut(), off, [*v1], [*v2], *c)
             }
-            CmpValues::U32((v1, v2, c)) => {
-                i2s_replace_fixed(bytes, off, v1.to_ne_bytes(), v2.to_ne_bytes(), *c)
+            CmpValues::U16((v1, v2, c)) => i2s_replace_fixed(
+                input.mutator_bytes_mut(),
+                off,
+                v1.to_ne_bytes(),
+                v2.to_ne_bytes(),
+                *c,
+            ),
+            CmpValues::U32((v1, v2, c)) => i2s_replace_fixed(
+                input.mutator_bytes_mut(),
+                off,
+                v1.to_ne_bytes(),
+                v2.to_ne_bytes(),
+                *c,
+            ),
+            CmpValues::U64((v1, v2, c)) => i2s_replace_fixed(
+                input.mutator_bytes_mut(),
+                off,
+                v1.to_ne_bytes(),
+                v2.to_ne_bytes(),
+                *c,
+            ),
+            CmpValues::Bytes(v) => {
+                i2s_replace_bytes(input, max_size, off, v.0.to_slice(), v.1.to_slice())
             }
-            CmpValues::U64((v1, v2, c)) => {
-                i2s_replace_fixed(bytes, off, v1.to_ne_bytes(), v2.to_ne_bytes(), *c)
-            }
-            CmpValues::Bytes(v) => i2s_replace_bytes(bytes, off, v.0.to_slice(), v.1.to_slice()),
         };
 
         Ok(result)
@@ -776,6 +880,9 @@ fn i2s_binonly_replace<const N: usize, const CMP: usize>(
     v1: [u8; N],
 ) -> MutationResult {
     const { assert!(CMP > 0 && CMP <= N) };
+    if v0 == v1 {
+        return MutationResult::Skipped;
+    }
     let slice = &mut bytes[off..];
     if slice.len() < CMP {
         return MutationResult::Skipped;
@@ -795,7 +902,7 @@ fn i2s_binonly_replace<const N: usize, const CMP: usize>(
         buf[..CMP].copy_from_slice(w);
         [(v0, v1), (v1, v0), (v0_sw, v1_sw), (v1_sw, v0_sw)]
             .into_iter()
-            .find_map(|(pat, repl)| (buf == pat).then_some((i, repl)))
+            .find_map(|(pat, repl)| (buf == pat && w != &repl[..CMP]).then_some((i, repl)))
     });
     if let Some((i, replacement)) = found {
         slice[i..i + CMP].copy_from_slice(&replacement[..CMP]);
@@ -825,7 +932,7 @@ where
         let idx = state.rand_mut().below(cmps_len);
 
         let off = state.rand_mut().below(size);
-        let bytes = input.mutator_bytes_mut();
+        let max_size = state.max_size();
 
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
         let cmp_values = &meta.list[idx];
@@ -834,20 +941,30 @@ where
 
         macro_rules! binonly {
             ($ty:ty, $v0:expr, $v1:expr => $($cmp:literal),+) => {{
-                let (v0_ne, v1_ne) = ($v0.to_ne_bytes(), $v1.to_ne_bytes());
-                match random_slice_size::<{ size_of::<$ty>() }, _>(state) {
-                    $($cmp => i2s_binonly_replace::<{ size_of::<$ty>() }, $cmp>(bytes, off, v0_ne, v1_ne),)+
-                    _ => unreachable!(),
+                if $v0 == $v1 {
+                    MutationResult::Skipped
+                } else {
+                    let (v0_ne, v1_ne) = ($v0.to_ne_bytes(), $v1.to_ne_bytes());
+                    let cmp_size = random_slice_size::<{ size_of::<$ty>() }, _>(state);
+                    let bytes = input.mutator_bytes_mut();
+                    match cmp_size {
+                        $($cmp => i2s_binonly_replace::<{ size_of::<$ty>() }, $cmp>(bytes, off, v0_ne, v1_ne),)+
+                        _ => unreachable!(),
+                    }
                 }
             }};
         }
 
         let result = match cmp_values {
-            &CmpValues::U8((v0, v1, _)) => i2s_replace_fixed(bytes, off, [v0], [v1], false),
+            &CmpValues::U8((v0, v1, _)) => {
+                i2s_replace_fixed(input.mutator_bytes_mut(), off, [v0], [v1], false)
+            }
             &CmpValues::U16((v0, v1, _)) => binonly!(u16, v0, v1 => 1, 2),
             &CmpValues::U32((v0, v1, _)) => binonly!(u32, v0, v1 => 1, 2, 4),
             &CmpValues::U64((v0, v1, _)) => binonly!(u64, v0, v1 => 1, 2, 4, 8),
-            CmpValues::Bytes(v) => i2s_replace_bytes(bytes, off, v.0.to_slice(), v.1.to_slice()),
+            CmpValues::Bytes(v) => {
+                i2s_replace_bytes(input, max_size, off, v.0.to_slice(), v.1.to_slice())
+            }
         };
 
         Ok(result)
@@ -872,7 +989,7 @@ impl I2SRandReplaceBinonly {
         Self
     }
 }
-const CMP_ATTTRIBUTE_IS_EQUAL: u8 = 1;
+const CMP_ATTRIBUTE_IS_EQUAL: u8 = 1;
 const CMP_ATTRIBUTE_IS_GREATER: u8 = 2;
 const CMP_ATTRIBUTE_IS_LESSER: u8 = 4;
 const CMP_ATTRIBUTE_IS_FP: u8 = 8;
@@ -894,7 +1011,13 @@ pub struct AflppRedQueen {
 impl AflppRedQueen {
     #[inline]
     fn swapa(x: u8) -> u8 {
-        (x & 0xf8) + ((x & 7) ^ 0x07)
+        const {
+            assert!(CMP_ATTRIBUTE_IS_GREATER << 1 == CMP_ATTRIBUTE_IS_LESSER);
+            assert!(CMP_ATTRIBUTE_IS_LESSER >> 1 == CMP_ATTRIBUTE_IS_GREATER);
+        }
+        (x & !(CMP_ATTRIBUTE_IS_GREATER | CMP_ATTRIBUTE_IS_LESSER))
+            | ((x & CMP_ATTRIBUTE_IS_GREATER) << 1)
+            | ((x & CMP_ATTRIBUTE_IS_LESSER) >> 1)
     }
 
     /// Cmplog Pattern Matching
@@ -926,7 +1049,7 @@ impl AflppRedQueen {
         if self.enable_transform
             && pattern != another_pattern
             && repl == changed_val
-            && attr <= CMP_ATTTRIBUTE_IS_EQUAL
+            && attr <= CMP_ATTRIBUTE_IS_EQUAL
         {
             // Try to identify transform magic
             let mut bytes: usize = match hshape {
@@ -1154,7 +1277,7 @@ impl AflppRedQueen {
             }
 
             // Transform >= to < and <= to >
-            let attr = if (attr & CMP_ATTTRIBUTE_IS_EQUAL) != 0
+            let attr = if (attr & CMP_ATTRIBUTE_IS_EQUAL) != 0
                 && (attr & (CMP_ATTRIBUTE_IS_GREATER | CMP_ATTRIBUTE_IS_LESSER)) != 0
             {
                 if attr & CMP_ATTRIBUTE_IS_GREATER != 0 {
@@ -1300,14 +1423,16 @@ impl AflppRedQueen {
         vec: &mut Vec<Vec<u8>>,
     ) -> bool {
         Self::rtn_extend_encoding_len(
-            pattern, repl, o_pattern, o_buf, buf, buf_idx, taint_len, input_len, hshape, None, vec,
+            pattern, repl, o_pattern, o_buf, buf, buf_idx, taint_len, input_len, hshape, None,
+            None, vec,
         )
         .matched_len
             > 0
     }
 
-    /// Emits up to `max_emit` prefix replacements for a matching routine comparison and reports
-    /// the matched and emitted prefix lengths plus whether `max_emit` truncated emission.
+    /// Emits up to `max_emit` non-noop prefix replacements (and, when `max_size` allows, a resized
+    /// candidate for full unequal-length operand matches) and reports the matched and longest
+    /// emitted replacement lengths plus whether `max_emit` truncated emission.
     #[expect(clippy::too_many_arguments)]
     fn rtn_extend_encoding_len(
         pattern: &[u8],
@@ -1320,6 +1445,7 @@ impl AflppRedQueen {
         input_len: usize,
         hshape: usize,
         max_emit: Option<usize>,
+        max_size: Option<usize>,
         vec: &mut Vec<Vec<u8>>,
     ) -> RtnExtendOutcome {
         if buf_idx >= buf.len() {
@@ -1338,7 +1464,7 @@ impl AflppRedQueen {
         }
         // Reject first-byte mismatches before entering the loop.
         if (!pattern.is_empty() && pattern[0] != buf[buf_idx])
-            || (!o_pattern.is_empty() && o_pattern[0] != o_buf[buf_idx])
+            || (!o_pattern.is_empty() && o_buf.get(buf_idx) != Some(&o_pattern[0]))
         {
             return RtnExtendOutcome::default();
         }
@@ -1347,7 +1473,7 @@ impl AflppRedQueen {
         let mut copy_len = 1;
         for i in 1..its_len {
             let b1 = i < pattern.len() && pattern[i] != buf[buf_idx + i];
-            let b2 = i < o_pattern.len() && o_pattern[i] != o_buf[buf_idx + i];
+            let b2 = i < o_pattern.len() && o_buf.get(buf_idx + i) != Some(&o_pattern[i]);
 
             if b1 || b2 {
                 break;
@@ -1355,17 +1481,66 @@ impl AflppRedQueen {
             copy_len += 1;
         }
 
+        let mut remaining = max_emit;
+        let mut emitted_len = 0usize;
+        let mut truncated = false;
+
         let full_emit_len = copy_len.min(repl.len()).min(buf_rem);
-        let emit_len = max_emit.map_or(full_emit_len, |max| full_emit_len.min(max));
-        for l in 1..=emit_len {
+        for l in 1..=full_emit_len {
+            if buf[buf_idx..buf_idx + l] == repl[..l] {
+                continue;
+            }
+            if let Some(rem) = remaining.as_mut() {
+                if *rem == 0 {
+                    truncated = true;
+                    break;
+                }
+                *rem -= 1;
+            }
             let mut cloned = buf.to_vec();
             cloned[buf_idx..buf_idx + l].copy_from_slice(&repl[..l]);
             vec.push(cloned);
+            emitted_len = l;
         }
+
+        if !truncated && let Some(max_sz) = max_size {
+            // `copy_len` may exceed `pattern.len()` when the colorized operand is longer.
+            let pat_matched = copy_len.min(pattern.len());
+            let (eff_pat, eff_repl) = strip_unmatched_cstr_nul(pattern, repl, pat_matched);
+            if !eff_pat.is_empty()
+                && !eff_repl.is_empty()
+                && pat_matched == eff_pat.len()
+                && eff_repl.len() != eff_pat.len()
+            {
+                let new_len = (buf.len() - pat_matched).saturating_add(eff_repl.len());
+                if new_len <= max_sz {
+                    let can_emit = match remaining.as_mut() {
+                        Some(rem) if *rem == 0 => {
+                            truncated = true;
+                            false
+                        }
+                        Some(rem) => {
+                            *rem -= 1;
+                            true
+                        }
+                        None => true,
+                    };
+                    if can_emit {
+                        let mut resized = Vec::with_capacity(new_len);
+                        resized.extend_from_slice(&buf[..buf_idx]);
+                        resized.extend_from_slice(eff_repl);
+                        resized.extend_from_slice(&buf[buf_idx + pat_matched..]);
+                        vec.push(resized);
+                        emitted_len = emitted_len.max(eff_repl.len());
+                    }
+                }
+            }
+        }
+
         RtnExtendOutcome {
             matched_len: copy_len,
-            emitted_len: emit_len,
-            truncated: emit_len < full_emit_len,
+            emitted_len,
+            truncated,
         }
 
         // TODO: Transform (This: https://github.com/AFLplusplus/AFLplusplus/blob/stable/src/afl-fuzz-redqueen.c#L2089)
@@ -1664,52 +1839,57 @@ where
                             new.0.to_slice(),
                             new.1.to_slice(),
                         );
-                        let mut taint_idx = 0usize;
                         let mut rtn_found = false;
-                        for cmp_buf_idx in 0..input_len {
-                            if max_count.is_some_and(|m| ret.len() >= m) {
-                                break;
-                            }
-                            let taint_len = Self::taint_len_at(
-                                scan_ctx.taint,
-                                &mut taint_idx,
-                                cmp_buf_idx,
-                                input_len,
-                            );
-                            let out0 = Self::rtn_extend_encoding_len(
-                                o0,
-                                o1,
-                                n0,
-                                new_bytes,
-                                orig_bytes,
-                                cmp_buf_idx,
-                                taint_len,
-                                input_len,
-                                hshape,
-                                max_count.map(|m| m.saturating_sub(ret.len())),
-                                &mut ret,
-                            );
-                            if out0.emitted_len >= 2 && !out0.truncated {
-                                rtn_found = true;
-                            }
-                            if max_count.is_some_and(|m| ret.len() >= m) {
-                                break;
-                            }
-                            let out1 = Self::rtn_extend_encoding_len(
-                                o1,
-                                o0,
-                                n1,
-                                new_bytes,
-                                orig_bytes,
-                                cmp_buf_idx,
-                                taint_len,
-                                input_len,
-                                hshape,
-                                max_count.map(|m| m.saturating_sub(ret.len())),
-                                &mut ret,
-                            );
-                            if out1.emitted_len >= 2 && !out1.truncated {
-                                rtn_found = true;
+                        if o0 != o1 {
+                            let max_size = Some(state.max_size());
+                            let mut taint_idx = 0usize;
+                            for cmp_buf_idx in 0..input_len {
+                                if max_count.is_some_and(|m| ret.len() >= m) {
+                                    break;
+                                }
+                                let taint_len = Self::taint_len_at(
+                                    scan_ctx.taint,
+                                    &mut taint_idx,
+                                    cmp_buf_idx,
+                                    input_len,
+                                );
+                                let out0 = Self::rtn_extend_encoding_len(
+                                    o0,
+                                    o1,
+                                    n0,
+                                    new_bytes,
+                                    orig_bytes,
+                                    cmp_buf_idx,
+                                    taint_len,
+                                    input_len,
+                                    hshape,
+                                    max_count.map(|m| m.saturating_sub(ret.len())),
+                                    max_size,
+                                    &mut ret,
+                                );
+                                if out0.emitted_len >= 2 && !out0.truncated {
+                                    rtn_found = true;
+                                }
+                                if max_count.is_some_and(|m| ret.len() >= m) {
+                                    break;
+                                }
+                                let out1 = Self::rtn_extend_encoding_len(
+                                    o1,
+                                    o0,
+                                    n1,
+                                    new_bytes,
+                                    orig_bytes,
+                                    cmp_buf_idx,
+                                    taint_len,
+                                    input_len,
+                                    hshape,
+                                    max_count.map(|m| m.saturating_sub(ret.len())),
+                                    max_size,
+                                    &mut ret,
+                                );
+                                if out1.emitted_len >= 2 && !out1.truncated {
+                                    rtn_found = true;
+                                }
                             }
                         }
 
@@ -1717,20 +1897,18 @@ where
                         let mut v0_len = orig.0.len();
                         let mut v1_len = orig.1.len();
                         if v0_len > 0
-                            && (is_ascii_or_utf8 || check_if_text(o0, v0_len).size() == hshape)
+                            && (is_ascii_or_utf8 || check_if_text(o0, v0_len).size() == v0_len)
                         {
-                            // this is not utf8.
-                            let v = strlen(o0);
+                            let v = cstr_prefix_len(o0);
                             if v > 0 {
                                 v0_len = v;
                             }
                         }
 
                         if v1_len > 0
-                            && (is_ascii_or_utf8 || check_if_text(o1, v1_len).size() == hshape)
+                            && (is_ascii_or_utf8 || check_if_text(o1, v1_len).size() == v1_len)
                         {
-                            // this is not utf8.
-                            let v = strlen(o1);
+                            let v = cstr_prefix_len(o1);
                             if v > 0 {
                                 v1_len = v;
                             }
@@ -1771,8 +1949,7 @@ where
 
         match state.metadata_mut::<Tokens>() {
             Ok(existing) => {
-                existing.add_tokens(&gathered_tokens);
-                // println!("we have {} tokens", existing.len())
+                *existing += gathered_tokens;
             }
             Err(_) => {
                 state.add_metadata(gathered_tokens);
@@ -1825,23 +2002,31 @@ impl AflppRedQueen {
         new_v1: &[u8],
         hshape: usize,
     ) {
-        if orig_v0 == new_v0 && check_if_text(orig_v0, hshape).size() == hshape {
-            Self::try_add_autotokens(tokens, orig_v0, hshape);
+        let len = hshape.min(orig_v0.len()).min(orig_v1.len());
+        if len == 0 {
+            return;
         }
-        if orig_v1 == new_v1 && check_if_text(orig_v1, hshape).size() == hshape {
-            Self::try_add_autotokens(tokens, orig_v1, hshape);
+        if orig_v0 == new_v0 && check_if_text(orig_v0, len).size() == len {
+            Self::try_add_autotokens(tokens, orig_v0, len);
+        }
+        if orig_v1 == new_v1 && check_if_text(orig_v1, len).size() == len {
+            Self::try_add_autotokens(tokens, orig_v1, len);
         }
     }
 
-    #[expect(clippy::needless_range_loop)]
     fn try_add_autotokens(tokens: &mut Tokens, b: &[u8], shape: usize) {
+        let len = shape.min(b.len());
+        if len == 0 {
+            return;
+        }
+        let tok = &b[..len];
         let mut cons_ff = 0;
         let mut cons_0 = 0;
 
-        for idx in 0..shape {
-            if b[idx] == 0 {
+        for &byte in tok {
+            if byte == 0 {
                 cons_0 += 1;
-            } else if b[idx] == 0xff {
+            } else if byte == 0xff {
                 cons_ff += 1;
             } else {
                 cons_0 = 0;
@@ -1852,11 +2037,11 @@ impl AflppRedQueen {
                 return;
             }
         }
-        tokens.add_token(b);
+        tokens.add_token(tok);
         // Operands are at most `CmplogBytes::MAX_LEN` bytes, so reverse on the stack.
         let mut rev = [0u8; CmplogBytes::MAX_LEN];
-        let rev = &mut rev[..b.len()];
-        rev.copy_from_slice(b);
+        let rev = &mut rev[..tok.len()];
+        rev.copy_from_slice(tok);
         rev.reverse();
         tokens.add_token(rev);
     }
@@ -1885,30 +2070,9 @@ impl TextType {
     }
 }
 
-/// Returns `true` if the given `u8` char is
-/// in the valid ascii range (`<= 0x7F`)
 #[inline]
-const fn isascii(c: u8) -> bool {
-    c <= 0x7F
-}
-
-/// Returns `true` if the given `u8` char is
-/// a valid printable character (between `0x20` and `0x7E`)
-#[inline]
-const fn isprint(c: u8) -> bool {
-    c >= 0x20 && c <= 0x7E
-}
-
-#[inline]
-const fn strlen(buf: &[u8]) -> usize {
-    let mut count = 0;
-    while count < buf.len() {
-        if buf[count] == 0x0 {
-            break;
-        }
-        count += 1;
-    }
-    count
+fn cstr_prefix_len(buf: &[u8]) -> usize {
+    buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
 }
 
 fn check_if_text(buf: &[u8], max_len: usize) -> TextType {
@@ -1931,7 +2095,7 @@ fn check_if_text(buf: &[u8], max_len: usize) -> TextType {
             continue;
         }
 
-        if isascii(buf[offset]) || isprint(buf[offset]) {
+        if buf[offset].is_ascii() {
             ascii += 1;
         }
 
@@ -2225,11 +2389,7 @@ token5="€"
         #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
         register_test_metadata();
 
-        let mk_bytes = |s: &[u8]| {
-            let mut b = [0u8; CmplogBytes::MAX_LEN];
-            b[..s.len()].copy_from_slice(s);
-            CmplogBytes::from_buf_and_len(b, s.len() as u8)
-        };
+        let mk_bytes = CmplogBytes::from_slice;
         let hdr = |shape: u16| AflppCmpLogHeader::new_with_raw_value(1 | ((shape - 1) << 6));
         let add = |m: &mut AflppCmpValuesMetadata, shape: u16, orig: CmpValues, new: CmpValues| {
             let id = m.headers.len();
@@ -2460,45 +2620,199 @@ token5="€"
             ),
             (4, false, false)
         );
+
+        // `swapa` swaps only GREATER (2) and LESSER (4), leaving other bits untouched.
+        let expected_swapa: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+        for (attr, &expected) in expected_swapa.iter().enumerate() {
+            assert_eq!(AflppRedQueen::swapa(attr as u8), expected);
+        }
+        let dir_mask = super::CMP_ATTRIBUTE_IS_GREATER | super::CMP_ATTRIBUTE_IS_LESSER;
+        for x in 0..=u8::MAX {
+            assert_eq!(AflppRedQueen::swapa(AflppRedQueen::swapa(x)), x);
+            assert_eq!(AflppRedQueen::swapa(x) & !dir_mask, x & !dir_mask);
+        }
+
+        // `try_add_int_autotokens` clamps zero and oversized `hshape` safely.
+        let mut clamped = Tokens::new();
+        AflppRedQueen::try_add_int_autotokens(&mut clamped, b"ABCD", b"WXYZ", b"ABCD", b"WXYZ", 0);
+        assert!(clamped.is_empty());
+        AflppRedQueen::try_add_int_autotokens(&mut clamped, b"ABCD", b"WXYZ", b"ABCD", b"WXYZ", 8);
+        assert!(clamped.tokens().contains(&b"ABCD".to_vec()));
+        assert!(clamped.tokens().contains(&b"WXYZ".to_vec()));
     }
 
     #[test]
-    fn test_i2s_replace_bytes_empty_and_unequal() {
+    fn test_i2s_replace_bytes_empty_unequal_and_shared_prefix() {
         use super::i2s_replace_bytes;
-        use crate::mutators::MutationResult;
+        use crate::{inputs::BytesInput, mutators::MutationResult};
 
-        let mut buf = *b"abcdef";
-        for (v0, v1) in [
-            (b"abc".as_slice(), b"".as_slice()),
-            (b"", b"abc"),
-            (b"", b""),
+        let cases = [
+            // Empty or equal operands -> skipped.
+            (
+                b"abcdef".as_slice(),
+                64,
+                0,
+                b"abc".as_slice(),
+                b"".as_slice(),
+                MutationResult::Skipped,
+                b"abcdef".as_slice(),
+            ),
+            (
+                b"abcdef",
+                64,
+                0,
+                b"",
+                b"abc",
+                MutationResult::Skipped,
+                b"abcdef",
+            ),
+            (
+                b"abcdef",
+                64,
+                0,
+                b"",
+                b"",
+                MutationResult::Skipped,
+                b"abcdef",
+            ),
+            (
+                b"abcdef",
+                64,
+                0,
+                b"abc",
+                b"abc",
+                MutationResult::Skipped,
+                b"abcdef",
+            ),
+            // Full shrink (v0 match) & partial overwrite at non-zero offset (v1 match).
+            (
+                b"abcdef",
+                64,
+                0,
+                b"abcd",
+                b"XY",
+                MutationResult::Mutated,
+                b"XYef",
+            ),
+            (
+                b"XYcdef",
+                64,
+                2,
+                b"PQ",
+                b"defg",
+                MutationResult::Mutated,
+                b"XYcPQf",
+            ),
+            // Shared prefix in v1: skips earlier 'H' no-op and picks full v1 match.
+            (
+                b"Hi HTTP/1.0!",
+                64,
+                0,
+                b"HTTP/1.1",
+                b"HTTP/1.0",
+                MutationResult::Mutated,
+                b"Hi HTTP/1.1!",
+            ),
+            // C-string grow without stray NUL, and `max_size` cap skipping identical in-place prefix.
+            (
+                b"GET foo HTTP",
+                64,
+                0,
+                b"foo\0",
+                b"foobarbaz\0",
+                MutationResult::Mutated,
+                b"GET foobarbaz HTTP",
+            ),
+            (
+                b"GET foo HTTP",
+                12,
+                0,
+                b"foo\0",
+                b"foobarbaz\0",
+                MutationResult::Skipped,
+                b"GET foo HTTP",
+            ),
+            // No-op longer partial prefix falls back to full-operand splice in both operand orders.
+            (
+                b"GET /index",
+                64,
+                0,
+                b"GET ",
+                b"GET /admin",
+                MutationResult::Mutated,
+                b"GET /admin/index",
+            ),
+            (
+                b"GET /index",
+                64,
+                0,
+                b"GET /admin",
+                b"GET ",
+                MutationResult::Mutated,
+                b"GET /admin/index",
+            ),
+        ];
+        for (init, cap, off, v0, v1, res, expected) in cases {
+            let mut buf = BytesInput::new(init.to_vec());
+            assert_eq!(i2s_replace_bytes(&mut buf, cap, off, v0, v1), res);
+            assert_eq!(buf.as_ref(), expected);
+        }
+    }
+
+    #[test]
+    fn test_i2s_integer_and_binonly() {
+        use super::{
+            I2SRandReplace, I2SRandReplaceBinonly, i2s_binonly_replace, i2s_replace_fixed,
+        };
+        use crate::{
+            HasMetadata,
+            inputs::BytesInput,
+            mutators::{MutationResult, Mutator},
+            observers::cmp::{CmpValues, CmpValuesMetadata},
+        };
+
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        register_test_metadata();
+
+        // Direct `i2s_replace_fixed` and both mutators skip equal integer operands.
+        let mut raw = [0x11, 0x22, 0x33, 0x44];
+        assert_eq!(
+            i2s_replace_fixed(&mut raw, 0, [0x11, 0x22], [0x11, 0x22], false),
+            MutationResult::Skipped
+        );
+
+        let mut state = test_state(7);
+        let (mut i2s, mut binonly) = (I2SRandReplace::new(), I2SRandReplaceBinonly::new());
+        for cmp in [
+            CmpValues::U8((0x41, 0x41, false)),
+            CmpValues::U8((0x41, 0x41, true)),
+            CmpValues::U16((0x4141, 0x4141, false)),
+            CmpValues::U32((0x4141_4141, 0x4141_4141, false)),
+            CmpValues::U64((0x4141_4141_4141_4141, 0x4141_4141_4141_4141, false)),
         ] {
+            let mut meta = CmpValuesMetadata::new();
+            meta.list.push(cmp);
+            state.add_metadata(meta);
+            let mut input = BytesInput::new(vec![0x41u8; 16]);
             assert_eq!(
-                i2s_replace_bytes(&mut buf, 0, v0, v1),
+                i2s.mutate(&mut state, &mut input).unwrap(),
                 MutationResult::Skipped
             );
+            assert_eq!(
+                binonly.mutate(&mut state, &mut input).unwrap(),
+                MutationResult::Skipped
+            );
+            assert_eq!(input.as_ref(), &[0x41u8; 16]);
         }
-        assert_eq!(&buf, b"abcdef");
 
-        // Unequal lengths (v0 match at 0, v1 match at 2): clamp copy_len without OOB read.
+        // `i2s_binonly_replace`: skip when `w == repl[..CMP]` or no zero tail; mutate swapped v0.
+        let (v0, v1) = ([0x02, 0x00, 0x00, 0x00], [0x02, 0x00, 0x01, 0x00]);
+        let mut buf = [0x02, 0x00, 0x99, 0x88];
         assert_eq!(
-            i2s_replace_bytes(&mut buf, 0, b"abcd", b"XY"),
-            MutationResult::Mutated
+            i2s_binonly_replace::<4, 2>(&mut buf, 0, v0, v1),
+            MutationResult::Skipped
         );
-        assert_eq!(&buf, b"XYcdef");
-        assert_eq!(
-            i2s_replace_bytes(&mut buf, 2, b"PQ", b"defg"),
-            MutationResult::Mutated
-        );
-        assert_eq!(&buf, b"XYcPQf");
-    }
-
-    #[test]
-    fn test_i2s_binonly_replace() {
-        use super::i2s_binonly_replace;
-        use crate::mutators::MutationResult;
-
-        // No candidate has a zero tail past CMP=2 -> skipped.
+        assert_eq!(buf, [0x02, 0x00, 0x99, 0x88]);
         let v0 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let v1 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
         let mut buf = [0x11, 0x22, 0xaa, 0xbb];
@@ -2508,7 +2822,6 @@ token5="€"
         );
         assert_eq!(buf, [0x11, 0x22, 0xaa, 0xbb]);
 
-        // Swapped v0 candidate has zero tail past CMP=2 -> replaced with v1_sw[..2].
         let v0 = [0, 0, 0, 0, 0, 0, 0x22, 0x11];
         let v1 = [0, 0, 0, 0, 0, 0, 0x44, 0x33];
         let mut buf = [0x00, 0x11, 0x22, 0x00];
@@ -2528,30 +2841,38 @@ token5="€"
         let rq = AflppRedQueen::new();
         let mut out = Vec::new();
 
-        // OOB/empty `buf`, `buf_idx >= buf.len()`, and `buf_idx > input_len` must not write OOB.
-        for (pat, o_pat, o_buf, buf, idx, in_len) in [
+        // Empty/OOB `buf`, `buf_idx >= buf.len()`, `buf_idx > input_len`, and short `o_buf`.
+        for (pat, repl, o_pat, o_buf, buf, idx, in_len) in [
             (
                 b"".as_slice(),
+                b"XXXX".as_slice(),
                 b"abcd".as_slice(),
                 b"abcd".as_slice(),
                 b"".as_slice(),
                 0,
                 4,
             ),
-            (b"", b"abcd", b"abcd", b"ab", 2, 4),
-            (b"b", b"b", b"ab", b"ab", 1, 0),
+            (b"", b"XXXX", b"abcd", b"abcd", b"ab", 2, 4),
+            (b"b", b"XXXX", b"b", b"ab", b"ab", 1, 0),
+            (b"abcd", b"WXYZ", b"efgh", b"", b"abcd", 0, 4),
+            (b"abcd", b"WXYZ", b"efgh", b"e", b"abcd", 2, 4),
         ] {
             assert!(!rq.rtn_extend_encoding(
-                pat, b"XXXX", o_pat, b"", o_buf, buf, idx, 4, in_len, 4, &mut out
+                pat, repl, o_pat, b"", o_buf, buf, idx, 4, in_len, 4, &mut out
             ));
         }
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [Vec<u8>; 0]);
 
-        // `buf` shorter than `input_len` bounds matching and emission to `buf.len() - buf_idx`.
+        // `buf` shorter than `input_len` and `o_buf` truncated mid-match bound emission safely.
         assert!(rq.rtn_extend_encoding(
             b"", b"XXXX", b"abcd", b"", b"xabcd", b"ab", 1, 4, 5, 4, &mut out
         ));
         assert_eq!(out, vec![b"aX".to_vec()]);
+        out.clear();
+        assert!(rq.rtn_extend_encoding(
+            b"abcd", b"WXYZ", b"efgh", b"", b"ef", b"abcd", 0, 4, 4, 4, &mut out
+        ));
+        assert_eq!(out, vec![b"Wbcd".to_vec(), b"WXcd".to_vec()]);
 
         // `max_emit` caps emitted clones while accurately reporting truncation.
         for (max_emit, emitted_len, truncated) in [
@@ -2563,7 +2884,7 @@ token5="€"
         ] {
             out.clear();
             let res = AflppRedQueen::rtn_extend_encoding_len(
-                b"abcd", b"WXYZ", b"efgh", b"efgh", b"abcd", 0, 4, 4, 4, max_emit, &mut out,
+                b"abcd", b"WXYZ", b"efgh", b"efgh", b"abcd", 0, 4, 4, 4, max_emit, None, &mut out,
             );
             assert_eq!(
                 res,
@@ -2575,5 +2896,80 @@ token5="€"
             );
             assert_eq!(out.len(), emitted_len);
         }
+
+        // Shared prefix skips no-ops; unequal C-string resizes without NUL; longer colorized operand.
+        out.clear();
+        let res = AflppRedQueen::rtn_extend_encoding_len(
+            b"HTTP/1.0",
+            b"HTTP/1.1",
+            b"HTTP/1.x",
+            b"HTTP/1.x",
+            b"HTTP/1.0",
+            0,
+            8,
+            8,
+            8,
+            None,
+            Some(64),
+            &mut out,
+        );
+        assert_eq!(out, vec![b"HTTP/1.1".to_vec()]);
+        assert_eq!(
+            res,
+            RtnExtendOutcome {
+                matched_len: 8,
+                emitted_len: 8,
+                truncated: false
+            }
+        );
+
+        out.clear();
+        let res = AflppRedQueen::rtn_extend_encoding_len(
+            b"foo\0",
+            b"foobarbaz\0",
+            b"xyz\0",
+            b"GET xyz HTTP",
+            b"GET foo HTTP",
+            4,
+            8,
+            12,
+            10,
+            None,
+            Some(64),
+            &mut out,
+        );
+        assert_eq!(out, vec![b"GET foobarbaz HTTP".to_vec()]);
+        assert_eq!(
+            res,
+            RtnExtendOutcome {
+                matched_len: 3,
+                emitted_len: 9,
+                truncated: false
+            }
+        );
+
+        out.clear();
+        AflppRedQueen::rtn_extend_encoding_len(
+            b"foo",
+            b"/admin",
+            b"BAR9tail",
+            b"path=BAR9tail",
+            b"path=foo tail",
+            5,
+            8,
+            13,
+            8,
+            None,
+            Some(64),
+            &mut out,
+        );
+        assert!(out.contains(&b"path=/admin tail".to_vec()));
+
+        // `try_add_autotokens` respects `shape` so NUL-trimmed C-strings do not retain trailing NUL.
+        let mut tokens = Tokens::new();
+        AflppRedQueen::try_add_autotokens(&mut tokens, b"magic\0", 5);
+        assert!(tokens.tokens().contains(&b"magic".to_vec()));
+        assert!(tokens.tokens().contains(&b"cigam".to_vec()));
+        assert!(!tokens.tokens().contains(&b"magic\0".to_vec()));
     }
 }
