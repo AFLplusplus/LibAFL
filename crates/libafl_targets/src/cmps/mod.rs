@@ -295,6 +295,19 @@ impl AflppCmpLogFnOperands {
         self.v1_len = v1.len().min(CMPLOG_RTN_LEN) as u8;
         self.v1[..self.v1_len as usize].copy_from_slice(&v1[..self.v1_len as usize]);
     }
+
+    /// Decode both routine operands into [`CmpValues::Bytes`], stripping the high string-flag bit
+    /// (`0x80`) and clamping each length to [`CMPLOG_RTN_LEN`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn decode(&self) -> CmpValues {
+        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        CmpValues::Bytes((
+            CmplogBytes::from_slice(&self.v0[..v0_len]),
+            CmplogBytes::from_slice(&self.v1[..v1_len]),
+        ))
+    }
 }
 
 /// The operands logged during `CmpLog`.
@@ -405,57 +418,6 @@ fn cmplog_header_is_usable(h: CmpLogHeader) -> bool {
     h.hits != 0 && cap > 0
 }
 
-#[cold]
-#[inline(never)]
-fn find_usable_cmplog_header(headers: &[CmpLogHeader]) -> Option<usize> {
-    headers.iter().position(|&h| cmplog_header_is_usable(h))
-}
-
-fn scan_cmplog_headers(rest: &[CmpLogHeader]) -> Option<usize> {
-    const WORDS_PER_CHUNK: usize = 8;
-    const HEADERS_PER_CHUNK: usize =
-        WORDS_PER_CHUNK * (size_of::<u64>() / size_of::<CmpLogHeader>());
-    const {
-        // Exhaustively construct and destructure `CmpLogHeader` with exact integer field types so
-        // adding, removing, or retyping a field forces revisiting this zero-padding proof.
-        let CmpLogHeader { hits, shape, kind } = CmpLogHeader {
-            hits: 0u16,
-            shape: 0u8,
-            kind: 0u8,
-        };
-        assert!(
-            size_of::<CmpLogHeader>()
-                == size_of_val(&hits) + size_of_val(&shape) + size_of_val(&kind)
-        );
-        assert!(size_of::<u64>().is_multiple_of(size_of::<CmpLogHeader>()));
-        assert!(align_of::<u64>() >= align_of::<CmpLogHeader>());
-    };
-    // # Safety
-    // The `const` block above proves `CmpLogHeader` consists solely of primitive integer fields
-    // with zero padding bytes. All elements of the shared slice `rest` are initialized (every
-    // `CmpLogMap` constructor and `reset()` zeroes all fields), and every bit pattern is a valid
-    // `u64`.
-    let (prefix, words, _suffix) = unsafe { rest.align_to::<u64>() };
-    if let Some(off) = prefix.iter().position(|&h| cmplog_header_is_usable(h)) {
-        return Some(off);
-    }
-    let mut pos = prefix.len();
-    let (chunks, _rem_words) = words.as_chunks::<WORDS_PER_CHUNK>();
-    for chunk in chunks {
-        if chunk.iter().fold(0u64, |acc, &w| acc | w) != 0
-            && let Some(off) = find_usable_cmplog_header(&rest[pos..pos + HEADERS_PER_CHUNK])
-        {
-            return Some(pos + off);
-        }
-        pos += HEADERS_PER_CHUNK;
-    }
-    if pos < rest.len() {
-        find_usable_cmplog_header(&rest[pos..]).map(|off| pos + off)
-    } else {
-        None
-    }
-}
-
 #[inline]
 fn aflpp_header_is_usable(h: AflppCmpLogHeader) -> bool {
     let cap = if h.type_().value() == CMPLOG_KIND_INS {
@@ -468,26 +430,72 @@ fn aflpp_header_is_usable(h: AflppCmpLogHeader) -> bool {
 
 #[cold]
 #[inline(never)]
-fn find_usable_aflpp_header(headers: &[AflppCmpLogHeader]) -> Option<usize> {
-    headers.iter().position(|&h| aflpp_header_is_usable(h))
+fn find_usable_header<H: Copy>(headers: &[H], is_usable: fn(H) -> bool) -> Option<usize> {
+    headers.iter().position(|&h| is_usable(h))
 }
 
-fn scan_aflpp_headers(rest: &[AflppCmpLogHeader]) -> Option<usize> {
-    let mut pos = 0;
-    let (chunks, rem) = rest.as_chunks::<16>();
+/// Scans `rest` in fixed-size chunks, skipping all-zero chunks in bulk and falling back to a cold
+/// linear scan only when a chunk has any non-zero bit.
+///
+/// # Safety
+/// Every element of `rest` must be initialized and `H` must contain no uninitialized padding bytes
+/// (so reading `rest` as `u64` words is sound whenever `size_of::<H>()` divides `size_of::<u64>()`).
+unsafe fn scan_nonzero_headers<H: Copy>(rest: &[H], is_usable: fn(H) -> bool) -> Option<usize> {
+    const WORDS_PER_CHUNK: usize = 8;
+    let headers_per_chunk = WORDS_PER_CHUNK * (size_of::<u64>() / size_of::<H>());
+    const {
+        assert!(size_of::<H>() > 0);
+        assert!(size_of::<u64>().is_multiple_of(size_of::<H>()));
+        assert!(align_of::<u64>() >= align_of::<H>());
+    };
+    let (prefix, words, _suffix) = unsafe { rest.align_to::<u64>() };
+    if let Some(off) = prefix.iter().position(|&h| is_usable(h)) {
+        return Some(off);
+    }
+    let mut pos = prefix.len();
+    let (chunks, _rem_words) = words.as_chunks::<WORDS_PER_CHUNK>();
     for chunk in chunks {
-        if chunk.iter().fold(0u16, |acc, h| acc | h.raw_value()) != 0
-            && let Some(off) = find_usable_aflpp_header(chunk)
+        if chunk.iter().fold(0u64, |acc, &w| acc | w) != 0
+            && let Some(off) = find_usable_header(&rest[pos..pos + headers_per_chunk], is_usable)
         {
             return Some(pos + off);
         }
-        pos += 16;
+        pos += headers_per_chunk;
     }
-    if rem.is_empty() {
-        None
+    if pos < rest.len() {
+        find_usable_header(&rest[pos..], is_usable).map(|off| pos + off)
     } else {
-        find_usable_aflpp_header(rem).map(|off| pos + off)
+        None
     }
+}
+
+fn scan_cmplog_headers(rest: &[CmpLogHeader]) -> Option<usize> {
+    const {
+        // Exhaustively construct and destructure `CmpLogHeader` with exact integer field types so
+        // adding, removing, or retyping a field forces revisiting this zero-padding proof.
+        let CmpLogHeader { hits, shape, kind } = CmpLogHeader {
+            hits: 0u16,
+            shape: 0u8,
+            kind: 0u8,
+        };
+        assert!(
+            size_of::<CmpLogHeader>()
+                == size_of_val(&hits) + size_of_val(&shape) + size_of_val(&kind)
+        );
+    };
+    // # Safety
+    // The `const` block above proves `CmpLogHeader` has no padding bytes and all fields are
+    // initialized primitive integers.
+    unsafe { scan_nonzero_headers(rest, cmplog_header_is_usable) }
+}
+
+fn scan_aflpp_headers(rest: &[AflppCmpLogHeader]) -> Option<usize> {
+    const {
+        assert!(size_of::<AflppCmpLogHeader>() == size_of::<u16>());
+    };
+    // # Safety
+    // `AflppCmpLogHeader` is a transparent `u16` bitfield wrapper with no padding bytes.
+    unsafe { scan_nonzero_headers(rest, aflpp_header_is_usable) }
 }
 
 impl CmpMap for CmpLogMap {
@@ -608,13 +616,7 @@ impl AflppCmpLogMap {
     fn routine_values_of(&self, idx: usize, execution: usize) -> CmpValues {
         // SAFETY: `idx`'s header type is routine, so the row holds routine operands (any bit
         // pattern is valid for these integer fields).
-        let rtn = unsafe { &self.vals.fn_operands[idx][execution] };
-        let v0_len = (rtn.v0_len & (0x80 - 1)).min(CMPLOG_RTN_LEN as u8);
-        let v1_len = (rtn.v1_len & (0x80 - 1)).min(CMPLOG_RTN_LEN as u8);
-        CmpValues::Bytes((
-            CmplogBytes::from_buf_and_len(rtn.v0, v0_len),
-            CmplogBytes::from_buf_and_len(rtn.v1, v1_len),
-        ))
+        unsafe { self.vals.fn_operands[idx][execution].decode() }
     }
 
     /// Returns a new [`OwnedRefMut`] to an [`AflppCmpLogMap`], pointing to the given [`ShMem`].

@@ -74,6 +74,28 @@ impl CmplogBytes {
         buf[len as usize..].fill(0);
         CmplogBytes { buf, len }
     }
+
+    /// Creates a new [`CmplogBytes`] object by copying `slice` into a zero-padded buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slice.len() > Self::MAX_LEN`.
+    #[inline]
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        assert!(
+            slice.len() <= Self::MAX_LEN,
+            "Len too big: {}, max: {}",
+            slice.len(),
+            Self::MAX_LEN
+        );
+        let mut buf = [0u8; Self::MAX_LEN];
+        buf[..slice.len()].copy_from_slice(slice);
+        CmplogBytes {
+            buf,
+            len: slice.len() as u8,
+        }
+    }
 }
 
 impl<'a> ToSlice<'a> for CmplogBytes {
@@ -197,30 +219,66 @@ impl CmpValuesMetadata {
     where
         CM: CmpMap,
     {
-        // First detect loops without storing anything, so the counters stay in registers.
-        let mut increasing_v0 = 0;
-        let mut increasing_v1 = 0;
-        let mut decreasing_v0 = 0;
-        let mut decreasing_v1 = 0;
+        // We check for execs-2 because the logged execs may wrap and have something like
+        // 8 9 10 3 4 5 6 7.
+        let threshold = execs - 2;
+
+        // First detect loops without storing anything, bailing out as soon as reaching `threshold`
+        // becomes impossible (at `j == 1` for routine rows, or `j == 2` for non-loop numeric rows).
+        // For routine rows (where `j == 0` and `j == 1` are non-numeric), reuse the two already-
+        // decoded values so routine entries are never decoded twice.
+        let mut increasing_v0 = 0usize;
+        let mut increasing_v1 = 0usize;
+        let mut decreasing_v0 = 0usize;
+        let mut decreasing_v1 = 0usize;
         let mut last: Option<(u64, u64, bool)> = None;
+        let mut saved0: Option<CmpValues> = None;
+
         for j in 0..execs {
-            let cur = cmp_map.values_of(idx, j).and_then(|val| val.to_u64_tuple());
+            let val = cmp_map.values_of(idx, j);
+            let cur = val.as_ref().and_then(CmpValues::to_u64_tuple);
             if let (Some(l), Some(v)) = (last, cur) {
                 increasing_v0 += usize::from(l.0.wrapping_add(1) == v.0);
                 increasing_v1 += usize::from(l.1.wrapping_add(1) == v.1);
                 decreasing_v0 += usize::from(l.0.wrapping_sub(1) == v.0);
                 decreasing_v1 += usize::from(l.1.wrapping_sub(1) == v.1);
+            } else if cur.is_none() && last.is_none() && j <= 1 {
+                if j == 0 {
+                    saved0 = val;
+                    continue;
+                }
+                // `j == 1` and neither of the first two slots was numeric: at most `execs - 3`
+                // adjacent numeric pairs remain, so `threshold = execs - 2` is unreachable.
+                self.list.reserve(execs);
+                if let Some(v0) = saved0 {
+                    self.list.push(v0);
+                }
+                if let Some(v1) = val {
+                    self.list.push(v1);
+                }
+                for k in 2..execs {
+                    if let Some(v) = cmp_map.values_of(idx, k) {
+                        self.list.push(v);
+                    }
+                }
+                return;
             }
-            if cur.is_some() {
+            if val.is_some() {
                 last = cur;
             }
+            let rem = execs - 1 - j;
+            let best = increasing_v0
+                .max(increasing_v1)
+                .max(decreasing_v0)
+                .max(decreasing_v1);
+            if best + rem < threshold {
+                break;
+            }
         }
-        // We check for execs-2 because the logged execs may wrap and have something like
-        // 8 9 10 3 4 5 6 7
-        if increasing_v0 >= execs - 2
-            || increasing_v1 >= execs - 2
-            || decreasing_v0 >= execs - 2
-            || decreasing_v1 >= execs - 2
+        if increasing_v0 >= threshold
+            || increasing_v1 >= threshold
+            || decreasing_v0 >= threshold
+            || decreasing_v1 >= threshold
         {
             return;
         }
@@ -617,5 +675,148 @@ mod tests {
     #[should_panic(expected = "Len too big")]
     fn test_cmplog_bytes_rejects_oversized_len() {
         let _ = CmplogBytes::from_buf_and_len([1u8; MAX_LEN], 200);
+    }
+
+    #[test]
+    fn test_cmplog_bytes_from_slice_and_loop_filter_single_decode_on_routines() {
+        use alloc::{vec, vec::Vec};
+        use core::cell::Cell;
+
+        use super::{CmpMap, CmpValues, CmpValuesMetadata};
+        use crate::Error;
+
+        #[derive(Debug)]
+        struct CountingMap {
+            rows: Vec<Vec<Option<CmpValues>>>,
+            calls: Cell<usize>,
+        }
+
+        impl CmpMap for CountingMap {
+            fn len(&self) -> usize {
+                self.rows.len()
+            }
+            fn executions_for(&self, idx: usize) -> usize {
+                self.rows[idx].len()
+            }
+            fn usable_executions_for(&self, idx: usize) -> usize {
+                self.rows[idx].len()
+            }
+            fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
+                self.calls.set(self.calls.get() + 1);
+                self.rows[idx][execution].clone()
+            }
+            fn reset(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        for slice in [
+            b"".as_slice(),
+            b"a",
+            b"test",
+            b"0123456789abcdef",
+            &[0x55; MAX_LEN],
+        ] {
+            let b = CmplogBytes::from_slice(slice);
+            assert_eq!(b.to_slice(), slice);
+            assert!(b.buf[slice.len()..].iter().all(|&byte| byte == 0));
+        }
+
+        // Row 0: 12 routine entries -> must decode each entry exactly once (12 calls, not 24).
+        let rtn_row: Vec<Option<CmpValues>> = (0..12u8)
+            .map(|i| {
+                Some(CmpValues::Bytes((
+                    CmplogBytes::from_slice(&[b'a' + i, b'b']),
+                    CmplogBytes::from_slice(&[b'x' + i, b'y']),
+                )))
+            })
+            .collect();
+        let map = CountingMap {
+            rows: vec![rtn_row.clone()],
+            calls: Cell::new(0),
+        };
+        let mut meta = CmpValuesMetadata::new();
+        meta.add_from(1, &map);
+        assert_eq!(meta.list.len(), 12);
+        assert_eq!(map.calls.get(), 12);
+
+        // Mixed rows: verify early-bailout matches naive full-pass reference across loop counters,
+        // wrapped loops, non-loops, and single-gap numeric rows.
+        let rows = vec![
+            // Wrapped increasing loop (execs = 8): 8, 9, 10, 3, 4, 5, 6, 7 -> filtered out.
+            [8u64, 9, 10, 3, 4, 5, 6, 7]
+                .into_iter()
+                .map(|v| Some(CmpValues::U64((v, 100, false))))
+                .collect(),
+            // Non-loop numeric row (execs = 12): bails at j = 2 (3 probe calls + 12 push = 15).
+            [10u64, 99, 42, 7, 1, 2, 3, 4, 5, 6, 8, 9]
+                .into_iter()
+                .map(|v| Some(CmpValues::U64((v, 100, false))))
+                .collect(),
+            // 1 leading None followed by 6 consecutive ints -> 5 transitions < 7 - 2? Wait:
+            // execs = 7, threshold = 5; 6 ints produce 5 adjacent transitions -> filtered out.
+            vec![
+                None,
+                Some(CmpValues::U32((1, 0, false))),
+                Some(CmpValues::U32((2, 0, false))),
+                Some(CmpValues::U32((3, 0, false))),
+                Some(CmpValues::U32((4, 0, false))),
+                Some(CmpValues::U32((5, 0, false))),
+                Some(CmpValues::U32((6, 0, false))),
+            ],
+            // 1 interior None between consecutive ints (execs = 6, threshold = 4):
+            // numeric values 1, 2, 3, 4, 5 have 4 adjacent transitions -> filtered out.
+            vec![
+                Some(CmpValues::U32((1, 0, false))),
+                Some(CmpValues::U32((2, 0, false))),
+                None,
+                Some(CmpValues::U32((3, 0, false))),
+                Some(CmpValues::U32((4, 0, false))),
+                Some(CmpValues::U32((5, 0, false))),
+            ],
+            // 1 interior Some(Bytes) between consecutive ints (execs = 6, threshold = 4):
+            // `last` must NOT be preserved across `Some(Bytes)`, leaving only 3 transitions -> kept.
+            vec![
+                Some(CmpValues::U32((1, 0, false))),
+                Some(CmpValues::U32((2, 0, false))),
+                Some(CmpValues::Bytes((
+                    CmplogBytes::from_slice(b"ab"),
+                    CmplogBytes::from_slice(b"cd"),
+                ))),
+                Some(CmpValues::U32((3, 0, false))),
+                Some(CmpValues::U32((4, 0, false))),
+                Some(CmpValues::U32((5, 0, false))),
+            ],
+            // Numeric slot 0 followed by two `Some(Bytes)` slots (execs = 5): must not trigger the
+            // `j <= 1` fast path at `j == 2` or drop/duplicate early entries.
+            vec![
+                Some(CmpValues::U32((1, 0, false))),
+                Some(CmpValues::Bytes((
+                    CmplogBytes::from_slice(b"ef"),
+                    CmplogBytes::from_slice(b"gh"),
+                ))),
+                Some(CmpValues::Bytes((
+                    CmplogBytes::from_slice(b"ij"),
+                    CmplogBytes::from_slice(b"kl"),
+                ))),
+                Some(CmpValues::U32((2, 0, false))),
+                Some(CmpValues::U32((3, 0, false))),
+            ],
+        ];
+        let map = CountingMap {
+            rows: rows.clone(),
+            calls: Cell::new(0),
+        };
+        meta.add_from(rows.len(), &map);
+        // Row 1 (12 items), row 4 (6 items), and row 5 (5 items) should survive loop filtering.
+        assert_eq!(meta.list.len(), 12 + 6 + 5);
+        assert_eq!(
+            &meta.list[12 + 6..],
+            rows[5]
+                .iter()
+                .filter_map(Clone::clone)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
     }
 }

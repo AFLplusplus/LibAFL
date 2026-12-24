@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cmplog_extended_instrumentation")]
 use crate::cmps::CMPLOG_ENABLED;
-use crate::cmps::{AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS};
+use crate::cmps::{AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS};
 
 /* From AFL++ cmplog.h
 
@@ -262,7 +262,10 @@ pub fn add_to_aflpp_cmp_metadata(
                     .collect(),
             }
         } else {
-            (0..execs).filter_map(|j| cmp_map.values_of(i, j)).collect()
+            cmp_map.values().fn_operands()[i][..execs]
+                .iter()
+                .map(AflppCmpLogFnOperands::decode)
+                .collect()
         };
         if original {
             meta.headers.push((i, header));
@@ -276,19 +279,24 @@ pub fn add_to_aflpp_cmp_metadata(
 /// Returns `true` if the (`mask`-truncated) operands of `ops` look like a monotonic loop counter.
 #[inline]
 fn is_loop_counter(ops: &[AflppCmpLogOperands], mask: u64) -> bool {
+    // We check for len - 2 because the logged execs may wrap and have something like
+    // 8 9 10 3 4 5 6 7
+    let threshold = ops.len() - 2;
     let (mut inc_v0, mut inc_v1, mut dec_v0, mut dec_v1) = (0usize, 0usize, 0usize, 0usize);
     let mut last = (ops[0].v0() & mask, ops[0].v1() & mask);
-    for o in &ops[1..] {
+    let rest = &ops[1..];
+    for (idx, o) in rest.iter().enumerate() {
         let cur = (o.v0() & mask, o.v1() & mask);
         inc_v0 += usize::from(last.0.wrapping_add(1) == cur.0);
         inc_v1 += usize::from(last.1.wrapping_add(1) == cur.1);
         dec_v0 += usize::from(last.0.wrapping_sub(1) == cur.0);
         dec_v1 += usize::from(last.1.wrapping_sub(1) == cur.1);
         last = cur;
+        let rem = rest.len() - 1 - idx;
+        if inc_v0.max(inc_v1).max(dec_v0).max(dec_v1) + rem < threshold {
+            return false;
+        }
     }
-    // We check for len - 2 because the logged execs may wrap and have something like
-    // 8 9 10 3 4 5 6 7
-    let threshold = ops.len() - 2;
     inc_v0 >= threshold || inc_v1 >= threshold || dec_v0 >= threshold || dec_v1 >= threshold
 }
 
@@ -296,6 +304,7 @@ fn is_loop_counter(ops: &[AflppCmpLogOperands], mask: u64) -> bool {
 mod tests {
     use alloc::vec::Vec;
 
+    use fast_rands::{Rand, StdRand};
     use libafl::observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpMap, CmpValues};
 
     use super::add_to_aflpp_cmp_metadata;
@@ -346,31 +355,25 @@ mod tests {
 
         let n = CMPLOG_MAP_W.min(1024);
         let mut map = AflppCmpLogMap::boxed();
-        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut rnd = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
+        let mut rng = StdRand::with_seed(0x9e37_79b9_7f4a_7c15);
         for i in 0..n {
-            let hits = (rnd() % 70) as u16 & 0x3f;
-            let shape = (rnd() % 10) as u16;
+            let hits = (rng.next() % 70) as u16 & 0x3f;
+            let shape = (rng.next() % 10) as u16;
             let rtn = i % 7 == 3;
             let raw = hits | (shape << 6) | (u16::from(rtn) << 11);
             map.headers_mut()[i] = AflppCmpLogHeader::new_with_raw_value(raw);
-            let start = rnd();
+            let start = rng.next();
             for j in 0..CMPLOG_MAP_H {
                 if rtn {
-                    let b = rnd().to_ne_bytes();
+                    let b = rng.next().to_ne_bytes();
                     map.values_mut().fn_operands_mut()[i][j] =
                         AflppCmpLogFnOperands::new(&b[..=(j % 8)], &b);
                 } else {
                     // Every 4th comparison is an (unmasked, wrapping) loop counter.
                     let (v0, v1) = match i % 4 {
-                        0 => (start.wrapping_add(j as u64), rnd()),
-                        1 => (rnd(), start.wrapping_sub(j as u64)),
-                        _ => (rnd(), rnd()),
+                        0 => (start.wrapping_add(j as u64), rng.next()),
+                        1 => (rng.next(), start.wrapping_sub(j as u64)),
+                        _ => (rng.next(), rng.next()),
                     };
                     map.values_mut().operands_mut()[i][j] = AflppCmpLogOperands::new(v0, v1);
                 }
