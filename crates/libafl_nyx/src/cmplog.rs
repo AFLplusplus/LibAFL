@@ -64,7 +64,7 @@ where
             let rq_data = parse_redqueen_data(&std::fs::read_to_string(self.path.as_ref())?);
             for event in rq_data.bps {
                 if let Ok(cmp_value) = event.try_into() {
-                    meta.list.push(cmp_value);
+                    meta.push(cmp_value);
                 }
             }
         }
