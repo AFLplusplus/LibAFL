@@ -13,11 +13,6 @@ use tuple_list::tuple_list;
 
 const LONG_TTL: Duration = Duration::from_secs(60);
 
-fn free_local_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
-}
-
 #[test]
 #[serial]
 fn tcp_broker_rejects_prune_when_drained_and_invalid_policy() {
@@ -39,12 +34,10 @@ fn tcp_broker_rejects_prune_when_drained_and_invalid_policy() {
     assert!(invalid_unlink.validate_for_tcp_broker().is_err());
 
     let sp = StdShMemProvider::new().expect("shmem provider");
-    let port = free_local_port();
     assert!(
-        LlmpBroker::with_page_retention_attach_to_tcp(
+        LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
             sp.clone(),
             tuple_list!(),
-            port,
             PageRetention::PruneWhenDrained,
         )
         .is_err()
@@ -52,7 +45,7 @@ fn tcp_broker_rejects_prune_when_drained_and_invalid_policy() {
     assert!(
         LlmpConnection::on_port_with_page_retention(
             sp.clone(),
-            port,
+            1337,
             PageRetention::PruneWhenDrained,
         )
         .is_err()
@@ -74,11 +67,9 @@ fn tcp_broker_rejects_prune_when_drained_and_invalid_policy() {
 #[serial]
 fn sender_only_tcp_attach_does_not_join_or_pin_broadcast_page() {
     let mut sp = StdShMemProvider::new().expect("shmem provider");
-    let port = free_local_port();
-    let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+    let (mut broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
         sp.clone(),
         tuple_list!(),
-        port,
         PageRetention::KeepForever,
     )
     .expect("broker");
@@ -141,18 +132,22 @@ fn sender_only_tcp_attach_does_not_join_or_pin_broadcast_page() {
 #[serial]
 fn on_port_with_unlink_after_accepts_sender_only_and_full_clients() {
     let sp = StdShMemProvider::new().expect("shmem provider");
-    let port = free_local_port();
     let retention =
         PageRetention::UnlinkAfter(UnlinkPolicy::new(LONG_TTL).with_max_retained_pages(Some(1)));
 
-    let LlmpConnection::IsBroker { mut broker } =
-        LlmpConnection::on_port_with_page_retention(sp.clone(), port, retention).expect("broker")
-    else {
-        panic!("expected broker on unused port");
-    };
+    let (mut broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
+        sp.clone(),
+        tuple_list!(),
+        retention,
+    )
+    .expect("broker");
 
     let mut sender = LlmpSender::create_attach_to_tcp(sp.clone(), port).expect("sender");
-    let mut reader = LlmpClient::create_attach_to_tcp(sp, port).expect("reader");
+    let LlmpConnection::IsClient { client: mut reader } =
+        LlmpConnection::on_port_with_page_retention(sp, port, retention).expect("reader")
+    else {
+        panic!("expected client when port is already bound by broker");
+    };
 
     sender
         .send_buf(Tag(0x33), b"anchored-msg")
@@ -179,12 +174,14 @@ fn sender_only_with_unlink_after_rolls_over_and_allows_late_reader_skip() {
     const TOTAL_MSGS: u8 = 10;
 
     let sp = StdShMemProvider::new().expect("shmem provider");
-    let port = free_local_port();
     let retention =
         PageRetention::UnlinkAfter(UnlinkPolicy::new(LONG_TTL).with_max_retained_pages(Some(0)));
-    let mut broker =
-        LlmpBroker::with_page_retention_attach_to_tcp(sp.clone(), tuple_list!(), port, retention)
-            .expect("broker");
+    let (mut broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
+        sp.clone(),
+        tuple_list!(),
+        retention,
+    )
+    .expect("broker");
 
     let mut sender = LlmpSender::create_attach_to_tcp(sp.clone(), port).expect("sender");
     let mut paused_reader = LlmpClient::create_attach_to_tcp(sp.clone(), port).expect("reader");
