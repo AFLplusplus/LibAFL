@@ -130,6 +130,7 @@ capstone = "0.14.0" # Disassembler used in libafl_unicorn to provide disassembly
 clap = "4.6.10"
 cc = "1.14.0"
 cmake = "0.1.58"
+crossbeam-utils = { version = "0.8.23", default-features = false } # Cache-line padding metadata
 ctor = "1.0.15"
 document-features = "0.2.12"
 erased-serde = { version = "0.4.12", default-features = false } # erased serde

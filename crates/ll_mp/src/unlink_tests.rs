@@ -26,7 +26,8 @@ use crate::LLMP_CFG_INITIAL_MAP_SIZE;
 use crate::{
     EOP_MSG_SIZE, ExpectedPage, LLMP_PAGE_HEADER_LEN, LlmpBroker, LlmpClient, LlmpPage,
     LlmpPageLink, LlmpReceiver, LlmpSender, LlmpSharedMap, PAGE_DEINITIALIZED_MAGIC,
-    PAGE_INITIALIZED_MAGIC, PageRetention, ReceiverMode, RetentionState, Tag, UnlinkPolicy,
+    PAGE_INITIALIZED_MAGIC, PageRetention, PageReuse, ReceiverMode, RetentionState, Tag,
+    UnlinkPolicy,
     anchor::{
         AnchorDescription, ENV_ANCHOR_SUFFIX, ENV_CHANNEL_ID_SUFFIX, ENV_PAGE_SEQ_SUFFIX,
         LLMP_ANCHOR_MAP_SIZE, LlmpAnchorMap, OpenedAnchor,
@@ -58,7 +59,7 @@ fn lock_state(state: &Mutex<InMemState>) -> MutexGuard<'_, InMemState> {
 }
 
 #[derive(Debug)]
-struct InMemShMem {
+pub(crate) struct InMemShMem {
     id: ShMemId,
     buf: Option<Arc<MemBuf>>,
     state: Option<Arc<Mutex<InMemState>>>,
@@ -149,13 +150,13 @@ struct InMemState {
 /// In-process `ShMemProvider` that panics on `Deref`/`DerefMut`, supports explicit unlink on
 /// owner `release_shmem`, and injects deterministic ABA races (works under Miri).
 #[derive(Debug, Clone, Default)]
-struct InMemShMemProvider {
+pub(crate) struct InMemShMemProvider {
     state: Arc<Mutex<InMemState>>,
     allow_sole_reclaim: bool,
 }
 
 impl InMemShMemProvider {
-    fn with_sole_reclaim() -> Self {
+    pub(crate) fn with_sole_reclaim() -> Self {
         Self {
             state: Arc::new(Mutex::new(InMemState::default())),
             allow_sole_reclaim: true,
@@ -191,8 +192,13 @@ impl InMemShMemProvider {
             size,
             is_owner: false,
         };
-        let _initialized =
-            LlmpSharedMap::new_with_identity(sender, Some(channel_id), page_seq, shm);
+        let _initialized = LlmpSharedMap::new_with_identity(
+            sender,
+            Some(channel_id),
+            page_seq,
+            PageReuse::OneShot,
+            shm,
+        );
         buf
     }
 
@@ -221,8 +227,42 @@ impl InMemShMemProvider {
         lock_state(&self.state).maps.remove(&id);
     }
 
-    fn opens(&self) -> usize {
+    pub(crate) fn opens(&self) -> usize {
         lock_state(&self.state).opens
+    }
+
+    /// Replace `id`'s backing buffer with a freshly allocated unanchored page for ABA/cache tests.
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    pub(crate) fn replace_with_unanchored_page(
+        &self,
+        id: ShMemId,
+        sender: ClientId,
+        page_seq: u64,
+        size: usize,
+    ) -> InMemShMem {
+        let buf = Self::alloc_buf(size);
+        let init_shm = InMemShMem {
+            id,
+            buf: Some(Arc::clone(&buf)),
+            state: None,
+            size,
+            is_owner: false,
+        };
+        let _initialized = LlmpSharedMap::new_with_identity(
+            sender,
+            None,
+            page_seq,
+            PageReuse::Recyclable,
+            init_shm,
+        );
+        lock_state(&self.state).maps.insert(id, Arc::clone(&buf));
+        InMemShMem {
+            id,
+            buf: Some(buf),
+            state: Some(Arc::clone(&self.state)),
+            size,
+            is_owner: false,
+        }
     }
 }
 
@@ -357,7 +397,7 @@ fn assert_join_counts_untouched(page: *const LlmpPage) {
     }
 }
 
-fn is_reexec_child(child_env: &str, test_path: &str) -> bool {
+pub(crate) fn is_reexec_child(child_env: &str, test_path: &str) -> bool {
     if std::env::var_os(child_env).is_some() {
         return true;
     }
@@ -448,8 +488,13 @@ fn try_existing_matching_rejects_aba_without_mutating() {
     assert!(rej.shmem.iter().all(|&b| b == 0));
 
     // Wrong channel, wrong seq, exact match without join-count bump, corrupt size_total, DEINIT.
-    let map =
-        LlmpSharedMap::new_with_identity(ClientId(0), Some(CHAN), 5, sp.new_shmem(SIZE).unwrap());
+    let map = LlmpSharedMap::new_with_identity(
+        ClientId(0),
+        Some(CHAN),
+        5,
+        PageReuse::OneShot,
+        sp.new_shmem(SIZE).unwrap(),
+    );
     let Err(rej) =
         LlmpSharedMap::try_existing_matching(map.shmem, expected(flip_channel_id(CHAN), 5))
     else {
@@ -896,7 +941,8 @@ fn unlink_after_fork_sigkill_reclaims_sysv_page() {
 #[test]
 fn unlink_after_concurrent_reclaim_and_probe_race() {
     let mut sp = InMemShMemProvider::with_sole_reclaim();
-    let mut sender = unlink_sender(sp.clone(), 1);
+    let mut sender =
+        LlmpSender::with_initial_map_size(sp.clone(), ClientId(0), cap_retention(1), 4096).unwrap();
     let anchor_desc = sender.initial_shmem_description();
     let mut rx = attach_desc(&mut sp, anchor_desc);
     sender.send_buf(Tag(1), b"init").unwrap();
@@ -916,14 +962,18 @@ fn unlink_after_concurrent_reclaim_and_probe_race() {
         }
     });
 
-    let mut seen_ids = Vec::new();
-    for step in 0..12_u8 {
+    let mut seen_ids = vec![sender.out_shmems[0].id];
+    for step in 0..24_u8 {
         roll_page(&mut sender);
         seen_ids.push(sender.out_shmems.last().unwrap().id);
         sender.send_buf(Tag(2), &[step]).unwrap();
         thread::yield_now();
     }
     reader.join().unwrap();
+    // Perform one deterministic rollover after the reader has joined so adversarial scheduling
+    // during the concurrent loop cannot prevent observing a sole-mapping reclamation.
+    roll_page(&mut sender);
+    seen_ids.push(sender.out_shmems.last().unwrap().id);
 
     let unique = distinct_ids(&seen_ids);
     assert!(

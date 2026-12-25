@@ -310,12 +310,19 @@ fn test_llmp_page_concurrent_receivers() {
 
     use shmem_providers::NopShMemProvider;
 
-    use super::{LlmpPage, PageInitMode, llmp_page_init, shmem2page_mut};
+    use super::{LlmpPage, PageInitMode, PageReuse, llmp_page_init, shmem2page_mut};
 
     let mut shmem_provider = NopShMemProvider::new().unwrap();
     let mut shmem = shmem_provider.new_shmem(1024).unwrap();
     unsafe {
-        llmp_page_init(&mut shmem, ClientId(0), None, 0, PageInitMode::Fresh);
+        llmp_page_init(
+            &mut shmem,
+            ClientId(0),
+            None,
+            0,
+            PageReuse::OneShot,
+            PageInitMode::Fresh,
+        );
     }
 
     let page_ptr = SendPagePtr(unsafe { shmem2page_mut(&mut shmem) });
@@ -528,13 +535,14 @@ fn test_llmp_describe_handoff_across_eop() {
 
 #[test]
 fn test_llmp_bounds_and_sender_lifecycle() {
-    use core::{mem::size_of, ptr};
+    use alloc::string::ToString;
+    use core::{mem::size_of, sync::atomic::Ordering};
 
     use shmem_providers::NopShMemProvider;
 
     use crate::{
         BrokerId, Flags, LLMP_FLAG_INITIALIZED, LLMP_PAGE_HEADER_LEN, LLMP_TAG_END_OF_PAGE,
-        LlmpMsg, LlmpSender, PAGE_DEINITIALIZED_MAGIC, llmp_msg_in_map, llmp_next_msg_ptr_checked,
+        LlmpMsg, LlmpReceiver, LlmpSender, MessageId, PAGE_PARKED_MAGIC,
         llmp_page_messages_mut_ptr,
     };
 
@@ -542,7 +550,7 @@ fn test_llmp_bounds_and_sender_lifecycle() {
     let mut sender =
         LlmpSender::new(sp, ClientId(1), crate::PageRetention::PruneWhenDrained).unwrap();
     assert!(!sender.safe_to_unmap());
-    assert!(sender.alloc_next(usize::MAX / 2).is_err());
+    assert!(sender.reserve(usize::MAX / 2).is_err());
 
     sender.send_buf(Tag(0x1337), &[1, 2, 3, 4]).unwrap();
     let last = sender.last_msg_sent;
@@ -554,22 +562,37 @@ fn test_llmp_bounds_and_sender_lifecycle() {
         &[1, 2, 3, 4]
     );
 
-    // shrink_alloced, corrupted size_used, cancel_send, and reset.
-    let m = sender.alloc_next(128).unwrap();
-    unsafe {
-        sender.shrink_alloced(m, 16).unwrap();
-        assert!(sender.shrink_alloced(m, 256).is_err());
-        let page = sender.out_shmems.last_mut().unwrap().page_mut();
-        let saved = (*page).size_used;
-        (*page).size_used = usize::MAX - 8;
-        assert!(sender.shrink_alloced(m, 8).is_err());
-        (*page).size_used = saved;
-        sender.cancel_send(m);
-        assert_eq!(sender.alloc_next(32).unwrap(), m);
-        sender.reset();
-        let m2 = sender.alloc_next(32).unwrap();
-        sender.cancel_send(m2);
+    // SendGrant truncate (a no-op when growing), shrink, drop, forget, and reset.
+    let saved_ptr = sender.next_msg_ptr;
+    let mut grant = sender.reserve(128).unwrap();
+    grant.truncate(256);
+    assert_eq!(grant.len(), 128);
+    drop(grant);
+    assert_eq!(sender.next_msg_ptr, saved_ptr);
+
+    let mut grant = sender.reserve(128).unwrap();
+    grant[..16].fill(0xAB);
+    grant.truncate(16);
+    assert_eq!(grant.len(), 16);
+    grant.commit(Tag(0x2223)).unwrap();
+    assert_eq!(unsafe { (*sender.last_msg_sent).buf_len }, 16);
+
+    let after_commit = sender.next_msg_ptr;
+    let grant = sender.reserve(32).unwrap();
+    drop(grant);
+    assert_eq!(sender.next_msg_ptr, after_commit);
+
+    let grant = sender.reserve(32).unwrap();
+    #[expect(clippy::forget_non_drop)]
+    core::mem::forget(grant);
+    assert_eq!(sender.next_msg_ptr, after_commit);
+
+    unsafe { sender.reset() };
+    let reset_ptr = sender.next_msg_ptr;
+    {
+        let _grant = sender.reserve(32).unwrap();
     }
+    assert_eq!(sender.next_msg_ptr, reset_ptr);
 
     // Offset bounds, alignment, and raw slice provenance checks.
     let map_size = 1024;
@@ -582,7 +605,9 @@ fn test_llmp_bounds_and_sender_lifecycle() {
     assert!(map.msg_from_offset(page_size - msg_sz).is_ok());
     unsafe {
         let page = map.page_mut();
-        assert!(!llmp_msg_in_map(&map, page.byte_add(16).cast::<LlmpMsg>()));
+        let in_header = page.byte_add(16).cast::<LlmpMsg>();
+        assert!(!(*in_header).in_shmem(&map));
+        assert!(map.msg_to_offset(in_header).is_err());
         let tail = page
             .byte_add(map_size - size_of::<LlmpMsg>() - 8)
             .cast::<LlmpMsg>();
@@ -595,14 +620,69 @@ fn test_llmp_bounds_and_sender_lifecycle() {
         (*first).buf_len_padded = 16;
         LlmpMsg::as_slice_mut_raw(first)[0] = 42;
         assert_eq!(LlmpMsg::as_slice_raw(first)[0], 42);
-        assert!(llmp_next_msg_ptr_checked(&mut map, first, map_size + 1).is_err());
         (*first).buf_len_padded = u64::MAX;
-        assert!(llmp_next_msg_ptr_checked(&mut map, first, 16).is_err());
-        (*first).buf_len_padded = 1;
-        assert!(llmp_next_msg_ptr_checked(&mut map, first, size_of::<LlmpMsg>()).is_err());
+        assert!(!(*first).in_shmem(&map));
+        (*first).buf_len_padded = 8;
+        assert!(!(*first).in_shmem(&map));
     }
 
-    // Recycled page resets stale `broker`/`flags` on `alloc_next`.
+    // Overflowing, out-of-bounds, and misaligned `buf_len_padded` plus out-of-bounds header offset
+    // on `LlmpReceiver::on_existing_shmem` (`apply_saved_offset`) and `LlmpReceiver::recv_buf`.
+    let make_tampered = |buf_len: u64, buf_len_padded: u64, cur_msg_id| {
+        let mut p = NopShMemProvider::new().unwrap();
+        let mut m = LlmpSharedMap::new(ClientId(0), p.new_shmem(map_size).unwrap());
+        unsafe {
+            let page = m.page_mut();
+            let first = llmp_page_messages_mut_ptr(page);
+            (*first).tag = Tag(0x1234);
+            (*first).message_id = MessageId(1);
+            (*first).buf_len = buf_len;
+            (*first).buf_len_padded = buf_len_padded;
+            (*page).current_msg_id.store(cur_msg_id, Ordering::Release);
+        }
+        m.shmem
+    };
+    for (buf_len, padded, expected_recv_err) in [
+        (0, (map_size + 1) as u64, "out of map bounds"),
+        (0, u64::MAX, "out of map bounds"),
+        (0, 1, "Misaligned"),
+    ] {
+        let err = LlmpReceiver::on_existing_shmem(sp, make_tampered(buf_len, padded, 1), Some(0))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("out-of-bounds or misaligned"),
+            "unexpected attach error for padded={padded}: {err}"
+        );
+        let mut rx =
+            LlmpReceiver::on_existing_shmem(sp, make_tampered(buf_len, padded, 1), None).unwrap();
+        let err = rx.recv_buf().unwrap_err();
+        assert!(
+            err.to_string().contains(expected_recv_err),
+            "unexpected recv error for padded={padded}: {err}"
+        );
+    }
+    let mut rx_len_gt_pad =
+        LlmpReceiver::on_existing_shmem(sp, make_tampered(16, 8, 1), None).unwrap();
+    assert!(
+        rx_len_gt_pad
+            .recv_buf()
+            .unwrap_err()
+            .to_string()
+            .contains("out of map bounds")
+    );
+    assert!(LlmpReceiver::on_existing_shmem(sp, make_tampered(0, 0, 1), Some(page_size)).is_err());
+    let mut rx_oob_hdr =
+        LlmpReceiver::on_existing_shmem(sp, make_tampered(0, page_size - msg_sz, 2), Some(0))
+            .unwrap();
+    assert!(
+        rx_oob_hdr
+            .recv_buf()
+            .unwrap_err()
+            .to_string()
+            .contains("out of sharedmap bounds")
+    );
+
+    // Recycled page resets stale `broker`/`flags` on commit.
     let mut dirty = LlmpSharedMap::new(ClientId(7), sp.new_shmem(4096).unwrap());
     unsafe {
         let first = llmp_page_messages_mut_ptr(dirty.page_mut());
@@ -610,31 +690,34 @@ fn test_llmp_bounds_and_sender_lifecycle() {
         (*first).flags = Flags(0x7);
         (*dirty.page_mut())
             .magic
-            .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+            .store_clear_release(PAGE_PARKED_MAGIC);
         LlmpPage::receiver_joined(dirty.page_mut());
         LlmpPage::receiver_left(dirty.page_mut());
     }
-    let mut recycle = LlmpSender {
-        id: ClientId(7),
-        last_msg_sent: ptr::null(),
-        out_shmems: vec![LlmpSharedMap::new(ClientId(7), sp.new_shmem(4096).unwrap())],
-        retention: crate::RetentionState::PruneWhenDrained {
-            unused_shmem_cache: vec![dirty],
-        },
-        next_page_seq: 2,
-        has_unsent_message: false,
-        handed_off: core::cell::Cell::new(false),
-        release_fn: NopShMemProvider::release_shmem,
-        shmem_provider: sp,
+    let mut recycle = LlmpSender::with_initial_map_size(
+        sp,
+        ClientId(7),
+        crate::PageRetention::PruneWhenDrained,
+        4096,
+    )
+    .unwrap();
+    let crate::RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut recycle.retention
+    else {
+        panic!("expected PruneWhenDrained");
     };
+    unused_shmem_cache.push(dirty);
     unsafe {
         recycle.out_shmems[0] = recycle.new_or_unused_shmem(ClientId(7), 2, 1024).unwrap();
-        let fresh = recycle.alloc_next(8).unwrap();
+        recycle.sync_active_page_for_test(0);
+        recycle.current_msg_id = 0;
+        let mut grant = recycle.reserve(8).unwrap();
+        grant.fill(0x5A);
+        grant.commit(Tag(0x3333)).unwrap();
+        let fresh = recycle.last_msg_sent;
         assert_eq!(
             ((*fresh).broker, (*fresh).flags),
             (BrokerId(0), LLMP_FLAG_INITIALIZED)
         );
-        recycle.cancel_send(fresh);
     }
 
     // Reattaching with `None` offset on a non-empty page must not overwrite msg 1 on EOP.
@@ -644,7 +727,7 @@ fn test_llmp_bounds_and_sender_lifecycle() {
     let mut s2 =
         LlmpSender::on_existing_shmem(sp, s1.out_shmems.pop().unwrap().shmem, None).unwrap();
     unsafe {
-        let eop = s2.alloc_eop().unwrap();
+        let eop = s2.alloc_eop();
         let msg1 = llmp_page_messages_mut_ptr(s2.out_shmems[0].page_mut());
         assert_ne!(eop, msg1);
         assert_eq!((*msg1).tag, Tag(0x1111));
@@ -668,11 +751,9 @@ fn test_llmp_prune_slow_receiver_panics() {
     sender.out_shmems = (0..=LLMP_CFG_MAX_PENDING_UNREAD_PAGES)
         .map(|_| LlmpSharedMap::new(ClientId(0), sp.new_shmem(1024).unwrap()))
         .collect();
-    unsafe {
-        let last = sender.out_shmems.last_mut().unwrap().page_mut();
-        (*last).size_used = (*last).size_total - EOP_MSG_SIZE;
-    }
-    sender.alloc_next(16).unwrap();
+    let size_total = unsafe { (*sender.out_shmems.last().unwrap().page()).size_total };
+    sender.sync_active_page_for_test(size_total - EOP_MSG_SIZE);
+    let _ = sender.reserve(16).unwrap();
 }
 
 #[test]
@@ -681,7 +762,7 @@ fn test_llmp_page_reuse_ordering() {
 
     use shmem_providers::NopShMemProvider;
 
-    use crate::{LLMP_TAG_UNSET, LlmpSender, PAGE_DEINITIALIZED_MAGIC, llmp_page_messages_mut_ptr};
+    use crate::{LLMP_TAG_UNSET, LlmpSender, PAGE_PARKED_MAGIC, llmp_page_messages_mut_ptr};
 
     let mut sp = NopShMemProvider::new().unwrap();
     let mut sender =
@@ -691,9 +772,7 @@ fn test_llmp_page_reuse_ordering() {
     cached.mark_safe_to_unmap();
     let cached_ptr = SendPagePtr(unsafe { cached.page_mut() });
     unsafe {
-        (*cached_ptr.0)
-            .magic
-            .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+        (*cached_ptr.0).magic.store_clear_release(PAGE_PARKED_MAGIC);
     };
     let crate::RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut sender.retention
     else {
@@ -1019,4 +1098,1067 @@ fn test_recv_cursor_tracks_consumed_messages() {
     assert_ne!(c0, c1, "cursor must advance after first message");
     assert_ne!(c1, c2, "cursor must advance after second message in burst");
     assert_ne!(c2, c3, "cursor must advance after third message in burst");
+}
+
+type InMemSender =
+    crate::LlmpSender<crate::unlink_tests::InMemShMem, crate::unlink_tests::InMemShMemProvider>;
+type InMemReceiver =
+    crate::LlmpReceiver<crate::unlink_tests::InMemShMem, crate::unlink_tests::InMemShMemProvider>;
+
+fn in_mem_pair(
+    id: ClientId,
+    retention: crate::PageRetention,
+    map_size: usize,
+) -> (
+    crate::unlink_tests::InMemShMemProvider,
+    InMemSender,
+    InMemReceiver,
+) {
+    let mut sp = crate::unlink_tests::InMemShMemProvider::new().unwrap();
+    let sender =
+        crate::LlmpSender::with_initial_map_size(sp.clone(), id, retention, map_size).unwrap();
+    let shm = sp
+        .shmem_from_description(sender.initial_shmem_description())
+        .unwrap();
+    let rx = crate::LlmpReceiver::on_existing_shmem(sp.clone(), shm, None).unwrap();
+    (sp, sender, rx)
+}
+
+#[test]
+fn test_send_grant_and_zero_copy_serde() {
+    use alloc::{format, string::String, vec::Vec};
+    use core::cell::Cell;
+
+    use serde::{Deserialize, Serialize, Serializer};
+
+    use crate::{Flags, LLMP_FLAG_INITIALIZED, LLMP_TAG_UNSET, PageRetention, PublishMode};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct EventPayload {
+        id: u64,
+        label: String,
+        data: Vec<u8>,
+    }
+
+    struct Counting<'a, T> {
+        inner: &'a T,
+        calls: Cell<usize>,
+    }
+
+    impl<T: Serialize> Serialize for Counting<'_, T> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.serialize(serializer)
+        }
+    }
+
+    let (_sp, mut sender, mut rx) = in_mem_pair(ClientId(7), PageRetention::PruneWhenDrained, 4096);
+
+    // 1. Reserve + drop leaves receiver empty; Debug does not require SHM/SP bounds.
+    let mut grant = sender.reserve(128).unwrap();
+    assert!(format!("{grant:?}").contains("SendGrant"));
+    grant[0] = 0xAA;
+    drop(grant);
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    // 2. Reserve + truncate + commit_with_flags shrinks cleanly through `Deref`/`DerefMut`.
+    let mut grant = sender.reserve(128).unwrap();
+    grant[..5].copy_from_slice(b"hello");
+    grant.truncate(5);
+    assert_eq!(&*grant, b"hello");
+    grant.commit_with_flags(Tag(0x10), Flags(0x2)).unwrap();
+    assert_eq!(
+        rx.recv_buf_with_flags().unwrap().unwrap(),
+        (ClientId(7), Tag(0x10), Flags(0x2), b"hello".as_slice())
+    );
+    let mut full = sender.reserve(4).unwrap();
+    full.copy_from_slice(b"full");
+    full.commit_with_flags(Tag(0x11), Flags(0x4)).unwrap();
+    assert_eq!(
+        rx.recv_buf_with_flags().unwrap().unwrap(),
+        (ClientId(7), Tag(0x11), Flags(0x4), b"full".as_slice())
+    );
+
+    // 3. Reserved tag fails before invoking `Serialize`; fast-path send_serialized takes 1 pass.
+    let small = EventPayload {
+        id: 42,
+        label: "fast".into(),
+        data: vec![1, 2, 3],
+    };
+    let counted_small = Counting {
+        inner: &small,
+        calls: Cell::new(0),
+    };
+    assert!(matches!(
+        sender.send_serialized(LLMP_TAG_UNSET, &counted_small),
+        Err(libafl_core::Error::IllegalArgument(..))
+    ));
+    assert_eq!(counted_small.calls.get(), 0);
+    let written = sender.send_serialized(Tag(0x20), &counted_small).unwrap();
+    assert!(written > 0);
+    assert_eq!(counted_small.calls.get(), 1);
+    let (cid, tag, flags, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+    assert_eq!(
+        (
+            cid,
+            tag,
+            flags,
+            &postcard::from_bytes::<EventPayload>(buf).unwrap()
+        ),
+        (ClientId(7), Tag(0x20), LLMP_FLAG_INITIALIZED, &small)
+    );
+    // Unsized `T: Serialize + ?Sized` works directly.
+    sender.send_serialized(Tag(0x22), "unsized").unwrap();
+    let (_, tag, buf) = rx.recv_buf().unwrap().unwrap();
+    assert_eq!(
+        (tag, postcard::from_bytes::<&str>(buf).unwrap()),
+        (Tag(0x22), "unsized")
+    );
+
+    // 4. Rollover send_serialized_with_flags takes 3 passes (partial to_slice + Size + to_slice).
+    let huge = EventPayload {
+        id: 99,
+        label: "rollover".into(),
+        data: vec![0x5A; 8192],
+    };
+    let counted_huge = Counting {
+        inner: &huge,
+        calls: Cell::new(0),
+    };
+    let huge_written = sender
+        .send_serialized_with_flags(Tag(0x21), Flags(0x4), &counted_huge)
+        .unwrap();
+    assert_eq!(counted_huge.calls.get(), 3);
+    assert_eq!(sender.out_shmems.len(), 2);
+    let (_cid, tag, flags, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+    assert_eq!(buf.len(), huge_written);
+    assert_eq!(
+        (
+            tag,
+            flags,
+            postcard::from_bytes::<EventPayload>(buf).unwrap()
+        ),
+        (Tag(0x21), Flags(0x4), huge)
+    );
+
+    // 5. Deferred publish holds all messages until flush().
+    for i in 0..8u8 {
+        sender
+            .send_buf_inner(
+                Tag(0x30 + u32::from(i)),
+                LLMP_FLAG_INITIALIZED,
+                &[i; 16],
+                PublishMode::Deferred,
+            )
+            .unwrap();
+    }
+    assert!(rx.recv_buf().unwrap().is_none());
+    sender.flush();
+    for i in 0..8u8 {
+        let (_cid, tag, buf) = rx.recv_buf().unwrap().unwrap();
+        assert_eq!(tag, Tag(0x30 + u32::from(i)));
+        assert_eq!(buf, &[i; 16]);
+    }
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    // 6. When no spare slot remains, send_serialized still uses at most 2 passes.
+    let (_full_sp, mut full_sender, mut full_rx) =
+        in_mem_pair(ClientId(8), PageRetention::KeepForever, 1024);
+    let mut spare = full_sender.try_reserve_spare().unwrap();
+    spare.fill(0x11);
+    spare.commit(Tag(0x40)).unwrap();
+    assert!(full_sender.try_reserve_spare().is_none());
+    let counted_after_full = Counting {
+        inner: &small,
+        calls: Cell::new(0),
+    };
+    full_sender
+        .send_serialized(Tag(0x41), &counted_after_full)
+        .unwrap();
+    assert_eq!(counted_after_full.calls.get(), 2);
+    assert_eq!(full_sender.out_shmems.len(), 2);
+    assert_eq!(full_rx.recv_buf().unwrap().unwrap().1, Tag(0x40));
+    let (_, tag, buf) = full_rx.recv_buf().unwrap().unwrap();
+    assert_eq!(
+        (tag, &postcard::from_bytes::<EventPayload>(buf).unwrap()),
+        (Tag(0x41), &small)
+    );
+
+    // 7. LlmpClient::{send_serialized*, try_reserve_spare, reserve} on a small 4 KiB page.
+    let (_c_sp, c_sender, c_rx) = in_mem_pair(ClientId(9), PageRetention::PruneWhenDrained, 4096);
+    let mut client = LlmpClient {
+        sender: c_sender,
+        receiver: c_rx,
+    };
+    client.send_serialized(Tag(0x50), &small).unwrap();
+    client
+        .send_serialized_with_flags(Tag(0x53), Flags(0x2), "hi")
+        .unwrap();
+    let mut spare = client.try_reserve_spare().unwrap();
+    spare[..3].copy_from_slice(b"abc");
+    spare.truncate(3);
+    spare.commit_with_flags(Tag(0x51), Flags(0x1)).unwrap();
+    let mut reserved = client.reserve(8).unwrap();
+    reserved[..2].copy_from_slice(b"ok");
+    reserved.truncate(2);
+    reserved.commit(Tag(0x52)).unwrap();
+    let (_, tag, buf) = client.recv_buf().unwrap().unwrap();
+    assert_eq!(
+        (tag, postcard::from_bytes::<EventPayload>(buf).unwrap()),
+        (Tag(0x50), small)
+    );
+    let (cid, tag, flags, buf) = client.recv_buf_with_flags().unwrap().unwrap();
+    assert_eq!(
+        (cid, tag, flags, postcard::from_bytes::<&str>(buf).unwrap()),
+        (ClientId(9), Tag(0x53), Flags(0x2), "hi")
+    );
+    assert_eq!(
+        client.recv_buf_with_flags().unwrap().unwrap(),
+        (ClientId(9), Tag(0x51), Flags(0x1), b"abc".as_slice())
+    );
+    assert_eq!(
+        client.recv_buf().unwrap().unwrap(),
+        (ClientId(9), Tag(0x52), b"ok".as_slice())
+    );
+}
+
+#[test]
+fn test_try_reserve_spare() {
+    use core::mem::size_of;
+
+    use crate::{Flags, LLMP_TAG_UNSET, LlmpMsg, PageRetention, llmp_pad_len};
+
+    let (_sp, mut sender, mut rx) = in_mem_pair(ClientId(3), PageRetention::PruneWhenDrained, 1024);
+
+    // Reserved tag, drop, and a growing (no-op) `truncate` all leave the cursor untouched.
+    let start = sender.next_msg_ptr;
+    assert!(
+        sender
+            .try_reserve_spare()
+            .unwrap()
+            .commit(LLMP_TAG_UNSET)
+            .is_err()
+    );
+    assert_eq!(sender.next_msg_ptr, start);
+    let mut grant = sender.try_reserve_spare().unwrap();
+    grant.truncate(0);
+    assert!(matches!(
+        grant.commit(LLMP_TAG_UNSET),
+        Err(libafl_core::Error::IllegalArgument(..))
+    ));
+    assert_eq!(sender.next_msg_ptr, start);
+    drop(sender.try_reserve_spare().unwrap());
+    assert_eq!(sender.next_msg_ptr, start);
+    let mut grant = sender.try_reserve_spare().unwrap();
+    let spare_len = grant.len();
+    grant.truncate(spare_len + 1);
+    assert_eq!(grant.len(), spare_len);
+    drop(grant);
+    assert_eq!(sender.next_msg_ptr, start);
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    // Commit in place with custom flags.
+    let mut grant = sender.try_reserve_spare().unwrap();
+    grant[..4].copy_from_slice(b"ping");
+    grant.truncate(4);
+    grant.commit_with_flags(Tag(2), Flags(0x2)).unwrap();
+    assert_eq!(
+        rx.recv_buf_with_flags().unwrap().unwrap(),
+        (ClientId(3), Tag(2), Flags(0x2), b"ping".as_slice())
+    );
+
+    // Leave exact room for one aligned 0-byte message, commit 0 bytes, then confirm `None`
+    // without rolling over.
+    let zero_slot = size_of::<LlmpMsg>() + llmp_pad_len(0, 0);
+    let mut grant = sender.try_reserve_spare().unwrap();
+    let filled = grant.len() - zero_slot;
+    assert!(filled > 0);
+    grant[..filled].fill(0xCC);
+    grant.truncate(filled);
+    grant.commit(Tag(3)).unwrap();
+
+    let mut zero_grant = sender.try_reserve_spare().unwrap();
+    assert_eq!(zero_grant.len(), zero_slot - size_of::<LlmpMsg>());
+    zero_grant.truncate(0);
+    zero_grant.commit(Tag(4)).unwrap();
+    assert!(sender.try_reserve_spare().is_none());
+    assert_eq!(sender.out_shmems.len(), 1);
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2.len(), filled);
+    assert_eq!(
+        rx.recv_buf().unwrap().unwrap(),
+        (ClientId(3), Tag(4), &[][..])
+    );
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    // `send_serialized` also commits a 0-byte value into an exact trailing slot without rollover.
+    let (_sp2, mut sender2, mut rx2) =
+        in_mem_pair(ClientId(4), PageRetention::PruneWhenDrained, 1024);
+    let mut grant = sender2.try_reserve_spare().unwrap();
+    let fill = grant.len() - zero_slot;
+    grant[..fill].fill(0xDD);
+    grant.truncate(fill);
+    grant.commit(Tag(5)).unwrap();
+    assert_eq!(sender2.send_serialized(Tag(6), &()).unwrap(), 0);
+    assert_eq!(sender2.out_shmems.len(), 1);
+    assert!(sender2.try_reserve_spare().is_none());
+    assert_eq!(rx2.recv_buf().unwrap().unwrap().1, Tag(5));
+    assert_eq!(
+        rx2.recv_buf().unwrap().unwrap(),
+        (ClientId(4), Tag(6), &[][..])
+    );
+}
+
+#[test]
+fn test_zero_byte_sends_roll_over_without_oob() {
+    use crate::{MIN_PAGE_SIZE, PageRetention};
+
+    for mode in 0..3 {
+        let (_sp, mut sender, mut rx) =
+            in_mem_pair(ClientId(1), PageRetention::KeepForever, MIN_PAGE_SIZE);
+
+        for i in 0..20_u32 {
+            let tag = Tag(0x100 + i);
+            match mode {
+                0 => sender.send_buf(tag, &[]).unwrap(),
+                1 => sender.reserve(0).unwrap().commit(tag).unwrap(),
+                _ => {
+                    assert_eq!(sender.send_serialized(tag, &()).unwrap(), 0);
+                }
+            }
+        }
+        sender.send_buf(Tag(0x200), b"tail-payload").unwrap();
+        assert!(
+            sender.out_shmems.len() > 1,
+            "expected 20 empty sends to roll over a {MIN_PAGE_SIZE}-byte page (mode={mode})"
+        );
+
+        for i in 0..20_u32 {
+            let (cid, tag, buf) = rx.recv_buf().unwrap().unwrap();
+            assert_eq!((cid, tag, buf), (ClientId(1), Tag(0x100 + i), &[][..]));
+        }
+        assert_eq!(
+            rx.recv_buf().unwrap().unwrap(),
+            (ClientId(1), Tag(0x200), b"tail-payload".as_slice())
+        );
+        assert!(rx.recv_buf().unwrap().is_none());
+    }
+
+    // Also exercise PruneWhenDrained draining across 0-byte rollovers.
+    let (_sp, mut sender, mut rx) =
+        in_mem_pair(ClientId(2), PageRetention::PruneWhenDrained, MIN_PAGE_SIZE);
+    for i in 0..20_u32 {
+        sender.send_buf(Tag(0x300 + i), &[]).unwrap();
+        assert_eq!(
+            rx.recv_buf().unwrap().unwrap(),
+            (ClientId(2), Tag(0x300 + i), &[][..])
+        );
+    }
+    sender.send_buf(Tag(0x400), b"ok").unwrap();
+    assert_eq!(
+        rx.recv_buf().unwrap().unwrap(),
+        (ClientId(2), Tag(0x400), b"ok".as_slice())
+    );
+}
+
+#[test]
+fn test_sender_size_used_persisted_without_describe() {
+    use crate::{LLMP_FLAG_INITIALIZED, LlmpSender, PageRetention, PublishMode};
+
+    let (mut sp, mut sender, mut rx) =
+        in_mem_pair(ClientId(1), PageRetention::PruneWhenDrained, 64 * 1024);
+    let desc = sender.initial_shmem_description();
+
+    // Send messages (including a flushed deferred batch) without calling `describe()` or `to_env()`.
+    sender.send_buf(Tag(1), b"one").unwrap();
+    sender.send_buf(Tag(2), b"two").unwrap();
+    sender
+        .send_buf_inner(
+            Tag(3),
+            LLMP_FLAG_INITIALIZED,
+            b"three",
+            PublishMode::Deferred,
+        )
+        .unwrap();
+    sender.flush();
+
+    // Reattach while keeping `sender` alive (no `mem::forget` leak; `sender` has no unflushed
+    // batch so dropping it after assertions neither writes to the page nor leaks memory).
+    let reattach_shm = sp.shmem_from_description(desc).unwrap();
+    let mut recovered = LlmpSender::on_existing_shmem(sp.clone(), reattach_shm, None).unwrap();
+    recovered.send_buf(Tag(4), b"four").unwrap();
+
+    for (expected_tag, expected_payload) in [
+        (Tag(1), &b"one"[..]),
+        (Tag(2), &b"two"[..]),
+        (Tag(3), &b"three"[..]),
+        (Tag(4), &b"four"[..]),
+    ] {
+        let (_, tag, _, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+        assert_eq!((tag, buf), (expected_tag, expected_payload));
+    }
+    assert!(rx.recv_buf_with_flags().unwrap().is_none());
+
+    // Dropping a sender with an unflushed deferred batch calls `flush()`, persisting `size_used`.
+    recovered
+        .send_buf_inner(
+            Tag(5),
+            LLMP_FLAG_INITIALIZED,
+            b"five-on-drop",
+            PublishMode::Deferred,
+        )
+        .unwrap();
+    let expected_size_used = recovered.size_used_bytes();
+    let expected_max_alloc = recovered.max_alloc_size;
+    drop(recovered);
+    unsafe {
+        let page = sender.out_shmems[0].page();
+        assert_eq!((*page).size_used, expected_size_used);
+        assert_eq!((*page).max_alloc_size, expected_max_alloc);
+    }
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"five-on-drop");
+    drop(rx);
+    drop(sender);
+    assert!(sp.shmem_from_description(desc).is_err());
+}
+
+#[test]
+fn test_mid_batch_crash_recovery_and_stale_snapshot_eop() {
+    use core::sync::atomic::Ordering;
+
+    use crate::{LLMP_FLAG_INITIALIZED, LlmpSender, MessageId, PageRetention, PublishMode};
+
+    let (mut sp, mut sender, mut rx) =
+        in_mem_pair(ClientId(1), PageRetention::PruneWhenDrained, 4096);
+    let desc = sender.initial_shmem_description();
+
+    sender.send_buf(Tag(1), b"one").unwrap();
+    let (pub_size_used, pub_max_alloc, pub_mid) = unsafe {
+        let page = sender.out_shmems[0].page();
+        (
+            (*page).size_used,
+            (*page).max_alloc_size,
+            (*page).current_msg_id.load(Ordering::Acquire),
+        )
+    };
+    assert_eq!(pub_mid, 1);
+
+    // Deferred commits must not advance `size_used`, `max_alloc_size`, or `current_msg_id`.
+    sender
+        .send_buf_inner(
+            Tag(2),
+            LLMP_FLAG_INITIALIZED,
+            &[0xEE; 128],
+            PublishMode::Deferred,
+        )
+        .unwrap();
+    sender
+        .send_buf_inner(
+            Tag(3),
+            LLMP_FLAG_INITIALIZED,
+            b"unflushed-three",
+            PublishMode::Deferred,
+        )
+        .unwrap();
+    unsafe {
+        let page = sender.out_shmems[0].page();
+        assert_eq!((*page).size_used, pub_size_used);
+        assert_eq!((*page).max_alloc_size, pub_max_alloc);
+        assert_eq!((*page).current_msg_id.load(Ordering::Acquire), 1);
+    }
+    assert!(sender.snapshot_description().is_err());
+    assert!(sender.describe().is_err());
+    // Returns `Err` before mutating process env vars.
+    assert!(unsafe { sender.to_env("_LLMP_UNFLUSHED_TEST_UNUSED") }.is_err());
+
+    // Simulate a crash before flush: clear `has_unflushed_batch` so `sender`'s eventual `Drop`
+    // does not publish the abandoned batch, while still releasing its `InMemShMem` cleanly.
+    sender.has_unflushed_batch = false;
+
+    let reattach_shm = sp.shmem_from_description(desc).unwrap();
+    let mut recovered = LlmpSender::on_existing_shmem(sp.clone(), reattach_shm, None).unwrap();
+    recovered.send_buf(Tag(4), b"four").unwrap();
+    recovered.send_buf(Tag(5), b"five").unwrap();
+
+    for (expected_tag, expected_payload, expected_mid) in [
+        (Tag(1), &b"one"[..], 1),
+        (Tag(4), &b"four"[..], 2),
+        (Tag(5), &b"five"[..], 3),
+    ] {
+        let (_, tag, buf) = rx.recv_buf().unwrap().unwrap();
+        assert_eq!((tag, buf), (expected_tag, expected_payload));
+        assert_eq!(rx.recv_cursor().1, MessageId(expected_mid));
+    }
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    // Restoring from a stale `snapshot_description` whose first send triggers EOP must not
+    // overwrite messages committed after the snapshot was taken.
+    let stale_snap = recovered.snapshot_description().unwrap();
+    recovered.send_buf(Tag(6), b"after-snapshot").unwrap();
+    let mut recovered2 = LlmpSender::on_existing_from_description(sp, &stale_snap).unwrap();
+    let big = vec![0x77_u8; 4096];
+    recovered2.send_buf(Tag(7), &big).unwrap();
+    assert_eq!(recovered2.out_shmems.len(), 2);
+
+    assert_eq!(
+        rx.recv_buf().unwrap().unwrap(),
+        (ClientId(1), Tag(6), b"after-snapshot".as_slice())
+    );
+    let (_, tag, buf) = rx.recv_buf().unwrap().unwrap();
+    assert_eq!(tag, Tag(7));
+    assert_eq!(buf, big.as_slice());
+    assert!(rx.recv_buf().unwrap().is_none());
+
+    drop(recovered2);
+    drop(recovered);
+    drop(rx);
+    drop(sender);
+}
+
+#[test]
+fn test_prune_when_drained_oversized_page_recycled_not_latched() {
+    use core::mem::size_of;
+
+    use crate::{
+        LLMP_CFG_ALIGNNMENT, LlmpMsg, LlmpSender, MAX_CACHED_PAGE_BYTES, PAGE_PARKED_MAGIC,
+        PageRetention, PageReuse, ReceiverMode, RetentionState, is_recyclable_page_size,
+    };
+
+    // Standard pages are always recyclable, oversized pages only within the cache budget, and
+    // undersized pages never (they could not satisfy any rollover).
+    assert!(is_recyclable_page_size(1 << 28, 1 << 28));
+    assert!(is_recyclable_page_size(MAX_CACHED_PAGE_BYTES, 4096));
+    assert!(!is_recyclable_page_size(MAX_CACHED_PAGE_BYTES * 2, 4096));
+    assert!(!is_recyclable_page_size(2048, 4096));
+
+    let (mut sp, mut sender, mut rx) =
+        in_mem_pair(ClientId(1), PageRetention::PruneWhenDrained, 4096);
+    let p0_id = sender.out_shmems[0].id;
+
+    // Roll P0 (4 KiB) -> P1 (4 KiB) and drain so P0 is prunable and cached on `rx`.
+    sender.send_buf(Tag(1), b"p0").unwrap();
+    unsafe { sender.handle_out_eop(64).unwrap() };
+    let p1_id = sender.out_shmems.last().unwrap().id;
+    assert_eq!(sender.out_shmems.last().unwrap().map_size, 4096);
+    sender.send_buf(Tag(2), b"p1").unwrap();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(1));
+    assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(2));
+    assert!(matches!(
+        &rx.mode,
+        ReceiverMode::Refcounted { cached_maps, .. } if cached_maps.len() == 1
+    ));
+
+    // Oversized send rolls to P2 (16 KiB, recyclable within the budget) and parks P0.
+    let oversized = vec![0xAB_u8; 6000];
+    sender.send_buf(Tag(3), &oversized).unwrap();
+    let (p2_id, p2_size) = {
+        let p2 = sender.out_shmems.last().unwrap();
+        assert_eq!(
+            unsafe { (*p2.page()).recyclable },
+            PageReuse::Recyclable.as_u8()
+        );
+        (p2.id, p2.map_size)
+    };
+    assert_eq!(p2_size, 16 * 1024);
+    assert!(matches!(
+        &sender.retention,
+        RetentionState::PruneWhenDrained { unused_shmem_cache }
+            if unused_shmem_cache.iter().any(|m| {
+                m.id == p0_id
+                    && m.map_size == 4096
+                    && unsafe { (*m.page()).magic.load_acquire() } == PAGE_PARKED_MAGIC
+            })
+    ));
+
+    // Transitioning to an oversized page retains standard-size P0 (parked) and P1 on `rx`.
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2.len(), oversized.len());
+    assert!(matches!(
+        &rx.mode,
+        ReceiverMode::Refcounted { cached_maps, .. }
+            if cached_maps.len() == 2
+                && cached_maps.iter().any(|m| m.id == p0_id)
+                && cached_maps.iter().any(|m| m.id == p1_id)
+    ));
+
+    // A second oversized rollover needs a fresh 16 KiB page (P2 is still being read), and `rx`
+    // caches drained P2 next to the standard-size pages.
+    let oversized_alloc = oversized.len() + size_of::<LlmpMsg>() + LLMP_CFG_ALIGNNMENT;
+    unsafe { sender.handle_out_eop(oversized_alloc).unwrap() };
+    let p2b_id = sender.out_shmems.last().unwrap().id;
+    assert_ne!(p2b_id, p2_id);
+    assert_eq!(sender.out_shmems.last().unwrap().map_size, p2_size);
+    sender.send_buf(Tag(4), &oversized).unwrap();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(4));
+    assert!(matches!(
+        &rx.mode,
+        ReceiverMode::Refcounted { cached_maps, .. }
+            if cached_maps.len() == 3 && cached_maps.iter().any(|m| m.id == p2_id)
+    ));
+
+    // A third oversized rollover recycles drained P2 (best fit) with a receiver cache hit, so
+    // repeated large messages neither allocate nor reopen shared maps.
+    unsafe { sender.handle_out_eop(oversized_alloc).unwrap() };
+    assert_eq!(sender.out_shmems.last().unwrap().id, p2_id);
+    sender.send_buf(Tag(5), &oversized).unwrap();
+    let opens_before = sp.opens();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(5));
+    assert_eq!(sp.opens(), opens_before);
+
+    // The next small rollover returns to a 4 KiB page (best fit, not latched to 16 KiB) with a
+    // receiver cache hit, keeping drained P2b parked for future large messages.
+    unsafe { sender.handle_out_eop(64).unwrap() };
+    let p3 = sender.out_shmems.last().unwrap();
+    assert_eq!(p3.map_size, 4096);
+    assert!(p3.id == p0_id || p3.id == p1_id);
+    sender.send_buf(Tag(6), b"back-to-small").unwrap();
+    let opens_before = sp.opens();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"back-to-small");
+    assert_eq!(sp.opens(), opens_before);
+    assert!(matches!(
+        &sender.retention,
+        RetentionState::PruneWhenDrained { unused_shmem_cache }
+            if unused_shmem_cache.iter().any(|m| m.id == p2b_id && m.map_size == p2_size)
+    ));
+
+    // `reset()` on an oversized page within the budget keeps it recyclable.
+    let mut reset_sender = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(3),
+        PageRetention::PruneWhenDrained,
+        4096,
+    )
+    .unwrap();
+    reset_sender.send_buf(Tag(7), &oversized).unwrap();
+    assert_eq!(reset_sender.out_shmems.last().unwrap().map_size, 16 * 1024);
+    unsafe {
+        reset_sender.reset();
+        assert_eq!(
+            (*reset_sender.out_shmems.last().unwrap().page()).recyclable,
+            PageReuse::Recyclable.as_u8()
+        );
+    }
+
+    // `on_existing_shmem` clamps `initial_map_size` to `LLMP_CFG_INITIAL_MAP_SIZE`.
+    let small_map = LlmpSharedMap::new(ClientId(2), sp.new_shmem(4096).unwrap());
+    let small_re = LlmpSender::on_existing_shmem(sp.clone(), small_map.shmem, None).unwrap();
+    assert_eq!(small_re.initial_map_size, 4096);
+    #[cfg(feature = "llmp_small_maps")]
+    {
+        let big_size = crate::LLMP_CFG_INITIAL_MAP_SIZE * 2;
+        let big_map = LlmpSharedMap::new(ClientId(2), sp.new_shmem(big_size).unwrap());
+        let big_re = LlmpSender::on_existing_shmem(sp, big_map.shmem, None).unwrap();
+        assert_eq!(big_re.initial_map_size, crate::LLMP_CFG_INITIAL_MAP_SIZE);
+    }
+}
+
+#[test]
+fn test_on_existing_shmem_non_power_of_two() {
+    use crate::{
+        EOP_MSG_SIZE, LLMP_PAGE_HEADER_LEN, LlmpReceiver, LlmpSender, MIN_PAGE_SIZE,
+        RetentionState, next_shmem_size, unlink_tests::InMemShMemProvider,
+    };
+
+    assert_eq!(next_shmem_size(64, 4096), 4096);
+    assert_eq!(next_shmem_size(64, 4097), 8192);
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+    for (raw_size, expected_std) in [
+        (LLMP_PAGE_HEADER_LEN + EOP_MSG_SIZE, MIN_PAGE_SIZE),
+        (4097, 8192),
+        (5000, 8192),
+        (12288, 16384),
+    ] {
+        let p0 = LlmpSharedMap::new(ClientId(5), sp.new_shmem(raw_size).unwrap());
+        let p0_id = p0.id;
+        let p0_desc = p0.description();
+        let mut sender = LlmpSender::on_existing_shmem(sp.clone(), p0.shmem, None).unwrap();
+        assert_eq!(sender.initial_map_size, expected_std);
+        let rx_shm = sp.shmem_from_description(p0_desc).unwrap();
+        let mut rx = LlmpReceiver::on_existing_shmem(sp.clone(), rx_shm, None).unwrap();
+
+        // Roll P0 (non-standard) -> P1 (expected_std) and drain P0.
+        unsafe { sender.handle_out_eop(0).unwrap() };
+        let p1_id = sender.out_shmems.last().unwrap().id;
+        assert_eq!(sender.out_shmems.last().unwrap().map_size, expected_std);
+        sender.send_buf(Tag(1), b"").unwrap();
+        assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(1));
+
+        // Roll P1 -> P2: P0 must be released (never stranded as a zombie in the reuse cache).
+        unsafe { sender.handle_out_eop(0).unwrap() };
+        let p2_id = sender.out_shmems.last().unwrap().id;
+        assert_ne!(p2_id, p0_id);
+        assert_eq!(sender.out_shmems.last().unwrap().map_size, expected_std);
+        assert!(matches!(
+            &sender.retention,
+            RetentionState::PruneWhenDrained { unused_shmem_cache } if unused_shmem_cache.is_empty()
+        ));
+        assert!(sp.shmem_from_id_and_size(p0_id, raw_size).is_err());
+        sender.send_buf(Tag(2), b"").unwrap();
+        assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(2));
+
+        // Roll P2 -> P3: drained P1 recycles and hits the receiver's EOP cache.
+        unsafe { sender.handle_out_eop(0).unwrap() };
+        assert_eq!(sender.out_shmems.last().unwrap().id, p1_id);
+        sender.send_buf(Tag(3), b"").unwrap();
+        let opens_before = sp.opens();
+        assert_eq!(rx.recv_buf().unwrap().unwrap().1, Tag(3));
+        assert_eq!(sp.opens(), opens_before);
+    }
+}
+
+#[test]
+fn test_eop_cache_page_seq_and_keep_forever_skip() {
+    use core::sync::atomic::Ordering;
+
+    use shmem_providers::ShMemDescription;
+
+    use crate::{
+        LlmpPageLink, LlmpSender, PAGE_DEINITIALIZED_MAGIC, PAGE_PARKED_MAGIC, PageRetention,
+        ReceiverMode, llmp_msg_buf_mut_ptr,
+    };
+
+    let write_eop = |sender: &mut InMemSender, page_seq: u64, desc: ShMemDescription| unsafe {
+        let eop = sender.alloc_eop();
+        llmp_msg_buf_mut_ptr(eop)
+            .cast::<LlmpPageLink>()
+            .write_unaligned(LlmpPageLink::from_description(page_seq, desc));
+        let mid = sender.current_msg_id + 1;
+        (*eop).sender = sender.id;
+        (*sender.active_page).size_used = sender.size_used_bytes();
+        (*sender.active_page)
+            .current_msg_id
+            .store(mid, Ordering::Release);
+        sender.current_msg_id = mid;
+    };
+
+    // 1. KeepForever channels never populate the receiver's EOP cache.
+    let (sp, mut kf_sender, mut kf_rx) = in_mem_pair(ClientId(1), PageRetention::KeepForever, 4096);
+    for i in 0..3_u32 {
+        unsafe { kf_sender.handle_out_eop(64).unwrap() };
+        kf_sender.send_buf(Tag(10 + i), b"kf").unwrap();
+        let opens_before = sp.opens();
+        assert_eq!(kf_rx.recv_buf().unwrap().unwrap().1, Tag(10 + i));
+        assert_eq!(sp.opens(), opens_before + 1);
+        assert!(matches!(
+            &kf_rx.mode,
+            ReceiverMode::Refcounted { cached_maps, .. } if cached_maps.is_empty()
+        ));
+    }
+
+    // 2. PruneWhenDrained hits the EOP cache when `page_seq` matches.
+    let (sp, mut sender, mut rx) = in_mem_pair(ClientId(2), PageRetention::PruneWhenDrained, 4096);
+    let p0_id = sender.out_shmems[0].id;
+
+    unsafe { sender.handle_out_eop(64).unwrap() };
+    let p1_id = sender.out_shmems.last().unwrap().id;
+    sender.send_buf(Tag(1), b"on-p1").unwrap();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"on-p1");
+
+    // Roll P1 -> recycled P0 (page_seq = 3).
+    unsafe { sender.handle_out_eop(64).unwrap() };
+    assert_eq!(sender.out_shmems.last().unwrap().id, p0_id);
+    sender.send_buf(Tag(2), b"on-p0-reused").unwrap();
+    let opens_before_hit = sp.opens();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"on-p0-reused");
+    assert_eq!(
+        sp.opens(),
+        opens_before_hit,
+        "expected zero-syscall EOP cache hit"
+    );
+
+    // 3. Stale cached P1 (magic == INIT, page_seq == 2) must be rejected when EOP specifies
+    //    page_seq == 4 for a reused ShMemId pointing to a new backing segment.
+    let fresh_shm = sp.replace_with_unanchored_page(p1_id, ClientId(2), 4, 4096);
+    let mut fresh_sender = LlmpSender::on_existing_shmem(sp.clone(), fresh_shm, None).unwrap();
+    fresh_sender.send_buf(Tag(3), b"fresh-seg").unwrap();
+    write_eop(
+        &mut sender,
+        4,
+        ShMemDescription {
+            id: p1_id,
+            size: 4096,
+        },
+    );
+
+    let opens_before_miss = sp.opens();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"fresh-seg");
+    assert_eq!(
+        sp.opens(),
+        opens_before_miss + 1,
+        "stale cached page with mismatched page_seq must be rejected and reopened"
+    );
+
+    // 4. Cached entries whose magic becomes PAGE_DEINITIALIZED_MAGIC are evicted on next EOP.
+    let ReceiverMode::Refcounted { cached_maps, .. } = &rx.mode else {
+        panic!("expected Refcounted");
+    };
+    assert_eq!(cached_maps.len(), 1);
+    let stale_id = cached_maps[0].id;
+    unsafe {
+        (*cached_maps[0].page)
+            .magic
+            .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+        fresh_sender.handle_out_eop(64).unwrap();
+    }
+    fresh_sender.send_buf(Tag(4), b"after-evict").unwrap();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"after-evict");
+    assert!(matches!(
+        &rx.mode,
+        ReceiverMode::Refcounted { cached_maps, .. }
+            if cached_maps.len() == 1 && cached_maps[0].id == p1_id && cached_maps[0].id != stale_id
+    ));
+
+    // 5. Same-ID / different-size cached entry is evicted and reopened even if `page_seq` matches.
+    let resized_shm = sp.replace_with_unanchored_page(p1_id, ClientId(2), 4, 8192);
+    let mut resized_sender = LlmpSender::on_existing_shmem(sp.clone(), resized_shm, None).unwrap();
+    resized_sender.send_buf(Tag(5), b"resized-seg").unwrap();
+    write_eop(
+        &mut fresh_sender,
+        4,
+        ShMemDescription {
+            id: p1_id,
+            size: 8192,
+        },
+    );
+    let opens_before_resize = sp.opens();
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"resized-seg");
+    assert_eq!(sp.opens(), opens_before_resize + 1);
+    assert!(matches!(
+        &rx.mode,
+        ReceiverMode::Refcounted { cached_maps, .. }
+            if cached_maps.iter().all(|m| m.id != p1_id)
+    ));
+
+    // 6. A 3-page burst keeps idle parked pages cached on the receiver until the sender drops them.
+    let (burst_sp, mut burst_sender, mut burst_rx) =
+        in_mem_pair(ClientId(6), PageRetention::PruneWhenDrained, 4096);
+    let b0 = burst_sender.out_shmems[0].id;
+    let mut burst_ids = vec![b0];
+    for i in 0..3_u32 {
+        burst_sender.send_buf(Tag(20 + i), b"burst").unwrap();
+        unsafe { burst_sender.handle_out_eop(64).unwrap() };
+        burst_ids.push(burst_sender.out_shmems.last().unwrap().id);
+    }
+    burst_sender.send_buf(Tag(23), b"burst").unwrap();
+    for i in 0..4_u32 {
+        assert_eq!(burst_rx.recv_buf().unwrap().unwrap().1, Tag(20 + i));
+    }
+    // Prunes b0, b1, b2 (parked with PAGE_PARKED_MAGIC) and pops b2 LIFO for the new page.
+    unsafe { burst_sender.handle_out_eop(64).unwrap() };
+    assert_eq!(burst_sender.out_shmems.last().unwrap().id, burst_ids[2]);
+    burst_sender.send_buf(Tag(24), b"reused-b2").unwrap();
+    let opens_before_burst_hit = burst_sp.opens();
+    assert_eq!(burst_rx.recv_buf().unwrap().unwrap().2, b"reused-b2");
+    assert_eq!(burst_sp.opens(), opens_before_burst_hit);
+    let ReceiverMode::Refcounted { cached_maps, .. } = &burst_rx.mode else {
+        panic!("expected Refcounted");
+    };
+    assert_eq!(cached_maps.len(), 3);
+    for parked_id in [burst_ids[0], burst_ids[1]] {
+        let entry = cached_maps.iter().find(|m| m.id == parked_id).unwrap();
+        assert_eq!(
+            unsafe { (*entry.page()).magic.load_acquire() },
+            PAGE_PARKED_MAGIC
+        );
+    }
+    assert!(cached_maps.iter().any(|m| m.id == burst_ids[3]));
+
+    // Dropping the sender marks parked pages permanently deinitialized so receivers can evict them.
+    drop(burst_sender);
+    let ReceiverMode::Refcounted { cached_maps, .. } = &burst_rx.mode else {
+        panic!("expected Refcounted");
+    };
+    for parked_id in [burst_ids[0], burst_ids[1]] {
+        let entry = cached_maps.iter().find(|m| m.id == parked_id).unwrap();
+        assert_eq!(
+            unsafe { (*entry.page()).magic.load_acquire() },
+            PAGE_DEINITIALIZED_MAGIC
+        );
+    }
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_sender_on_existing_from_env_null_client_id() {
+    use alloc::format;
+
+    use shmem_providers::ShMemDescription;
+
+    use crate::{LlmpSender, NULL_ENV_STR, PageRetention, unlink_tests::is_reexec_child};
+
+    const PREFIX: &str = "LLMP_SENDER_NULL_CLIENT_ID_TEST";
+
+    struct EnvCleanup;
+    impl Drop for EnvCleanup {
+        fn drop(&mut self) {
+            // # Safety
+            // Dedicated single-threaded child process.
+            unsafe {
+                ShMemDescription::remove_from_env(PREFIX);
+                std::env::remove_var(format!("{PREFIX}_CLIENT_ID"));
+                std::env::remove_var(format!("{PREFIX}_OFFSET"));
+            }
+        }
+    }
+
+    if !is_reexec_child(
+        "LLMP_SENDER_NULL_CLIENT_ID_CHILD",
+        "tests::test_sender_on_existing_from_env_null_client_id",
+    ) {
+        return;
+    }
+
+    let _cleanup = EnvCleanup;
+    let (sp, mut sender, mut rx) = in_mem_pair(ClientId(42), PageRetention::PruneWhenDrained, 4096);
+    sender.send_buf(Tag(1), b"before").unwrap();
+    sender.set_id(ClientId(99));
+
+    // # Safety
+    // Dedicated single-threaded child process.
+    unsafe { sender.to_env(PREFIX).unwrap() };
+    let explicit = LlmpSender::on_existing_from_env(sp.clone(), PREFIX).unwrap();
+    assert_eq!(explicit.id(), ClientId(99));
+    drop(explicit);
+
+    // # Safety
+    // Dedicated single-threaded child process.
+    unsafe { std::env::set_var(format!("{PREFIX}_CLIENT_ID"), NULL_ENV_STR) };
+    let mut restored = LlmpSender::on_existing_from_env(sp, PREFIX).unwrap();
+    assert_eq!(restored.id(), ClientId(42));
+    restored.send_buf(Tag(2), b"after").unwrap();
+
+    assert_eq!(
+        rx.recv_buf().unwrap().unwrap(),
+        (ClientId(42), Tag(1), b"before".as_slice())
+    );
+    assert_eq!(
+        rx.recv_buf().unwrap().unwrap(),
+        (ClientId(42), Tag(2), b"after".as_slice())
+    );
+    drop(restored);
+    drop(rx);
+    drop(sender);
+}
+
+#[test]
+fn test_on_existing_shmem_validation_and_limits() {
+    use core::sync::atomic::Ordering;
+
+    use crate::{
+        BrokerId, LLMP_FLAG_INITIALIZED, LLMP_TAG_END_OF_PAGE, LLMP_TAG_NEW_SHM_CLIENT,
+        LLMP_TAG_UNINITIALIZED, LLMP_TAG_UNSET, LlmpBroker, LlmpReceiver, LlmpSender, MAX_MAP_SIZE,
+        MessageId, PageRetention, PublishMode, RetentionState, UnlinkPolicy,
+        llmp_page_messages_mut_ptr, unlink_tests::InMemShMemProvider,
+    };
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+
+    // `page_seq == u64::MAX` returns Err and releases the passed ShMem.
+    let mut overflow_map = LlmpSharedMap::new(ClientId(1), sp.new_shmem(4096).unwrap());
+    let overflow_id = overflow_map.id;
+    unsafe {
+        (*overflow_map.page_mut()).page_seq.store_relaxed(u64::MAX);
+    }
+    assert!(LlmpSender::on_existing_shmem(sp.clone(), overflow_map.shmem, None).is_err());
+    assert!(sp.shmem_from_id_and_size(overflow_id, 4096).is_err());
+
+    // `apply_saved_offset` rejects `message_id > current_msg_id` and caches `highest_msg_id`.
+    let mut bad_rx_map = LlmpSharedMap::new(ClientId(1), sp.new_shmem(4096).unwrap());
+    let bad_rx_id = bad_rx_map.id;
+    unsafe {
+        let page = bad_rx_map.page_mut();
+        let first = llmp_page_messages_mut_ptr(page);
+        (*first).message_id = MessageId(5);
+        (*first).buf_len = 0;
+        (*first).buf_len_padded = 0;
+        (*page).current_msg_id.store(1, Ordering::Release);
+    }
+    assert!(LlmpReceiver::on_existing_shmem(sp.clone(), bad_rx_map.shmem, Some(0)).is_err());
+    assert!(sp.shmem_from_id_and_size(bad_rx_id, 4096).is_err());
+
+    let mut sender = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(1),
+        PageRetention::PruneWhenDrained,
+        4096,
+    )
+    .unwrap();
+    sender.send_buf(Tag(1), b"a").unwrap();
+    sender.send_buf(Tag(2), b"b").unwrap();
+    let rx_shm = sp
+        .shmem_from_description(sender.initial_shmem_description())
+        .unwrap();
+    let mut rx = LlmpReceiver::on_existing_shmem(sp.clone(), rx_shm, Some(0)).unwrap();
+    assert_eq!(rx.highest_msg_id, MessageId(2));
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"b");
+
+    // `initial_map_size` rounding past `MAX_MAP_SIZE` (`isize::MAX`) is rejected.
+    assert!(
+        LlmpSender::with_initial_map_size(
+            sp.clone(),
+            ClientId(1),
+            PageRetention::KeepForever,
+            MAX_MAP_SIZE + 1,
+        )
+        .is_err()
+    );
+    assert!(
+        LlmpSender::with_initial_map_size(
+            sp.clone(),
+            ClientId(1),
+            PageRetention::KeepForever,
+            usize::MAX,
+        )
+        .is_err()
+    );
+
+    // `forward_buf_inner` rejects reserved framing tags.
+    for reserved in [
+        LLMP_TAG_UNSET,
+        LLMP_TAG_UNINITIALIZED,
+        LLMP_TAG_END_OF_PAGE,
+        LLMP_TAG_NEW_SHM_CLIENT,
+    ] {
+        assert!(
+            sender
+                .forward_buf_inner(
+                    ClientId(1),
+                    BrokerId::LOCAL,
+                    reserved,
+                    LLMP_FLAG_INITIALIZED,
+                    b"x",
+                    PublishMode::Immediate,
+                )
+                .is_err()
+        );
+    }
+
+    // `LlmpConnection::describe` returns `Err` instead of panicking on `IsBroker`.
+    let broker =
+        LlmpBroker::with_initial_map_size(sp, (), PageRetention::KeepForever, 4096).unwrap();
+    let conn = IsBroker { broker };
+    assert!(matches!(
+        conn.describe(),
+        Err(libafl_core::Error::Unsupported(..))
+    ));
+
+    // `UnlinkPolicy::max_retained_pages = Some(0)` does not retain reusable pages.
+    let mut sole_sp = InMemShMemProvider::with_sole_reclaim();
+    let policy = UnlinkPolicy::new(Duration::from_mins(1))
+        .with_min_retained_pages(0)
+        .with_max_retained_pages(Some(0));
+    let mut unlink_sender = LlmpSender::with_initial_map_size(
+        sole_sp.clone(),
+        ClientId(0),
+        PageRetention::UnlinkAfter(policy),
+        4096,
+    )
+    .unwrap();
+    let first_id = unlink_sender.out_shmems[0].id;
+    unsafe { unlink_sender.handle_out_eop(64).unwrap() };
+    assert!(matches!(
+        &unlink_sender.retention,
+        RetentionState::UnlinkAfter(state) if state.reusable_pages.is_empty()
+    ));
+    assert!(sole_sp.shmem_from_id_and_size(first_id, 4096).is_err());
 }

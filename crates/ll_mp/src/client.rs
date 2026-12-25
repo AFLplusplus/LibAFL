@@ -13,7 +13,7 @@ use shmem_providers::{ShMem, ShMemProvider};
 use crate::LlmpBrokerInner;
 use crate::{
     Flags, LlmpBroker, LlmpDescription, LlmpHookTuple, LlmpMsg, LlmpReceiver, LlmpSender,
-    LlmpSharedMap, PageRetention, ReceiverJoin, ReceiverMode, Tag,
+    LlmpSharedMap, PageRetention, ReceiverJoin, ReceiverMode, SendGrant, Tag,
 };
 #[cfg(feature = "std")]
 use crate::{
@@ -111,10 +111,12 @@ where
 {
     /// Describe this in a reproducible fashion, if it's a client
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
-        Ok(match self {
-            LlmpConnection::IsClient { client } => client.describe()?,
-            LlmpConnection::IsBroker { .. } => todo!("Only client can be described atm."),
-        })
+        match self {
+            LlmpConnection::IsClient { client } => client.describe(),
+            LlmpConnection::IsBroker { .. } => Err(Error::unsupported(
+                "Only client connections can be described for restart",
+            )),
+        }
     }
 
     /// Recreate an existing client from the stored description
@@ -136,7 +138,7 @@ where
     }
 
     /// Send the `buf` with given `flags`.
-    pub fn send_buf_with_flags(&mut self, tag: Tag, buf: &[u8], flags: Flags) -> Result<(), Error> {
+    pub fn send_buf_with_flags(&mut self, tag: Tag, flags: Flags, buf: &[u8]) -> Result<(), Error> {
         match self {
             LlmpConnection::IsBroker { broker } => {
                 broker.inner.send_buf_with_flags(tag, flags, buf)
@@ -300,13 +302,54 @@ where
         unsafe { self.receiver.recv_blocking() }
     }
 
-    /// The current page could have changed in recv (EOP).
-    /// Alloc the next message, internally handling end of page by allocating a new one.
-    /// # Safety
-    /// Should be safe, but returns an unsafe ptr
+    /// Reserve a zero-copy writable slice of `len` bytes directly in the outgoing shared-memory
+    /// page, rolling over to a new page if needed.
+    ///
+    /// See [`LlmpSender::reserve`] for details.
     #[inline]
-    pub unsafe fn alloc_next(&mut self, buf_len: usize) -> Result<*mut LlmpMsg, Error> {
-        self.sender.alloc_next(buf_len)
+    pub fn reserve(&mut self, len: usize) -> Result<SendGrant<'_, SHM, SP>, Error> {
+        self.sender.reserve(len)
+    }
+
+    /// Try to reserve all contiguous spare payload capacity remaining on the current outgoing page
+    /// without rolling over.
+    ///
+    /// See [`LlmpSender::try_reserve_spare`] for details.
+    #[must_use]
+    #[inline]
+    pub fn try_reserve_spare(&mut self) -> Option<SendGrant<'_, SHM, SP>> {
+        self.sender.try_reserve_spare()
+    }
+
+    /// Serialize `value` using `postcard` directly into the outgoing shared-memory page with zero
+    /// heap allocations and zero intermediate copies.
+    ///
+    /// `T::serialize` may be called up to three times on rollover and must be deterministic; see
+    /// [`LlmpSender::send_serialized`].
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn send_serialized<T: Serialize + ?Sized>(
+        &mut self,
+        tag: Tag,
+        value: &T,
+    ) -> Result<usize, Error> {
+        self.sender.send_serialized(tag, value)
+    }
+
+    /// Serialize `value` with explicit `flags` using `postcard` directly into the outgoing
+    /// shared-memory page with zero heap allocations and zero intermediate copies.
+    ///
+    /// `T::serialize` may be called up to three times on rollover and must be deterministic; see
+    /// [`LlmpSender::send_serialized_with_flags`].
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn send_serialized_with_flags<T: Serialize + ?Sized>(
+        &mut self,
+        tag: Tag,
+        flags: Flags,
+        value: &T,
+    ) -> Result<usize, Error> {
+        self.sender.send_serialized_with_flags(tag, flags, value)
     }
 
     /// Returns the next message, tag, buf, if available, else None
@@ -377,6 +420,7 @@ where
     }
 
     /// If we are allowed to unmap this client
+    #[must_use]
     pub fn safe_to_unmap(&self) -> bool {
         self.sender.safe_to_unmap()
     }
@@ -391,13 +435,6 @@ where
         unsafe {
             self.sender.mark_safe_to_unmap();
         }
-    }
-
-    /// Commits a msg to the client's out map
-    /// # Safety
-    /// Needs to be called with a proper msg pointer
-    pub unsafe fn send(&mut self, msg: *mut LlmpMsg) -> Result<(), Error> {
-        unsafe { self.sender.send(msg, true) }
     }
 
     /// Write the current state to env.

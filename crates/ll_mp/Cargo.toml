@@ -71,6 +71,7 @@ serial_test = { workspace = true }
 tuple_list = { workspace = true }
 
 [dependencies]
+crossbeam-utils = { workspace = true }
 # Document all features of this crate (for `cargo doc`)
 document-features = { workspace = true, optional = true }
 libafl_core = { workspace = true, features = ["serde"] }

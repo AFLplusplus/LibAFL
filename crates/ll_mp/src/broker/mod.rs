@@ -34,15 +34,18 @@ use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 #[cfg(feature = "std")]
 use crate::transport::{ListenerTracker, ShutdownOutcome};
 use crate::{
-    BrokerId, Flags, LLMP_SLOW_RECEIVER_PANIC, LLMP_TAG_CLIENT_EXIT, LLMP_TAG_EXITING,
-    LLMP_TAG_NEW_SHM_CLIENT, LlmpHookTuple, LlmpMsg, LlmpMsgHookResult, LlmpPayloadSharedMapInfo,
-    LlmpReceiver, LlmpSender, LlmpSharedMap, PageRetention, ReceiverMode, Tag,
-    llmp_msg_buf_mut_ptr,
+    BrokerId, Flags, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_SLOW_RECEIVER_PANIC, LLMP_TAG_CLIENT_EXIT,
+    LLMP_TAG_EXITING, LLMP_TAG_NEW_SHM_CLIENT, LlmpHookTuple, LlmpMsgHookResult,
+    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, PageRetention, PublishMode,
+    ReceiverMode, Tag, llmp_msg_buf_mut_ptr,
 };
 
 /// The llmp broker registers a signal handler for cleanups on `SIGINT`.
 #[cfg(any(unix, all(windows, feature = "std")))]
 static LLMP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+const NEW_CLIENT_INFO_PAD: usize =
+    (align_of::<usize>() - (size_of::<u32>() % align_of::<usize>())) % align_of::<usize>();
 
 /// Message payload when a client got added
 /// This is an internal message!
@@ -53,7 +56,27 @@ struct LlmpNewClientInfo {
     pub map_info: LlmpPayloadSharedMapInfo,
     /// The [`ClientId`] atomically reserved for this client
     pub client_id: u32,
+    /// Explicit zero padding so `write_unaligned` never writes uninit bytes.
+    _pad: [u8; NEW_CLIENT_INFO_PAD],
 }
+
+#[cfg(feature = "std")]
+impl LlmpNewClientInfo {
+    #[inline]
+    #[must_use]
+    const fn new(map_info: LlmpPayloadSharedMapInfo, client_id: u32) -> Self {
+        Self {
+            map_info,
+            client_id,
+            _pad: [0; NEW_CLIENT_INFO_PAD],
+        }
+    }
+}
+
+const _: () = assert!(
+    size_of::<LlmpNewClientInfo>()
+        == size_of::<LlmpPayloadSharedMapInfo>() + size_of::<u32>() + NEW_CLIENT_INFO_PAD
+);
 
 /// Message payload when a client got removed
 /// This is an internal message!
@@ -62,7 +85,11 @@ struct LlmpNewClientInfo {
 struct LlmpClientExitInfo {
     /// The restarter process id of the client
     pub client_id: u32,
+    /// Explicit zero padding so `write_unaligned` never writes uninit bytes.
+    pub _pad: [u8; 4],
 }
+
+const _: () = assert!(size_of::<LlmpClientExitInfo>() == size_of::<u32>() + 4);
 
 /// The inner state of [`LlmpBroker`]
 #[derive(Debug)]
@@ -431,8 +458,22 @@ where
         hooks: HT,
         retention: PageRetention,
     ) -> Result<Self, Error> {
+        Self::with_initial_map_size(shmem_provider, hooks, retention, LLMP_CFG_INITIAL_MAP_SIZE)
+    }
+
+    /// Create and initialize a new [`LlmpBroker`] with an explicit initial broadcast map size.
+    pub(crate) fn with_initial_map_size(
+        shmem_provider: SP,
+        hooks: HT,
+        retention: PageRetention,
+        initial_map_size: usize,
+    ) -> Result<Self, Error> {
         Ok(LlmpBroker {
-            inner: LlmpBrokerInner::with_page_retention(shmem_provider, retention)?,
+            inner: LlmpBrokerInner::with_initial_map_size(
+                shmem_provider,
+                retention,
+                initial_map_size,
+            )?,
             hooks,
             staging_buf: Vec::new(),
         })
@@ -848,7 +889,21 @@ where
         shmem_provider: SP,
         retention: PageRetention,
     ) -> Result<Self, Error> {
-        let llmp_out = LlmpSender::new(shmem_provider.clone(), ClientId(0), retention)?;
+        Self::with_initial_map_size(shmem_provider, retention, LLMP_CFG_INITIAL_MAP_SIZE)
+    }
+
+    /// Create and initialize a new [`LlmpBrokerInner`] with an explicit initial broadcast map size.
+    pub(crate) fn with_initial_map_size(
+        shmem_provider: SP,
+        retention: PageRetention,
+        initial_map_size: usize,
+    ) -> Result<Self, Error> {
+        let llmp_out = LlmpSender::with_initial_map_size(
+            shmem_provider.clone(),
+            ClientId(0),
+            retention,
+            initial_map_size,
+        )?;
         Ok(LlmpBrokerInner {
             llmp_out,
             llmp_clients: vec![],
@@ -973,11 +1028,6 @@ where
         id
     }
 
-    /// Allocate the next message on the outgoing map
-    unsafe fn alloc_next(&mut self, buf_len: usize) -> Result<*mut LlmpMsg, Error> {
-        self.llmp_out.alloc_next(buf_len)
-    }
-
     fn register_client_with_id(
         &mut self,
         id: ClientId,
@@ -1014,20 +1064,8 @@ where
         flags: Flags,
         payload: &[u8],
     ) -> Result<(), Error> {
-        unsafe {
-            let out: *mut LlmpMsg = self.alloc_next(payload.len())?;
-            (*out).sender = sender;
-            (*out).broker = broker;
-            (*out).tag = tag;
-            (*out).flags = flags;
-            payload
-                .as_ptr()
-                .copy_to_nonoverlapping(llmp_msg_buf_mut_ptr(out), payload.len());
-            if let Err(e) = self.llmp_out.send(out, false) {
-                panic!("Error sending msg: {e:?}");
-            }
-            Ok(())
-        }
+        self.llmp_out
+            .forward_buf_inner(sender, broker, tag, flags, payload, PublishMode::Immediate)
     }
 
     /// Internal function, returns true when shuttdown is requested by a `SIGINT` signal
