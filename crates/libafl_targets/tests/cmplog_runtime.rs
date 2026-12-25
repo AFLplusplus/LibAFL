@@ -23,6 +23,11 @@ unsafe extern "C" {
     fn __cmplog_rtn_hook_str(ptr1: *const u8, ptr2: *mut u8);
     fn __cmplog_rtn_gcc_stdstring_cstring(stdstring: *const u8, cstring: *const u8);
     fn __cmplog_rtn_llvm_stdstring_stdstring(stdstring1: *const u8, stdstring2: *const u8);
+    #[cfg(all(
+        feature = "cmplog_extended_instrumentation",
+        target_pointer_width = "64"
+    ))]
+    fn __cmplog_ins_hook16_extended(arg1: u128, arg2: u128, attr: u8);
 }
 
 static CMPLOG_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -105,7 +110,7 @@ fn map_has_pair(p0: &[u8], p1: &[u8]) -> bool {
             && matches!(
                 map.values_of(i, 0),
                 Some(CmpValues::Bytes((ref v0, ref v1)))
-                    if v0.to_slice().starts_with(p0) && v1.to_slice().starts_with(p1)
+                    if v0.to_slice() == p0 && v1.to_slice() == p1
             )
     })
 }
@@ -149,10 +154,8 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         let Some(CmpValues::Bytes((v0, v1))) = map.values_of(11, 0) else {
             panic!("expected Bytes entry at slot 11");
         };
-        assert_eq!(&v0.to_slice()[..5], b"HELLO");
-        assert_eq!(&v0.to_slice()[5..], &[0_u8; 27]);
-        assert_eq!(&v1.to_slice()[..5], b"WORLD");
-        assert_eq!(&v1.to_slice()[5..], &[0_u8; 27]);
+        assert_eq!(v0.to_slice(), b"HELLO");
+        assert_eq!(v1.to_slice(), b"WORLD");
     }
 }
 
@@ -171,7 +174,7 @@ fn unequal_strings_hook_n_and_drain() {
         (*CMPLOG_MAP_PTR).reset().unwrap();
         let a = pages.tail_ptr(b"ABCDE");
         __cmplog_rtn_hook_n(a, b"VWXYZ_SHOULD_NOT_BE_READ_1234567".as_ptr(), 5);
-        assert!(map_has_pair(b"ABCDE\0", b"VWXYZ\0"));
+        assert!(map_has_pair(b"ABCDE", b"VWXYZ"));
 
         // Write 512 KiB to verify non-blocking EAGAIN drain without stalling.
         let (s1, s2) = ([b'A'; 32], [b'B'; 32]);
@@ -265,5 +268,21 @@ fn extended_map_high_index_and_32_slot_ring_wrap() {
             })
             .collect();
         assert!(vals.contains(&78) && vals.contains(&79));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            (*ptr::addr_of_mut!(CMPLOG_MAP_EXTENDED)).reset().unwrap();
+            CMPLOG_ENABLED = 1;
+            let a128: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+            let b128: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+            __cmplog_ins_hook16_extended(a128, b128, 1);
+            CMPLOG_ENABLED = 0;
+            let ext = &*ptr::addr_of!(CMPLOG_MAP_EXTENDED);
+            let found_u128 = (0..ext.len()).any(|i| {
+                ext.usable_executions_for(i) > 0
+                    && ext.values_of(i, 0) == Some(CmpValues::U128((a128, b128, false)))
+            });
+            assert!(found_u128, "expected 128-bit extended comparison");
+        }
     }
 }

@@ -13,7 +13,9 @@ use core::{
     ptr, slice,
 };
 
-use libafl::observers::{CmpMap, CmpValues, CmplogBytes, cmp::AflppCmpLogHeader};
+use libafl::observers::{
+    CmpMap, CmpValues, CmpValuesMetadata, CmplogBytes, cmp::AflppCmpLogHeader,
+};
 use libafl_bolts::{Error, HasLen, ownedref::OwnedRefMut};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shmem_providers::ShMem;
@@ -194,9 +196,23 @@ impl AflppCmpLogOperands {
     }
 
     #[must_use]
-    /// 128bit second cmp operand
+    /// 128bit second cmp operand (high 64 bits)
     pub fn v1_128(&self) -> u64 {
         self.v1_128
+    }
+
+    #[inline]
+    #[must_use]
+    /// Full 128-bit first cmp operand (`v0` low, `v0_128` high).
+    pub fn v0_u128(&self) -> u128 {
+        u128::from(self.v0) | (u128::from(self.v0_128) << 64)
+    }
+
+    #[inline]
+    #[must_use]
+    /// Full 128-bit second cmp operand (`v1` low, `v1_128` high).
+    pub fn v1_u128(&self) -> u128 {
+        u128::from(self.v1) | (u128::from(self.v1_128) << 64)
     }
 
     /// Set the v0 (left) side of the comparison
@@ -296,17 +312,23 @@ impl AflppCmpLogFnOperands {
         self.v1[..self.v1_len as usize].copy_from_slice(&v1[..self.v1_len as usize]);
     }
 
+    /// Return borrowed `(v0, v1)` slices, stripping the high string-flag bit (`0x80`) and clamping
+    /// each length to [`CMPLOG_RTN_LEN`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn decode_slices(&self) -> (&[u8], &[u8]) {
+        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        (&self.v0[..v0_len], &self.v1[..v1_len])
+    }
+
     /// Decode both routine operands into [`CmpValues::Bytes`], stripping the high string-flag bit
     /// (`0x80`) and clamping each length to [`CMPLOG_RTN_LEN`].
     #[inline]
     #[must_use]
     pub(crate) fn decode(&self) -> CmpValues {
-        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
-        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
-        CmpValues::Bytes((
-            CmplogBytes::from_slice(&self.v0[..v0_len]),
-            CmplogBytes::from_slice(&self.v1[..v1_len]),
-        ))
+        let (v0, v1) = self.decode_slices();
+        CmpValues::Bytes((CmplogBytes::from_slice(v0), CmplogBytes::from_slice(v1)))
     }
 }
 
@@ -318,7 +340,26 @@ pub struct CmpLogInstruction(u64, u64, u8);
 /// The routine arguments logged during `CmpLog`.
 #[repr(C)]
 #[derive(Default, Debug, Copy, Clone)]
-pub struct CmpLogRoutine([u8; CMPLOG_RTN_LEN], [u8; CMPLOG_RTN_LEN]);
+pub struct CmpLogRoutine {
+    v0: [u8; CMPLOG_RTN_LEN],
+    v1: [u8; CMPLOG_RTN_LEN],
+    v0_len: u8,
+    v1_len: u8,
+}
+
+const _: () = {
+    assert!(size_of::<CmpLogRoutine>() == 2 * CMPLOG_RTN_LEN + 2);
+};
+
+impl CmpLogRoutine {
+    #[inline]
+    #[must_use]
+    fn decode_slices(&self) -> (&[u8], &[u8]) {
+        let v0_len = usize::from(self.v0_len.min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from(self.v1_len.min(CMPLOG_RTN_LEN as u8));
+        (&self.v0[..v0_len], &self.v1[..v1_len])
+    }
+}
 
 /// Union of cmplog operands and routines
 #[repr(C)]
@@ -393,12 +434,94 @@ impl CmpLogMap {
     #[inline(never)]
     fn routine_values_of(&self, idx: usize, execution: usize) -> CmpValues {
         // SAFETY: `idx`'s header kind is `CMPLOG_KIND_RTN`, so the row holds routine operands
-        // (any bit pattern is a valid `[u8; CMPLOG_RTN_LEN]`).
+        // (any bit pattern is a valid `CmpLogRoutine`).
         let rtn = unsafe { &self.vals.routines[idx][execution] };
-        CmpValues::Bytes((
-            CmplogBytes::from_buf_and_len(rtn.0, CMPLOG_RTN_LEN as u8),
-            CmplogBytes::from_buf_and_len(rtn.1, CMPLOG_RTN_LEN as u8),
-        ))
+        let (v0, v1) = rtn.decode_slices();
+        CmpValues::Bytes((CmplogBytes::from_slice(v0), CmplogBytes::from_slice(v1)))
+    }
+}
+
+pub(crate) trait LoopWord: Copy + Eq {
+    fn masked(self, mask: Self) -> Self;
+    fn step_inc(self, mask: Self) -> Self;
+    fn step_dec(self, mask: Self) -> Self;
+}
+
+macro_rules! impl_loop_word {
+    ($($ty:ty),+) => {
+        $(
+            impl LoopWord for $ty {
+                #[inline]
+                fn masked(self, mask: Self) -> Self {
+                    self & mask
+                }
+                #[inline]
+                fn step_inc(self, mask: Self) -> Self {
+                    self.wrapping_add(1) & mask
+                }
+                #[inline]
+                fn step_dec(self, mask: Self) -> Self {
+                    self.wrapping_sub(1) & mask
+                }
+            }
+        )+
+    };
+}
+
+impl_loop_word!(u64, u128);
+
+fn push_rtn_rows<T>(rtns: &[T], decode: fn(&T) -> (&[u8], &[u8]), meta: &mut CmpValuesMetadata) {
+    let total: usize = rtns
+        .iter()
+        .map(|r| {
+            let (v0, v1) = decode(r);
+            v0.len() + v1.len()
+        })
+        .sum();
+    meta.reserve_bytes(rtns.len(), total);
+    for r in rtns {
+        let (v0, v1) = decode(r);
+        meta.push_bytes(v0, v1);
+    }
+}
+
+#[inline]
+pub(crate) fn is_loop_counter<T, W: LoopWord>(
+    ops: &[T],
+    mask: W,
+    mut pair: impl FnMut(&T) -> (W, W),
+) -> bool {
+    if ops.len() <= 4 {
+        return false;
+    }
+    let threshold = ops.len() - 2;
+    let (mut inc_v0, mut inc_v1, mut dec_v0, mut dec_v1) = (0usize, 0usize, 0usize, 0usize);
+    let (first0, first1) = pair(&ops[0]);
+    let mut last = (first0.masked(mask), first1.masked(mask));
+    let rest = &ops[1..];
+    for (idx, o) in rest.iter().enumerate() {
+        let (v0, v1) = pair(o);
+        let cur = (v0.masked(mask), v1.masked(mask));
+        inc_v0 += usize::from(last.0.step_inc(mask) == cur.0);
+        inc_v1 += usize::from(last.1.step_inc(mask) == cur.1);
+        dec_v0 += usize::from(last.0.step_dec(mask) == cur.0);
+        dec_v1 += usize::from(last.1.step_dec(mask) == cur.1);
+        last = cur;
+        let rem = rest.len() - 1 - idx;
+        if inc_v0.max(inc_v1).max(dec_v0).max(dec_v1) + rem < threshold {
+            return false;
+        }
+    }
+    inc_v0 >= threshold || inc_v1 >= threshold || dec_v0 >= threshold || dec_v1 >= threshold
+}
+
+#[inline]
+pub(crate) fn u128_shape_mask(shape: u8) -> u128 {
+    let bits = (usize::from(shape) + 1) * 8;
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
     }
 }
 
@@ -532,8 +655,7 @@ impl CmpMap for CmpLogMap {
         scan_cmplog_headers(&headers[1..]).map(|off| start + 1 + off)
     }
 
-    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
-    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
+    // Hot per-value decode in callers that iterate via `CmpMap::values_of` directly.
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
@@ -567,6 +689,54 @@ impl CmpMap for CmpLogMap {
             }
         } else {
             Some(self.routine_values_of(idx, execution))
+        }
+    }
+
+    fn extract_row(&self, idx: usize, execs: usize, meta: &mut CmpValuesMetadata) {
+        let header = self.headers[idx];
+        if header.kind == CMPLOG_KIND_INS {
+            let execs = execs.min(CMPLOG_MAP_H);
+            let ops = unsafe { &self.vals.operands[idx][..execs] };
+            macro_rules! push_ins {
+                ($mask:expr, $reserve:ident, $push:ident, $map:expr) => {
+                    if !is_loop_counter(ops, $mask, |o| (o.0, o.1)) {
+                        meta.$reserve(execs);
+                        let map = $map;
+                        for o in ops {
+                            let (v0, v1) = map(o);
+                            meta.$push(v0, v1, o.2 == 1);
+                        }
+                    }
+                };
+            }
+            match header.shape {
+                0 => push_ins!(
+                    u64::from(u8::MAX),
+                    reserve_u8,
+                    push_u8,
+                    |o: &CmpLogInstruction| (o.0 as u8, o.1 as u8)
+                ),
+                1 => push_ins!(
+                    u64::from(u16::MAX),
+                    reserve_u16,
+                    push_u16,
+                    |o: &CmpLogInstruction| (o.0 as u16, o.1 as u16)
+                ),
+                2..=3 => push_ins!(
+                    u64::from(u32::MAX),
+                    reserve_u32,
+                    push_u32,
+                    |o: &CmpLogInstruction| (o.0 as u32, o.1 as u32)
+                ),
+                4..=7 => push_ins!(u64::MAX, reserve_u64, push_u64, |o: &CmpLogInstruction| (
+                    o.0, o.1
+                )),
+                _ => {}
+            }
+        } else {
+            let execs = execs.min(CMPLOG_MAP_RTN_H);
+            let rtns = unsafe { &self.vals.routines[idx][..execs] };
+            push_rtn_rows(rtns, CmpLogRoutine::decode_slices, meta);
         }
     }
 
@@ -795,8 +965,7 @@ impl CmpMap for AflppCmpLogMap {
         scan_aflpp_headers(&headers[1..]).map(|off| start + 1 + off)
     }
 
-    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
-    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
+    // Hot per-value decode in callers that iterate via `CmpMap::values_of` directly.
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
@@ -825,13 +994,88 @@ impl CmpMap for AflppCmpLogMap {
                         self.vals.operands[idx][execution].v1,
                         false,
                     ))),
-                    // TODO handle 128 bits & 256 bits & 512 bits cmps
-                    8..=63 => None,
+                    8..=15 => {
+                        let op = &self.vals.operands[idx][execution];
+                        let mask = u128_shape_mask(shape);
+                        Some(CmpValues::U128((
+                            op.v0_u128() & mask,
+                            op.v1_u128() & mask,
+                            false,
+                        )))
+                    }
+                    // 256-bit and 512-bit comparisons are not emitted by current instrumentation.
+                    16..=63 => None,
                     _ => panic!("Invalid CmpLog shape {shape}"),
                 }
             }
         } else {
             Some(self.routine_values_of(idx, execution))
+        }
+    }
+
+    fn extract_row(&self, idx: usize, execs: usize, meta: &mut CmpValuesMetadata) {
+        let header = self.headers[idx];
+        if header.type_().value() == CMPLOG_KIND_INS {
+            let execs = execs.min(CMPLOG_MAP_H);
+            let ops = &self.values().operands()[idx][..execs];
+            let shape = header.shape().value();
+            macro_rules! push_ins {
+                ($mask:expr, $pair:expr, $reserve:ident, $push:ident, $map:expr) => {
+                    if !is_loop_counter(ops, $mask, $pair) {
+                        meta.$reserve(execs);
+                        let map = $map;
+                        for o in ops {
+                            let (v0, v1) = map(o);
+                            meta.$push(v0, v1, false);
+                        }
+                    }
+                };
+            }
+            match shape {
+                0 => push_ins!(
+                    u64::from(u8::MAX),
+                    |o| (o.v0(), o.v1()),
+                    reserve_u8,
+                    push_u8,
+                    |o: &AflppCmpLogOperands| (o.v0() as u8, o.v1() as u8)
+                ),
+                1 => push_ins!(
+                    u64::from(u16::MAX),
+                    |o| (o.v0(), o.v1()),
+                    reserve_u16,
+                    push_u16,
+                    |o: &AflppCmpLogOperands| (o.v0() as u16, o.v1() as u16)
+                ),
+                2..=3 => push_ins!(
+                    u64::from(u32::MAX),
+                    |o| (o.v0(), o.v1()),
+                    reserve_u32,
+                    push_u32,
+                    |o: &AflppCmpLogOperands| (o.v0() as u32, o.v1() as u32)
+                ),
+                4..=7 => push_ins!(
+                    u64::MAX,
+                    |o| (o.v0(), o.v1()),
+                    reserve_u64,
+                    push_u64,
+                    |o: &AflppCmpLogOperands| (o.v0(), o.v1())
+                ),
+                8..=15 => {
+                    let mask = u128_shape_mask(shape);
+                    push_ins!(
+                        mask,
+                        |o| (o.v0_u128(), o.v1_u128()),
+                        reserve_u128,
+                        push_u128,
+                        |o: &AflppCmpLogOperands| (o.v0_u128() & mask, o.v1_u128() & mask)
+                    );
+                }
+                _ => {}
+            }
+        } else {
+            let execs = execs.min(CMPLOG_MAP_RTN_EXTENDED_H);
+            let rtns = &self.values().fn_operands()[idx][..execs];
+            push_rtn_rows(rtns, AflppCmpLogFnOperands::decode_slices, meta);
         }
     }
 
@@ -1078,5 +1322,174 @@ mod tests {
         AflppCmpLogMap::deserialize_in_place(deser, &mut *boxed).unwrap();
         assert_eq!(boxed.values().operands()[0][0].v0(), 0x1122);
         assert_eq!(boxed.values().operands()[0][0].v1(), 0x3344);
+    }
+
+    #[test]
+    fn test_cmplog_routine_decode_clamps_len_and_u128_mask() {
+        use super::{CMPLOG_RTN_LEN, CmpLogRoutine, u128_shape_mask};
+
+        let rtn = CmpLogRoutine {
+            v0: [b'A'; CMPLOG_RTN_LEN],
+            v1: [b'B'; CMPLOG_RTN_LEN],
+            v0_len: 200,
+            v1_len: 100,
+        };
+        let (v0, v1) = rtn.decode_slices();
+        assert_eq!(v0.len(), CMPLOG_RTN_LEN);
+        assert_eq!(v1.len(), CMPLOG_RTN_LEN);
+        assert_eq!(v0, &[b'A'; CMPLOG_RTN_LEN]);
+        assert_eq!(v1, &[b'B'; CMPLOG_RTN_LEN]);
+
+        // `u128_shape_mask` must not overflow on `u8::MAX`.
+        assert_eq!(u128_shape_mask(0), 0xff);
+        assert_eq!(u128_shape_mask(8), (1u128 << 72) - 1);
+        assert_eq!(u128_shape_mask(15), u128::MAX);
+        assert_eq!(u128_shape_mask(u8::MAX), u128::MAX);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_extract_row_parity_with_values_of_and_wraparound() {
+        use libafl::observers::{CmpValuesMetadata, cmp::CmpValues};
+
+        use super::{
+            AflppCmpLogFnOperands, CMPLOG_MAP_RTN_EXTENDED_H, CMPLOG_RTN_LEN, CmpLogInstruction,
+            CmpLogRoutine,
+        };
+
+        /// Disables `extract_row` override to compare against `values_of`-based default extraction.
+        #[derive(Debug)]
+        struct DefaultExtract<'a, M>(&'a M);
+        impl<M: CmpMap> CmpMap for DefaultExtract<'_, M> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn executions_for(&self, idx: usize) -> usize {
+                self.0.executions_for(idx)
+            }
+            fn usable_executions_for(&self, idx: usize) -> usize {
+                self.0.usable_executions_for(idx)
+            }
+            fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
+                self.0.values_of(idx, execution)
+            }
+            fn reset(&mut self) -> Result<(), libafl_bolts::Error> {
+                Ok(())
+            }
+        }
+        fn assert_parity<M: CmpMap>(m: &M, n: usize) -> usize {
+            let (mut fast, mut reference) = (CmpValuesMetadata::new(), CmpValuesMetadata::new());
+            fast.add_from(n, m);
+            reference.add_from(n, &DefaultExtract(m));
+            assert_eq!(
+                fast.iter().collect::<Vec<_>>(),
+                reference.iter().collect::<Vec<_>>()
+            );
+            fast.len()
+        }
+
+        if CMPLOG_MAP_W < 10 || CMPLOG_MAP_H < 6 {
+            return;
+        }
+
+        // 1. CmpLogMap: u64/u8 wraparound loops (filtered), non-loop u32, clamped routines, clamp.
+        let mut map = boxed_cmplog_map();
+        let ins_hdr = |hits, shape| CmpLogHeader {
+            hits,
+            shape,
+            kind: CMPLOG_KIND_INS,
+        };
+        map.headers[0] = ins_hdr(6, 7);
+        for (j, v) in [u64::MAX - 1, u64::MAX, 0, 1, 2, 3].into_iter().enumerate() {
+            unsafe {
+                map.vals.operands[0][j] = CmpLogInstruction(v, 42, 0);
+            }
+        }
+        map.headers[1] = ins_hdr(6, 0);
+        for (j, v) in [1u64, 0, 255, 254, 253, 252].into_iter().enumerate() {
+            unsafe {
+                map.vals.operands[1][j] = CmpLogInstruction(7, v | 0xaa00, 1);
+            }
+        }
+        map.headers[2] = ins_hdr(6, 3);
+        for (j, v) in [10u64, 99, 3, 77, 1, 50].into_iter().enumerate() {
+            unsafe {
+                map.vals.operands[2][j] = CmpLogInstruction(v, v ^ 0xff, (j % 2) as u8);
+            }
+        }
+        if CMPLOG_MAP_RTN_H > 0 {
+            map.headers[3] = CmpLogHeader {
+                hits: 2,
+                shape: 4,
+                kind: CMPLOG_KIND_RTN,
+            };
+            unsafe {
+                map.vals.routines[3][0] = CmpLogRoutine {
+                    v0: [b'x'; CMPLOG_RTN_LEN],
+                    v1: [b'y'; CMPLOG_RTN_LEN],
+                    v0_len: 5,
+                    v1_len: 250,
+                };
+                if CMPLOG_MAP_RTN_H > 1 {
+                    map.vals.routines[3][1] = CmpLogRoutine {
+                        v0: [b'p'; CMPLOG_RTN_LEN],
+                        v1: [b'q'; CMPLOG_RTN_LEN],
+                        v0_len: 3,
+                        v1_len: 4,
+                    };
+                }
+            }
+        }
+        assert!(assert_parity(&*map, 10) >= 6);
+
+        let mut clamped = CmpValuesMetadata::new();
+        map.extract_row(2, CMPLOG_MAP_H + 100, &mut clamped);
+        assert_eq!(clamped.len(), CMPLOG_MAP_H);
+        clamped.clear();
+        map.extract_row(3, CMPLOG_MAP_RTN_H + 100, &mut clamped);
+        assert_eq!(clamped.len(), CMPLOG_MAP_RTN_H);
+
+        // 2. AflppCmpLogMap: u64 & u128 wraparound loops (filtered), non-loop u128, routine, clamp.
+        let mut amap = AflppCmpLogMap::boxed();
+        let hdr = |hits: u16, shape: u16, rtn: bool| {
+            AflppCmpLogHeader::new_with_raw_value(hits | (shape << 6) | (u16::from(rtn) << 11))
+        };
+        let op128 = |a: u128, b: u128| {
+            let mut op = AflppCmpLogOperands::new(0, 0);
+            op.set_v0_128(a);
+            op.set_v1_128(b);
+            op
+        };
+        amap.headers_mut()[0] = hdr(6, 7, false);
+        for (j, v) in [u64::MAX - 1, u64::MAX, 0, 1, 2, 3].into_iter().enumerate() {
+            amap.values_mut().operands_mut()[0][j] = AflppCmpLogOperands::new(v, 99);
+        }
+        amap.headers_mut()[1] = hdr(6, 15, false);
+        for (j, v) in [u128::MAX - 1, u128::MAX, 0, 1, 2, 3]
+            .into_iter()
+            .enumerate()
+        {
+            amap.values_mut().operands_mut()[1][j] = op128(v, 12345);
+        }
+        amap.headers_mut()[2] = hdr(2, 15, false);
+        for (j, (a, b)) in [(10u128, 20u128), (30, 40)].into_iter().enumerate() {
+            amap.values_mut().operands_mut()[2][j] = op128(a, b);
+        }
+        if CMPLOG_MAP_RTN_EXTENDED_H > 0 {
+            amap.headers_mut()[3] = hdr(1, 4, true);
+            amap.values_mut().fn_operands_mut()[3][0] =
+                AflppCmpLogFnOperands::new(b"GET ", b"POST");
+        }
+        assert_eq!(
+            assert_parity(&*amap, 10),
+            2 + usize::from(CMPLOG_MAP_RTN_EXTENDED_H > 0)
+        );
+
+        clamped.clear();
+        amap.extract_row(2, CMPLOG_MAP_H + 50, &mut clamped);
+        assert_eq!(clamped.len(), CMPLOG_MAP_H);
+        clamped.clear();
+        amap.extract_row(3, CMPLOG_MAP_RTN_EXTENDED_H + 50, &mut clamped);
+        assert_eq!(clamped.len(), CMPLOG_MAP_RTN_EXTENDED_H);
     }
 }
