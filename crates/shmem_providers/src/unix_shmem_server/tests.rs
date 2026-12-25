@@ -412,3 +412,66 @@ fn served_filename_mmap_error_releases_segment() {
     let name = created_ids[0].as_str().trim_start_matches('/');
     assert!(!Path::new("/dev/shm").join(name).exists());
 }
+
+/// Every provider must keep the in-process service alive, not just the one that started it.
+#[test]
+#[serial_test::serial]
+#[cfg_attr(miri, ignore)]
+fn service_outlives_the_provider_that_started_it() {
+    use alloc::sync::Weak as ArcWeak;
+    use std::thread;
+
+    use crate::{NopShMemProvider, ShMemProvider};
+
+    type Provider = super::ServedShMemProvider<NopShMemProvider>;
+
+    let first = Provider::new().unwrap();
+    let mut second = Provider::new().unwrap();
+    drop(first);
+    // Any request works as a liveness check, independent of how the backend shares its maps.
+    second.pre_fork().unwrap();
+    drop(second);
+    assert!(ArcWeak::ptr_eq(
+        &super::LOCAL_SERVICE.lock().unwrap().thread,
+        &ArcWeak::new(),
+    ));
+
+    // Start, use, and stop the service from several threads at once.
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    Provider::new().unwrap().pre_fork().unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+#[cfg_attr(miri, ignore)]
+fn clone_from_failed_service_keeps_newly_started_service() {
+    use core::marker::PhantomData;
+
+    use super::{ServedShMemProvider, ShMemService};
+    use crate::{NopShMemProvider, ShMemProvider};
+
+    let (client_stream, _server_stream) = UnixStream::pair().unwrap();
+    let provider = ServedShMemProvider {
+        stream: client_stream,
+        inner: NopShMemProvider,
+        id: 1,
+        owner_pid: std::process::id(),
+        service: ShMemService::Failed {
+            err_msg: alloc::string::String::new(),
+            phantom: PhantomData,
+        },
+        about_to_restart: false,
+        poisoned: false,
+    };
+
+    let mut cloned = provider.clone();
+    assert!(matches!(cloned.service, ShMemService::Started { .. }));
+    cloned.pre_fork().unwrap();
+}
