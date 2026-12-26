@@ -345,11 +345,58 @@ where
         }
 
         if entry.objectives_found() > 0 && psmeta.strat().is_some_and(|s| s.avoid_crash()) {
-            weight *= 0.00;
+            // Zero is not a normal float, so return before the sanity check below.
+            return Ok(0.0);
         }
 
         assert!(weight.is_normal());
 
         Ok(weight)
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "std", feature = "serdeany_autoreg", not(miri)))]
+mod tests {
+    use core::time::Duration;
+
+    use super::{CorpusWeightTestcaseScore, TestcaseScore};
+    use crate::{
+        HasMetadata,
+        corpus::{CorpusId, SchedulerTestcaseMetadata, Testcase},
+        inputs::NopInput,
+        schedulers::{
+            minimizer::TopRatedsMetadata,
+            powersched::{PowerSchedule, SchedulerMetadata},
+        },
+        state::StdState,
+    };
+
+    #[test]
+    fn test_corpus_weight_avoid_crash() {
+        let mut strat = PowerSchedule::explore();
+        strat.set_avoid_crash();
+        let mut psmeta = SchedulerMetadata::new(Some(strat));
+        psmeta.set_cycles(1);
+        psmeta.set_exec_time(Duration::from_millis(1));
+        psmeta.set_bitmap_entries(1);
+        let mut top_rateds = TopRatedsMetadata::new();
+        top_rateds.map_mut().insert(0, CorpusId(0));
+
+        let mut state = StdState::nop().unwrap();
+        state.add_metadata(psmeta);
+        state.add_metadata(top_rateds);
+
+        let mut testcase = Testcase::new(NopInput {});
+        testcase.set_exec_time(Duration::from_millis(1));
+        testcase.set_scheduled_count(1);
+        testcase.add_metadata(SchedulerTestcaseMetadata::new(0));
+
+        let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
+        assert!(weight > 0.0);
+
+        testcase.found_objective();
+        let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
+        assert!(weight.abs() < f64::EPSILON);
     }
 }
