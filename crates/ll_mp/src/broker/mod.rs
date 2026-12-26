@@ -451,6 +451,28 @@ impl CtrlHandler for LlmpShutdownSignalHandler {
     }
 }
 
+#[cfg(feature = "std")]
+impl<SHM, SP> LlmpBrokerInner<SHM, SP> {
+    /// Local addresses of TCP listeners launched on this broker (with wildcard bind addresses normalized to loopback).
+    ///
+    /// Useful when binding an ephemeral port (`0`) to discover the OS-assigned port.
+    #[must_use = "returns the broker's bound listener addresses"]
+    pub fn listener_addrs(&self) -> &[SocketAddr] {
+        &self.listener_wake_addrs
+    }
+}
+
+#[cfg(feature = "std")]
+impl<HT, SHM, SP> LlmpBroker<HT, SHM, SP> {
+    /// Local addresses of TCP listeners launched on this broker (with wildcard bind addresses normalized to loopback).
+    ///
+    /// Useful when binding an ephemeral port (`0`) to discover the OS-assigned port.
+    #[must_use = "returns the broker's bound listener addresses"]
+    pub fn listener_addrs(&self) -> &[SocketAddr] {
+        self.inner.listener_addrs()
+    }
+}
+
 impl<SHM, SP> LlmpBroker<(), SHM, SP> {
     /// Add hooks to a hookless [`LlmpBroker`].
     /// We do not support replacing hooks for now.
@@ -653,6 +675,35 @@ where
             hooks,
             new_msgs_buf: Vec::new(),
         })
+    }
+
+    /// Create a new [`LlmpBroker`] attached to an OS-assigned ephemeral TCP port, returning the
+    /// broker and the assigned port.
+    #[cfg(feature = "std")]
+    pub fn create_attach_to_ephemeral_tcp(
+        shmem_provider: SP,
+        hooks: HT,
+    ) -> Result<(Self, u16), Error> {
+        Self::with_page_retention_attach_to_ephemeral_tcp(
+            shmem_provider,
+            hooks,
+            PageRetention::KeepForever,
+        )
+    }
+
+    /// Create a new [`LlmpBroker`] attached to an OS-assigned ephemeral TCP port with an explicit
+    /// [`PageRetention`] policy, returning the broker and the assigned port.
+    #[cfg(feature = "std")]
+    pub fn with_page_retention_attach_to_ephemeral_tcp(
+        shmem_provider: SP,
+        hooks: HT,
+        retention: PageRetention,
+    ) -> Result<(Self, u16), Error> {
+        retention.validate_for_tcp_broker()?;
+        let mut broker = Self::with_page_retention(shmem_provider, hooks, retention)?;
+        let (port, listener_thread) = broker.inner_mut().launch_ephemeral_tcp_listener()?;
+        broker.inner_mut().listener_threads.push(listener_thread);
+        Ok((broker, port))
     }
 
     /// Get the inner state of the broker

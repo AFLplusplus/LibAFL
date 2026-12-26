@@ -852,7 +852,7 @@ where
 #[cfg(test)]
 mod tests {
     use core::{sync::atomic::Ordering, time::Duration};
-    use std::{net::TcpListener, thread};
+    use std::thread;
 
     use libafl_bolts::{
         llmp::{LlmpBroker, LlmpClient, LlmpPage, PageRetention, UnlinkPolicy},
@@ -872,24 +872,17 @@ mod tests {
 
     const TEST_TTL: Duration = Duration::from_secs(60);
 
-    fn free_local_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
     #[test]
     #[serial]
     #[cfg_attr(miri, ignore)]
     fn centralized_secondary_is_sender_only_and_forwards_with_unlink_after() {
         let sp = StdShMemProvider::new().unwrap();
-        let port = free_local_port();
         let retention = PageRetention::UnlinkAfter(
             UnlinkPolicy::new(TEST_TTL).with_max_retained_pages(Some(1)),
         );
-        let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+        let (mut broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
             sp.clone(),
             tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
-            port,
             retention,
         )
         .unwrap();
@@ -982,11 +975,9 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn centralized_secondary_build_from_client_drops_broadcast_receiver() {
         let mut sp = StdShMemProvider::new().unwrap();
-        let port = free_local_port();
-        let broker = LlmpBroker::with_page_retention_attach_to_tcp(
+        let (broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
             sp.clone(),
             tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
-            port,
             PageRetention::KeepForever,
         )
         .unwrap();
@@ -1053,11 +1044,9 @@ mod tests {
         }
 
         let sp = StdShMemProvider::new().unwrap();
-        let port = free_local_port();
-        let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+        let (mut broker, port) = LlmpBroker::with_page_retention_attach_to_ephemeral_tcp(
             sp.clone(),
             tuple_list!(CentralizedLlmpHook::<BytesInput>::new().unwrap()),
-            port,
             PageRetention::UnlinkAfter(
                 UnlinkPolicy::new(TEST_TTL).with_max_retained_pages(Some(1)),
             ),
