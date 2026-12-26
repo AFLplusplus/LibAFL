@@ -1,8 +1,4 @@
-//! The [`InMemoryOnDiskCorpus`] stores [`Testcase`]s to disk.
-//!
-//! Additionally, _all_ of them are kept in memory.
-//! For a lower memory footprint, consider using [`crate::corpus::CachedOnDiskCorpus`]
-//! which only stores a certain number of [`Testcase`]s and removes additional ones in a FIFO manner.
+//! [`InMemoryOnDiskCorpus`] saves testcases to disk and keeps enabled inputs in memory.
 
 use alloc::string::{String, ToString};
 use core::{
@@ -18,10 +14,11 @@ use std::{
 };
 
 use fs2::FileExt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 use super::{
     EnableDisableCorpus, HasTestcase,
+    inmemory::SerializeWithoutFileBackedInputs,
     ondisk::{OnDiskMetadata, OnDiskMetadataFormat},
     testcase::MetadataCacheFlag,
 };
@@ -66,16 +63,63 @@ fn remove_file_if_exists(path: &Path, label: &str) {
     }
 }
 
-/// A corpus able to store [`Testcase`]s to disk, while also keeping all of them in memory.
+/// Whether to keep a testcase's input loaded in memory after saving it to disk.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputRetention {
+    Keep,
+    Clear,
+}
+
+/// Whether a newly added testcase starts enabled or disabled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    Enabled,
+    Disabled,
+}
+
+/// Number of serialized fields in [`InMemoryOnDiskCorpus`], matching its derived `Deserialize`.
+const IN_MEMORY_ON_DISK_CORPUS_FIELDS: usize = 5;
+
+/// A corpus able to store [`Testcase`]s to disk, while also keeping enabled inputs in memory.
 ///
-/// Metadata is written to a `.<filename>.metadata` file in the same folder by default.
-#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+/// [`Corpus::add`] and [`Corpus::replace`] retain enabled inputs in memory after saving so reads
+/// avoid redundant disk I/O. Serializing the corpus (for example during state snapshotting or
+/// restarts) omits unborrowed inputs that are backed by a file on disk without evicting them from
+/// memory, keeping snapshots compact while allowing deserialized instances to reload inputs on
+/// demand and keeping the live process's in-memory cache warm. Use
+/// [`crate::corpus::CachedOnDiskCorpus`] to limit the number of resident inputs or
+/// [`crate::corpus::OnDiskCorpus`] to load inputs on demand.
+///
+/// Entries added via [`Corpus::add_disabled`] clear their in-memory input after saving and reload
+/// it on demand. Metadata is written to a `.<filename>.metadata` file in the same folder by
+/// default.
+#[derive(Default, Deserialize, Clone, Debug)]
 pub struct InMemoryOnDiskCorpus<I> {
     inner: InMemoryCorpus<I>,
     dir_path: PathBuf,
     meta_format: Option<OnDiskMetadataFormat>,
     prefix: Option<String>,
     locking: bool,
+}
+
+impl<I: Serialize> Serialize for InMemoryOnDiskCorpus<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            inner,
+            dir_path,
+            meta_format,
+            prefix,
+            locking,
+        } = self;
+        let mut state =
+            serializer.serialize_struct("InMemoryOnDiskCorpus", IN_MEMORY_ON_DISK_CORPUS_FIELDS)?;
+        state.serialize_field("inner", &SerializeWithoutFileBackedInputs(inner))?;
+        state.serialize_field("dir_path", dir_path)?;
+        state.serialize_field("meta_format", meta_format)?;
+        state.serialize_field("prefix", prefix)?;
+        state.serialize_field("locking", locking)?;
+        state.end()
+    }
 }
 
 impl<I> Corpus<I> for InMemoryOnDiskCorpus<I>
@@ -102,19 +146,19 @@ where
     /// Add an enabled testcase to the corpus and return its index
     #[inline]
     fn add(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        self.add_inner(testcase, false)
+        self.add_inner(testcase, EntryState::Enabled, InputRetention::Keep)
     }
 
-    /// Add a disabled testcase to the corpus and return its index
+    /// Add a disabled testcase to the corpus and return its index, clearing its in-memory input after saving.
     #[inline]
     fn add_disabled(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        self.add_inner(testcase, true)
+        self.add_inner(testcase, EntryState::Disabled, InputRetention::Clear)
     }
 
     /// Replaces the testcase at the given idx
     #[inline]
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
-        self.replace_inner(id, testcase).0
+        self.replace_inner(id, testcase, InputRetention::Keep).0
     }
 
     /// Removes an entry from the corpus, returning it if it was present; considers both enabled and disabled corpus
@@ -266,7 +310,7 @@ where
 impl<I> InMemoryOnDiskCorpus<I> {
     /// Creates an [`InMemoryOnDiskCorpus`].
     ///
-    /// This corpus stores all testcases to disk, and keeps all of them in memory, as well.
+    /// This corpus stores all testcases to disk and keeps enabled inputs in memory.
     ///
     /// By default, it stores metadata for each [`Testcase`] as prettified json.
     /// Metadata will be written to a file named `.<testcase>.metadata`
@@ -435,6 +479,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
         &mut self,
         id: CorpusId,
         mut testcase: Testcase<I>,
+        retention: InputRetention,
     ) -> (Result<Testcase<I>, Error>, bool)
     where
         I: Input,
@@ -486,8 +531,11 @@ impl<I> InMemoryOnDiskCorpus<I> {
             let save_res = self.remove_testcase(&old).and_then(|()| {
                 restore_on_disk = true;
                 let mut new_tc = self.get(id)?.borrow_mut();
-                self.save_testcase_with_name(&mut new_tc, new_file_name.clone())
-                    .map(|()| *new_tc.input_mut() = None)
+                self.save_testcase_with_name(&mut new_tc, new_file_name.clone())?;
+                if retention == InputRetention::Clear {
+                    *new_tc.input_mut() = None;
+                }
+                Ok(())
             });
             if let Err(err) = save_res {
                 let mut disk_restored = !restore_on_disk;
@@ -531,7 +579,9 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if let Err(err) = self.save_testcase_with_name(&mut testcase, new_file_name.clone()) {
                 return (Err(err), false);
             }
-            *testcase.input_mut() = None;
+            if retention == InputRetention::Clear {
+                *testcase.input_mut() = None;
+            }
             let load_res = {
                 let mut existing = match self.inner.get(id) {
                     Ok(cell) => cell.borrow_mut(),
@@ -563,21 +613,28 @@ impl<I> InMemoryOnDiskCorpus<I> {
         (Ok(entry), true)
     }
 
-    fn add_inner(&mut self, testcase: Testcase<I>, disabled: bool) -> Result<CorpusId, Error>
+    pub(crate) fn add_inner(
+        &mut self,
+        testcase: Testcase<I>,
+        state: EntryState,
+        retention: InputRetention,
+    ) -> Result<CorpusId, Error>
     where
         I: Input,
     {
         Self::ensure_metadata_resident(&testcase)?;
         testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-        let id = if disabled {
-            self.inner.add_disabled(testcase)?
-        } else {
-            self.inner.add(testcase)?
+        let id = match state {
+            EntryState::Enabled => self.inner.add(testcase)?,
+            EntryState::Disabled => self.inner.add_disabled(testcase)?,
         };
         let save_res = {
             let mut tc = self.get_from_all(id)?.borrow_mut();
-            self.save_testcase(&mut tc, Some(id))
-                .map(|()| *tc.input_mut() = None)
+            self.save_testcase(&mut tc, Some(id)).map(|()| {
+                if retention == InputRetention::Clear {
+                    *tc.input_mut() = None;
+                }
+            })
         };
         if let Err(err) = save_res {
             if let Err(rm_err) = self.inner.remove(id) {
@@ -1095,5 +1152,223 @@ mod tests {
             42
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn inmemory_ondisk_retains_enabled_input_and_offloads_disabled() {
+        use super::{Corpus, InMemoryOnDiskCorpus, Testcase};
+        use crate::{
+            corpus::cached::tests::fresh_temp_dir,
+            inputs::{BytesInput, Input},
+        };
+
+        let dir = fresh_temp_dir("inmem_keep_input");
+        let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::no_meta(&dir).unwrap();
+
+        let first = BytesInput::from(vec![1, 2, 3]);
+        let id = corpus
+            .add(Testcase::with_filename(first.clone(), "same".into()))
+            .unwrap();
+        {
+            let tc = corpus.get(id).unwrap().borrow();
+            assert_eq!(tc.input().as_ref(), Some(&first));
+            assert_eq!(
+                BytesInput::from_file(tc.file_path().as_ref().unwrap()).unwrap(),
+                first
+            );
+        }
+
+        // Same-filename replace keeps the new input resident and returns the prior resident input.
+        let second = BytesInput::from(vec![4, 5, 6]);
+        let old = corpus
+            .replace(id, Testcase::with_filename(second.clone(), "same".into()))
+            .unwrap();
+        assert_eq!(old.input().as_ref(), Some(&first));
+        {
+            let tc = corpus.get(id).unwrap().borrow();
+            assert_eq!(tc.input().as_ref(), Some(&second));
+            assert_eq!(
+                BytesInput::from_file(tc.file_path().as_ref().unwrap()).unwrap(),
+                second
+            );
+        }
+
+        // Different-filename replace also keeps the new input resident without reading disk back.
+        let third = BytesInput::from(vec![7, 8, 9]);
+        let old = corpus
+            .replace(id, Testcase::with_filename(third.clone(), "other".into()))
+            .unwrap();
+        assert_eq!(old.input().as_ref(), Some(&second));
+        let third_path = {
+            let tc = corpus.get(id).unwrap().borrow();
+            assert_eq!(tc.input().as_ref(), Some(&third));
+            let path = tc.file_path().clone().unwrap();
+            assert_eq!(BytesInput::from_file(&path).unwrap(), third);
+            path
+        };
+        fs::remove_file(&third_path).unwrap();
+        {
+            let mut tc = corpus.get(id).unwrap().borrow_mut();
+            corpus.load_input_into(&mut tc).unwrap();
+            assert_eq!(tc.input().as_ref(), Some(&third));
+        }
+
+        // Disabled entries still drop their in-memory input after saving and reload on demand.
+        let disabled = BytesInput::from(vec![10, 11]);
+        let disabled_id = corpus
+            .add_disabled(Testcase::new(disabled.clone()))
+            .unwrap();
+        {
+            let mut tc = corpus.get_from_all(disabled_id).unwrap().borrow_mut();
+            assert!(tc.input().is_none());
+            corpus.load_input_into(&mut tc).unwrap();
+            assert_eq!(tc.input().as_ref(), Some(&disabled));
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn inmemory_ondisk_serialize_omits_disk_backed_inputs_and_preserves_ram_cache() {
+        use super::{Corpus, InMemoryOnDiskCorpus, Testcase};
+        use crate::{corpus::cached::tests::fresh_temp_dir, inputs::BytesInput};
+
+        let dir = fresh_temp_dir("inmem_serialize_compact");
+        let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::no_meta(&dir).unwrap();
+
+        let big_a = BytesInput::from(vec![0xA5_u8; 64 * 1024]);
+        let big_b = BytesInput::from(vec![0x5A_u8; 64 * 1024]);
+        let id_a = corpus.add(Testcase::new(big_a.clone())).unwrap();
+        let id_b = corpus.add(Testcase::new(big_b.clone())).unwrap();
+        let disabled_bytes = BytesInput::from(vec![0x3C_u8; 16 * 1024]);
+        let id_dis = corpus
+            .add_disabled(Testcase::new(disabled_bytes.clone()))
+            .unwrap();
+        // Reload disabled entry into RAM to verify disabled disk-backed entries are also omitted.
+        corpus
+            .load_input_into(&mut corpus.get_from_all(id_dis).unwrap().borrow_mut())
+            .unwrap();
+
+        // 1. Postcard snapshot omits all unborrowed disk-backed inputs while keeping RAM warm.
+        let pc_bytes = postcard::to_allocvec(&corpus).unwrap();
+        assert!(
+            pc_bytes.len() < 4096,
+            "expected compact postcard snapshot without 144 KiB of inputs, got {} bytes",
+            pc_bytes.len()
+        );
+        // Live process still has every input resident in RAM without needing to re-read disk.
+        assert_eq!(
+            corpus.get(id_a).unwrap().borrow().input().as_ref(),
+            Some(&big_a)
+        );
+        assert_eq!(
+            corpus.get(id_b).unwrap().borrow().input().as_ref(),
+            Some(&big_b)
+        );
+        assert_eq!(
+            corpus
+                .get_from_all(id_dis)
+                .unwrap()
+                .borrow()
+                .input()
+                .as_ref(),
+            Some(&disabled_bytes)
+        );
+
+        // Deserialized (respawned) corpus starts with `None` inputs and reloads lazily from disk.
+        let decoded: InMemoryOnDiskCorpus<BytesInput> = postcard::from_bytes(&pc_bytes).unwrap();
+        assert!(decoded.get(id_a).unwrap().borrow().input().is_none());
+        assert!(decoded.get(id_b).unwrap().borrow().input().is_none());
+        assert_eq!(decoded.cloned_input_for_id(id_a).unwrap(), big_a);
+        assert_eq!(decoded.cloned_input_for_id(id_b).unwrap(), big_b);
+        // Reloaded input stays resident in the respawned corpus.
+        assert_eq!(
+            decoded.get(id_a).unwrap().borrow().input().as_ref(),
+            Some(&big_a)
+        );
+        {
+            let mut dis_tc = decoded.get_from_all(id_dis).unwrap().borrow_mut();
+            assert!(dis_tc.input().is_none());
+            decoded.load_input_into(&mut dis_tc).unwrap();
+            assert_eq!(dis_tc.input().as_ref(), Some(&disabled_bytes));
+        }
+
+        // 2. JSON round-trip also omits disk-backed inputs and restores field names accurately.
+        let json = serde_json::to_string(&corpus).unwrap();
+        assert!(
+            json.len() < 4096,
+            "expected compact JSON snapshot, got {} bytes",
+            json.len()
+        );
+        let decoded_json: InMemoryOnDiskCorpus<BytesInput> = serde_json::from_str(&json).unwrap();
+        assert!(decoded_json.get(id_a).unwrap().borrow().input().is_none());
+        assert_eq!(decoded_json.cloned_input_for_id(id_a).unwrap(), big_a);
+
+        // 3. An immutably borrowed testcase cannot be taken, so its input stays in the snapshot.
+        {
+            let _borrowed_a = corpus.get(id_a).unwrap().borrow();
+            let borrowed_pc = postcard::to_allocvec(&corpus).unwrap();
+            assert!(borrowed_pc.len() >= 64 * 1024);
+            let decoded_b: InMemoryOnDiskCorpus<BytesInput> =
+                postcard::from_bytes(&borrowed_pc).unwrap();
+            assert_eq!(
+                decoded_b.get(id_a).unwrap().borrow().input().as_ref(),
+                Some(&big_a)
+            );
+            assert!(decoded_b.get(id_b).unwrap().borrow().input().is_none());
+        }
+
+        // 4. A serialization failure (buffer too small) still restores every input via the guard.
+        let mut tiny = [0u8; 8];
+        assert!(postcard::to_slice(&corpus, &mut tiny).is_err());
+        assert_eq!(
+            corpus.get(id_a).unwrap().borrow().input().as_ref(),
+            Some(&big_a)
+        );
+        assert_eq!(
+            corpus.get(id_b).unwrap().borrow().input().as_ref(),
+            Some(&big_b)
+        );
+        assert_eq!(
+            corpus
+                .get_from_all(id_dis)
+                .unwrap()
+                .borrow()
+                .input()
+                .as_ref(),
+            Some(&disabled_bytes)
+        );
+
+        // 5. A memory-only testcase (`file_path == None`) keeps its input intact across
+        //    round-trip serialization while disk-backed entries remain omitted.
+        let mem_only = BytesInput::from(vec![0x7E_u8; 1024]);
+        let id_mem = corpus.inner.add(Testcase::new(mem_only.clone())).unwrap();
+        assert!(corpus.get(id_mem).unwrap().borrow().file_path().is_none());
+
+        let pc_with_mem = postcard::to_allocvec(&corpus).unwrap();
+        let decoded_pc: InMemoryOnDiskCorpus<BytesInput> =
+            postcard::from_bytes(&pc_with_mem).unwrap();
+        assert!(
+            decoded_pc
+                .get(id_mem)
+                .unwrap()
+                .borrow()
+                .file_path()
+                .is_none()
+        );
+        assert_eq!(
+            decoded_pc.get(id_mem).unwrap().borrow().input().as_ref(),
+            Some(&mem_only)
+        );
+        assert!(decoded_pc.get(id_a).unwrap().borrow().input().is_none());
+
+        let json_with_mem = serde_json::to_string(&corpus).unwrap();
+        let decoded_json: InMemoryOnDiskCorpus<BytesInput> =
+            serde_json::from_str(&json_with_mem).unwrap();
+        assert_eq!(
+            decoded_json.get(id_mem).unwrap().borrow().input().as_ref(),
+            Some(&mem_only)
+        );
+        assert!(decoded_json.get(id_a).unwrap().borrow().input().is_none());
     }
 }

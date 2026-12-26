@@ -13,7 +13,8 @@ use crate::{
     Error,
     corpus::{
         Corpus, CorpusId, EnableDisableCorpus, HasTestcase, Testcase,
-        inmemory_ondisk::InMemoryOnDiskCorpus, ondisk::OnDiskMetadataFormat,
+        inmemory_ondisk::{EntryState, InMemoryOnDiskCorpus, InputRetention},
+        ondisk::OnDiskMetadataFormat,
         testcase::MetadataCacheFlag,
     },
     inputs::Input,
@@ -179,7 +180,9 @@ where
     /// Add an enabled testcase to the corpus and return its index
     #[inline]
     fn add(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        let id = self.inner.add(testcase)?;
+        let id = self
+            .inner
+            .add_inner(testcase, EntryState::Enabled, InputRetention::Clear)?;
         if let Some(max_len) = self.metadata_cache_max_len {
             let cell = self.inner.get(id)?;
             self.load_and_track_metadata(id, cell, max_len, false)?;
@@ -190,7 +193,9 @@ where
     /// Add a disabled testcase to the corpus and return its index
     #[inline]
     fn add_disabled(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
-        let id = self.inner.add_disabled(testcase)?;
+        let id = self
+            .inner
+            .add_inner(testcase, EntryState::Disabled, InputRetention::Clear)?;
         if self.metadata_cache_max_len.is_some() {
             let mut tc = self.inner.get_from_all(id)?.borrow_mut();
             self.inner.evict_metadata_from(&mut tc)?;
@@ -202,7 +207,9 @@ where
     /// Inner save clears the in-memory input, drop `id` from `cached_indexes` so the RAM cache list matches.
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         let was_meta_tracked = self.is_metadata_tracked(id);
-        let (res, slot_replaced) = self.inner.replace_inner(id, testcase);
+        let (res, slot_replaced) = self
+            .inner
+            .replace_inner(id, testcase, InputRetention::Clear);
         if slot_replaced {
             self.cached_indexes.borrow_mut().retain(|e| *e != id);
             if was_meta_tracked {
@@ -678,7 +685,7 @@ impl<I> CachedOnDiskCorpus<I> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::vec;
     use std::fs;
 
@@ -727,7 +734,7 @@ mod tests {
     }
 
     #[cfg(not(miri))]
-    struct TempDirGuard(std::path::PathBuf);
+    pub(in crate::corpus) struct TempDirGuard(std::path::PathBuf);
 
     #[cfg(not(miri))]
     impl core::ops::Deref for TempDirGuard {
@@ -757,7 +764,7 @@ mod tests {
     }
 
     #[cfg(not(miri))]
-    fn fresh_temp_dir(name: &str) -> TempDirGuard {
+    pub(in crate::corpus) fn fresh_temp_dir(name: &str) -> TempDirGuard {
         let dir = std::env::temp_dir().join(format!("libafl_{name}_{}", std::process::id()));
         if dir.exists() {
             fs::remove_dir_all(&dir).expect("clean stale temp dir");
@@ -1220,5 +1227,125 @@ mod tests {
                 .metadata_cache_flag(),
             MetadataCacheFlag::Untracked
         );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn cached_on_disk_clears_input_on_add_and_replace() {
+        use core::num::NonZeroUsize;
+
+        use crate::corpus::ondisk::OnDiskMetadataFormat;
+
+        let dir = fresh_temp_dir("cached_clears_input");
+        let mut corpus = CachedOnDiskCorpus::<BytesInput>::no_meta(&dir, 2).unwrap();
+
+        let id = corpus
+            .add(Testcase::with_filename(
+                BytesInput::from(vec![1, 2]),
+                "same".into(),
+            ))
+            .unwrap();
+        assert!(corpus.get(id).unwrap().borrow().input().is_none());
+        assert!(corpus.cached_indexes.borrow().is_empty());
+
+        // Failed same-filename replace restores the old entry on disk and keeps its input cleared.
+        let mut bad_same = Testcase::with_filename(BytesInput::from(vec![0]), "same".into());
+        *bad_same.input_mut() = None;
+        assert!(corpus.replace(id, bad_same).is_err());
+        assert!(corpus.get(id).unwrap().borrow().input().is_none());
+        assert!(corpus.cached_indexes.borrow().is_empty());
+
+        // `InMemoryCorpus::replace` does not populate `corpus_id`, which `cloned_input_for_id`
+        // requires to track the reloaded entry in `cached_indexes`.
+        let make_replacement = |bytes: &[u8], name: &str| {
+            let mut tc = Testcase::with_filename(BytesInput::from(bytes.to_vec()), name.into());
+            tc.set_corpus_id(Some(id));
+            tc
+        };
+
+        // Same-filename replace clears the new input and preserves `old`'s unloaded state.
+        let old = corpus
+            .replace(id, make_replacement(&[3, 4], "same"))
+            .unwrap();
+        assert!(old.input().is_none());
+        assert!(corpus.get(id).unwrap().borrow().input().is_none());
+        assert!(corpus.cached_indexes.borrow().is_empty());
+        assert_eq!(
+            corpus.cloned_input_for_id(id).unwrap(),
+            BytesInput::from(vec![3, 4])
+        );
+
+        // Different-filename replace clears the new input and drops `id` from `cached_indexes`.
+        let old = corpus
+            .replace(id, make_replacement(&[5, 6], "other"))
+            .unwrap();
+        assert_eq!(old.input().as_ref(), Some(&BytesInput::from(vec![3, 4])));
+        assert!(corpus.get(id).unwrap().borrow().input().is_none());
+        assert!(!corpus.cached_indexes.borrow().contains(&id));
+
+        // If removing the old file fails after saving and swapping the new entry, the saved entry's
+        // input must still be cleared so it cannot remain resident and untracked.
+        assert_eq!(
+            corpus.cloned_input_for_id(id).unwrap(),
+            BytesInput::from(vec![5, 6])
+        );
+        let old_path = corpus
+            .get(id)
+            .unwrap()
+            .borrow()
+            .file_path()
+            .clone()
+            .unwrap();
+        fs::remove_file(&old_path).unwrap();
+        let res = corpus.replace(id, make_replacement(&[7, 8], "after_err"));
+        assert!(res.is_err());
+        {
+            let tc = corpus.get(id).unwrap().borrow();
+            assert_eq!(tc.filename().as_deref(), Some("after_err"));
+            assert!(tc.input().is_none());
+        }
+        assert!(!corpus.cached_indexes.borrow().contains(&id));
+        assert_eq!(
+            corpus.cloned_input_for_id(id).unwrap(),
+            BytesInput::from(vec![7, 8])
+        );
+
+        // `add_disabled` clears the input immediately and does not track it in `cached_indexes`.
+        let disabled_id = corpus
+            .add_disabled(Testcase::new(BytesInput::from(vec![9, 10])))
+            .unwrap();
+        assert!(
+            corpus
+                .get_from_all(disabled_id)
+                .unwrap()
+                .borrow()
+                .input()
+                .is_none()
+        );
+        assert!(!corpus.cached_indexes.borrow().contains(&disabled_id));
+
+        // Also verify `add` clears the input when metadata offloading is enabled.
+        let meta_dir = fresh_temp_dir("cached_clears_input_meta");
+        let mut meta_corpus = CachedOnDiskCorpus::<BytesInput>::with_meta_format(
+            &meta_dir,
+            2,
+            Some(OnDiskMetadataFormat::Postcard),
+        )
+        .unwrap()
+        .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
+        .unwrap();
+        let meta_id = meta_corpus
+            .add(Testcase::new(BytesInput::from(vec![11, 12])))
+            .unwrap();
+        assert!(
+            meta_corpus
+                .inner()
+                .get(meta_id)
+                .unwrap()
+                .borrow()
+                .input()
+                .is_none()
+        );
+        assert!(meta_corpus.cached_indexes.borrow().is_empty());
     }
 }

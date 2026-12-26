@@ -908,3 +908,83 @@ fn serialize_drops_cached_inputs_and_ondisk_and_inmemory_helpers() {
     let od_decoded: OnDiskCorpus<BytesInput> = postcard::from_bytes(&od_bytes).unwrap();
     assert_eq!(od_decoded.dir_path(), &expected_dir);
 }
+
+#[test]
+fn inmemory_ondisk_fits_small_staterestorer_across_restart() {
+    type InMemState =
+        StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, OnDiskCorpus<BytesInput>>;
+
+    ensure_test_metadata_registered();
+    let root = TempDirGuard::new("inmem_staterestorer");
+    let corpus = InMemoryOnDiskCorpus::<BytesInput>::with_meta_format(
+        root.path().join("corpus"),
+        Some(OnDiskMetadataFormat::Postcard),
+    )
+    .unwrap();
+    let solutions = OnDiskCorpus::<BytesInput>::with_meta_format(
+        root.path().join("solutions"),
+        OnDiskMetadataFormat::Postcard,
+    )
+    .unwrap();
+
+    let mut feedback = ();
+    let mut objective = ();
+    let mut state: InMemState = StdState::new(
+        StdRand::with_seed(TEST_SEED),
+        corpus,
+        solutions,
+        &mut feedback,
+        &mut objective,
+    )
+    .unwrap();
+
+    // 16 * 32 KiB = 512 KiB of enabled resident inputs; way larger than the 16 KiB shmem below.
+    let mut expected = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..16u8 {
+        let bytes = vec![i.wrapping_mul(17).wrapping_add(1); 32 * 1024];
+        let mut tc = Testcase::new(BytesInput::new(bytes.clone()));
+        tc.add_metadata(SchedulerTestcaseMetadata::new(u64::from(i) + 1));
+        let id = state.corpus_mut().add(tc).unwrap();
+        expected.push(bytes);
+        ids.push(id);
+    }
+    assert!(
+        ids.iter()
+            .all(|&id| state.corpus().testcase(id).unwrap().input().is_some())
+    );
+
+    let mut shmem_provider = StdShMemProvider::new().unwrap();
+    let shmem = shmem_provider.new_shmem(16 * 1024).unwrap();
+    let mut restorer = StateRestorer::<StdShMem, StdShMemProvider>::new(shmem);
+    restorer.save(&state).unwrap();
+
+    // Live process retains its warm RAM cache after snapshotting.
+    assert!(
+        ids.iter()
+            .all(|&id| state.corpus().testcase(id).unwrap().input().is_some())
+    );
+
+    // Respawned process deserializes cleanly with unloaded inputs and reloads each on demand.
+    let restored: InMemState = restorer.restore().unwrap().unwrap();
+    restorer.reset();
+    for (idx, (&id, bytes)) in ids.iter().zip(&expected).enumerate() {
+        assert!(restored.corpus().testcase(id).unwrap().input().is_none());
+        assert_eq!(
+            restored.corpus().cloned_input_for_id(id).unwrap().as_ref(),
+            bytes.as_slice()
+        );
+        // Once reloaded, it stays resident in RAM.
+        assert!(restored.corpus().testcase(id).unwrap().input().is_some());
+        assert_eq!(
+            restored
+                .corpus()
+                .testcase(id)
+                .unwrap()
+                .metadata::<SchedulerTestcaseMetadata>()
+                .unwrap()
+                .depth(),
+            idx as u64 + 1
+        );
+    }
+}
