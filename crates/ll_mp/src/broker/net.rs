@@ -1,10 +1,6 @@
 //! TCP listener and full-duplex broker-to-broker (B2B) networking for [`LlmpBrokerInner`].
 
-use alloc::{
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::ControlFlow,
@@ -325,12 +321,40 @@ where
         port: u16,
         retention: PageRetention,
     ) -> Result<Self, Error> {
+        Self::with_page_retention_attach_to_tcp_and_port(shmem_provider, port, retention)
+            .map(|(broker, _)| broker)
+    }
+
+    /// Create a new [`LlmpBrokerInner`] attached to an OS-assigned ephemeral TCP port, returning
+    /// the broker and the assigned port.
+    pub fn create_attach_to_ephemeral_tcp(shmem_provider: SP) -> Result<(Self, u16), Error> {
+        Self::with_page_retention_attach_to_ephemeral_tcp(
+            shmem_provider,
+            PageRetention::KeepForever,
+        )
+    }
+
+    /// Create a new [`LlmpBrokerInner`] attached to an OS-assigned ephemeral TCP port with an
+    /// explicit [`PageRetention`] policy, returning the broker and the assigned port.
+    pub fn with_page_retention_attach_to_ephemeral_tcp(
+        shmem_provider: SP,
+        retention: PageRetention,
+    ) -> Result<(Self, u16), Error> {
+        Self::with_page_retention_attach_to_tcp_and_port(shmem_provider, 0, retention)
+    }
+
+    fn with_page_retention_attach_to_tcp_and_port(
+        shmem_provider: SP,
+        port: u16,
+        retention: PageRetention,
+    ) -> Result<(Self, u16), Error> {
         retention.validate_for_tcp_broker()?;
         let listener = tcp_bind(port)?;
+        let bound_port = listener.local_addr()?.port();
         let mut broker = LlmpBrokerInner::with_page_retention(shmem_provider, retention)?;
         let listener_thread = broker.launch_listener(Listener::Tcp(listener))?;
         broker.listener_threads.push(listener_thread);
-        Ok(broker)
+        Ok((broker, bound_port))
     }
 
     /// Connects to a broker running on another machine over TCP and spawns full-duplex B2B proxy
@@ -347,15 +371,15 @@ where
         stream.set_write_timeout(Some(LLMP_TCP_HANDSHAKE_TIMEOUT))?;
         log::info!("B2B: Connected to {stream:?}");
 
-        match recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?.try_into()? {
+        match TcpResponse::try_from(recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?)? {
             TcpResponse::BrokerConnectHello {
                 broker_shmem_description: _,
                 hostname,
             } => log::info!("B2B: Connected to {hostname}"),
-            _ => {
-                return Err(Error::illegal_state(
-                    "Unexpected response from B2B server received.".to_string(),
-                ));
+            other => {
+                return Err(Error::illegal_state(format!(
+                    "Unexpected response from B2B server during hello: {other:?}"
+                )));
             }
         }
 
@@ -366,14 +390,14 @@ where
             LLMP_TCP_MAX_HANDSHAKE_LEN,
         )?;
 
-        match recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?.try_into()? {
+        match TcpResponse::try_from(recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?)? {
             TcpResponse::RemoteBrokerAccepted { broker_id } => {
                 log::info!("B2B: Got Connection Ack, remote assigned us {broker_id:?}");
             }
-            _ => {
-                return Err(Error::illegal_state(
-                    "Unexpected response from B2B server received.".to_string(),
-                ));
+            other => {
+                return Err(Error::illegal_state(format!(
+                    "Unexpected response from B2B server during accept: {other:?}"
+                )));
             }
         }
 
@@ -413,6 +437,18 @@ where
         let listener = tcp_bind(port)?;
         log::info!("Server listening on port {port}");
         self.launch_listener(Listener::Tcp(listener))
+    }
+
+    /// Launches a thread using a TCP listener socket bound to an OS-assigned ephemeral port,
+    /// returning the assigned port and listener thread handle.
+    pub fn launch_ephemeral_tcp_listener(
+        &mut self,
+    ) -> Result<(u16, thread::JoinHandle<()>), Error> {
+        let listener = tcp_bind(0)?;
+        let port = listener.local_addr()?.port();
+        log::info!("Server listening on ephemeral port {port}");
+        let handle = self.launch_listener(Listener::Tcp(listener))?;
+        Ok((port, handle))
     }
 
     /// Announces a new client on the given shared map.

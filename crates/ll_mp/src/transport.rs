@@ -820,13 +820,18 @@ pub(crate) fn tcp_connect_broker(port: u16) -> Result<BrokerHandshake, Error> {
     }
     log::info!("Connected to port {port}");
 
-    let TcpResponse::BrokerConnectHello {
-        broker_shmem_description,
-        hostname: _,
-    } = recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?.try_into()?
-    else {
-        return Err(Error::illegal_state("Received unexpected Broker Hello"));
-    };
+    let broker_shmem_description =
+        match TcpResponse::try_from(recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?)? {
+            TcpResponse::BrokerConnectHello {
+                broker_shmem_description,
+                hostname: _,
+            } => broker_shmem_description,
+            other => {
+                return Err(Error::illegal_state(format!(
+                    "Received unexpected Broker Hello: {other:?}"
+                )));
+            }
+        };
 
     Ok(BrokerHandshake {
         stream,
@@ -848,12 +853,15 @@ where
     };
     send_stream_msg(stream, &client_hello_req, LLMP_TCP_MAX_HANDSHAKE_LEN)?;
 
-    let TcpResponse::LocalClientAccepted {
-        client_id: client_sender_id,
-    } = recv_stream_msg(stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?.try_into()?
-    else {
-        return Err(Error::illegal_state("Unexpected Response from Broker"));
-    };
+    let client_sender_id =
+        match TcpResponse::try_from(recv_stream_msg(stream, LLMP_TCP_MAX_HANDSHAKE_LEN)?)? {
+            TcpResponse::LocalClientAccepted { client_id } => client_id,
+            other => {
+                return Err(Error::illegal_state(format!(
+                    "Unexpected response from broker during client attach: {other:?}"
+                )));
+            }
+        };
 
     sender.id = client_sender_id;
     let first_page = sender

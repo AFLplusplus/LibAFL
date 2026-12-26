@@ -20,13 +20,11 @@ unsafe impl Send for SendPagePtr {}
 #[cfg_attr(miri, ignore)]
 fn test_llmp_connection() {
     let shmem_provider = StdShMemProvider::new().unwrap();
-    let mut broker = match LlmpConnection::on_port(shmem_provider.clone(), 1337).unwrap() {
-        IsClient { client: _ } => panic!("Could not bind to port as broker"),
-        IsBroker { broker } => broker,
-    };
+    let (mut broker, port) =
+        super::LlmpBroker::create_attach_to_ephemeral_tcp(shmem_provider.clone(), ()).unwrap();
 
     // Add the first client (2nd, actually, because of the tcp listener client)
-    let mut client = match LlmpConnection::on_port(shmem_provider.clone(), 1337).unwrap() {
+    let mut client = match LlmpConnection::on_port(shmem_provider.clone(), port).unwrap() {
         IsBroker { broker: _ } => panic!("Second connect should be a client!"),
         IsClient { client } => client,
     };
@@ -147,12 +145,10 @@ fn test_llmp_assert_uninitialized_map() {
 #[cfg_attr(miri, ignore)]
 fn test_llmp_on_existing_shmem() {
     let mut shmem_provider = StdShMemProvider::new().unwrap();
-    let mut broker = match LlmpConnection::on_port(shmem_provider.clone(), 1338).unwrap() {
-        IsClient { client: _ } => panic!("Could not bind to port as broker"),
-        IsBroker { broker } => broker,
-    };
+    let (mut broker, port) =
+        super::LlmpBroker::create_attach_to_ephemeral_tcp(shmem_provider.clone(), ()).unwrap();
 
-    let client = match LlmpConnection::on_port(shmem_provider.clone(), 1338).unwrap() {
+    let client = match LlmpConnection::on_port(shmem_provider.clone(), port).unwrap() {
         IsBroker { broker: _ } => panic!("Second connect should be a client!"),
         IsClient { client } => client,
     };
@@ -355,12 +351,10 @@ fn test_llmp_page_concurrent_receivers() {
 #[cfg_attr(miri, ignore)]
 fn test_llmp_resume_from_offset() {
     let mut shmem_provider = StdShMemProvider::new().unwrap();
-    let mut broker = match LlmpConnection::on_port(shmem_provider.clone(), 1339).unwrap() {
-        IsClient { client: _ } => panic!("Could not bind to port as broker"),
-        IsBroker { broker } => broker,
-    };
+    let (mut broker, port) =
+        super::LlmpBroker::create_attach_to_ephemeral_tcp(shmem_provider.clone(), ()).unwrap();
 
-    let mut client = match LlmpConnection::on_port(shmem_provider.clone(), 1339).unwrap() {
+    let mut client = match LlmpConnection::on_port(shmem_provider.clone(), port).unwrap() {
         IsBroker { broker: _ } => panic!("Second connect should be a client!"),
         IsClient { client } => client,
     };
@@ -1103,6 +1097,82 @@ fn test_recv_cursor_tracks_consumed_messages() {
     assert_ne!(c0, c1, "cursor must advance after first message");
     assert_ne!(c1, c2, "cursor must advance after second message in burst");
     assert_ne!(c2, c3, "cursor must advance after third message in burst");
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_llmp_listener_addrs() {
+    use core::net::{Ipv4Addr, SocketAddr};
+    use std::net::TcpListener;
+
+    use tuple_list::tuple_list;
+
+    use crate::{Listener, LlmpBroker, PageRetention, unlink_tests::InMemShMemProvider};
+
+    const MAP_SIZE: usize = 64 * 1024;
+
+    let sp = StdShMemProvider::new().unwrap();
+    let mut broker =
+        LlmpBroker::with_initial_map_size(sp, tuple_list!(), PageRetention::KeepForever, MAP_SIZE)
+            .unwrap();
+    assert_eq!(broker.listener_addrs(), []);
+    assert_eq!(broker.inner().listener_addrs(), []);
+
+    // Wildcard bind (`0.0.0.0:0`) is normalized to `127.0.0.1:<port>`.
+    let wildcard_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let wildcard_port = wildcard_listener.local_addr().unwrap().port();
+    assert_ne!(wildcard_port, 0);
+    let expected_first = SocketAddr::from((Ipv4Addr::LOCALHOST, wildcard_port));
+    let jh1 = broker
+        .inner_mut()
+        .launch_listener(Listener::Tcp(wildcard_listener))
+        .unwrap();
+    assert_eq!(broker.listener_addrs(), &[expected_first]);
+    assert_eq!(broker.inner().listener_addrs(), &[expected_first]);
+
+    // Subsequent listeners preserve launch order (including `launch_ephemeral_tcp_listener`).
+    let (ephemeral_port, jh2) = broker.inner_mut().launch_ephemeral_tcp_listener().unwrap();
+    assert_ne!(ephemeral_port, 0);
+    let expected_second = SocketAddr::from((Ipv4Addr::LOCALHOST, ephemeral_port));
+    assert_eq!(broker.listener_addrs(), &[expected_first, expected_second]);
+    assert_eq!(
+        broker.inner().listener_addrs(),
+        &[expected_first, expected_second]
+    );
+
+    drop(broker);
+    jh1.join().unwrap();
+    jh2.join().unwrap();
+
+    // Ephemeral constructor returns the assigned port directly without magic port `0`.
+    let (ephemeral_broker, assigned_port) =
+        LlmpBroker::create_attach_to_ephemeral_tcp(StdShMemProvider::new().unwrap(), tuple_list!())
+            .unwrap();
+    assert_ne!(assigned_port, 0);
+    assert_eq!(ephemeral_broker.listener_addrs().len(), 1);
+    assert_eq!(ephemeral_broker.listener_addrs()[0].port(), assigned_port);
+    drop(ephemeral_broker);
+
+    // Failed `launch_listener` must not append an address.
+    let inmem_sp = InMemShMemProvider::new().unwrap();
+    let mut inmem_broker = LlmpBroker::with_initial_map_size(
+        inmem_sp,
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    assert_eq!(inmem_broker.listener_addrs(), []);
+    let fail_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    assert!(
+        inmem_broker
+            .inner_mut()
+            .launch_listener(Listener::Tcp(fail_listener))
+            .is_err()
+    );
+    assert_eq!(inmem_broker.listener_addrs(), []);
+    assert_eq!(inmem_broker.inner().listener_addrs(), []);
 }
 
 type InMemSender =
