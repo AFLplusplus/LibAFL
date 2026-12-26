@@ -11,7 +11,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, BorrowedFd},
+        fd::BorrowedFd,
         unix::{io::RawFd, process::CommandExt},
     },
     path::PathBuf,
@@ -31,7 +31,6 @@ use libafl_bolts::{
 use libc::RLIM_INFINITY;
 use nix::{
     sys::{
-        select::{FdSet, pselect},
         signal::{SigSet, Signal, kill},
         time::TimeSpec,
         wait::waitpid,
@@ -681,21 +680,9 @@ impl Forkserver {
         };
 
         // # Safety
-        // The FDs are valid as this point in time.
+        // `st_read` comes from `self.st_pipe.read_end()` and remains open for the call.
         let st_read = unsafe { BorrowedFd::borrow_raw(st_read) };
-
-        let mut readfds = FdSet::new();
-        readfds.insert(st_read);
-        // We'll pass a copied timeout to keep the original timeout intact, because select updates timeout to indicate how much time was left. See select(2)
-        let sret = pselect(
-            Some(readfds.highest().unwrap().as_raw_fd() + 1),
-            &mut readfds,
-            None,
-            None,
-            Some(timeout),
-            Some(&SigSet::empty()),
-        )?;
-        if sret > 0 {
+        if wait_for_readable(st_read, timeout)? == WaitOutcome::Ready {
             if self.st_pipe.read_exact(&mut buf).is_ok() {
                 let val: i32 = i32::from_ne_bytes(buf);
                 Ok(Some(val))
@@ -707,6 +694,72 @@ impl Forkserver {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Ready,
+    TimedOut,
+}
+
+/// Wait until `st_read` is readable (or closed/errored) or `timeout` elapses.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+))]
+#[inline]
+fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Error> {
+    use nix::{
+        errno::Errno,
+        poll::{PollFd, PollFlags, ppoll},
+    };
+
+    let mut fds = [PollFd::new(st_read, PollFlags::POLLIN)];
+    let sret = ppoll(&mut fds, Some(*timeout), Some(SigSet::empty()))?;
+    if sret > 0 {
+        if fds[0]
+            .revents()
+            .is_some_and(|rev| rev.contains(PollFlags::POLLNVAL))
+        {
+            return Err(Errno::EBADF.into());
+        }
+        Ok(WaitOutcome::Ready)
+    } else {
+        Ok(WaitOutcome::TimedOut)
+    }
+}
+
+/// Wait until `st_read` is readable (or closed/errored) or `timeout` elapses.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+)))]
+#[inline]
+fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Error> {
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::select::{FdSet, pselect};
+
+    let mut readfds = FdSet::new();
+    readfds.insert(st_read);
+    // Pass `st_read + 1` directly to skip `FdSet::highest()`'s full-set scan.
+    let sret = pselect(
+        Some(st_read.as_raw_fd() + 1),
+        &mut readfds,
+        None,
+        None,
+        Some(timeout),
+        Some(&SigSet::empty()),
+    )?;
+    if sret > 0 {
+        Ok(WaitOutcome::Ready)
+    } else {
+        Ok(WaitOutcome::TimedOut)
     }
 }
 
@@ -1581,14 +1634,23 @@ where
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
-    use std::{ffi::OsString, path::Path, sync::mpsc, thread};
+    use std::{
+        ffi::OsString,
+        io::{Read, Write},
+        os::fd::BorrowedFd,
+        path::Path,
+        sync::mpsc,
+        thread,
+    };
 
     use libafl_bolts::{
         StdTargetArgs,
+        os::pipes::Pipe,
         rands::StdRand,
         shmem::{ShMem, ShMemProvider, UnixShMemProvider},
         tuples::tuple_list,
     };
+    use nix::sys::time::TimeSpec;
     use serial_test::serial;
 
     use crate::{
@@ -1597,7 +1659,9 @@ mod tests {
         events::NopEventManager,
         executors::{
             StdChildArgs,
-            forkserver::{FAILED_TO_START_FORKSERVER_MSG, ForkserverExecutor},
+            forkserver::{
+                FAILED_TO_START_FORKSERVER_MSG, ForkserverExecutor, WaitOutcome, wait_for_readable,
+            },
         },
         feedbacks::{ConstFeedback, MaxMapFeedback},
         fuzzer::{Fuzzer, StdFuzzer},
@@ -1741,5 +1805,47 @@ mod tests {
         drop(executor);
         tx.send(()).unwrap();
         watchdog.join().unwrap();
+    }
+
+    // Serialized so concurrent forking tests cannot inherit the pipe write end before exec/exit
+    // and delay EOF / POLLHUP after `close_write_end`.
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore = "uses OS pipes")]
+    fn test_wait_for_readable_pipe() {
+        let mut pipe = Pipe::new().unwrap();
+        let read_fd = pipe.read_end().unwrap();
+        let wait = |timeout: &TimeSpec| {
+            // # Safety
+            // `read_fd` stays open for the lifetime of `pipe`.
+            let fd = unsafe { BorrowedFd::borrow_raw(read_fd) };
+            wait_for_readable(fd, timeout)
+        };
+
+        assert_eq!(wait(&TimeSpec::new(0, 0)).unwrap(), WaitOutcome::TimedOut);
+        assert_eq!(
+            wait(&TimeSpec::new(0, 1_000_000)).unwrap(),
+            WaitOutcome::TimedOut
+        );
+
+        let expected = 0x1234_5678_i32;
+        pipe.write_all(&expected.to_ne_bytes()).unwrap();
+
+        assert_eq!(wait(&TimeSpec::new(0, 0)).unwrap(), WaitOutcome::Ready);
+        // Capped at i32::MAX for 32-bit time_t and macOS pselect (which rejects larger tv_sec).
+        #[allow(clippy::useless_conversion)]
+        let long_timeout = TimeSpec::new(i32::MAX.into(), 0);
+        assert_eq!(wait(&long_timeout).unwrap(), WaitOutcome::Ready);
+
+        let mut buf = [0_u8; 4];
+        pipe.read_exact(&mut buf).unwrap();
+        assert_eq!(i32::from_ne_bytes(buf), expected);
+
+        // Closing the write end wakes the waiter (EOF / POLLHUP) so read_st_timed detects exit.
+        // Use a bounded non-zero timeout so a non-serial `Command` test mid-spawn can reach `exec`
+        // and close its inherited `O_CLOEXEC` copy; normally this returns immediately.
+        pipe.close_write_end();
+        assert_eq!(wait(&TimeSpec::new(5, 0)).unwrap(), WaitOutcome::Ready);
+        assert_eq!(pipe.read(&mut buf).unwrap(), 0);
     }
 }

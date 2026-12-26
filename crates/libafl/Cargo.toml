@@ -258,6 +258,7 @@ nix = { workspace = true, optional = true, features = [
   "ptrace",
   "personality",
   "fs",
+  "poll",
 ] }
 num_enum = { workspace = true, optional = true }
 num-traits = { workspace = true, default-features = false }
