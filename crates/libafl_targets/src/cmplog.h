@@ -100,6 +100,8 @@ typedef PACKED(struct CmpLogInstructionExtended {
 typedef struct CmpLogRoutine {
   uint8_t v0[CMPLOG_RTN_LEN];
   uint8_t v1[CMPLOG_RTN_LEN];
+  uint8_t v0_len;
+  uint8_t v1_len;
 } CmpLogRoutine;
 
 typedef PACKED(struct CmpLogRoutineExtended {
@@ -113,6 +115,8 @@ typedef PACKED(struct CmpLogRoutineExtended {
 // Verify C/Rust ABI layout invariants at compile time.
 typedef char libafl_cmplog_header_ext_size_assert
     [(sizeof(CmpLogHeaderExtended) == 2) ? 1 : -1];
+typedef char libafl_cmplog_rtn_size_assert
+    [(sizeof(CmpLogRoutine) == 2 * CMPLOG_RTN_LEN + 2) ? 1 : -1];
 typedef char libafl_cmplog_ins_ext_size_assert
     [(sizeof(CmpLogInstructionExtended) == 72) ? 1 : -1];
 typedef char libafl_cmplog_rtn_ext_size_assert
@@ -280,7 +284,7 @@ static inline void cmplog_routines_checked_pair(uintptr_t      k,
     }
   }
 
-  // CMPLOG_MAP_RTN_H may not be a power of two (e.g. 12 on 64-bit), so use %.
+  // CMPLOG_MAP_RTN_H may not be a power of two (e.g. 11 on 64-bit), so use %.
   size_t         slot = (size_t)hits % CMPLOG_MAP_RTN_H;
   CmpLogRoutine *entry = &libafl_cmplog_map_ptr->vals.routines[k][slot];
   MEMCPY(entry->v0, ptr1, len1);
@@ -291,6 +295,8 @@ static inline void cmplog_routines_checked_pair(uintptr_t      k,
   if (len2 < CMPLOG_RTN_LEN) {
     MEMSET(entry->v1 + len2, 0, CMPLOG_RTN_LEN - len2);
   }
+  entry->v0_len = (uint8_t)len1;
+  entry->v1_len = (uint8_t)len2;
   libafl_cmplog_enabled = true;
 }
 

@@ -19,7 +19,7 @@ use std::{
 };
 
 use hashbrown::{DefaultHashBuilder, HashTable};
-use libafl_bolts::{HasLen, ToSlice, rands::Rand};
+use libafl_bolts::{HasLen, rands::Rand};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeSeed, SeqAccess, Visitor},
@@ -34,7 +34,9 @@ use crate::{
     mutators::{
         MultiMutator, MutationResult, Mutator, Named, buffer_self_copy, mutations::buffer_copy,
     },
-    observers::cmp::{AflppCmpValuesMetadata, CmpValues, CmpValuesMetadata, CmplogBytes},
+    observers::cmp::{
+        AflppCmpValuesMetadata, CmpRowRef, CmpValuesMetadata, CmpValuesRef, CmplogBytes,
+    },
     stages::TaintMetadata,
     state::{HasCorpus, HasMaxSize, HasRand},
 };
@@ -790,7 +792,7 @@ where
         let Some(cmps_len) = state
             .metadata_map()
             .get::<CmpValuesMetadata>()
-            .and_then(|meta| NonZero::new(meta.list.len()))
+            .and_then(|meta| NonZero::new(meta.len()))
         else {
             return Ok(MutationResult::Skipped);
         };
@@ -800,32 +802,32 @@ where
 
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
         log::trace!("meta: {meta:x?}");
-        let cmp_values = &meta.list[idx];
+        let cmp_values = meta.get(idx).unwrap();
 
         let result = match cmp_values {
-            CmpValues::U8((v1, v2, v1_is_const)) => {
+            CmpValuesRef::U8((v1, v2, v1_is_const)) => {
                 if v1 == v2 {
                     MutationResult::Skipped
                 } else {
                     let bytes = input.mutator_bytes_mut();
-                    if *v1_is_const {
-                        if let Some(byte) = bytes[off..].iter_mut().find(|b| **b == *v2) {
-                            *byte = *v1;
+                    if v1_is_const {
+                        if let Some(byte) = bytes[off..].iter_mut().find(|b| **b == v2) {
+                            *byte = v1;
                             MutationResult::Mutated
                         } else {
                             MutationResult::Skipped
                         }
                     } else if let Some(byte) =
-                        bytes[off..].iter_mut().find(|b| **b == *v1 || **b == *v2)
+                        bytes[off..].iter_mut().find(|b| **b == v1 || **b == v2)
                     {
-                        *byte = if *byte == *v1 { *v2 } else { *v1 };
+                        *byte = if *byte == v1 { v2 } else { v1 };
                         MutationResult::Mutated
                     } else {
                         MutationResult::Skipped
                     }
                 }
             }
-            CmpValues::U16((v1, v2, v1_is_const)) => {
+            CmpValuesRef::U16((v1, v2, v1_is_const)) => {
                 if v1 == v2 {
                     MutationResult::Skipped
                 } else {
@@ -836,11 +838,11 @@ where
                         v2.to_ne_bytes(),
                         v1.swap_bytes().to_ne_bytes(),
                         v2.swap_bytes().to_ne_bytes(),
-                        *v1_is_const,
+                        v1_is_const,
                     )
                 }
             }
-            CmpValues::U32((v1, v2, v1_is_const)) => {
+            CmpValuesRef::U32((v1, v2, v1_is_const)) => {
                 if v1 == v2 {
                     MutationResult::Skipped
                 } else {
@@ -851,11 +853,11 @@ where
                         v2.to_ne_bytes(),
                         v1.swap_bytes().to_ne_bytes(),
                         v2.swap_bytes().to_ne_bytes(),
-                        *v1_is_const,
+                        v1_is_const,
                     )
                 }
             }
-            CmpValues::U64((v1, v2, v1_is_const)) => {
+            CmpValuesRef::U64((v1, v2, v1_is_const)) => {
                 if v1 == v2 {
                     MutationResult::Skipped
                 } else {
@@ -866,13 +868,26 @@ where
                         v2.to_ne_bytes(),
                         v1.swap_bytes().to_ne_bytes(),
                         v2.swap_bytes().to_ne_bytes(),
-                        *v1_is_const,
+                        v1_is_const,
                     )
                 }
             }
-            CmpValues::Bytes(v) => {
-                i2s_replace_bytes(input, max_size, off, v.0.to_slice(), v.1.to_slice())
+            CmpValuesRef::U128((v1, v2, v1_is_const)) => {
+                if v1 == v2 {
+                    MutationResult::Skipped
+                } else {
+                    i2s_replace_fixed(
+                        input.mutator_bytes_mut(),
+                        off,
+                        v1.to_ne_bytes(),
+                        v2.to_ne_bytes(),
+                        v1.swap_bytes().to_ne_bytes(),
+                        v2.swap_bytes().to_ne_bytes(),
+                        v1_is_const,
+                    )
+                }
             }
+            CmpValuesRef::Bytes((v0, v1)) => i2s_replace_bytes(input, max_size, off, v0, v1),
         };
 
         Ok(result)
@@ -972,7 +987,7 @@ where
         };
         log::trace!("meta: {meta:x?}");
 
-        let Some(cmps_len) = NonZero::new(meta.list.len()) else {
+        let Some(cmps_len) = NonZero::new(meta.len()) else {
             return Ok(MutationResult::Skipped);
         };
         let idx = state.rand_mut().below(cmps_len);
@@ -981,12 +996,12 @@ where
         let max_size = state.max_size();
 
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
-        let cmp_values = &meta.list[idx];
+        let cmp_values = meta.get(idx).unwrap();
 
         // TODO: do not use from_ne_bytes, it's for host not for target!! we should use a from_target_ne_bytes....
 
         let result = match cmp_values {
-            &CmpValues::U8((v0, v1, _)) => {
+            CmpValuesRef::U8((v0, v1, _)) => {
                 if v0 == v1 {
                     MutationResult::Skipped
                 } else {
@@ -999,7 +1014,7 @@ where
                     }
                 }
             }
-            &CmpValues::U16((v0, v1, _)) => {
+            CmpValuesRef::U16((v0, v1, _)) => {
                 if v0 == v1 {
                     MutationResult::Skipped
                 } else {
@@ -1018,7 +1033,7 @@ where
                     }
                 }
             }
-            &CmpValues::U32((v0, v1, _)) => {
+            CmpValuesRef::U32((v0, v1, _)) => {
                 if v0 == v1 {
                     MutationResult::Skipped
                 } else {
@@ -1038,7 +1053,7 @@ where
                     }
                 }
             }
-            &CmpValues::U64((v0, v1, _)) => {
+            CmpValuesRef::U64((v0, v1, _)) => {
                 if v0 == v1 {
                     MutationResult::Skipped
                 } else {
@@ -1059,9 +1074,29 @@ where
                     }
                 }
             }
-            CmpValues::Bytes(v) => {
-                i2s_replace_bytes(input, max_size, off, v.0.to_slice(), v.1.to_slice())
+            CmpValuesRef::U128((v0, v1, _)) => {
+                if v0 == v1 {
+                    MutationResult::Skipped
+                } else {
+                    let (v0_ne, v1_ne, v0_sw, v1_sw) = (
+                        v0.to_ne_bytes(),
+                        v1.to_ne_bytes(),
+                        v0.swap_bytes().to_ne_bytes(),
+                        v1.swap_bytes().to_ne_bytes(),
+                    );
+                    let cmp_size = random_slice_size::<{ size_of::<u128>() }, _>(state);
+                    let bytes = input.mutator_bytes_mut();
+                    match cmp_size {
+                        1 => i2s_binonly_replace::<16, 1>(bytes, off, v0_ne, v1_ne, v0_sw, v1_sw),
+                        2 => i2s_binonly_replace::<16, 2>(bytes, off, v0_ne, v1_ne, v0_sw, v1_sw),
+                        4 => i2s_binonly_replace::<16, 4>(bytes, off, v0_ne, v1_ne, v0_sw, v1_sw),
+                        8 => i2s_binonly_replace::<16, 8>(bytes, off, v0_ne, v1_ne, v0_sw, v1_sw),
+                        16 => i2s_binonly_replace::<16, 16>(bytes, off, v0_ne, v1_ne, v0_sw, v1_sw),
+                        _ => unreachable!(),
+                    }
+                }
             }
+            CmpValuesRef::Bytes((v0, v1)) => i2s_replace_bytes(input, max_size, off, v0, v1),
         };
 
         Ok(result)
@@ -1810,9 +1845,6 @@ where
             return Ok(vec![]);
         }
 
-        let orig_cmpvals = cmp_meta.orig_cmpvals();
-        let new_cmpvals = cmp_meta.new_cmpvals();
-        let headers = cmp_meta.headers();
         let input_len = input.mutator_bytes().len();
         let new_bytes = taint_meta.input_vec();
         let orig_bytes = input.mutator_bytes();
@@ -1825,7 +1857,6 @@ where
 
         let mut ret = max_count.map_or_else(Vec::new, Vec::with_capacity);
         let mut gathered_tokens = Tokens::new();
-        // println!("orig: {:#?} new: {:#?}", orig_cmpvals, new_cmpvals);
 
         // Compute when mutating it for the 1st time.
         let current_corpus_id = state.current_corpus_id()?.ok_or_else(|| Error::key_not_found("No corpus-id is currently being fuzzed, but called AflppRedQueen::multi_mutated()."))?;
@@ -1833,40 +1864,26 @@ where
             self.text_type = check_if_text(orig_bytes, orig_bytes.len());
             self.last_corpus_id = Some(current_corpus_id);
         }
-        // println!("approximate size: {cmp_len} x {input_len}");
-        'headers: for &(w_idx, header) in headers {
+
+        'headers: for (_w_idx, header, orig_row, new_row) in cmp_meta.iter_paired_rows() {
             if max_count.is_some_and(|m| ret.len() >= m) {
                 break;
             }
-            let (Some(orig_val), Some(new_val)) =
-                (orig_cmpvals.get(&w_idx), new_cmpvals.get(&w_idx))
-            else {
-                // so there's nothing interesting at cmp_idx, then just skip!
-                continue;
-            };
 
-            let logged = core::cmp::min(orig_val.len(), new_val.len());
             let hshape = (header.shape().value() + 1) as usize;
             let attribute = header.attribute().value();
 
-            for cmp_h_idx in 0..logged {
-                if max_count.is_some_and(|m| ret.len() >= m) {
-                    break 'headers;
-                }
-                let mut skip_opt = false;
-                for prev_idx in 0..cmp_h_idx {
-                    if new_val[prev_idx] == new_val[cmp_h_idx] {
-                        skip_opt = true;
-                        break;
-                    }
-                }
-                // Opt not in the paper
-                if skip_opt {
-                    continue;
-                }
-
-                match (&orig_val[cmp_h_idx], &new_val[cmp_h_idx]) {
-                    (CmpValues::U16(orig), CmpValues::U16(new)) => {
+            match (orig_row, new_row) {
+                (CmpRowRef::U16(orig_s), CmpRowRef::U16(new_s)) => {
+                    let logged = core::cmp::min(orig_s.len(), new_s.len());
+                    for cmp_h_idx in 0..logged {
+                        if max_count.is_some_and(|m| ret.len() >= m) {
+                            break 'headers;
+                        }
+                        if new_s[..cmp_h_idx].contains(&new_s[cmp_h_idx]) {
+                            continue;
+                        }
+                        let (orig, new) = (orig_s[cmp_h_idx], new_s[cmp_h_idx]);
                         let pair = IntCmpPair {
                             orig_v0: orig.0.into(),
                             orig_v1: orig.1.into(),
@@ -1881,7 +1898,17 @@ where
                         };
                         let _ = self.scan_int_cmp(&scan_ctx, &pair, &mut ret)?;
                     }
-                    (CmpValues::U32(orig), CmpValues::U32(new)) => {
+                }
+                (CmpRowRef::U32(orig_s), CmpRowRef::U32(new_s)) => {
+                    let logged = core::cmp::min(orig_s.len(), new_s.len());
+                    for cmp_h_idx in 0..logged {
+                        if max_count.is_some_and(|m| ret.len() >= m) {
+                            break 'headers;
+                        }
+                        if new_s[..cmp_h_idx].contains(&new_s[cmp_h_idx]) {
+                            continue;
+                        }
+                        let (orig, new) = (orig_s[cmp_h_idx], new_s[cmp_h_idx]);
                         let pair = IntCmpPair {
                             orig_v0: orig.0.into(),
                             orig_v1: orig.1.into(),
@@ -1905,7 +1932,17 @@ where
                             );
                         }
                     }
-                    (CmpValues::U64(orig), CmpValues::U64(new)) => {
+                }
+                (CmpRowRef::U64(orig_s), CmpRowRef::U64(new_s)) => {
+                    let logged = core::cmp::min(orig_s.len(), new_s.len());
+                    for cmp_h_idx in 0..logged {
+                        if max_count.is_some_and(|m| ret.len() >= m) {
+                            break 'headers;
+                        }
+                        if new_s[..cmp_h_idx].contains(&new_s[cmp_h_idx]) {
+                            continue;
+                        }
+                        let (orig, new) = (orig_s[cmp_h_idx], new_s[cmp_h_idx]);
                         let pair = IntCmpPair {
                             orig_v0: orig.0,
                             orig_v1: orig.1,
@@ -1929,13 +1966,18 @@ where
                             );
                         }
                     }
-                    (CmpValues::Bytes(orig), CmpValues::Bytes(new)) => {
-                        let (o0, o1, n0, n1) = (
-                            orig.0.to_slice(),
-                            orig.1.to_slice(),
-                            new.0.to_slice(),
-                            new.1.to_slice(),
-                        );
+                }
+                (CmpRowRef::Bytes(orig_b), CmpRowRef::Bytes(new_b)) => {
+                    let logged = core::cmp::min(orig_b.len(), new_b.len());
+                    for cmp_h_idx in 0..logged {
+                        if max_count.is_some_and(|m| ret.len() >= m) {
+                            break 'headers;
+                        }
+                        let (n0, n1) = new_b.get(cmp_h_idx).unwrap();
+                        if (0..cmp_h_idx).any(|prev| new_b.get(prev) == Some((n0, n1))) {
+                            continue;
+                        }
+                        let (o0, o1) = orig_b.get(cmp_h_idx).unwrap();
                         let mut rtn_found = false;
                         if o0 != o1 {
                             let max_size = Some(state.max_size());
@@ -1991,8 +2033,8 @@ where
                         }
 
                         let is_ascii_or_utf8 = self.text_type.is_ascii_or_utf8();
-                        let mut v0_len = orig.0.len();
-                        let mut v1_len = orig.1.len();
+                        let mut v0_len = o0.len();
+                        let mut v1_len = o1.len();
                         if v0_len > 0
                             && (is_ascii_or_utf8 || check_if_text(o0, v0_len).size() == v0_len)
                         {
@@ -2012,34 +2054,24 @@ where
                         }
 
                         if v0_len > 0
-                            && orig.0 == new.0
+                            && o0 == n0
                             && (!rtn_found || check_if_text(o0, v0_len).size() == v0_len)
                         {
                             Self::try_add_autotokens(&mut gathered_tokens, o0, v0_len);
                         }
 
                         if v1_len > 0
-                            && orig.1 == new.1
+                            && o1 == n1
                             && (!rtn_found || check_if_text(o1, v1_len).size() == v1_len)
                         {
                             Self::try_add_autotokens(&mut gathered_tokens, o1, v1_len);
                         }
                     }
-                    (CmpValues::U8(_), CmpValues::U8(_)) => {}
-                    (
-                        CmpValues::U8(_)
-                        | CmpValues::U16(_)
-                        | CmpValues::U32(_)
-                        | CmpValues::U64(_)
-                        | CmpValues::Bytes(_),
-                        _,
-                    ) => {
-                        log::debug!(
-                            "Skipping mismatched CmpValues variants: {:?} vs {:?}",
-                            orig_val[cmp_h_idx],
-                            new_val[cmp_h_idx]
-                        );
-                    }
+                }
+                (CmpRowRef::U8(_), CmpRowRef::U8(_)) | (CmpRowRef::U128(_), CmpRowRef::U128(_)) => {
+                }
+                (orig_r, new_r) => {
+                    log::debug!("Skipping mismatched CmpRowRef variants: {orig_r:?} vs {new_r:?}");
                 }
             }
         }
@@ -2135,12 +2167,17 @@ impl AflppRedQueen {
             }
         }
         tokens.add_token(tok);
-        // Operands are at most `CmplogBytes::MAX_LEN` bytes, so reverse on the stack.
-        let mut rev = [0u8; CmplogBytes::MAX_LEN];
-        let rev = &mut rev[..tok.len()];
-        rev.copy_from_slice(tok);
-        rev.reverse();
-        tokens.add_token(rev);
+        if tok.len() <= CmplogBytes::MAX_LEN {
+            let mut rev = [0u8; CmplogBytes::MAX_LEN];
+            let rev = &mut rev[..tok.len()];
+            rev.copy_from_slice(tok);
+            rev.reverse();
+            tokens.add_token(rev);
+        } else {
+            let mut rev = tok.to_vec();
+            rev.reverse();
+            tokens.insert(rev);
+        }
     }
 }
 #[derive(Default, Debug, Copy, Clone)]
@@ -2508,64 +2545,48 @@ token5="€"
         let u32_orig = u32::from_be_bytes(*b"ABCD");
         let u32_new = u32::from_be_bytes(*b"WXYZ");
         let u32_target = u32::from_be_bytes(*b"MAGC");
-        cmp_meta.headers.push((0, hdr(4)));
-        cmp_meta
-            .orig_cmpvals
-            .insert(0, vec![CmpValues::U32((u32_orig, u32_target, false))]);
-        cmp_meta
-            .new_cmpvals
-            .insert(0, vec![CmpValues::U32((u32_new, u32_target, false))]);
+        cmp_meta.insert_orig_values(0, hdr(4), &[CmpValues::U32((u32_orig, u32_target, false))]);
+        cmp_meta.insert_new_values(0, &[CmpValues::U32((u32_new, u32_target, false))]);
         // 1: U16 endian-swapped matching at offset 4 (bytes "BC"/"YZ", target=0xCAFE -> LE [0xFE, 0xCA])
         let u16_orig = u16::from_le_bytes(*b"BC");
         let u16_new = u16::from_le_bytes(*b"YZ");
         let u16_target = 0xCAFEu16;
-        cmp_meta.headers.push((1, hdr(2)));
-        cmp_meta
-            .orig_cmpvals
-            .insert(1, vec![CmpValues::U16((u16_orig, u16_target, false))]);
-        cmp_meta
-            .new_cmpvals
-            .insert(1, vec![CmpValues::U16((u16_new, u16_target, false))]);
+        cmp_meta.insert_orig_values(1, hdr(2), &[CmpValues::U16((u16_orig, u16_target, false))]);
+        cmp_meta.insert_new_values(1, &[CmpValues::U16((u16_new, u16_target, false))]);
         // 2: Bytes matching at offset 8 ("cdef" -> "KLMN")
-        cmp_meta.headers.push((2, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             2,
-            vec![CmpValues::Bytes((mk_bytes(b"cdef"), mk_bytes(b"KLMN")))],
+            hdr(4),
+            &[CmpValues::Bytes((mk_bytes(b"cdef"), mk_bytes(b"KLMN")))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             2,
-            vec![CmpValues::Bytes((mk_bytes(b"zuvw"), mk_bytes(b"KLMN")))],
+            &[CmpValues::Bytes((mk_bytes(b"zuvw"), mk_bytes(b"KLMN")))],
         );
         // 3: U8 (must be skipped even though tainted[12] == b'Z')
-        cmp_meta.headers.push((3, hdr(1)));
-        cmp_meta
-            .orig_cmpvals
-            .insert(3, vec![CmpValues::U8((b'D', b'Q', false))]);
-        cmp_meta
-            .new_cmpvals
-            .insert(3, vec![CmpValues::U8((b'Z', b'Q', false))]);
+        cmp_meta.insert_orig_values(3, hdr(1), &[CmpValues::U8((b'D', b'Q', false))]);
+        cmp_meta.insert_new_values(3, &[CmpValues::U8((b'Z', b'Q', false))]);
         // 4: Unchanged U32 ASCII constant (no mutation, gathered into Tokens)
         let const_tok = u32::from_ne_bytes(*b"TEST");
-        cmp_meta.headers.push((4, hdr(4)));
-        cmp_meta
-            .orig_cmpvals
-            .insert(4, vec![CmpValues::U32((const_tok, 0x1122_3344, false))]);
-        cmp_meta
-            .new_cmpvals
-            .insert(4, vec![CmpValues::U32((const_tok, 0x1122_3344, false))]);
+        cmp_meta.insert_orig_values(
+            4,
+            hdr(4),
+            &[CmpValues::U32((const_tok, 0x1122_3344, false))],
+        );
+        cmp_meta.insert_new_values(4, &[CmpValues::U32((const_tok, 0x1122_3344, false))]);
         // 5: U32 at 4..8 crossing the 0..6 taint boundary (verifies `taint_idx` resets per cmp)
-        cmp_meta.headers.push((5, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             5,
-            vec![CmpValues::U32((
+            hdr(4),
+            &[CmpValues::U32((
                 u32::from_be_bytes(*b"BCEF"),
                 u32::from_be_bytes(*b"NOPE"),
                 false,
             ))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             5,
-            vec![CmpValues::U32((
+            &[CmpValues::U32((
                 u32::from_be_bytes(*b"YZEF"),
                 u32::from_be_bytes(*b"NOPE"),
                 false,
@@ -2573,45 +2594,45 @@ token5="€"
         );
         // 6: Bytes 1-byte prefix match at offset 8 -> emits 1-byte mutation, does NOT suppress token
         let tok_one_byte = b"\x85\x86\x87\x88";
-        cmp_meta.headers.push((6, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             6,
-            vec![CmpValues::Bytes((
+            hdr(4),
+            &[CmpValues::Bytes((
                 mk_bytes(b"c\x90\x91\x92"),
                 mk_bytes(tok_one_byte),
             ))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             6,
-            vec![CmpValues::Bytes((
+            &[CmpValues::Bytes((
                 mk_bytes(b"z\x93\x94\x95"),
                 mk_bytes(tok_one_byte),
             ))],
         );
         // 7: Bytes 4-byte match at 16..20 with empty `repl` -> does NOT suppress token
         let tok_empty_repl = b"\x81\x82\x83\x84";
-        cmp_meta.headers.push((7, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             7,
-            vec![CmpValues::Bytes((mk_bytes(tok_empty_repl), mk_bytes(b"")))],
+            hdr(4),
+            &[CmpValues::Bytes((mk_bytes(tok_empty_repl), mk_bytes(b"")))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             7,
-            vec![CmpValues::Bytes((mk_bytes(tok_empty_repl), mk_bytes(b"")))],
+            &[CmpValues::Bytes((mk_bytes(tok_empty_repl), mk_bytes(b"")))],
         );
         // 8: Bytes 2-byte prefix match at offset 8 -> emits 2-byte mutation and suppresses token
         let tok_two_byte = b"\x89\x8a\x8b\x8c";
-        cmp_meta.headers.push((8, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             8,
-            vec![CmpValues::Bytes((
+            hdr(4),
+            &[CmpValues::Bytes((
                 mk_bytes(b"cd\x90\x91"),
                 mk_bytes(tok_two_byte),
             ))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             8,
-            vec![CmpValues::Bytes((
+            &[CmpValues::Bytes((
                 mk_bytes(b"zu\x93\x94"),
                 mk_bytes(tok_two_byte),
             ))],
@@ -2619,17 +2640,17 @@ token5="€"
 
         // 9: Bytes 4-byte match at 20..24 with 1-byte `repl` -> emits 1-byte mutation, does NOT suppress token
         let tok_one_byte_repl = b"\x96\x97\x98\x99";
-        cmp_meta.headers.push((9, hdr(4)));
-        cmp_meta.orig_cmpvals.insert(
+        cmp_meta.insert_orig_values(
             9,
-            vec![CmpValues::Bytes((
+            hdr(4),
+            &[CmpValues::Bytes((
                 mk_bytes(tok_one_byte_repl),
                 mk_bytes(b"\x9a"),
             ))],
         );
-        cmp_meta.new_cmpvals.insert(
+        cmp_meta.insert_new_values(
             9,
-            vec![CmpValues::Bytes((
+            &[CmpValues::Bytes((
                 mk_bytes(tok_one_byte_repl),
                 mk_bytes(b"\x9a"),
             ))],
@@ -2781,6 +2802,8 @@ token5="€"
 
     #[test]
     fn test_i2s_integer_noops_and_swapa() {
+        use alloc::vec::Vec;
+
         use libafl_bolts::rands::StdRand;
 
         use super::{
@@ -2863,6 +2886,11 @@ token5="€"
             CmpValues::U16((0x4141, 0x4141, false)),
             CmpValues::U32((0x4141_4141, 0x4141_4141, false)),
             CmpValues::U64((0x4141_4141_4141_4141, 0x4141_4141_4141_4141, false)),
+            CmpValues::U128((
+                0x4141_4141_4141_4141_4141_4141_4141_4141,
+                0x4141_4141_4141_4141_4141_4141_4141_4141,
+                false,
+            )),
         ];
         let mut state: StdState<
             InMemoryCorpus<BytesInput>,
@@ -2881,7 +2909,7 @@ token5="€"
         let mut binonly = I2SRandReplaceBinonly::new();
         for cmp in equal_cmps {
             let mut meta = CmpValuesMetadata::new();
-            meta.list.push(cmp);
+            meta.push(cmp);
             state.add_metadata(meta);
             let mut input = BytesInput::new(vec![0x41u8; 16]);
             assert_eq!(
@@ -2894,6 +2922,61 @@ token5="€"
             );
             assert_eq!(input.as_ref(), &[0x41u8; 16]);
         }
+
+        // `I2SRandReplace` and `I2SRandReplaceBinonly` mutate matching `CmpValuesRef::U128`.
+        let u128_v0: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let u128_v1: u128 = 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20;
+        let mut meta = CmpValuesMetadata::new();
+        meta.push_u128(u128_v0, u128_v1, false);
+        state.add_metadata(meta);
+        // Repeat the 16-byte pattern twice so any random start offset in `0..16` still hits a full
+        // 16-byte window; wait: `off` may be in `0..32`, so retry up to 32 draws with a 48-byte buf.
+        let mut i2s_mutated = false;
+        for _ in 0..64 {
+            let mut buf = Vec::with_capacity(48);
+            for _ in 0..3 {
+                buf.extend_from_slice(&u128_v0.to_ne_bytes());
+            }
+            let mut input = BytesInput::new(buf);
+            if i2s.mutate(&mut state, &mut input).unwrap() == MutationResult::Mutated {
+                assert!(
+                    input
+                        .as_ref()
+                        .windows(16)
+                        .any(|w| w == u128_v1.to_ne_bytes())
+                );
+                i2s_mutated = true;
+                break;
+            }
+        }
+        assert!(
+            i2s_mutated,
+            "I2SRandReplace should mutate CmpValuesRef::U128"
+        );
+
+        // `I2SRandReplaceBinonly` with zero upper bytes allows sub-width and full-width `U128`.
+        let bin_v0: u128 = 0x0000_0000_0000_0000_0000_0000_0000_00ab;
+        let bin_v1: u128 = 0x0000_0000_0000_0000_0000_0000_0000_00cd;
+        let mut meta = CmpValuesMetadata::new();
+        meta.push_u128(bin_v0, bin_v1, false);
+        state.add_metadata(meta);
+        let mut binonly_mutated = false;
+        for _ in 0..64 {
+            let mut buf = Vec::with_capacity(48);
+            for _ in 0..3 {
+                buf.extend_from_slice(&bin_v0.to_ne_bytes());
+            }
+            let mut input = BytesInput::new(buf);
+            if binonly.mutate(&mut state, &mut input).unwrap() == MutationResult::Mutated {
+                assert!(input.as_ref().contains(&0xcd));
+                binonly_mutated = true;
+                break;
+            }
+        }
+        assert!(
+            binonly_mutated,
+            "I2SRandReplaceBinonly should mutate CmpValuesRef::U128"
+        );
 
         // `i2s_binonly_replace` skips matches where `w == replacement[..CMP]`.
         let v0 = [0x02, 0x00, 0x00, 0x00];
@@ -2908,6 +2991,77 @@ token5="€"
             MutationResult::Skipped
         );
         assert_eq!(buf, [0x02, 0x00, 0x99, 0x88]);
+    }
+
+    #[test]
+    fn test_redqueen_u128_and_long_bytes_autotokens() {
+        use libafl_bolts::rands::StdRand;
+
+        use crate::{
+            HasMetadata,
+            corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+            inputs::BytesInput,
+            mutators::MultiMutator,
+            observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata},
+            stages::TaintMetadata,
+            state::{HasCorpus, StdState},
+        };
+
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        register_test_metadata();
+
+        let orig = BytesInput::new(b"unrelated_payload_for_long_bytes_test".to_vec());
+        let new_in = BytesInput::new(b"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX".to_vec());
+
+        let mut state: StdState<
+            InMemoryCorpus<BytesInput>,
+            BytesInput,
+            StdRand,
+            InMemoryCorpus<BytesInput>,
+        > = StdState::new(
+            StdRand::with_seed(1),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let cid = state.corpus_mut().add(Testcase::new(orig.clone())).unwrap();
+        state.set_corpus_id(cid).unwrap();
+
+        let hdr = |shape: u16| AflppCmpLogHeader::new_with_raw_value(1 | ((shape - 1) << 6));
+        let mut cmp_meta = AflppCmpValuesMetadata::new();
+        // U128 row must be skipped cleanly without panicking.
+        cmp_meta.push_orig_u128(0, hdr(16), [(1u128, 2u128)].into_iter());
+        cmp_meta.push_new_u128(0, [(3u128, 2u128)].into_iter());
+        // >32-byte routine operand (`40 > CmplogBytes::MAX_LEN`) must NOT panic in
+        // `try_add_autotokens` and must add both forward and reversed tokens.
+        let long_tok = b"0123456789abcdefghijklmnopqrstuvwxyzABCD";
+        assert!(long_tok.len() > crate::observers::cmp::CmplogBytes::MAX_LEN);
+        cmp_meta.push_orig_bytes(
+            1,
+            hdr(32),
+            [(b"diff_orig".as_slice(), long_tok.as_slice())].into_iter(),
+        );
+        cmp_meta.push_new_bytes(
+            1,
+            [(b"diff_new!".as_slice(), long_tok.as_slice())].into_iter(),
+        );
+
+        state.add_metadata(cmp_meta);
+        #[expect(clippy::single_range_in_vec_init)]
+        let taint = vec![0..orig.as_ref().len()];
+        state.add_metadata(TaintMetadata::new(new_in.into_inner(), taint));
+
+        let mut rq = AflppRedQueen::new();
+        let outputs = rq.multi_mutate(&mut state, &orig, None).unwrap();
+        assert_eq!(outputs, []);
+
+        let tokens = state.metadata_map().get::<Tokens>().unwrap();
+        let mut expected_rev = long_tok.to_vec();
+        expected_rev.reverse();
+        assert!(tokens.tokens().contains(&long_tok.to_vec()));
+        assert!(tokens.tokens().contains(&expected_rev));
     }
 
     #[test]
@@ -3114,14 +3268,9 @@ token5="€"
         let new_in = BytesInput::new(b"ZZZZZZZZ".to_vec());
         let mut cmp_meta = AflppCmpValuesMetadata::new();
         let hdr = AflppCmpLogHeader::new_with_raw_value(1 | ((4 - 1) << 6));
-        cmp_meta.headers.push((0, hdr));
         let target = u32::from_ne_bytes(*b"NOPE");
-        cmp_meta
-            .orig_cmpvals
-            .insert(0, vec![CmpValues::U32((0x1111_1111, target, false))]);
-        cmp_meta
-            .new_cmpvals
-            .insert(0, vec![CmpValues::U32((0x2222_2222, target, false))]);
+        cmp_meta.insert_orig_values(0, hdr, &[CmpValues::U32((0x1111_1111, target, false))]);
+        cmp_meta.insert_new_values(0, &[CmpValues::U32((0x2222_2222, target, false))]);
         let mut state: StdState<
             InMemoryCorpus<BytesInput>,
             BytesInput,
@@ -3160,16 +3309,11 @@ token5="€"
         // When `max_count` truncates the second (swapped) candidate of a palindromic U32 match,
         // the unchanged ASCII autotoken must not be suppressed.
         let mut trunc_meta = AflppCmpValuesMetadata::new();
-        trunc_meta.headers.push((0, hdr));
         let pal_orig = u32::from_be_bytes(*b"AAAA");
         let pal_new = u32::from_be_bytes(*b"ZZZZ");
         let pal_target = u32::from_be_bytes(*b"KEEP");
-        trunc_meta
-            .orig_cmpvals
-            .insert(0, vec![CmpValues::U32((pal_orig, pal_target, false))]);
-        trunc_meta
-            .new_cmpvals
-            .insert(0, vec![CmpValues::U32((pal_new, pal_target, false))]);
+        trunc_meta.insert_orig_values(0, hdr, &[CmpValues::U32((pal_orig, pal_target, false))]);
+        trunc_meta.insert_new_values(0, &[CmpValues::U32((pal_new, pal_target, false))]);
         state.add_metadata(trunc_meta);
         let outputs_trunc = rq.multi_mutate(&mut state, &orig, Some(1)).unwrap();
         assert_eq!(outputs_trunc.len(), 1);
@@ -3185,17 +3329,17 @@ token5="€"
         };
         let bytes_trunc_tok = b"\x8d\x8e\x8f\x90";
         let mut bytes_meta = AflppCmpValuesMetadata::new();
-        bytes_meta.headers.push((0, hdr));
-        bytes_meta.orig_cmpvals.insert(
+        bytes_meta.insert_orig_values(
             0,
-            vec![CmpValues::Bytes((
+            hdr,
+            &[CmpValues::Bytes((
                 mk_bytes(b"AAAA"),
                 mk_bytes(bytes_trunc_tok),
             ))],
         );
-        bytes_meta.new_cmpvals.insert(
+        bytes_meta.insert_new_values(
             0,
-            vec![CmpValues::Bytes((
+            &[CmpValues::Bytes((
                 mk_bytes(b"ZZZZ"),
                 mk_bytes(bytes_trunc_tok),
             ))],
@@ -3208,17 +3352,17 @@ token5="€"
 
         let bytes_fit_tok = b"\x91\x92\x93\x94";
         let mut bytes_fit_meta = AflppCmpValuesMetadata::new();
-        bytes_fit_meta.headers.push((0, hdr));
-        bytes_fit_meta.orig_cmpvals.insert(
+        bytes_fit_meta.insert_orig_values(
             0,
-            vec![CmpValues::Bytes((
+            hdr,
+            &[CmpValues::Bytes((
                 mk_bytes(b"AAAA"),
                 mk_bytes(bytes_fit_tok),
             ))],
         );
-        bytes_fit_meta.new_cmpvals.insert(
+        bytes_fit_meta.insert_new_values(
             0,
-            vec![CmpValues::Bytes((
+            &[CmpValues::Bytes((
                 mk_bytes(b"ZZZZ"),
                 mk_bytes(bytes_fit_tok),
             ))],
