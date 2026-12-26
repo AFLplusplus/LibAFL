@@ -2,10 +2,11 @@
 #![allow(clippy::std_instead_of_core)]
 
 use alloc::vec::Vec;
-use core::{cmp, marker::Sized};
-use std::io::{Cursor, Write, stdout};
+use core::{cmp, marker::Sized, ops::Range};
+#[cfg(feature = "nautilus_py")]
+use std::io::Cursor;
+use std::io::{Write, stdout};
 
-use hashbrown::HashSet;
 use libafl_bolts::rands::Rand;
 #[cfg(feature = "nautilus_py")]
 use pyo3::{
@@ -21,9 +22,16 @@ use super::{
     super::regex_mutator,
     context::Context,
     newtypes::{NTermId, NodeId, RuleId},
-    recursion_info::RecursionInfo,
+    recursion_info::{RecursionInfo, RecursionScratch},
     rule::{PlainRule, RegExpRule, Rule, RuleChild, RuleIdOrCustom},
 };
+
+/// Scratch stack entry for [`Tree::unparse_subtree_spans`].
+pub(crate) enum SpanStep<'dat> {
+    Term(&'dat [u8]),
+    EnterNode(NTermId),
+    ExitNode(usize),
+}
 
 /// A step in the unparsing process
 enum UnparseStep<'dat> {
@@ -38,6 +46,7 @@ enum UnparseStep<'dat> {
 struct Unparser<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> {
     tree: &'tree T,
     stack: Vec<UnparseStep<'data>>,
+    #[cfg(feature = "nautilus_py")]
     buffers: Vec<Cursor<Vec<u8>>>,
     w: W,
     i: usize,
@@ -49,12 +58,14 @@ impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 't
         let i = nid.to_i();
         let nt = tree.get_rule(NodeId::from(i), ctx).nonterm();
         let op = UnparseStep::<'data>::Nonterm(nt);
-        let stack = vec![op];
+        let mut stack = Vec::with_capacity(64.min(tree.size() - i));
+        stack.push(op);
         Self {
+            tree,
             stack,
+            #[cfg(feature = "nautilus_py")]
             buffers: vec![],
             w,
-            tree,
             i,
             ctx,
         }
@@ -73,12 +84,14 @@ impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 't
         true
     }
 
+    #[inline]
     fn write(&mut self, data: &[u8]) {
+        #[cfg(feature = "nautilus_py")]
         if let Some(buff) = self.buffers.last_mut() {
             buff.write_all(data).unwrap();
-        } else {
-            self.w.write_all(data).unwrap();
+            return;
         }
+        self.w.write_all(data).unwrap();
     }
 
     fn nonterm(&mut self, nt: NTermId) {
@@ -258,7 +271,7 @@ impl Tree {
     /// Create a new tree from a vector of rules
     #[must_use]
     pub fn from_rule_vec(rules: Vec<RuleIdOrCustom>, ctx: &Context) -> Self {
-        let sizes = vec![0; rules.len()];
+        let sizes = vec![1; rules.len()];
         let paren = vec![NodeId::from(0); rules.len()];
         let mut res = Tree {
             rules,
@@ -266,7 +279,9 @@ impl Tree {
             paren,
         };
         if !res.rules.is_empty() {
-            res.calc_subtree_sizes_and_parents(ctx);
+            let mut stack = Vec::new();
+            res.calc_parents_with_stack(ctx, &mut stack);
+            res.calc_sizes_initialized();
         }
         res
     }
@@ -305,43 +320,171 @@ impl Tree {
         }
     }
 
-    fn calc_subtree_sizes_and_parents(&mut self, ctx: &Context) {
-        self.calc_parents(ctx);
-        self.calc_sizes();
+    /// Unparse the subtree rooted at `root` (`root..root + self.sizes[root]`) into `out` in a
+    /// single pass and populate `spans[k]` with the exact byte range of node `root + k` inside
+    /// `out`, reusing `stack` across calls.
+    ///
+    /// Returns `false` if a Python script rule is encountered, leaving `out`, `spans`, and `stack`
+    /// cleared (caller should fall back to per-node unparsing).
+    pub(crate) fn unparse_subtree_spans<'ctx>(
+        &self,
+        root: NodeId,
+        ctx: &'ctx Context,
+        out: &mut Vec<u8>,
+        spans: &mut Vec<Range<usize>>,
+        stack: &mut Vec<SpanStep<'ctx>>,
+    ) -> bool {
+        out.clear();
+        spans.clear();
+        stack.clear();
+        assert_eq!(
+            self.sizes.len(),
+            self.rules.len(),
+            "tree sizes length must match rules length"
+        );
+        let root_idx = root.to_i();
+        let len = self.sizes[root_idx];
+        let end = root_idx
+            .checked_add(len)
+            .expect("tree subtree end overflowed");
+        assert!(
+            len > 0 && end <= self.rules.len(),
+            "tree subtree size must be non-zero and within tree bounds"
+        );
+        spans.resize(len, 0..0);
+        out.reserve(len.saturating_mul(4));
+        let mut step = SpanStep::EnterNode(self.get_rule(root, ctx).nonterm());
+        let mut i = root_idx;
+        loop {
+            match step {
+                SpanStep::Term(data) => out.extend_from_slice(data),
+                SpanStep::ExitNode(rel) => spans[rel].end = out.len(),
+                SpanStep::EnterNode(nt) => {
+                    let nid = i;
+                    let rel = nid - root_idx;
+                    i += 1;
+                    let rule = self.get_rule(NodeId::from(nid), ctx);
+                    assert_eq!(nt, rule.nonterm());
+                    spans[rel].start = out.len();
+                    match rule {
+                        Rule::Plain(r) if r.nonterms.is_empty() => {
+                            for child in &r.children {
+                                match child {
+                                    RuleChild::Term(data) => out.extend_from_slice(data),
+                                    RuleChild::NTerm(_) => {
+                                        unreachable!("PlainRule with empty nonterms contains NTerm")
+                                    }
+                                }
+                            }
+                            spans[rel].end = out.len();
+                        }
+                        Rule::Plain(r) => {
+                            stack.reserve(r.children.len() + 1);
+                            stack.push(SpanStep::ExitNode(rel));
+                            for child in r.children.iter().rev() {
+                                let op = match child {
+                                    RuleChild::Term(data) => SpanStep::Term(data),
+                                    RuleChild::NTerm(id) => SpanStep::EnterNode(*id),
+                                };
+                                stack.push(op);
+                            }
+                        }
+                        Rule::RegExp(_) => {
+                            out.extend_from_slice(self.get_custom_rule_data(NodeId::from(nid)));
+                            spans[rel].end = out.len();
+                        }
+                        #[cfg(feature = "nautilus_py")]
+                        Rule::Script(_) => {
+                            out.clear();
+                            spans.clear();
+                            stack.clear();
+                            return false;
+                        }
+                    }
+                }
+            }
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            step = next;
+        }
+        assert_eq!(i, end, "tree subtree size does not match actual subtree");
+        true
     }
 
-    fn calc_parents(&mut self, ctx: &Context) {
-        if self.size() == 0 {
+    /// Splice `repl` into `self.rules[range]` and recompute `sizes`/`paren` reusing `parent_stack`.
+    ///
+    /// Truncates `self` to a consistent empty tree if recalculation panics.
+    pub(crate) fn splice_rules_and_recalc_with_scratch<I>(
+        &mut self,
+        range: Range<usize>,
+        repl: I,
+        parent_stack: &mut Vec<(NTermId, NodeId)>,
+        ctx: &Context,
+    ) where
+        I: IntoIterator<Item = RuleIdOrCustom>,
+    {
+        struct TruncateOnPanic<'a> {
+            tree: &'a mut Tree,
+            done: bool,
+        }
+        impl Drop for TruncateOnPanic<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.tree.truncate();
+                }
+            }
+        }
+
+        let mut guard = TruncateOnPanic {
+            tree: self,
+            done: false,
+        };
+        guard.tree.rules.splice(range, repl);
+        let len = guard.tree.rules.len();
+        guard.tree.sizes.clear();
+        guard.tree.sizes.resize(len, 1);
+        guard.tree.paren.resize(len, NodeId::from(0));
+        if len != 0 {
+            guard.tree.calc_parents_with_stack(ctx, parent_stack);
+            guard.tree.calc_sizes_initialized();
+        }
+        guard.done = true;
+    }
+
+    fn calc_parents_with_stack(&mut self, ctx: &Context, stack: &mut Vec<(NTermId, NodeId)>) {
+        let len = self.rules.len();
+        if len == 0 {
             return;
         }
-        let mut stack: Vec<(NTermId, NodeId)> = Vec::new();
-        stack.push((
-            self.get_rule(NodeId::from(0), ctx).nonterm(),
-            NodeId::from(0),
-        ));
-        for i in 0..self.size() {
-            let node_id = NodeId::from(i);
-            let nonterm = self.get_rule(node_id, ctx).nonterm();
+        stack.clear();
+        stack.reserve(64.min(len));
+        let rules = &self.rules[..len];
+        let paren = &mut self.paren[..len];
+        stack.push((ctx.get_rule(rules[0].id()).nonterm(), NodeId::from(0)));
+        for (i, rule_or_custom) in rules.iter().enumerate() {
+            let rule = ctx.get_rule(rule_or_custom.id());
+            let nonterm = rule.nonterm();
 
             // This should never panic!
             let (nterm_id, node) = stack.pop().expect("Not a valid tree for unparsing!");
             if nterm_id == nonterm {
-                self.paren[i] = node;
+                paren[i] = node;
             } else {
                 panic!("Not a valid tree for unparsing!");
             }
-            let rule = self.get_rule(node_id, ctx);
+            let node_id = NodeId::from(i);
             for nonterm in rule.nonterms().iter().rev() {
                 stack.push((*nonterm, node_id));
             }
         }
     }
 
-    fn calc_sizes(&mut self) {
-        //Initiate with 1
-        self.sizes.fill(1);
-        for i in (1..self.size()).rev() {
-            self.sizes[self.paren[i].to_i()] += self.sizes[i];
+    fn calc_sizes_initialized(&mut self) {
+        let len = self.rules.len();
+        let (paren, sizes) = (&self.paren[..len], &mut self.sizes[..len]);
+        for i in (1..len).rev() {
+            sizes[paren[i].to_i()] += sizes[i];
         }
     }
 
@@ -412,18 +555,17 @@ impl Tree {
     /// Calculate recursions in the tree
     #[must_use]
     pub fn calc_recursions(&self, ctx: &Context) -> Option<Vec<RecursionInfo>> {
-        let mut ret = Vec::new();
-        let mut done_nterms = HashSet::new();
-        for rule in &self.rules {
-            let nterm = ctx.get_nt(rule);
-            if !done_nterms.contains(&nterm) {
-                if let Some(rec_info) = RecursionInfo::new(self, nterm, ctx) {
-                    ret.push(rec_info);
-                }
-                done_nterms.insert(nterm);
-            }
-        }
-        if ret.is_empty() { None } else { Some(ret) }
+        RecursionInfo::find_all(self, ctx)
+    }
+
+    /// Calculate recursions in the tree, reusing caller-provided scratch buffers.
+    #[must_use]
+    pub(crate) fn calc_recursions_with_scratch(
+        &self,
+        ctx: &Context,
+        scratch: &mut RecursionScratch,
+    ) -> Option<Vec<RecursionInfo>> {
+        RecursionInfo::find_all_with_scratch(self, ctx, scratch)
     }
 
     #[expect(dead_code)]
@@ -496,7 +638,7 @@ impl TreeLike for TreeMutation<'_> {
     }
 
     fn to_tree(&self, ctx: &Context) -> Tree {
-        let mut vec = vec![];
+        let mut vec = Vec::with_capacity(self.size());
         vec.extend_from_slice(self.prefix);
         vec.extend_from_slice(self.repl);
         vec.extend_from_slice(self.postfix);
@@ -552,7 +694,8 @@ mod tests {
             tree.generate_from_nt(&mut rand, ctx.nt_id("C"), 50, &ctx);
             calc_subtree_sizes_and_parents_rec_test(&mut tree, NodeId::from(0), &ctx);
             let vec1 = tree.sizes.clone();
-            tree.calc_sizes();
+            tree.sizes.fill(1);
+            tree.calc_sizes_initialized();
             let vec2 = tree.sizes.clone();
             assert_eq!(vec1, vec2);
         }
@@ -572,12 +715,13 @@ mod tests {
         let _ = ctx.add_rule("A", b"a32");
         ctx.initialize(50);
         let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        let mut stack = Vec::new();
         for _ in 0..100 {
             tree.truncate();
             tree.generate_from_nt(&mut rand, ctx.nt_id("C"), 50, &ctx);
             calc_subtree_sizes_and_parents_rec_test(&mut tree, NodeId::from(0), &ctx);
             let vec1 = tree.paren.clone();
-            tree.calc_parents(&ctx);
+            tree.calc_parents_with_stack(&ctx, &mut stack);
             let vec2 = tree.paren.clone();
             assert_eq!(vec1, vec2);
         }
@@ -638,5 +782,288 @@ mod tests {
             }
         }
         assert!(some_recursions);
+    }
+
+    type RecursionGroup = (usize, Vec<(usize, usize, usize)>);
+
+    fn collect_recursion_groups(
+        infos: Vec<RecursionInfo>,
+        tree: &Tree,
+        ctx: &Context,
+    ) -> Vec<RecursionGroup> {
+        let mut groups: Vec<RecursionGroup> = infos
+            .into_iter()
+            .map(|info| {
+                let count = info.get_number_of_recursions();
+                assert!(count > 0);
+                let depths = info.depths();
+                assert_eq!(depths.len(), count);
+                let first_nt = tree
+                    .get_rule(info.get_recursion_pair_by_offset(0).0, ctx)
+                    .nonterm();
+                let entries = (0..count)
+                    .map(|off| {
+                        let (p, n) = info.get_recursion_pair_by_offset(off);
+                        assert_eq!(tree.get_rule(p, ctx).nonterm(), first_nt);
+                        assert_eq!(tree.get_rule(n, ctx).nonterm(), first_nt);
+                        (p.to_i(), n.to_i(), depths[off])
+                    })
+                    .collect();
+                (first_nt.to_i(), entries)
+            })
+            .collect();
+        groups.sort_unstable_by_key(|&(nt, _)| nt);
+        groups
+    }
+
+    #[test]
+    fn calc_recursions_matches_per_nt() {
+        let mut rand = StdRand::with_seed(0x5EED);
+        let mut ctx = Context::new();
+        ctx.add_rule("S", b"({S}+{E})");
+        ctx.add_rule("S", b"[{E}]");
+        ctx.add_rule("E", b"{E},{A}");
+        ctx.add_rule("E", b"{A}");
+        ctx.add_rule("A", b"a({A})");
+        ctx.add_rule("A", b"x");
+        ctx.initialize(25);
+        let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        let mut scratch = RecursionScratch::new();
+        let mut saw_multi_nt = false;
+        for _ in 0..50 {
+            tree.truncate();
+            tree.generate_from_nt(&mut rand, ctx.nt_id("S"), 25, &ctx);
+            let fast_groups = collect_recursion_groups(
+                tree.calc_recursions(&ctx).unwrap_or_default(),
+                &tree,
+                &ctx,
+            );
+            let scratch_groups = collect_recursion_groups(
+                tree.calc_recursions_with_scratch(&ctx, &mut scratch)
+                    .unwrap_or_default(),
+                &tree,
+                &ctx,
+            );
+            assert!(scratch.is_clean());
+            let ref_infos = (0..ctx.num_nts())
+                .filter_map(|i| RecursionInfo::new(&tree, NTermId::from(i), &ctx))
+                .collect();
+            let ref_groups = collect_recursion_groups(ref_infos, &tree, &ctx);
+            assert_eq!(fast_groups, ref_groups);
+            assert_eq!(scratch_groups, ref_groups);
+            saw_multi_nt |= ref_groups.len() >= 2;
+        }
+        assert!(saw_multi_nt);
+    }
+
+    #[test]
+    fn calc_recursions_large_grammar_small_tree() {
+        let mut ctx = Context::new();
+        let s_e = ctx.add_rule("S", b"({E})");
+        let s_pair = ctx.add_rule("S", b"{E}{E}");
+        let s_leaf = ctx.add_term_rule("S", b"s");
+        let e_e = ctx.add_rule("E", b"[{E}]");
+        let e_s = ctx.add_rule("E", b"<{S}>");
+        let e_leaf = ctx.add_term_rule("E", b"e");
+        for i in 0..1000 {
+            ctx.add_term_rule(&format!("U{i}"), b"u");
+        }
+        ctx.initialize(15);
+
+        let mut scratch = RecursionScratch::new();
+        let tree = Tree::from_rule_vec(
+            vec![
+                RuleIdOrCustom::Rule(s_e),
+                RuleIdOrCustom::Rule(e_e),
+                RuleIdOrCustom::Rule(e_s),
+                RuleIdOrCustom::Rule(s_leaf),
+            ],
+            &ctx,
+        );
+        // Ensure standalone `calc_recursions` takes the sparse HashMap path.
+        assert!(tree.size() * 4 < ctx.num_nts());
+
+        let sparse_groups = collect_recursion_groups(
+            tree.calc_recursions(&ctx).expect("has recursions"),
+            &tree,
+            &ctx,
+        );
+        let scratch_groups = collect_recursion_groups(
+            tree.calc_recursions_with_scratch(&ctx, &mut scratch)
+                .expect("has recursions"),
+            &tree,
+            &ctx,
+        );
+        assert!(scratch.is_clean());
+        assert_eq!(scratch.latest_len(), ctx.num_nts());
+
+        let ref_infos = [ctx.nt_id("S"), ctx.nt_id("E")]
+            .into_iter()
+            .filter_map(|nt| RecursionInfo::new(&tree, nt, &ctx))
+            .collect();
+        let ref_groups = collect_recursion_groups(ref_infos, &tree, &ctx);
+        assert_eq!(ref_groups.len(), 2);
+        assert_eq!(sparse_groups, ref_groups);
+        assert_eq!(scratch_groups, ref_groups);
+
+        // Sibling `E` subtrees must pop and remove the first `E` (no spurious recursion).
+        let siblings = Tree::from_rule_vec(
+            vec![
+                RuleIdOrCustom::Rule(s_pair),
+                RuleIdOrCustom::Rule(e_e),
+                RuleIdOrCustom::Rule(e_leaf),
+                RuleIdOrCustom::Rule(e_leaf),
+            ],
+            &ctx,
+        );
+        let sib_groups = collect_recursion_groups(
+            siblings.calc_recursions(&ctx).expect("has one E recursion"),
+            &siblings,
+            &ctx,
+        );
+        assert_eq!(sib_groups, vec![(ctx.nt_id("E").to_i(), vec![(1, 2, 2)])]);
+
+        // Non-recursive tree after a recursive tree must return None without stale scratch state.
+        let flat = Tree::from_rule_vec(vec![RuleIdOrCustom::Rule(s_leaf)], &ctx);
+        assert!(flat.calc_recursions(&ctx).is_none());
+        assert!(
+            flat.calc_recursions_with_scratch(&ctx, &mut scratch)
+                .is_none()
+        );
+        assert!(scratch.is_clean());
+    }
+
+    #[test]
+    #[should_panic(expected = "tree subtree size exceeds tree length")]
+    fn calc_recursions_rejects_overflowing_subtree_size() {
+        let mut ctx = Context::new();
+        let s_rec = ctx.add_rule("S", b"({S})");
+        let s_leaf = ctx.add_term_rule("S", b"x");
+        let mut tree = Tree::from_rule_vec(
+            vec![RuleIdOrCustom::Rule(s_rec), RuleIdOrCustom::Rule(s_leaf)],
+            &ctx,
+        );
+        tree.sizes[1] = usize::MAX;
+        let _ = tree.calc_recursions(&ctx);
+    }
+
+    #[test]
+    fn unparse_subtree_spans_matches_per_node_unparse() {
+        let mut rand = StdRand::with_seed(0x00C0_FFEE);
+        let mut ctx = Context::new();
+        ctx.add_rule("S", b"({S}+{E})");
+        ctx.add_rule("S", b"[{E}]");
+        ctx.add_rule("E", b"{E},{A}");
+        ctx.add_rule("E", b"{A}");
+        ctx.add_rule("A", b"a({A})");
+        ctx.add_rule("A", b"x");
+        ctx.initialize(25);
+        let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        let mut out = Vec::new();
+        let mut spans = Vec::new();
+        let mut stack = Vec::new();
+        for _ in 0..20 {
+            tree.truncate();
+            tree.generate_from_nt(&mut rand, ctx.nt_id("S"), 25, &ctx);
+            for root in 0..tree.size() {
+                assert!(tree.unparse_subtree_spans(
+                    NodeId::from(root),
+                    &ctx,
+                    &mut out,
+                    &mut spans,
+                    &mut stack,
+                ));
+                assert!(stack.is_empty());
+                assert_eq!(spans.len(), tree.sizes[root]);
+                for (offset, span) in spans.iter().enumerate() {
+                    assert_eq!(
+                        &out[span.clone()],
+                        tree.unparse_node_to_vec(NodeId::from(root + offset), &ctx)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unparse_subtree_spans_terminal_and_regexp() {
+        let mut ctx = Context::new();
+        ctx.add_rule("S", b"[{R}]");
+        ctx.add_regex("R", "[a-z]+");
+        let lit = ctx.add_term_rule("T", b"hello");
+        let empty_lit = ctx.add_term_rule("T", b"");
+        ctx.initialize(10);
+
+        let mut out = Vec::new();
+        let mut spans = Vec::new();
+        let mut stack = Vec::new();
+
+        // Terminal plain rules take the fast path without allocating on `stack`.
+        let leaf = Tree::from_rule_vec(vec![RuleIdOrCustom::Rule(lit)], &ctx);
+        assert!(leaf.unparse_subtree_spans(
+            NodeId::from(0),
+            &ctx,
+            &mut out,
+            &mut spans,
+            &mut stack,
+        ));
+        assert_eq!(out, b"hello");
+        assert_eq!(spans, core::slice::from_ref(&(0..5)));
+        assert_eq!(stack.capacity(), 0);
+
+        let mut rand = StdRand::with_seed(42);
+        let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        tree.generate_from_nt(&mut rand, ctx.nt_id("S"), 10, &ctx);
+        assert!(tree.unparse_subtree_spans(
+            NodeId::from(0),
+            &ctx,
+            &mut out,
+            &mut spans,
+            &mut stack,
+        ));
+        assert_ne!(out, b"");
+        assert!(stack.is_empty());
+        assert_eq!(spans.len(), tree.size());
+        for (i, span) in spans.iter().enumerate() {
+            assert_eq!(
+                &out[span.clone()],
+                tree.unparse_node_to_vec(NodeId::from(i), &ctx)
+            );
+        }
+
+        // Reusing non-empty buffers on an empty terminal clears prior output and spans.
+        let empty_leaf = Tree::from_rule_vec(vec![RuleIdOrCustom::Rule(empty_lit)], &ctx);
+        assert!(empty_leaf.unparse_subtree_spans(
+            NodeId::from(0),
+            &ctx,
+            &mut out,
+            &mut spans,
+            &mut stack,
+        ));
+        assert_eq!(out, b"");
+        assert_eq!(spans, core::slice::from_ref(&(0..0)));
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "tree subtree size does not match actual subtree")]
+    fn unparse_subtree_spans_rejects_oversized_subtree() {
+        let mut ctx = Context::new();
+        let pair = ctx.add_rule("S", b"{A}{A}");
+        let leaf = ctx.add_term_rule("A", b"x");
+        let mut tree = Tree::from_rule_vec(
+            vec![
+                RuleIdOrCustom::Rule(pair),
+                RuleIdOrCustom::Rule(leaf),
+                RuleIdOrCustom::Rule(leaf),
+            ],
+            &ctx,
+        );
+        // Still <= tree.rules.len(), but strictly larger than node 1's actual 1-node subtree.
+        tree.sizes[1] = 2;
+        let mut out = Vec::new();
+        let mut spans = Vec::new();
+        let mut stack = Vec::new();
+        let _ = tree.unparse_subtree_spans(NodeId::from(1), &ctx, &mut out, &mut spans, &mut stack);
     }
 }

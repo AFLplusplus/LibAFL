@@ -73,7 +73,7 @@ impl RuleChild {
 }
 
 /// A rule ID or a custom rule (e.g. regex generated)
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum RuleIdOrCustom {
     /// A standard rule ID
     Rule(RuleId),
@@ -371,17 +371,9 @@ impl Rule {
         //perform is to push another node to the end of the tree_vec
 
         for (i, nt) in self.nonterms().iter().enumerate() {
-            //sample how much len this child can use up (e.g. how big can
-            //let cur_child_max_len = Rule::get_random_len(remaining_nts, remaining_len) + ctx.get_min_len_for_nt(*nt);
-            let mut cur_child_max_len;
-            let mut new_nterms = Vec::new();
-            new_nterms.extend_from_slice(&self.nonterms()[i..]);
-            if new_nterms.is_empty() {
-                cur_child_max_len = remaining_len;
-            } else {
-                cur_child_max_len = Context::get_random_len(rand, remaining_len, &new_nterms);
-            }
-            cur_child_max_len += ctx.get_min_len_for_nt(*nt);
+            let min_len = ctx.get_min_len_for_nt(*nt);
+            let cur_child_max_len =
+                Context::get_random_len(rand, remaining_len, &self.nonterms()[i..]) + min_len;
 
             //get a rule that can be used with the remaining length
             let rid = ctx.get_random_rule_for_nt(rand, *nt, cur_child_max_len);
@@ -409,17 +401,12 @@ impl Rule {
             tree.sizes[offset] = consumed_len;
             tree.paren[offset] = paren;
 
-            //println!("{}: min_needed_len: {}, Min-len: {} Consumed len: {} cur_child_max_len: {} remaining len: {}, total_size: {}, len: {}", ctx.nt_id_to_s(nt.clone()), minimal_needed_len, ctx.get_min_len_for_nt(*nt), consumed_len, cur_child_max_len, remaining_len, total_size, len);
             assert!(consumed_len <= cur_child_max_len);
-
-            //println!("Rule: {}, min_len: {}", ctx.nt_id_to_s(nt.clone()), ctx.get_min_len_for_nt(*nt));
-            assert!(consumed_len >= ctx.get_min_len_for_nt(*nt));
+            assert!(consumed_len >= min_len);
 
             //we can use the len that where not consumed by this iteration during the next iterations,
             //therefore it will be redistributed evenly amongst the other
-
-            remaining_len += ctx.get_min_len_for_nt(*nt);
-
+            remaining_len += min_len;
             remaining_len -= consumed_len;
             //add the consumed len to the total_len
             total_size += consumed_len;
