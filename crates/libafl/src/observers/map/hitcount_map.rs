@@ -157,6 +157,11 @@ where
     fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
         self.base.as_slice_if_contiguous()
     }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
+    }
 }
 
 impl<M, const N: usize> ConstLenMapObserver<N> for HitcountsMapObserver<M>
@@ -386,6 +391,11 @@ where
     fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
         self.base.as_slice_if_contiguous()
     }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
+    }
 }
 
 impl<M> Truncate for HitcountsIterableMapObserver<M>
@@ -447,7 +457,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNT_CLASS_LOOKUP, classify_counts};
+    use alloc::{vec, vec::Vec};
+
+    use super::{
+        COUNT_CLASS_LOOKUP, HitcountsIterableMapObserver, HitcountsMapObserver, classify_counts,
+    };
+    use crate::{
+        executors::ExitKind,
+        observers::{MapObserver, MultiMapObserver, Observer, StdMapObserver},
+    };
 
     #[test]
     fn test_classify_counts_unaligned_and_odd_lengths() {
@@ -473,5 +491,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_hitcounts_forwarding_and_iterable_post_exec() {
+        let hc = HitcountsMapObserver::new(StdMapObserver::owned("s", vec![0u8, 1, 2, 3, 255]));
+        assert_eq!(hc.as_slice_if_contiguous(), Some(&[0u8, 1, 2, 3, 255][..]));
+        let mut buf = Vec::with_capacity(16);
+        let ptr = buf.as_ptr();
+        hc.copy_into_vec(&mut buf);
+        assert_eq!((&buf[..], buf.as_ptr()), (&[0u8, 1, 2, 3, 255][..], ptr));
+
+        let maps = vec![vec![0u8, 1, 2], vec![3, 4, 127, 255]];
+        let mut hc_iter = HitcountsIterableMapObserver::new(MultiMapObserver::owned("m", maps));
+        assert_eq!(hc_iter.as_slice_if_contiguous(), None);
+        hc_iter.post_exec(&mut (), &(), &ExitKind::Ok).unwrap();
+        hc_iter.copy_into_vec(&mut buf);
+        assert_eq!(buf, [0, 1, 2, 4, 8, 64, 128]);
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }

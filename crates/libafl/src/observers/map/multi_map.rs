@@ -132,10 +132,16 @@ where
 
     fn to_vec(&self) -> Vec<Self::Entry> {
         let mut res = Vec::with_capacity(self.usable_count());
-        for map in &self.maps {
-            res.extend_from_slice(map);
-        }
+        self.copy_into_vec(&mut res);
         res
+    }
+
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        out.clear();
+        out.reserve(self.usable_count());
+        for map in &self.maps {
+            out.extend_from_slice(map);
+        }
     }
 
     #[inline]
@@ -262,3 +268,37 @@ where
 }
 
 impl<OTA, OTB, I, S, T> DifferentialObserver<OTA, OTB, I, S> for MultiMapObserver<'_, T, true> {}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+    use core::cell::RefCell;
+
+    use libafl_bolts::ownedref::OwnedRef;
+
+    use super::MultiMapObserver;
+    use crate::observers::{MapObserver, RefCellValueObserver};
+
+    #[test]
+    fn test_multi_map_and_refcell_copy_into_vec() {
+        let empty = MultiMapObserver::<u8, false>::owned("e", vec![]);
+        let single = MultiMapObserver::owned("s", vec![vec![1u8, 0, 3]]);
+        let multi = MultiMapObserver::owned("m", vec![vec![10u8, 20], vec![], vec![0, 30]]);
+        assert_eq!(empty.as_slice_if_contiguous(), Some(&[][..]));
+        assert_eq!(single.as_slice_if_contiguous(), Some(&[1u8, 0, 3][..]));
+        assert_eq!(multi.as_slice_if_contiguous(), None);
+        assert_eq!((empty.count_bytes(), single.count_bytes()), (0, 2));
+        assert_eq!(multi.count_bytes(), 3);
+
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&[0xffu8; 16]);
+        let ptr = buf.as_ptr();
+        multi.copy_into_vec(&mut buf);
+        assert_eq!(buf, [10, 20, 0, 30]);
+        let cell = RefCell::new(vec![7u8, 0, 8]);
+        let rc = RefCellValueObserver::new("rc", OwnedRef::Ref(&cell));
+        assert_eq!((rc.as_slice_if_contiguous(), rc.count_bytes()), (None, 2));
+        rc.copy_into_vec(&mut buf);
+        assert_eq!((buf.as_slice(), buf.as_ptr()), (&[7u8, 0, 8][..], ptr));
+    }
+}

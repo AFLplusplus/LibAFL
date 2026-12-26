@@ -276,15 +276,10 @@ mod observers {
                 return 0;
             }
             let initial = self.initial();
-            let mut res = 0;
-            for map in unsafe { &*counters_maps_ptr() } {
-                for x in &**map {
-                    if *x != initial {
-                        res += 1;
-                    }
-                }
-            }
-            res
+            unsafe { &*counters_maps_ptr() }
+                .iter()
+                .map(|map| libafl_bolts::simd::count_non_initial(map, initial))
+                .sum()
         }
 
         fn reset_map(&mut self) -> Result<(), Error> {
@@ -305,21 +300,27 @@ mod observers {
         }
 
         fn to_vec(&self) -> Vec<Self::Entry> {
+            let mut res = Vec::with_capacity(self.usable_count());
+            self.copy_into_vec(&mut res);
+            res
+        }
+
+        fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+            out.clear();
             if !self.active {
-                return Vec::new();
+                return;
             }
             let cnt = self.usable_count();
-            let mut res = Vec::with_capacity(cnt);
+            out.reserve(cnt);
             for map in unsafe { &*counters_maps_ptr() } {
-                let rem = cnt - res.len();
+                let rem = cnt - out.len();
                 if rem == 0 {
                     break;
                 }
                 let take = map.len().min(rem);
-                res.extend_from_slice(&map[..take]);
+                out.extend_from_slice(&map[..take]);
             }
-            debug_assert_eq!(res.len(), cnt);
-            res
+            debug_assert_eq!(out.len(), cnt);
         }
 
         /// Get the number of set entries with the specified indexes
@@ -516,6 +517,13 @@ mod observers {
             // A later-appended map (e.g. DSO load) must not exceed the `usable_count()` snapshot.
             let guard3 = unsafe { CountersRangeGuard::register(start3, start3.add(len3)) };
             assert_eq!(obs.to_vec(), expected);
+
+            let mut buf = Vec::with_capacity(expected.len() + 16);
+            let ptr = buf.as_ptr();
+            obs.copy_into_vec(&mut buf);
+            assert_eq!((buf.as_slice(), buf.as_ptr()), (expected.as_slice(), ptr));
+            inactive.copy_into_vec(&mut buf);
+            assert_eq!((buf.as_slice(), buf.as_ptr()), (&[][..], ptr));
 
             obs.reset_map().unwrap();
             assert_eq!(obs.to_vec(), vec![0u8; expected.len()]);

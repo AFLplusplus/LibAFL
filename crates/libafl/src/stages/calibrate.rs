@@ -247,6 +247,7 @@ where
         } else {
             Vec::new()
         };
+        let mut cur_owned: Vec<O::Entry> = Vec::new();
         let mut unstable_entries: Vec<usize> = vec![];
         // Run CAL_STAGE_START - 1 times, increase by 2 for every time a new
         // run is found to be unstable or to crash with CAL_STAGE_MAX total runs.
@@ -268,11 +269,10 @@ where
                     .named_metadata_map_mut()
                     .get_mut::<MapFeedbackMetadata<O::Entry>>(&self.map_name)
                     .unwrap();
-                let cur_owned;
                 let cur_slice = if let Some(slice) = map.as_slice_if_contiguous() {
                     slice
                 } else {
-                    cur_owned = map.to_vec();
+                    map.copy_into_vec(&mut cur_owned);
                     &cur_owned
                 };
                 record_unstable_entries_chunked(

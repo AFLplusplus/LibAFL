@@ -338,6 +338,14 @@ where
 
     /// Panics if the contained value is already mutably borrowed (calls
     /// [`RefCell::borrow`]).
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        let arr = self.get_ref();
+        out.clear();
+        out.extend_from_slice(&arr);
+    }
+
+    /// Panics if the contained value is already mutably borrowed (calls
+    /// [`RefCell::borrow`]).
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         let default = Self::Entry::default();
         let mut count = 0;
