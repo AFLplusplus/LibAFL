@@ -127,6 +127,63 @@ where
     Ok((exit_kind, duration, has_errors))
 }
 
+#[inline]
+fn record_unstable_entries<T>(
+    first: &[T],
+    cur: &[T],
+    history: &mut [T],
+    base: usize,
+    num_covered: &mut usize,
+    unstable_entries: &mut Vec<usize>,
+) where
+    T: Bounded + Default + PartialEq,
+{
+    for (j, ((f, c), h)) in first.iter().zip(cur).zip(history.iter_mut()).enumerate() {
+        if *f != *c && *h != T::max_value() {
+            // If we just hit a history map entry that was not covered before, but is now flagged as flaky,
+            // we need to make sure the `num_covered_map_indexes` is kept in sync.
+            *num_covered += usize::from(*h == T::default());
+            *h = T::max_value();
+            unstable_entries.push(base + j);
+        }
+    }
+}
+
+#[inline]
+fn record_unstable_entries_chunked<T>(
+    first: &[T],
+    cur: &[T],
+    history_map: &mut Vec<T>,
+    num_covered: &mut usize,
+    unstable_entries: &mut Vec<usize>,
+) where
+    T: Bounded + Clone + Default + PartialEq,
+{
+    const CHUNK: usize = 32;
+    if history_map.len() < first.len() {
+        history_map.resize(first.len(), T::default());
+    }
+    let check_len = first.len().min(cur.len());
+    let (first_chunks, first_rem) = first[..check_len].as_chunks::<CHUNK>();
+    let (cur_chunks, cur_rem) = cur[..check_len].as_chunks::<CHUNK>();
+    let (hist_chunks, hist_rem) = history_map[..check_len].as_chunks_mut::<CHUNK>();
+    let mut base = 0usize;
+    for ((fc, cc), hc) in first_chunks.iter().zip(cur_chunks).zip(hist_chunks) {
+        if fc != cc {
+            record_unstable_entries(fc, cc, hc, base, num_covered, unstable_entries);
+        }
+        base += CHUNK;
+    }
+    record_unstable_entries(
+        first_rem,
+        cur_rem,
+        hist_rem,
+        base,
+        num_covered,
+        unstable_entries,
+    );
+}
+
 /// The calibration stage will measure the average exec time and the target's stability for this input.
 #[derive(Debug, Clone)]
 pub struct CalibrationStage<C, I, O, OT, S> {
@@ -202,8 +259,12 @@ where
                 )
             })?,
         };
-        let map_first_entries = map_first.to_vec();
-        let map_first_len = map_first.to_vec().len();
+        let map_first_entries = if self.track_stability {
+            map_first.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cur_owned: Vec<O::Entry> = Vec::new();
         let mut unstable_entries: Vec<usize> = vec![];
         // Run CAL_STAGE_START - 1 times, increase by 2 for every time a new
         // run is found to be unstable or to crash with CAL_STAGE_MAX total runs.
@@ -218,34 +279,26 @@ where
             total_time += duration;
 
             if self.track_stability && exit_kind != ExitKind::Timeout {
-                let map = &executor.observers()[&self.map_observer_handle]
-                    .as_ref()
-                    .to_vec();
+                let observers = executor.observers();
+                let map = observers[&self.map_observer_handle].as_ref();
 
                 let map_state = state
                     .named_metadata_map_mut()
                     .get_mut::<MapFeedbackMetadata<O::Entry>>(&self.map_name)
                     .unwrap();
-                let history_map = &mut map_state.history_map;
-
-                if history_map.len() < map_first_len {
-                    history_map.resize(map_first_len, O::Entry::default());
-                }
-
-                for (idx, (first, (cur, history))) in map_first_entries
-                    .iter()
-                    .zip(map.iter().zip(history_map.iter_mut()))
-                    .enumerate()
-                {
-                    if *first != *cur && *history != O::Entry::max_value() {
-                        // If we just hit a history map entry that was not covered before, but is now flagged as flaky,
-                        // we need to make sure the `num_covered_map_indexes` is kept in sync.
-                        map_state.num_covered_map_indexes +=
-                            usize::from(*history == O::Entry::default());
-                        *history = O::Entry::max_value();
-                        unstable_entries.push(idx);
-                    }
-                }
+                let cur_slice = if let Some(slice) = map.as_slice_if_contiguous() {
+                    slice
+                } else {
+                    map.copy_into_vec(&mut cur_owned);
+                    &cur_owned
+                };
+                record_unstable_entries_chunked(
+                    &map_first_entries,
+                    cur_slice,
+                    &mut map_state.history_map,
+                    &mut map_state.num_covered_map_indexes,
+                    &mut unstable_entries,
+                );
 
                 if !unstable_entries.is_empty() && iter < CAL_STAGE_MAX {
                     iter += 2;
@@ -463,31 +516,252 @@ impl<C, I, O, OT, S> Named for CalibrationStage<C, I, O, OT, S> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "serdeany_autoreg"))]
-    use libafl_bolts::serdeany::RegistryBuilder;
-    use libafl_bolts::{Error, rands::StdRand};
+    use alloc::{vec, vec::Vec};
 
-    #[cfg(not(feature = "serdeany_autoreg"))]
-    use super::DisabledInCalibrationStageMetadata;
+    use libafl_bolts::{
+        AsIter, Error,
+        rands::StdRand,
+        simd::MaxReducer,
+        tuples::{RefIndexable, tuple_list},
+    };
+
+    use super::{UnstableEntriesMetadata, record_unstable_entries_chunked};
     use crate::{
+        HasMetadata, HasNamedMetadata,
         corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
-        feedbacks::{MaxMapFeedback, StateInitializer},
+        events::NopEventManager,
+        executors::{Executor, ExitKind, HasObservers},
+        feedbacks::{
+            DifferentIsNovel, MapFeedback, MapFeedbackMetadata, MaxMapFeedback, StateInitializer,
+        },
+        fuzzer::StdFuzzer,
         inputs::NopInput,
-        observers::StdMapObserver,
-        stages::{CalibrationStage, Restartable},
+        observers::{MapObserver, MultiMapObserver, Observer, StdMapObserver},
+        schedulers::QueueScheduler,
+        stages::{CalibrationStage, Restartable, Stage},
         state::{HasCorpus, StdState},
     };
 
+    fn register_metadata() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            #[cfg(not(feature = "std"))]
+            extern crate std;
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                // # Safety
+                // `Once` only synchronizes registration within this module; cross-module
+                // non-`serdeany_autoreg` (and Miri) test runs require `--test-threads 1` to avoid
+                // racing on the global `SerdeAny` registry.
+                unsafe {
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        super::DisabledInCalibrationStageMetadata,
+                    >();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<MapFeedbackMetadata<u8>>();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        crate::stages::RetryCountRestartHelper,
+                    >();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<UnstableEntriesMetadata>();
+                }
+            });
+        }
+    }
+
+    struct FlakyExecutor<O> {
+        observers: (O, ()),
+        flaky_indices: Vec<usize>,
+        runs: usize,
+    }
+
+    impl<O> HasObservers for FlakyExecutor<O> {
+        type Observers = (O, ());
+
+        fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
+            RefIndexable::from(&self.observers)
+        }
+
+        fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
+            RefIndexable::from(&mut self.observers)
+        }
+    }
+
+    impl<EM, I, O, S, Z> Executor<EM, I, S, Z> for FlakyExecutor<O>
+    where
+        O: MapObserver<Entry = u8>,
+    {
+        fn run_target(
+            &mut self,
+            _fuzzer: &mut Z,
+            _state: &mut S,
+            _mgr: &mut EM,
+            _input: &I,
+        ) -> Result<ExitKind, Error> {
+            // Stable edge at index 1.
+            self.observers.0.set(1, 1);
+            if self.runs > 0 {
+                for &idx in &self.flaky_indices {
+                    self.observers.0.set(idx, 2);
+                }
+            }
+            self.runs += 1;
+            Ok(ExitKind::Ok)
+        }
+    }
+
+    fn run_calibration<O>(
+        observer: O,
+        len: usize,
+        flaky_indices: &[usize],
+        track_stability: bool,
+    ) -> (Vec<usize>, Vec<u8>, usize)
+    where
+        O: MapObserver<Entry = u8>
+            + for<'it> AsIter<'it, Item = u8>
+            + Observer<
+                NopInput,
+                StdState<InMemoryCorpus<NopInput>, NopInput, StdRand, InMemoryCorpus<NopInput>>,
+            >,
+    {
+        register_metadata();
+        let name = observer.name().clone();
+        let mut feedback: MapFeedback<_, DifferentIsNovel, _, MaxReducer> =
+            MapFeedback::new(&observer);
+        let mut stage = if track_stability {
+            CalibrationStage::new(&feedback)
+        } else {
+            CalibrationStage::ignore_stability(&feedback)
+        };
+        let mut objective = ();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut feedback,
+            &mut objective,
+        )
+        .unwrap();
+        let mut init_hist = vec![0u8; len];
+        init_hist[1] = 1;
+        *state
+            .named_metadata_map_mut()
+            .get_mut::<MapFeedbackMetadata<u8>>(&name)
+            .unwrap() = MapFeedbackMetadata::with_history_map(init_hist, 0);
+
+        let id = state.corpus_mut().add(Testcase::new(NopInput {})).unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        let mut executor = FlakyExecutor {
+            observers: tuple_list!(observer),
+            flaky_indices: flaky_indices.to_vec(),
+            runs: 0,
+        };
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
+        let mut mgr = NopEventManager::new();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+
+        let mut unstable: Vec<usize> = state
+            .metadata::<UnstableEntriesMetadata>()
+            .map(|m| m.unstable_entries().iter().copied().collect())
+            .unwrap_or_default();
+        unstable.sort_unstable();
+        let meta = state
+            .named_metadata_map()
+            .get::<MapFeedbackMetadata<u8>>(&name)
+            .unwrap();
+        (
+            unstable,
+            meta.history_map.clone(),
+            meta.num_covered_map_indexes,
+        )
+    }
+
+    #[test]
+    fn test_calibration_perform_contiguous_multi_and_ignore_stability() {
+        // Exact 32-byte chunk, flaky at last lane (31).
+        let (unstable, hist, covered) =
+            run_calibration(StdMapObserver::owned("m32", vec![0u8; 32]), 32, &[31], true);
+        assert_eq!(unstable, vec![31]);
+        assert_eq!(hist[31], u8::MAX);
+        assert_eq!(covered, 2);
+
+        // 33 bytes (1 chunk + 1 remainder), flaky at 0, already-covered 1, and remainder 32.
+        let (unstable, hist, covered) = run_calibration(
+            StdMapObserver::owned("m33", vec![0u8; 33]),
+            33,
+            &[0, 1, 32],
+            true,
+        );
+        assert_eq!(unstable, vec![0, 1, 32]);
+        assert_eq!(hist[0], u8::MAX);
+        assert_eq!(hist[1], u8::MAX);
+        assert_eq!(hist[32], u8::MAX);
+        assert_eq!(covered, 3);
+
+        // Non-contiguous MultiMapObserver (20 + 13 = 33 bytes), exercising `copy_into_vec` reuse.
+        let multi = MultiMapObserver::owned("multi", vec![vec![0u8; 20], vec![0u8; 13]]);
+        let (unstable, hist, covered) = run_calibration(multi, 33, &[5, 20, 32], true);
+        assert_eq!(unstable, vec![5, 20, 32]);
+        assert_eq!(hist[5], u8::MAX);
+        assert_eq!(hist[20], u8::MAX);
+        assert_eq!(hist[32], u8::MAX);
+        assert_eq!(covered, 4);
+
+        // `!track_stability` skips marking flaky entries.
+        let (unstable, hist, covered) = run_calibration(
+            StdMapObserver::owned("notrack", vec![0u8; 33]),
+            33,
+            &[0, 32],
+            false,
+        );
+        assert_eq!(unstable, [] as [usize; 0]);
+        assert_eq!(hist[0], 0);
+        assert_eq!(hist[32], 0);
+        assert_eq!(covered, 1);
+
+        // Shrunk `cur` slice (10 < 35) and grown `cur` slice with undersized `history_map`
+        // clamp to `first.len().min(cur.len())` without panicking.
+        let mut first = vec![0u8; 35];
+        first[1] = 1;
+        first[25] = 7;
+        let mut cur = vec![0u8; 10];
+        cur[0] = 2;
+        cur[1] = 1;
+        let mut hist = vec![0u8; 40];
+        hist[1] = 1;
+        let mut covered = 1;
+        let mut unstable = Vec::new();
+        record_unstable_entries_chunked(&first, &cur, &mut hist, &mut covered, &mut unstable);
+        assert_eq!(unstable, vec![0]);
+        assert_eq!(hist[0], u8::MAX);
+        assert_eq!(hist[25], 0);
+        assert_eq!(covered, 2);
+
+        let mut grown = vec![0u8; 40];
+        grown[1] = 1;
+        grown[25] = 7;
+        grown[34] = 3;
+        grown[38] = 9;
+        let mut short_hist = vec![0u8, 1];
+        covered = 1;
+        unstable.clear();
+        record_unstable_entries_chunked(
+            &first,
+            &grown,
+            &mut short_hist,
+            &mut covered,
+            &mut unstable,
+        );
+        assert_eq!(short_hist.len(), 35);
+        assert_eq!(unstable, vec![34]);
+        assert_eq!(short_hist[34], u8::MAX);
+        assert_eq!(covered, 2);
+    }
+
     #[test]
     fn test_calibration_restart() -> Result<(), Error> {
-        #[cfg(not(feature = "serdeany_autoreg"))]
-        // # Safety
-        // This is called once at the start of the test
-        unsafe {
-            RegistryBuilder::register::<DisabledInCalibrationStageMetadata>();
-            RegistryBuilder::register::<crate::feedbacks::map::MapFeedbackMetadata<u8>>();
-            RegistryBuilder::register::<crate::stages::RetryCountRestartHelper>();
-        }
+        register_metadata();
 
         // Setup
         let mut state = StdState::new(

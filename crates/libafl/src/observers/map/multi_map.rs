@@ -110,15 +110,10 @@ where
 
     fn count_bytes(&self) -> u64 {
         let initial = self.initial();
-        let mut res = 0;
-        for map in &self.maps {
-            for x in &**map {
-                if *x != initial {
-                    res += 1;
-                }
-            }
-        }
-        res
+        self.maps
+            .iter()
+            .map(|map| libafl_bolts::simd::count_non_initial(map, initial))
+            .sum()
     }
 
     fn reset_map(&mut self) -> Result<(), Error> {
@@ -136,12 +131,26 @@ where
     }
 
     fn to_vec(&self) -> Vec<Self::Entry> {
-        let cnt = self.usable_count();
-        let mut res = Vec::with_capacity(cnt);
-        for i in 0..cnt {
-            res.push(self.get(i));
-        }
+        let mut res = Vec::with_capacity(self.usable_count());
+        self.copy_into_vec(&mut res);
         res
+    }
+
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        out.clear();
+        out.reserve(self.usable_count());
+        for map in &self.maps {
+            out.extend_from_slice(map);
+        }
+    }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        match self.maps.as_slice() {
+            [] => Some(&[]),
+            [only] => Some(only),
+            _ => None,
+        }
     }
 
     /// Get the number of set entries with the specified indexes
@@ -259,3 +268,80 @@ where
 }
 
 impl<OTA, OTB, I, S, T> DifferentialObserver<OTA, OTB, I, S> for MultiMapObserver<'_, T, true> {}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+    use core::cell::RefCell;
+
+    use libafl_bolts::ownedref::OwnedRef;
+
+    use super::MultiMapObserver;
+    use crate::observers::{ConstMapObserver, MapObserver, OwnedMapObserver, RefCellValueObserver};
+
+    #[test]
+    fn test_multi_map_to_vec_copy_into_vec_and_contiguous() {
+        let empty = MultiMapObserver::<u8, false>::owned("empty", vec![]);
+        assert_eq!(empty.as_slice_if_contiguous(), Some(&[][..]));
+        assert_eq!(empty.to_vec(), Vec::<u8>::new());
+        assert_eq!(empty.count_bytes(), 0);
+
+        let single = MultiMapObserver::owned("single", vec![vec![1u8, 0, 3, 4]]);
+        assert_eq!(single.as_slice_if_contiguous(), Some(&[1u8, 0, 3, 4][..]));
+        assert_eq!(single.to_vec(), vec![1, 0, 3, 4]);
+        assert_eq!(single.count_bytes(), 3);
+
+        let multi = MultiMapObserver::owned("multi", vec![vec![10u8, 20], vec![], vec![0, 30, 40]]);
+        assert_eq!(multi.as_slice_if_contiguous(), None);
+        assert_eq!(multi.to_vec(), vec![10, 20, 0, 30, 40]);
+        assert_eq!(multi.count_bytes(), 4);
+
+        // Reuse an existing larger buffer without reallocating and clear stale trailing elements.
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&[0xffu8; 16]);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+
+        multi.copy_into_vec(&mut buf);
+        assert_eq!(buf, vec![10, 20, 0, 30, 40]);
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
+
+        empty.copy_into_vec(&mut buf);
+        assert_eq!(buf, [] as [u8; 0]);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        single.copy_into_vec(&mut buf);
+        assert_eq!(buf, vec![1, 0, 3, 4]);
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_refcell_copy_into_vec_and_const_owned_count_bytes() {
+        let cell = RefCell::new(vec![7u8, 0, 8, 9]);
+        let obs = RefCellValueObserver::new("rc", OwnedRef::Ref(&cell));
+        assert_eq!(obs.as_slice_if_contiguous(), None);
+        assert_eq!(obs.count_bytes(), 3);
+
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&[1u8; 10]);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        obs.copy_into_vec(&mut buf);
+        assert_eq!(buf, vec![7, 0, 8, 9]);
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
+
+        let mut const_data = [0u8; 130];
+        const_data[0] = 1;
+        const_data[129] = 2;
+        let const_obs = ConstMapObserver::new("const", &mut const_data);
+        assert_eq!(const_obs.count_bytes(), 2);
+
+        let mut owned_data = vec![0u16; 130];
+        owned_data[5] = 42;
+        owned_data[128] = 99;
+        let owned_obs = OwnedMapObserver::new("owned", owned_data);
+        assert_eq!(owned_obs.count_bytes(), 2);
+    }
+}
