@@ -21,11 +21,11 @@ use shmem_providers::{ShMemProvider, StdShMemProvider};
 use tuple_list::tuple_list;
 
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
-const _TAG_SIMPLE_U32_V1: Tag = Tag(0x5130_0321);
+const TAG_SIMPLE_U32_V1: Tag = Tag(0x5130_0321);
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
-const _TAG_MATH_RESULT_V1: Tag = Tag(0x7747_4331);
+const TAG_MATH_RESULT_V1: Tag = Tag(0x7747_4331);
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
-const _TAG_1MEG_V1: Tag = Tag(0xB111_1161);
+const TAG_1MEG_V1: Tag = Tag(0xB111_1161);
 
 /// The time the broker will wait for things to happen before printing a message
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
@@ -46,7 +46,7 @@ fn adder_loop(port: u16) -> Result<(), Box<dyn core::error::Error>> {
         while let Some((sender, tag, buf)) = client.recv_buf()? {
             msg_counter += 1;
             match tag {
-                _TAG_SIMPLE_U32_V1 => {
+                TAG_SIMPLE_U32_V1 => {
                     current_result =
                         current_result.wrapping_add(u32::from_le_bytes(buf.try_into()?));
                 }
@@ -62,7 +62,7 @@ fn adder_loop(port: u16) -> Result<(), Box<dyn core::error::Error>> {
         if current_result != last_result {
             println!("Adder handled {msg_counter} messages, reporting {current_result} to broker");
 
-            client.send_buf(_TAG_MATH_RESULT_V1, &current_result.to_le_bytes())?;
+            client.send_buf(TAG_MATH_RESULT_V1, &current_result.to_le_bytes())?;
             last_result = current_result;
         }
 
@@ -80,7 +80,7 @@ fn large_msg_loop(port: u16) -> Result<(), Box<dyn core::error::Error>> {
     let meg_buf = vec![1u8; 1 << 19];
 
     loop {
-        client.send_buf(_TAG_1MEG_V1, &meg_buf)?;
+        client.send_buf(TAG_1MEG_V1, &meg_buf)?;
         #[cfg(not(target_vendor = "apple"))]
         println!("Sending the next megabyte");
         #[cfg(target_vendor = "apple")]
@@ -123,7 +123,7 @@ where
         _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         match *msg_tag {
-            _TAG_SIMPLE_U32_V1 => {
+            TAG_SIMPLE_U32_V1 => {
                 println!(
                     "Client {:?} sent message: {:?}",
                     client_id,
@@ -131,7 +131,7 @@ where
                 );
                 Ok(LlmpMsgHookResult::ForwardToClients)
             }
-            _TAG_MATH_RESULT_V1 => {
+            TAG_MATH_RESULT_V1 => {
                 println!(
                     "Adder Client has this current result: {:?}",
                     u32::from_le_bytes(msg.try_into()?)
@@ -210,7 +210,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             let mut counter: u32 = 0;
             loop {
                 counter = counter.wrapping_add(1);
-                client.send_buf(_TAG_SIMPLE_U32_V1, &counter.to_le_bytes())?;
+                client.send_buf(TAG_SIMPLE_U32_V1, &counter.to_le_bytes())?;
                 println!("CTR Client writing {counter}");
                 thread::sleep(Duration::from_secs(1));
             }
@@ -225,7 +225,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             let mut client =
                 ll_mp::LlmpClient::create_attach_to_tcp(StdShMemProvider::new()?, port)?;
             for i in 0..10_u32 {
-                client.send_buf(_TAG_SIMPLE_U32_V1, &i.to_le_bytes())?;
+                client.send_buf(TAG_SIMPLE_U32_V1, &i.to_le_bytes())?;
                 println!("Exiting Client writing {i}");
                 thread::sleep(Duration::from_millis(10));
             }
