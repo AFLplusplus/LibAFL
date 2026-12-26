@@ -2162,3 +2162,1305 @@ fn test_on_existing_shmem_validation_and_limits() {
     ));
     assert!(sole_sp.shmem_from_id_and_size(first_id, 4096).is_err());
 }
+
+#[test]
+fn test_tcp_remote_new_message_ref_roundtrip_and_framing() {
+    use alloc::{collections::VecDeque, vec::Vec};
+    use std::io::{self, Cursor, Read};
+
+    use crate::{
+        Flags, LLMP_FLAG_COMPRESSED, LLMP_FLAG_FROM_B2B, TcpRemoteNewMessage,
+        transport::{
+            LLMP_STREAM_BUF_SHRINK_TO, LLMP_TCP_MAX_HANDSHAKE_LEN, LLMP_TCP_MAX_MSG_LEN,
+            RecvOutcome, TcpRemoteNewMessageRef, recv_stream_msg_into,
+            recv_stream_msg_into_interruptible, send_stream_msg_with_limit, shrink_stream_buf,
+        },
+    };
+
+    struct ScriptedReader(VecDeque<io::Result<Vec<u8>>>);
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(err)) => Err(err),
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(out.len());
+                    out[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.0.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    // 1. `TcpRemoteNewMessage` <-> `TcpRemoteNewMessageRef` wire-format identity and borrowing.
+    let samples: [Vec<u8>; 3] = [
+        Vec::new(),
+        b"hello-b2b".to_vec(),
+        (0..4096_usize).map(|i| (i & 0xFF) as u8).collect(),
+    ];
+    for (idx, payload) in samples.into_iter().enumerate() {
+        let client_id = ClientId(if idx == 0 { 0 } else { 0x1234_5678 });
+        let tag = Tag(0xABCD_0000 + idx as u32);
+        let flags = if idx == 1 {
+            LLMP_FLAG_COMPRESSED | LLMP_FLAG_FROM_B2B
+        } else {
+            Flags(0)
+        };
+        let owned = TcpRemoteNewMessage {
+            client_id,
+            tag,
+            flags,
+            payload: payload.clone(),
+        };
+        let borrowed = TcpRemoteNewMessageRef {
+            client_id,
+            tag,
+            flags,
+            payload: &payload,
+        };
+        let owned_bytes = postcard::to_allocvec(&owned).unwrap();
+        let borrowed_bytes = postcard::to_allocvec(&borrowed).unwrap();
+        assert_eq!(owned_bytes, borrowed_bytes);
+
+        let decoded_ref: TcpRemoteNewMessageRef<'_> = postcard::from_bytes(&owned_bytes).unwrap();
+        assert_eq!(decoded_ref.client_id, client_id);
+        assert_eq!(decoded_ref.tag, tag);
+        assert_eq!(decoded_ref.flags, flags);
+        assert_eq!(decoded_ref.payload, payload.as_slice());
+        if !payload.is_empty() {
+            let start = owned_bytes.as_ptr().addr();
+            let end = start + owned_bytes.len();
+            let p = decoded_ref.payload.as_ptr().addr();
+            assert!(
+                p >= start && p + decoded_ref.payload.len() <= end,
+                "expected deserialized payload to borrow directly from input slice"
+            );
+        }
+
+        let from_slice = TcpRemoteNewMessage::try_from(borrowed_bytes.as_slice()).unwrap();
+        let from_ref = TcpRemoteNewMessage::try_from(&borrowed_bytes).unwrap();
+        let from_vec = TcpRemoteNewMessage::try_from(borrowed_bytes).unwrap();
+        for msg in [from_slice, from_ref, from_vec] {
+            assert_eq!(msg.client_id, client_id);
+            assert_eq!(msg.tag, tag);
+            assert_eq!(msg.flags, flags);
+            assert_eq!(msg.payload, payload);
+        }
+    }
+
+    // 2. Handshake cap rejection (64 KiB + 1) without allocating, plus shrink on read error.
+    let mut buf = Vec::new();
+    let mut oversized = Cursor::new((LLMP_TCP_MAX_HANDSHAKE_LEN + 1).to_be_bytes());
+    assert!(recv_stream_msg_into(&mut oversized, &mut buf, LLMP_TCP_MAX_HANDSHAKE_LEN).is_err());
+    assert_eq!(buf.len(), 0);
+    assert_eq!(buf.capacity(), 0);
+
+    let mut big_buf = vec![0xAA_u8; 256 * 1024];
+    let mut truncated = Cursor::new(16_u32.to_be_bytes());
+    assert!(
+        recv_stream_msg_into(&mut truncated, &mut big_buf, LLMP_TCP_MAX_HANDSHAKE_LEN).is_err()
+    );
+    assert_eq!(big_buf.len(), 0);
+    assert!(big_buf.capacity() >= LLMP_STREAM_BUF_SHRINK_TO);
+    assert!(big_buf.capacity() < 256 * 1024);
+
+    // 3. `send_stream_msg_with_limit` rejects oversized frames and shrinks, and both it and
+    //    `shrink_stream_buf` shrink buffers above the 1 MiB high-water mark.
+    let mut frame_buf = Vec::with_capacity(256 * 1024);
+    let mut sink = io::sink();
+    let small_msg = TcpRemoteNewMessageRef {
+        client_id: ClientId(1),
+        tag: Tag(2),
+        flags: Flags(0),
+        payload: &[7_u8; 64],
+    };
+    assert!(send_stream_msg_with_limit(&mut sink, &small_msg, &mut frame_buf, 32).is_err());
+    assert_eq!(frame_buf.len(), 0);
+    assert!(frame_buf.capacity() < 256 * 1024);
+
+    let large_payload = vec![0x55_u8; 1024 * 1024 + 1024];
+    let large_msg = TcpRemoteNewMessageRef {
+        client_id: ClientId(1),
+        tag: Tag(3),
+        flags: Flags(0),
+        payload: &large_payload,
+    };
+    send_stream_msg_with_limit(&mut sink, &large_msg, &mut frame_buf, LLMP_TCP_MAX_MSG_LEN)
+        .unwrap();
+    assert_eq!(frame_buf.len(), 0);
+    assert!(frame_buf.capacity() >= LLMP_STREAM_BUF_SHRINK_TO);
+    assert!(frame_buf.capacity() < 1024 * 1024);
+
+    let mut recv_buf = large_payload;
+    shrink_stream_buf(&mut recv_buf);
+    assert_eq!(recv_buf.len(), 0);
+    assert!(recv_buf.capacity() < 1024 * 1024);
+
+    // 4. Interruptible framing preserves partial reads across Interrupted/WouldBlock/TimedOut.
+    let body = b"partial-frame-ok";
+    let hdr = (body.len() as u32).to_be_bytes();
+    let mut reader = ScriptedReader(VecDeque::from([
+        Ok(hdr[..2].to_vec()),
+        Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        Err(io::Error::from(io::ErrorKind::Interrupted)),
+        Ok(hdr[2..].to_vec()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+        Ok(body[..7].to_vec()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+        Ok(body[7..].to_vec()),
+    ]));
+    let mut out = vec![0xFF_u8; 4];
+    assert_eq!(
+        recv_stream_msg_into_interruptible(&mut reader, &mut out, 1024, || false).unwrap(),
+        RecvOutcome::Message
+    );
+    assert_eq!(out, body);
+
+    // Clean EOF on frame boundary.
+    let mut empty = ScriptedReader(VecDeque::new());
+    assert_eq!(
+        recv_stream_msg_into_interruptible(&mut empty, &mut out, 1024, || false).unwrap(),
+        RecvOutcome::Eof
+    );
+    assert_eq!(out.len(), 0);
+
+    // Zero-length payload frame succeeds without triggering `EofAtStart`.
+    let mut zero_len = ScriptedReader(VecDeque::from([Ok(0_u32.to_be_bytes().to_vec())]));
+    out.extend_from_slice(b"stale");
+    assert_eq!(
+        recv_stream_msg_into_interruptible(&mut zero_len, &mut out, 1024, || false).unwrap(),
+        RecvOutcome::Message
+    );
+    assert_eq!(out.len(), 0);
+
+    // Stop requested mid-payload on `TimedOut` (after allowing the preceding partial read).
+    let mut stop_reader = ScriptedReader(VecDeque::from([
+        Ok(hdr.to_vec()),
+        Ok(body[..3].to_vec()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+    ]));
+    let mut stop_checks = 0_usize;
+    assert_eq!(
+        recv_stream_msg_into_interruptible(&mut stop_reader, &mut out, 1024, || {
+            stop_checks += 1;
+            stop_checks >= 2
+        })
+        .unwrap(),
+        RecvOutcome::Stopped
+    );
+    assert_eq!(stop_checks, 2);
+    assert!(stop_reader.0.is_empty());
+    assert_eq!(out.len(), 0);
+
+    // Stop requested immediately after a partial `Ok(n)` read (guards against slow-trickle peers).
+    let mut trickle_reader = ScriptedReader(VecDeque::from([
+        Ok(hdr.to_vec()),
+        Ok(body[..3].to_vec()),
+        Ok(body[3..].to_vec()),
+    ]));
+    assert_eq!(
+        recv_stream_msg_into_interruptible(&mut trickle_reader, &mut out, 1024, || true).unwrap(),
+        RecvOutcome::Stopped
+    );
+    assert_eq!(trickle_reader.0.len(), 1);
+    assert_eq!(out.len(), 0);
+
+    // Mid-header and mid-payload EOF must report `UnexpectedEof`.
+    for chunks in [
+        vec![Ok(hdr[..2].to_vec())],
+        vec![Ok(hdr.to_vec())],
+        vec![Ok(hdr.to_vec()), Ok(body[..5].to_vec())],
+    ] {
+        let mut r = ScriptedReader(VecDeque::from(chunks));
+        let err = recv_stream_msg_into_interruptible(&mut r, &mut out, 1024, || false).unwrap_err();
+        assert!(
+            matches!(err, libafl_core::Error::OsError(ref e, ..) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+        assert_eq!(out.len(), 0);
+    }
+}
+
+#[test]
+fn test_tcp_bounded_send_and_vectored_framing() {
+    use alloc::{collections::VecDeque, vec::Vec};
+    use std::io::{self, Cursor, IoSlice, Read, Write};
+
+    use libafl_core::Error;
+    use serde::{Serialize, Serializer};
+
+    use crate::{
+        Flags, LLMP_FLAG_COMPRESSED, LLMP_FLAG_FROM_B2B, TcpRemoteNewMessage,
+        transport::{
+            LLMP_TCP_MAX_MSG_LEN, SendOutcome, TcpRemoteNewMessageRef, recv_stream_msg_into,
+            send_remote_msg_interruptible, send_stream_msg_with_limit, shrink_stream_buf,
+        },
+    };
+
+    struct ScriptedWriter {
+        steps: VecDeque<io::Result<usize>>,
+        written: Vec<u8>,
+    }
+
+    impl Write for ScriptedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            let mut rem = self.steps.pop_front().unwrap_or(Ok(usize::MAX))?;
+            let mut copied = 0;
+            for buf in bufs {
+                let n = buf.len().min(rem);
+                self.written.extend_from_slice(&buf[..n]);
+                copied += n;
+                rem -= n;
+                if rem == 0 {
+                    break;
+                }
+            }
+            Ok(copied)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingSer;
+
+    impl Serialize for FailingSer {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    // 1. `send_remote_msg_interruptible` matches framed `TcpRemoteNewMessage` byte-for-byte across
+    //    varint boundaries and enforces the exact `header + payload <= max_len` cap.
+    let cases = [
+        (ClientId(0), Tag(0), Flags(0), 0_usize),
+        (ClientId(1), Tag(127), LLMP_FLAG_FROM_B2B, 127),
+        (
+            ClientId(0x1234_5678),
+            Tag(128),
+            LLMP_FLAG_COMPRESSED | LLMP_FLAG_FROM_B2B,
+            128,
+        ),
+        (ClientId(u32::MAX), Tag(u32::MAX), Flags(u32::MAX), 16_384),
+    ];
+    let mut expected_frame = Vec::new();
+    let mut scratch = Vec::new();
+    for (client_id, tag, flags, len) in cases {
+        let payload: Vec<u8> = (0..len).map(|i| (i & 0xFF) as u8).collect();
+        let owned = TcpRemoteNewMessage {
+            client_id,
+            tag,
+            flags,
+            payload: payload.clone(),
+        };
+        expected_frame.clear();
+        send_stream_msg_with_limit(
+            &mut expected_frame,
+            &owned,
+            &mut scratch,
+            LLMP_TCP_MAX_MSG_LEN,
+        )
+        .unwrap();
+        let body_len = u32::try_from(expected_frame.len() - size_of::<u32>()).unwrap();
+
+        let borrowed = TcpRemoteNewMessageRef {
+            client_id,
+            tag,
+            flags,
+            payload: &payload,
+        };
+        let mut actual = Vec::new();
+        assert_eq!(
+            send_remote_msg_interruptible(&mut actual, &borrowed, body_len, || false).unwrap(),
+            SendOutcome::Sent
+        );
+        assert_eq!(actual, expected_frame);
+
+        // One byte below `body_len` (even when `payload.len() <= max_len`) rejects before writing.
+        let mut rejected = Vec::new();
+        let err = send_remote_msg_interruptible(&mut rejected, &borrowed, body_len - 1, || false)
+            .unwrap_err();
+        assert!(matches!(err, Error::IllegalState(..)), "got {err:?}");
+        assert_eq!(rejected.len(), 0);
+    }
+
+    // 2. Partial vectored writes across header, header/payload boundary, and payload, plus
+    //    retryable errors, `Stopped`, and `WriteZero`.
+    let msg = TcpRemoteNewMessageRef {
+        client_id: ClientId(0x1234),
+        tag: Tag(0x5678),
+        flags: LLMP_FLAG_FROM_B2B,
+        payload: b"vectored-payload-data",
+    };
+    expected_frame.clear();
+    send_stream_msg_with_limit(
+        &mut expected_frame,
+        &msg,
+        &mut scratch,
+        LLMP_TCP_MAX_MSG_LEN,
+    )
+    .unwrap();
+    let header_len = expected_frame.len() - msg.payload.len();
+
+    let mut writer = ScriptedWriter {
+        steps: VecDeque::from([
+            Ok(2),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(header_len - 2 + 5), // crosses header -> payload boundary
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Ok(4),
+            Ok(usize::MAX),
+        ]),
+        written: Vec::new(),
+    };
+    assert_eq!(
+        send_remote_msg_interruptible(&mut writer, &msg, LLMP_TCP_MAX_MSG_LEN, || false).unwrap(),
+        SendOutcome::Sent
+    );
+    assert_eq!(writer.written, expected_frame);
+
+    let mut stop_on_timeout = ScriptedWriter {
+        steps: VecDeque::from([Ok(3), Err(io::Error::from(io::ErrorKind::TimedOut))]),
+        written: Vec::new(),
+    };
+    let mut checks = 0_usize;
+    assert_eq!(
+        send_remote_msg_interruptible(&mut stop_on_timeout, &msg, LLMP_TCP_MAX_MSG_LEN, || {
+            checks += 1;
+            checks >= 2
+        })
+        .unwrap(),
+        SendOutcome::Stopped
+    );
+    assert_eq!(checks, 2);
+    assert!(stop_on_timeout.steps.is_empty());
+
+    let mut stop_on_partial = ScriptedWriter {
+        steps: VecDeque::from([Ok(3), Ok(usize::MAX)]),
+        written: Vec::new(),
+    };
+    assert_eq!(
+        send_remote_msg_interruptible(&mut stop_on_partial, &msg, LLMP_TCP_MAX_MSG_LEN, || true)
+            .unwrap(),
+        SendOutcome::Stopped
+    );
+    assert_eq!(stop_on_partial.steps.len(), 1);
+
+    let mut zero_writer = ScriptedWriter {
+        steps: VecDeque::from([Ok(2), Ok(0)]),
+        written: Vec::new(),
+    };
+    let err = send_remote_msg_interruptible(&mut zero_writer, &msg, LLMP_TCP_MAX_MSG_LEN, || false)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::OsError(ref e, ..) if e.kind() == io::ErrorKind::WriteZero),
+        "expected WriteZero, got {err:?}"
+    );
+
+    // 3. Bounded serialization stops at `max_len` without pre-allocating, and preserves buffer
+    //    capacity on `Serialize` error.
+    let big = vec![0xAB_u8; 64 * 1024];
+    let big_ref = TcpRemoteNewMessageRef {
+        client_id: ClientId(1),
+        tag: Tag(2),
+        flags: Flags(0),
+        payload: &big,
+    };
+    let mut sink = io::sink();
+    let mut bounded_bulk = Vec::new();
+    let err = send_stream_msg_with_limit(&mut sink, &big_ref, &mut bounded_bulk, 32).unwrap_err();
+    assert!(matches!(err, Error::IllegalState(..)), "got {err:?}");
+    assert!(bounded_bulk.capacity() <= 32 + size_of::<u32>());
+
+    let mut bounded_seq = Vec::new();
+    let err = send_stream_msg_with_limit(&mut sink, &big, &mut bounded_seq, 32).unwrap_err();
+    assert!(matches!(err, Error::IllegalState(..)), "got {err:?}");
+    assert!(bounded_seq.capacity() <= 32 + size_of::<u32>());
+
+    let mut bounded_zero = Vec::new();
+    assert!(send_stream_msg_with_limit(&mut sink, &1_u8, &mut bounded_zero, 0).is_err());
+    assert!(bounded_zero.capacity() <= size_of::<u32>());
+
+    let mut preserved = Vec::with_capacity(4096);
+    assert!(send_stream_msg_with_limit(&mut sink, &FailingSer, &mut preserved, 1024).is_err());
+    assert_eq!(preserved.len(), 0);
+    assert!(preserved.capacity() >= 4096);
+
+    // 4. Growing into `(512 KiB, 1 MiB]` clamps at the 1 MiB high-water mark instead of doubling
+    //    past it and immediately shrinking back down.
+    let mut recv_buf = Vec::with_capacity(600 * 1024);
+    let mut frame_700k = Cursor::new((700 * 1024_u32).to_be_bytes()).chain(io::repeat(0x33));
+    recv_stream_msg_into(&mut frame_700k, &mut recv_buf, LLMP_TCP_MAX_MSG_LEN).unwrap();
+    let cap_after_700k = recv_buf.capacity();
+    let ptr_after_700k = recv_buf.as_ptr();
+    assert!(cap_after_700k <= 1024 * 1024);
+    shrink_stream_buf(&mut recv_buf);
+    assert_eq!(recv_buf.capacity(), cap_after_700k);
+
+    let mut frame_701k = Cursor::new((701 * 1024_u32).to_be_bytes()).chain(io::repeat(0x44));
+    recv_stream_msg_into(&mut frame_701k, &mut recv_buf, LLMP_TCP_MAX_MSG_LEN).unwrap();
+    assert_eq!(recv_buf.capacity(), cap_after_700k);
+    assert_eq!(recv_buf.as_ptr(), ptr_after_700k);
+
+    let mut send_buf = Vec::with_capacity(600 * 1024);
+    let mid_msg = TcpRemoteNewMessageRef {
+        client_id: ClientId(1),
+        tag: Tag(4),
+        flags: Flags(0),
+        payload: &recv_buf[..700 * 1024],
+    };
+    send_stream_msg_with_limit(&mut sink, &mid_msg, &mut send_buf, LLMP_TCP_MAX_MSG_LEN).unwrap();
+    assert!(send_buf.capacity() >= 700 * 1024);
+    assert!(send_buf.capacity() <= 1024 * 1024);
+}
+
+fn attach_local_client<HT>(
+    sp: &mut StdShMemProvider,
+    broker: &mut crate::LlmpBroker<HT, shmem_providers::StdShMem, StdShMemProvider>,
+    map_size: usize,
+) -> (
+    crate::LlmpSender<shmem_providers::StdShMem, StdShMemProvider>,
+    crate::LlmpReceiver<shmem_providers::StdShMem, StdShMemProvider>,
+) {
+    let mut sender = crate::LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(0),
+        crate::PageRetention::PruneWhenDrained,
+        map_size,
+    )
+    .unwrap();
+    let raw = sp
+        .shmem_from_description(sender.initial_shmem_description())
+        .unwrap();
+    let map = LlmpSharedMap::try_existing_matching(raw, crate::ExpectedPage::Unanchored)
+        .unwrap_or_else(|r| panic!("attach failed: {}", r.release_into(sp)));
+    sender.id = broker.inner.register_client(map);
+    let bcast = sp
+        .shmem_from_description(broker.inner.initial_shmem_description())
+        .unwrap();
+    let rx = crate::LlmpReceiver::on_existing_shmem(sp.clone(), bcast, None).unwrap();
+    (sender, rx)
+}
+
+fn accept_mock_b2b_peer(
+    listener: &std::net::TcpListener,
+    broker_shmem_description: shmem_providers::ShMemDescription,
+    accepted_broker_id: crate::BrokerId,
+    timeout: Duration,
+) -> std::net::TcpStream {
+    use crate::{
+        TcpRequest, TcpResponse, send_tcp_msg,
+        transport::{LLMP_TCP_MAX_HANDSHAKE_LEN, recv_stream_msg},
+    };
+
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    send_tcp_msg(
+        &mut stream,
+        &TcpResponse::BrokerConnectHello {
+            broker_shmem_description,
+            hostname: "mock-peer".into(),
+        },
+    )
+    .unwrap();
+    let req: TcpRequest = recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(matches!(req, TcpRequest::RemoteBrokerHello { .. }));
+    send_tcp_msg(
+        &mut stream,
+        &TcpResponse::RemoteBrokerAccepted {
+            broker_id: accepted_broker_id,
+        },
+    )
+    .unwrap();
+    stream
+}
+
+fn spawn_mock_b2b_server<F>(
+    broker_shmem_description: shmem_providers::ShMemDescription,
+    accepted_broker_id: crate::BrokerId,
+    timeout: Duration,
+    handler: F,
+) -> (core::net::SocketAddr, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(std::net::TcpStream) + Send + 'static,
+{
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let stream = accept_mock_b2b_peer(
+            &listener,
+            broker_shmem_description,
+            accepted_broker_id,
+            timeout,
+        );
+        handler(stream);
+    });
+    (addr, handle)
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_full_duplex_bidirectional() {
+    use alloc::{sync::Arc, vec::Vec};
+    use std::{net::TcpListener, time::Instant};
+
+    use tuple_list::tuple_list;
+
+    use crate::{LLMP_FLAG_FROM_B2B, Listener, LlmpBroker, PageRetention};
+
+    const MAP_SIZE: usize = 64 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const COUNT: u8 = 8;
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut broker_a = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = tcp_l.local_addr().unwrap();
+    let jh_a = broker_a
+        .inner_mut()
+        .launch_listener(Listener::Tcp(tcp_l))
+        .unwrap();
+
+    let mut broker_b = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    broker_b.inner_mut().connect_b2b(addr_a).unwrap();
+
+    let (mut tx_a, mut rx_a) = attach_local_client(&mut sp, &mut broker_a, MAP_SIZE);
+    let (mut tx_b, mut rx_b) = attach_local_client(&mut sp, &mut broker_b, MAP_SIZE);
+
+    // Send simultaneously in both directions.
+    for i in 0..COUNT {
+        tx_a.send_buf(Tag(0xA0), &[i]).unwrap();
+        tx_b.send_buf(Tag(0xB0), &[i]).unwrap();
+    }
+
+    let mut got_on_a = Vec::new();
+    let mut got_on_b = Vec::new();
+    let start = Instant::now();
+    while (got_on_a.len() < COUNT as usize || got_on_b.len() < COUNT as usize)
+        && start.elapsed() < TIMEOUT
+    {
+        let worked = broker_a.broker_once().unwrap() | broker_b.broker_once().unwrap();
+        while let Some((_, tag, flags, buf)) = rx_a.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xB0) {
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                got_on_a.push(buf[0]);
+            } else if tag == Tag(0xA0) {
+                assert_ne!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B, "echo to A");
+            }
+        }
+        while let Some((_, tag, flags, buf)) = rx_b.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xA0) {
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                got_on_b.push(buf[0]);
+            } else if tag == Tag(0xB0) {
+                assert_ne!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B, "echo to B");
+            }
+        }
+        if !worked {
+            sleep(Duration::from_millis(1));
+        }
+    }
+    let expected: Vec<u8> = (0..COUNT).collect();
+    assert_eq!(got_on_a, expected, "B -> A messages missing");
+    assert_eq!(got_on_b, expected, "A -> B messages missing");
+
+    let tracker_a = Arc::clone(&broker_a.inner().listener_tracker);
+    let tracker_b = Arc::clone(&broker_b.inner().listener_tracker);
+    drop(broker_b);
+    drop(broker_a);
+    assert_eq!(tracker_a.lock_state().active, 0);
+    assert_eq!(tracker_b.lock_state().active, 0);
+    jh_a.join().unwrap();
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_hub_and_spoke_forwarding() {
+    use alloc::sync::Arc;
+    use std::{net::TcpListener, time::Instant};
+
+    use tuple_list::tuple_list;
+
+    use crate::{LLMP_FLAG_FROM_B2B, Listener, LlmpBroker, PageRetention};
+
+    const MAP_SIZE: usize = 64 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let new_broker = |sp: &StdShMemProvider| {
+        LlmpBroker::with_initial_map_size(
+            sp.clone(),
+            tuple_list!(),
+            PageRetention::KeepForever,
+            MAP_SIZE,
+        )
+        .unwrap()
+    };
+    // Hub A with two spokes B and C.
+    let mut hub_a = new_broker(&sp);
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = tcp_l.local_addr().unwrap();
+    let jh_a = hub_a
+        .inner_mut()
+        .launch_listener(Listener::Tcp(tcp_l))
+        .unwrap();
+
+    let mut spoke_b = new_broker(&sp);
+    let mut spoke_c = new_broker(&sp);
+    spoke_b.inner_mut().connect_b2b(addr_a).unwrap();
+    spoke_c.inner_mut().connect_b2b(addr_a).unwrap();
+
+    let (mut tx_b, mut rx_b) = attach_local_client(&mut sp, &mut spoke_b, MAP_SIZE);
+    let (mut tx_c, mut rx_c) = attach_local_client(&mut sp, &mut spoke_c, MAP_SIZE);
+
+    // Send B -> A -> C.
+    tx_b.send_buf(Tag(0xB1), b"from-b").unwrap();
+
+    let mut c_saw_b = false;
+    let mut b_saw_c_ack = false;
+    let mut b_local_copies = 0_usize;
+    let mut b_echo_copies = 0_usize;
+    let start = Instant::now();
+    while !b_saw_c_ack && start.elapsed() < TIMEOUT {
+        let worked = hub_a.broker_once().unwrap()
+            | spoke_b.broker_once().unwrap()
+            | spoke_c.broker_once().unwrap();
+        while let Some((_, tag, flags, buf)) = rx_c.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xB1) {
+                assert_eq!(buf, b"from-b");
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                assert!(!c_saw_b, "duplicate B -> A -> C delivery");
+                c_saw_b = true;
+                // Send a reply C -> A -> B as a causal barrier: once B receives `0xC1`, hub A's
+                // TX thread to B has already scanned past `0xB1` on A's broadcast page.
+                tx_c.send_buf(Tag(0xC1), b"ack-from-c").unwrap();
+            }
+        }
+        while let Some((_, tag, flags, buf)) = rx_b.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xB1) {
+                if (flags & LLMP_FLAG_FROM_B2B) == LLMP_FLAG_FROM_B2B {
+                    b_echo_copies += 1;
+                } else {
+                    b_local_copies += 1;
+                }
+            } else if tag == Tag(0xC1) {
+                assert_eq!(buf, b"ack-from-c");
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                b_saw_c_ack = true;
+            }
+        }
+        if !worked {
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    assert!(c_saw_b, "expected B -> A -> C forwarding");
+    assert!(b_saw_c_ack, "expected C -> A -> B reply");
+    assert_eq!(b_local_copies, 1);
+    assert_eq!(
+        b_echo_copies, 0,
+        "hub A must not echo B's message back to B"
+    );
+
+    let trackers = [
+        Arc::clone(&hub_a.inner().listener_tracker),
+        Arc::clone(&spoke_b.inner().listener_tracker),
+        Arc::clone(&spoke_c.inner().listener_tracker),
+    ];
+    drop(spoke_b);
+    drop(spoke_c);
+    drop(hub_a);
+    for t in trackers {
+        assert_eq!(t.lock_state().active, 0);
+    }
+    jh_a.join().unwrap();
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_rejects_forged_control_tags() {
+    use std::{io::Read, net::TcpListener, time::Instant};
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerId, Flags, LLMP_SLOW_RECEIVER_PANIC, LLMP_TAG_CLIENT_EXIT, LLMP_TAG_END_OF_PAGE,
+        LLMP_TAG_EXITING, LLMP_TAG_NEW_SHM_CLIENT, LLMP_TAG_UNINITIALIZED, LLMP_TAG_UNSET,
+        LlmpBroker, LlmpReceiver, PageRetention, send_tcp_msg, transport::TcpRemoteNewMessageRef,
+    };
+
+    const MAP_SIZE: usize = 64 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const FORGED_TAGS: [Tag; 7] = [
+        LLMP_TAG_UNSET,
+        LLMP_TAG_CLIENT_EXIT,
+        LLMP_TAG_NEW_SHM_CLIENT,
+        LLMP_TAG_END_OF_PAGE,
+        LLMP_TAG_UNINITIALIZED,
+        LLMP_TAG_EXITING,
+        LLMP_SLOW_RECEIVER_PANIC,
+    ];
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let dummy_desc = broker.inner().initial_shmem_description();
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(dummy_desc).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for forged_tag in FORGED_TAGS {
+            let mut stream = accept_mock_b2b_peer(&listener, dummy_desc, BrokerId(7), TIMEOUT);
+            // Send a forged control tag followed by a normal frame that must NOT be forwarded.
+            send_tcp_msg(
+                &mut stream,
+                &TcpRemoteNewMessageRef {
+                    client_id: ClientId(1),
+                    tag: forged_tag,
+                    flags: Flags(0),
+                    payload: &[0_u8; 8],
+                },
+            )
+            .unwrap();
+            let follow_up = send_tcp_msg(
+                &mut stream,
+                &TcpRemoteNewMessageRef {
+                    client_id: ClientId(1),
+                    tag: Tag(0x77),
+                    flags: Flags(0),
+                    payload: b"after-evil",
+                },
+            );
+            assert!(
+                matches!(follow_up, Ok(()) | Err(libafl_core::Error::OsError(..))),
+                "unexpected follow-up send error for {forged_tag:?}: {follow_up:?}"
+            );
+            // Keep the socket open until the broker shuts it down in response to the forged tag.
+            let mut probe = [0_u8; 1];
+            match stream.read(&mut probe) {
+                Ok(0) => {}
+                Err(err)
+                    if !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                other => panic!("expected broker to close socket on {forged_tag:?}, got {other:?}"),
+            }
+        }
+    });
+
+    for forged_tag in FORGED_TAGS {
+        broker.inner_mut().connect_b2b(addr).unwrap();
+        assert!(broker.inner().has_clients());
+
+        let start = Instant::now();
+        while broker.inner().has_clients() && start.elapsed() < TIMEOUT {
+            broker.broker_once().unwrap();
+            assert!(
+                rx.recv_buf_with_flags().unwrap().is_none(),
+                "forged B2B tag {forged_tag:?} and follow-up frame must not be forwarded"
+            );
+            sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !broker.inner().has_clients(),
+            "broker must remove B2B client after rejecting {forged_tag:?}"
+        );
+    }
+    server.join().unwrap();
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_connect_eop_rollover_before_broker_once() {
+    use alloc::{sync::Arc, vec::Vec};
+    use std::{io::Read, net::Shutdown, time::Instant};
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerId, Flags, LLMP_FLAG_FROM_B2B, LlmpBroker, LlmpReceiver, PageRetention, send_tcp_msg,
+        transport::TcpRemoteNewMessageRef,
+    };
+
+    const MAP_SIZE: usize = 4096;
+    // Larger than both 4 KiB and a 16 KiB OS page so page 0 always rolls over to page 1.
+    const PAYLOAD_LEN: usize = 20 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let bcast_desc = broker.inner().initial_shmem_description();
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(bcast_desc).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i & 0xFF) as u8).collect();
+    let send_payload = payload.clone();
+    let (addr, server) = spawn_mock_b2b_server(bcast_desc, BrokerId(3), TIMEOUT, move |mut s| {
+        send_tcp_msg(
+            &mut s,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(9),
+                tag: Tag(0xE0),
+                flags: Flags(0),
+                payload: &send_payload,
+            },
+        )
+        .unwrap();
+        // Half-close and wait for the broker's RX thread to shut down the socket, proving it has
+        // written the rolled-over frame, observed EOF, and entered teardown before `broker_once`.
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut probe = [0_u8; 1];
+        match s.read(&mut probe) {
+            Ok(0) => {}
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            other => panic!("expected RX thread to shut down socket after EOF, got {other:?}"),
+        }
+    });
+
+    broker.inner_mut().connect_b2b(addr).unwrap();
+    assert!(
+        broker.inner().llmp_clients[0].current_recv_shmem.map_size < payload.len(),
+        "payload must exceed initial page size to force an EOP rollover"
+    );
+    server.join().unwrap();
+
+    // Wait for TX to exit and verify RX remains alive holding the unmapped rollover page.
+    let tracker = Arc::clone(&broker.inner().listener_tracker);
+    let start = Instant::now();
+    while tracker.lock_state().active > 1 && start.elapsed() < TIMEOUT {
+        sleep(Duration::from_millis(1));
+    }
+    sleep(Duration::from_millis(20));
+    assert_eq!(
+        tracker.lock_state().active,
+        1,
+        "B2B RX must wait for safe_to_unmap() on the rolled-over page before exiting"
+    );
+
+    let mut saw_msg = false;
+    let start = Instant::now();
+    while (!saw_msg || broker.inner().has_clients()) && start.elapsed() < TIMEOUT {
+        broker.broker_once().unwrap();
+        while let Some((_, tag, flags, buf)) = rx.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xE0) {
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                assert_eq!(buf, payload.as_slice());
+                saw_msg = true;
+            }
+        }
+        sleep(Duration::from_millis(1));
+    }
+    assert!(saw_msg, "rolled-over B2B message was not delivered");
+    assert!(!broker.inner().has_clients());
+
+    let start = Instant::now();
+    while tracker.lock_state().active > 0 && start.elapsed() < TIMEOUT {
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tracker.lock_state().active, 0);
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_b2b_assigns_unique_nonzero_broker_ids() {
+    use std::time::Instant;
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerId, Flags, LLMP_FLAG_FROM_B2B, LlmpBroker, LlmpReceiver, PageRetention, send_tcp_msg,
+        transport::TcpRemoteNewMessageRef,
+    };
+
+    const MAP_SIZE: usize = 16 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    // No listener attached first so `next_client_id` starts at 0.
+    let mut broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let bcast_desc = broker.inner().initial_shmem_description();
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(bcast_desc).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    // Peer 1 tries to spoof `BrokerId(0)` (`BrokerId::LOCAL`); peer 2 returns `BrokerId(1)`, which
+    // would collide with peer 1's locally assigned `BrokerId(1)` if trusted.
+    let (addr_1, srv_1) = spawn_mock_b2b_server(bcast_desc, BrokerId(0), TIMEOUT, |mut s| {
+        send_tcp_msg(
+            &mut s,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(1),
+                tag: Tag(0xD1),
+                flags: Flags(0),
+                payload: b"p1",
+            },
+        )
+        .unwrap();
+    });
+    let (addr_2, srv_2) = spawn_mock_b2b_server(bcast_desc, BrokerId(1), TIMEOUT, |mut s| {
+        send_tcp_msg(
+            &mut s,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(1),
+                tag: Tag(0xD2),
+                flags: Flags(0),
+                payload: b"p2",
+            },
+        )
+        .unwrap();
+    });
+
+    broker.inner_mut().connect_b2b(addr_1).unwrap();
+    broker.inner_mut().connect_b2b(addr_2).unwrap();
+
+    let mut seen_1 = None;
+    let mut seen_2 = None;
+    let start = Instant::now();
+    while (seen_1.is_none() || seen_2.is_none() || broker.inner().has_clients())
+        && start.elapsed() < TIMEOUT
+    {
+        broker.broker_once().unwrap();
+        // # Safety
+        // `recv_checked` returns a validated, published `LlmpMsg` pointer in `rx`'s mapped page,
+        // and we copy `broker` and `flags` before calling `recv_checked` again.
+        while let Some((msg, tag, _)) = unsafe { rx.recv_checked() }.unwrap() {
+            let (msg_broker, flags) = unsafe { ((*msg).broker, (*msg).flags) };
+            assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+            match tag {
+                Tag(0xD1) => seen_1 = Some(msg_broker),
+                Tag(0xD2) => seen_2 = Some(msg_broker),
+                other => panic!("unexpected tag {other:?}"),
+            }
+        }
+        sleep(Duration::from_millis(1));
+    }
+    let id_1 = seen_1.expect("missing message from peer 1");
+    let id_2 = seen_2.expect("missing message from peer 2");
+    assert_ne!(id_1, BrokerId::LOCAL);
+    assert_ne!(id_2, BrokerId::LOCAL);
+    assert_ne!(id_1, id_2);
+    assert!(!broker.inner().has_clients());
+
+    srv_1.join().unwrap();
+    srv_2.join().unwrap();
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
+fn test_listener_handshake_limits_invalid_map_and_b2b_lifecycle() {
+    use alloc::sync::Arc;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Instant,
+    };
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerId, Flags, LLMP_FLAG_FROM_B2B, Listener, LlmpBroker, LlmpReceiver, LlmpSender,
+        PageRetention, send_tcp_msg,
+        transport::{
+            LLMP_TCP_MAX_HANDSHAKE_LEN, TcpRemoteNewMessageRef, TcpRequest, TcpResponse,
+            recv_stream_msg,
+        },
+        unlink_tests::InMemShMemProvider,
+    };
+
+    const MAP_SIZE: usize = 64 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = tcp_l.local_addr().unwrap();
+    let jh = broker
+        .inner_mut()
+        .launch_listener(Listener::Tcp(tcp_l))
+        .unwrap();
+
+    // 1. Listener rejects a `> 64 KiB` handshake frame immediately without waiting for a body.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let _hello: TcpResponse = recv_stream_msg(&mut stream, LLMP_TCP_MAX_HANDSHAKE_LEN)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let t0 = Instant::now();
+    stream
+        .write_all(&(LLMP_TCP_MAX_HANDSHAKE_LEN + 1).to_be_bytes())
+        .unwrap();
+    let mut probe = [0_u8; 1];
+    let read_res = stream.read(&mut probe);
+    assert!(
+        matches!(read_res, Ok(0))
+            || matches!(
+                read_res,
+                Err(ref e)
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+            ),
+        "expected listener to close oversized handshake, got {read_res:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "oversized handshake should be rejected before the 10s read timeout"
+    );
+
+    // 2. `connect_b2b` rejects a `> 64 KiB` `BrokerConnectHello`.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    let bad_server = std::thread::spawn(move || {
+        let (mut s, _) = bad_listener.accept().unwrap();
+        s.write_all(&(LLMP_TCP_MAX_HANDSHAKE_LEN + 1).to_be_bytes())
+            .unwrap();
+    });
+    let err = broker.inner_mut().connect_b2b(bad_addr).unwrap_err();
+    assert!(
+        matches!(err, libafl_core::Error::IllegalState(..)),
+        "expected IllegalState for oversized B2B hello, got {err:?}"
+    );
+    bad_server.join().unwrap();
+
+    // 3. Inbound `RemoteBrokerHello` that sends one message and disconnects before `broker_once`
+    //    must wait for `safe_to_unmap()` so the broker still receives the message and exit notice.
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(broker.inner().initial_shmem_description())
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+    {
+        let mut peer = TcpStream::connect(addr).unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let _hello: TcpResponse = recv_stream_msg(&mut peer, LLMP_TCP_MAX_HANDSHAKE_LEN)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        send_tcp_msg(
+            &mut peer,
+            &TcpRequest::RemoteBrokerHello {
+                hostname: "ephemeral-peer".into(),
+            },
+        )
+        .unwrap();
+        let ack: TcpResponse = recv_stream_msg(&mut peer, LLMP_TCP_MAX_HANDSHAKE_LEN)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(matches!(
+            ack,
+            TcpResponse::RemoteBrokerAccepted { broker_id } if broker_id != BrokerId::LOCAL
+        ));
+        send_tcp_msg(
+            &mut peer,
+            &TcpRemoteNewMessageRef {
+                client_id: ClientId(42),
+                tag: Tag(0x55),
+                flags: Flags(0),
+                payload: b"fast-close",
+            },
+        )
+        .unwrap();
+    }
+    sleep(Duration::from_millis(25));
+    let mut saw_fast_close = false;
+    let start = Instant::now();
+    while (!saw_fast_close || broker.inner().has_clients()) && start.elapsed() < TIMEOUT {
+        broker.broker_once().unwrap();
+        while let Some((_, tag, flags, buf)) = rx.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0x55) {
+                assert_eq!(buf, b"fast-close");
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                saw_fast_close = true;
+            }
+        }
+        sleep(Duration::from_millis(1));
+    }
+    assert!(
+        saw_fast_close,
+        "inbound B2B message lost on early disconnect"
+    );
+    assert!(!broker.inner().has_clients());
+
+    // 4. Uninitialized client map sent in `LocalClientHello` is rejected without panicking.
+    let mut invalid_shm = sp.new_shmem(4096).unwrap();
+    let invalid_desc = invalid_shm.description();
+    let send_local_hello = |desc| {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let _hello: TcpResponse = recv_stream_msg(&mut c, LLMP_TCP_MAX_HANDSHAKE_LEN)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        send_tcp_msg(
+            &mut c,
+            &TcpRequest::LocalClientHello {
+                shmem_description: desc,
+            },
+        )
+        .unwrap();
+        let resp: TcpResponse = recv_stream_msg(&mut c, LLMP_TCP_MAX_HANDSHAKE_LEN)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        match resp {
+            TcpResponse::LocalClientAccepted { client_id } => client_id,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    };
+    let invalid_id = send_local_hello(invalid_desc);
+    let valid_sender = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(0),
+        PageRetention::PruneWhenDrained,
+        4096,
+    )
+    .unwrap();
+    let valid_id = send_local_hello(valid_sender.initial_shmem_description());
+    let start = Instant::now();
+    while !broker.inner().llmp_clients.iter().any(|c| c.id == valid_id) && start.elapsed() < TIMEOUT
+    {
+        broker.broker_once().unwrap();
+        sleep(Duration::from_millis(1));
+    }
+    assert!(broker.inner().llmp_clients.iter().any(|c| c.id == valid_id));
+    assert!(
+        broker
+            .inner()
+            .llmp_clients
+            .iter()
+            .all(|c| c.id != invalid_id),
+        "uninitialized client map must be rejected"
+    );
+    sp.release_shmem(&mut invalid_shm);
+
+    // 5. `launch_listener` and `b2b_tx_loop` init failures (isolated `InMemShMemProvider::new()`)
+    //    return `Err` and clean up background threads and control shared memory without leaking.
+    let inmem_sp = InMemShMemProvider::new().unwrap();
+    let mut inmem_broker = LlmpBroker::with_initial_map_size(
+        inmem_sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let inmem_tracker = Arc::clone(&inmem_broker.inner().listener_tracker);
+    let maps_before = inmem_sp.map_count();
+    let fail_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(
+        inmem_broker
+            .inner_mut()
+            .launch_listener(Listener::Tcp(fail_l))
+            .is_err()
+    );
+    assert_eq!(inmem_broker.inner().listeners.len(), 0);
+    assert!(inmem_broker.inner().llmp_clients.is_empty());
+    assert_eq!(inmem_tracker.lock_state().active, 0);
+    assert_eq!(
+        inmem_sp.map_count(),
+        maps_before,
+        "failed launch_listener must release tcp_out_shmem"
+    );
+
+    let dummy_desc = valid_sender.initial_shmem_description();
+    let (mock_addr, mock_srv) = spawn_mock_b2b_server(dummy_desc, BrokerId(1), TIMEOUT, |mut s| {
+        let mut b = [0_u8; 1];
+        let _ = s.read(&mut b);
+    });
+    assert!(inmem_broker.inner_mut().connect_b2b(mock_addr).is_err());
+    let start = Instant::now();
+    while inmem_tracker.lock_state().active > 0 && start.elapsed() < TIMEOUT {
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        inmem_tracker.lock_state().active,
+        0,
+        "failed B2B TX init must shut down both TX and RX threads"
+    );
+    mock_srv.join().unwrap();
+    drop(inmem_broker);
+
+    let tracker = Arc::clone(&broker.inner().listener_tracker);
+    drop(broker);
+    assert_eq!(tracker.lock_state().active, 0);
+    // Listener socket must already be dropped when `active == 0`, before `jh.join()`.
+    drop(TcpListener::bind(addr).unwrap());
+    jh.join().unwrap();
+}

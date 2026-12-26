@@ -34,10 +34,10 @@ use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 #[cfg(feature = "std")]
 use crate::transport::{ListenerTracker, ShutdownOutcome};
 use crate::{
-    BrokerId, Flags, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_SLOW_RECEIVER_PANIC, LLMP_TAG_CLIENT_EXIT,
-    LLMP_TAG_EXITING, LLMP_TAG_NEW_SHM_CLIENT, LlmpHookTuple, LlmpMsgHookResult,
-    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, PageRetention, PublishMode,
-    ReceiverMode, Tag, llmp_msg_buf_mut_ptr,
+    BrokerId, ExpectedPage, Flags, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_SLOW_RECEIVER_PANIC,
+    LLMP_TAG_CLIENT_EXIT, LLMP_TAG_EXITING, LLMP_TAG_NEW_SHM_CLIENT, LlmpHookTuple,
+    LlmpMsgHookResult, LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap,
+    PageRetention, PublishMode, ReceiverMode, Tag, llmp_msg_buf_mut_ptr,
 };
 
 /// The llmp broker registers a signal handler for cleanups on `SIGINT`.
@@ -801,11 +801,24 @@ where
                             info.map_info.map_size,
                         ) {
                             Ok(new_shmem) => {
-                                self.inner.register_client_with_id(
-                                    reserved_id,
-                                    LlmpSharedMap::existing(new_shmem),
-                                    client_provider,
-                                );
+                                match LlmpSharedMap::try_existing_matching(
+                                    new_shmem,
+                                    ExpectedPage::Unanchored,
+                                ) {
+                                    Ok(validated) => {
+                                        self.inner.register_client_with_id(
+                                            reserved_id,
+                                            validated,
+                                            client_provider,
+                                        );
+                                    }
+                                    Err(rejected) => {
+                                        let e = rejected.release_into(&mut client_provider);
+                                        log::warn!("Rejected invalid client map: {e:?}");
+                                        #[cfg(not(feature = "std"))]
+                                        return Err(e);
+                                    }
+                                }
                             }
                             Err(e) => {
                                 log::info!("Error adding client! Ignoring: {e:?}");

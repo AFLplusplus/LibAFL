@@ -231,6 +231,11 @@ impl InMemShMemProvider {
         lock_state(&self.state).opens
     }
 
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    pub(crate) fn map_count(&self) -> usize {
+        lock_state(&self.state).maps.len()
+    }
+
     /// Replace `id`'s backing buffer with a freshly allocated unanchored page for ABA/cache tests.
     #[cfg(all(unix, not(target_os = "haiku")))]
     pub(crate) fn replace_with_unanchored_page(

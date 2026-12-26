@@ -172,7 +172,7 @@ use shmem_providers::ShMemDescription;
 #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
 pub(crate) use transport::tcp_bind;
 #[cfg(feature = "std")]
-pub use transport::{Listener, ListenerStream, recv_tcp_msg, send_tcp_msg};
+pub use transport::{LLMP_TCP_MAX_MSG_LEN, Listener, ListenerStream, recv_tcp_msg, send_tcp_msg};
 pub use transport::{TcpRemoteNewMessage, TcpRequest, TcpResponse};
 
 /// The max number of pages a client may have mapped that were not yet read by the broker
@@ -218,11 +218,6 @@ pub const LLMP_FLAG_FROM_B2B: Flags = Flags(0x2);
 /// From another machine (with the `multi_machine` mode)
 pub const LLMP_FLAG_FROM_MM: Flags = Flags(0x4);
 
-/// Timt the broker 2 broker connection waits for incoming data,
-/// before checking for own data to forward again.
-#[cfg(feature = "std")]
-pub(crate) const LLMP_B2B_BLOCK_TIME: Duration = Duration::from_secs(3);
-
 /// If broker2broker is enabled, bind to public IP
 #[cfg(all(feature = "std", feature = "llmp_bind_public"))]
 pub(crate) const LLMP_BIND_ADDR: &str = "0.0.0.0";
@@ -260,6 +255,16 @@ impl Tag {
         matches!(
             self,
             LLMP_TAG_END_OF_PAGE | LLMP_TAG_EXITING | LLMP_TAG_UNSET
+        )
+    }
+
+    /// Returns `true` if `self` is an internal broker control message.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) const fn is_broker_control(self) -> bool {
+        matches!(
+            self,
+            LLMP_SLOW_RECEIVER_PANIC | LLMP_TAG_CLIENT_EXIT | LLMP_TAG_NEW_SHM_CLIENT
         )
     }
 }
@@ -394,7 +399,7 @@ impl PageRetention {
     }
 }
 
-/// Adaptive spin-then-yield backoff for lock-free polling loops.
+/// Adaptive spin-then-yield (and optional sleep) backoff for lock-free polling loops.
 pub(crate) struct Backoff {
     step: u32,
 }
@@ -404,10 +409,18 @@ impl Backoff {
     /// copying a multi-MiB message, so blocking receives keep spin-wait latency instead of
     /// paying a scheduler round trip in request/response exchanges.
     const SPIN_LIMIT: u32 = 4096;
+    #[cfg(feature = "std")]
+    const YIELD_LIMIT: u32 = Self::SPIN_LIMIT + 64;
 
     #[inline]
     pub(crate) const fn new() -> Self {
         Self { step: 0 }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
     }
 
     #[inline]
@@ -420,6 +433,20 @@ impl Backoff {
             std::thread::yield_now();
             #[cfg(not(feature = "std"))]
             core::hint::spin_loop();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn snooze_with_sleep(&mut self, sleep_dur: Duration) {
+        if self.step < Self::SPIN_LIMIT {
+            core::hint::spin_loop();
+            self.step += 1;
+        } else if self.step < Self::YIELD_LIMIT {
+            std::thread::yield_now();
+            self.step += 1;
+        } else {
+            std::thread::sleep(sleep_dur);
         }
     }
 }
