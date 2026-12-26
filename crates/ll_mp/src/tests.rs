@@ -3719,6 +3719,63 @@ fn test_llmp_hook_dyn_compat_rewrite_and_fairness() {
 }
 
 #[test]
+fn test_broker_new_msgs_buf_capacity_capped() {
+    use alloc::vec::Vec;
+
+    use libafl_core::Error;
+    use tuple_list::tuple_list;
+
+    use crate::{
+        Flags, LlmpHook, LlmpMsgHookResult, PageRetention, broker::NEW_MSGS_BUF_MAX_RETAINED,
+        unlink_tests::InMemShMemProvider,
+    };
+
+    const BURST: usize = NEW_MSGS_BUF_MAX_RETAINED + 32;
+
+    struct BurstEmitHook;
+    impl LlmpHook for BurstEmitHook {
+        fn on_new_message(
+            &mut self,
+            _: ClientId,
+            tag: &mut Tag,
+            _: &mut Flags,
+            _: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            new_msgs.resize_with(BURST, || (Tag(0x70), Flags(0), vec![1]));
+            assert!(new_msgs.capacity() > NEW_MSGS_BUF_MAX_RETAINED);
+            if *tag == Tag(0xEE) {
+                return Err(Error::illegal_state("burst error"));
+            }
+            Ok(LlmpMsgHookResult::Handled)
+        }
+    }
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+    let (mut broker, mut sender, mut out) = in_mem_broker_with_client(
+        &mut sp,
+        tuple_list!(BurstEmitHook),
+        64 * 1024,
+        PageRetention::PruneWhenDrained,
+        4096,
+    );
+
+    // Normal drain and error exit after bursting both clear and shrink `new_msgs_buf` to the cap.
+    for (tag, expected_emitted) in [(Tag(1), Some(BURST)), (Tag(0xEE), None)] {
+        sender.send_buf(tag, b"x").unwrap();
+        assert_eq!(broker.broker_once().ok(), expected_emitted.map(|_| true));
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        assert!(broker.new_msgs_buf_capacity_for_test() <= NEW_MSGS_BUF_MAX_RETAINED);
+        let mut emitted = 0;
+        while let Some((id, tag, _)) = out.recv_buf().unwrap() {
+            assert_eq!((id, tag), (ClientId(0), Tag(0x70)));
+            emitted += 1;
+        }
+        assert_eq!(emitted, expected_emitted.unwrap_or(0));
+    }
+}
+
+#[test]
 fn test_broker_rejects_reserved_tags_from_hooks() {
     use alloc::{boxed::Box, vec::Vec};
 
