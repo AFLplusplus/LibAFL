@@ -12,7 +12,10 @@ use core::{
     ops::Range,
 };
 
-use libafl_bolts::{Named, rands::Rand};
+use libafl_bolts::{
+    Named,
+    rands::{Rand, fast_bound},
+};
 
 use crate::{
     Error,
@@ -71,9 +74,22 @@ pub fn buffer_set<T: Clone>(data: &mut [T], from: usize, len: usize, val: T) {
 /// This problem corresponds to: <https://oeis.org/A059036>
 #[inline]
 pub fn rand_range<S: HasRand>(state: &mut S, upper: usize, max_len: NonZeroUsize) -> Range<usize> {
-    let len = 1 + state.rand_mut().below(max_len);
+    let rand = state.rand_mut();
+    let r_len = rand.next();
+    let r_off = rand.next();
+    rand_range_from_raw(r_len, r_off, upper, max_len)
+}
+
+#[inline]
+fn rand_range_from_raw(
+    r_len: u64,
+    r_off: u64,
+    upper: usize,
+    max_len: NonZeroUsize,
+) -> Range<usize> {
+    let len = 1 + fast_bound(r_len, max_len);
     // sample from [1..upper + len]
-    let mut offset2 = 1 + state.rand_mut().below_or_zero(upper + len - 1);
+    let mut offset2 = 1 + NonZero::new(upper + len - 1).map_or(0, |n| fast_bound(r_off, n));
     let offset1 = offset2.saturating_sub(len);
     if offset2 > upper {
         offset2 = upper;
@@ -400,29 +416,27 @@ macro_rules! add_mutator_impl {
                 input: &mut I,
 
             ) -> Result<MutationResult, Error> {
-                if input.mutator_bytes().len() < size_of::<$size>() {
-                    Ok(MutationResult::Skipped)
-                } else {
-                    // choose a random window of bytes (windows overlap) and convert to $size
-                    let (index, bytes) = state
-                        .rand_mut()
-                        .choose(input.mutator_bytes().windows(size_of::<$size>()).enumerate()).unwrap();
-                    let val = <$size>::from_ne_bytes(bytes.try_into().unwrap());
+                let bytes = input.mutator_bytes_mut();
+                let Some(rem) = bytes.len().checked_sub(size_of::<$size>()) else {
+                    return Ok(MutationResult::Skipped);
+                };
+                let index = state.rand_mut().below(NonZero::new(rem + 1).unwrap());
+                let val = <$size>::from_ne_bytes(
+                    bytes[index..index + size_of::<$size>()].try_into().unwrap(),
+                );
 
-                    // mutate
-                    let num = 1 + state.rand_mut().below(nonzero!(ARITH_MAX)) as $size;
-                    let new_val = match state.rand_mut().below(nonzero!(4)) {
-                        0 => val.wrapping_add(num),
-                        1 => val.wrapping_sub(num),
-                        2 => val.swap_bytes().wrapping_add(num).swap_bytes(),
-                        _ => val.swap_bytes().wrapping_sub(num).swap_bytes(),
-                    };
+                // mutate
+                let num = 1 + state.rand_mut().below(nonzero!(ARITH_MAX)) as $size;
+                let new_val = match state.rand_mut().below(nonzero!(4)) {
+                    0 => val.wrapping_add(num),
+                    1 => val.wrapping_sub(num),
+                    2 => val.swap_bytes().wrapping_add(num).swap_bytes(),
+                    _ => val.swap_bytes().wrapping_sub(num).swap_bytes(),
+                };
 
-                    // set bytes to mutated value
-                    let new_bytes = &mut input.mutator_bytes_mut()[index..index + size_of::<$size>()];
-                    new_bytes.copy_from_slice(&new_val.to_ne_bytes());
-                    Ok(MutationResult::Mutated)
-                }
+                // set bytes to mutated value
+                bytes[index..index + size_of::<$size>()].copy_from_slice(&new_val.to_ne_bytes());
+                Ok(MutationResult::Mutated)
             }
             #[inline]
             fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<crate::corpus::CorpusId>) -> Result<(), Error> {
@@ -1297,13 +1311,13 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let other_size = {
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            other_testcase
-                .load_input(state.corpus())?
-                .mutator_bytes()
-                .len()
-        };
+        let r_len = state.rand_mut().next();
+        let r_off = state.rand_mut().next();
+        let target = state.rand_mut().below(nonzero_size);
+
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other = other_testcase.load_input(state.corpus())?;
+        let other_size = other.mutator_bytes().len();
 
         if other_size < 2 {
             return Ok(MutationResult::Skipped);
@@ -1312,14 +1326,9 @@ where
         // # Safety
         // other_size is checked above.
         // size is smaller than max_size (also checked above) -> the subtraction result is larger than 0.
-        let range = rand_range(state, other_size, unsafe {
+        let range = rand_range_from_raw(r_len, r_off, other_size, unsafe {
             NonZero::new_unchecked(min(other_size, max_size - size))
         });
-        let target = state.rand_mut().below(nonzero_size);
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // No need to load the input again, it'll still be cached.
-        let other = other_testcase.input().as_ref().unwrap();
 
         Ok(Self::crossover_insert(
             input,
@@ -1400,30 +1409,28 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let other_size = {
-            let mut testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            testcase.load_input(state.corpus())?.mutator_bytes().len()
-        };
+        // # Safety
+        // Size is > 0 here (checked above)
+        let target = state
+            .rand_mut()
+            .below(unsafe { NonZero::new_unchecked(size) });
+        let r_len = state.rand_mut().next();
+        let r_off = state.rand_mut().next();
+
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other = other_testcase.load_input(state.corpus())?;
+        let other_size = other.mutator_bytes().len();
 
         if other_size < 2 {
             return Ok(MutationResult::Skipped);
         }
 
         // # Safety
-        // Size is > 0 here (checked above)
-        let target = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size) });
-        // # Safety
         // other_size is checked above.
         // target is smaller than size (since below is exclusive) -> the subtraction result is larger than 0.
-        let range = rand_range(state, other_size, unsafe {
+        let range = rand_range_from_raw(r_len, r_off, other_size, unsafe {
             NonZero::new_unchecked(min(other_size, size - target))
         });
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // No need to load the input again, it'll still be cached.
-        let other = other_testcase.input().as_ref().unwrap();
 
         Ok(Self::crossover_replace(
             input,
@@ -1662,20 +1669,43 @@ impl<F, I, O> Named for MappedCrossoverReplaceMutator<F, I, O> {
     }
 }
 
-/// Returns the first and last diff position between the given vectors, stopping at the min len
-fn locate_diffs(this: &[u8], other: &[u8]) -> (i64, i64) {
-    let mut first_diff: i64 = -1;
-    let mut last_diff: i64 = -1;
-    for (i, (this_el, other_el)) in this.iter().zip(other.iter()).enumerate() {
-        if this_el != other_el {
-            if first_diff < 0 {
-                first_diff = i64::try_from(i).unwrap();
-            }
-            last_diff = i64::try_from(i).unwrap();
-        }
-    }
+/// Returns the first and last diff position between the given slices, stopping at the min len
+fn locate_diffs(this: &[u8], other: &[u8]) -> Option<(usize, usize)> {
+    const CHUNK: usize = 32;
+    let min_len = min(this.len(), other.len());
+    let this = &this[..min_len];
+    let other = &other[..min_len];
 
-    (first_diff, last_diff)
+    let (this_chunks, this_rem) = this.as_chunks::<CHUNK>();
+    let (other_chunks, other_rem) = other.as_chunks::<CHUNK>();
+    let first = match this_chunks
+        .iter()
+        .zip(other_chunks)
+        .enumerate()
+        .find(|(_, (lhs, rhs))| lhs != rhs)
+    {
+        Some((ci, (lhs, rhs))) => ci * CHUNK + lhs.iter().zip(rhs).position(|(x, y)| x != y)?,
+        None => {
+            this_chunks.len() * CHUNK + this_rem.iter().zip(other_rem).position(|(x, y)| x != y)?
+        }
+    };
+
+    let (this_rem, this_chunks) = this[first + 1..].as_rchunks::<CHUNK>();
+    let (other_rem, other_chunks) = other[first + 1..].as_rchunks::<CHUNK>();
+    let rel = match this_chunks
+        .iter()
+        .zip(other_chunks)
+        .enumerate()
+        .rfind(|(_, (lhs, rhs))| lhs != rhs)
+    {
+        Some((ci, (lhs, rhs))) => lhs
+            .iter()
+            .zip(rhs)
+            .rposition(|(x, y)| x != y)
+            .map(|r| this_rem.len() + ci * CHUNK + r),
+        None => this_rem.iter().zip(other_rem).rposition(|(x, y)| x != y),
+    };
+    Some((first, rel.map_or(first, |r| first + 1 + r)))
 }
 
 /// Splice mutation for inputs with a bytes vector
@@ -1687,7 +1717,6 @@ where
     S: HasCorpus<I> + HasRand,
     I: ResizableMutator<u8> + HasMutatorBytes,
 {
-    #[expect(clippy::cast_sign_loss)]
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
         // We don't want to use the testcase we're already using for splicing
@@ -1697,29 +1726,25 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let (first_diff, last_diff) = {
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            let other = other_testcase.load_input(state.corpus())?;
+        let r_split = state.rand_mut().next();
 
-            let (f, l) = locate_diffs(input.mutator_bytes(), other.mutator_bytes());
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other = other_testcase.load_input(state.corpus())?;
+        let other_bytes = other.mutator_bytes();
 
-            if f != l && f >= 0 && l >= 2 {
-                (f as usize, l as usize)
-            } else {
-                return Ok(MutationResult::Skipped);
-            }
+        let Some((first_diff, last_diff)) = locate_diffs(input.mutator_bytes(), other_bytes) else {
+            return Ok(MutationResult::Skipped);
         };
+        if first_diff == last_diff || last_diff < 2 {
+            return Ok(MutationResult::Skipped);
+        }
 
-        let split_at = state.rand_mut().between(first_diff, last_diff);
+        let split_at =
+            first_diff + fast_bound(r_split, NonZero::new(last_diff - first_diff + 1).unwrap());
 
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // Input will already be loaded.
-        let other = other_testcase.input().as_ref().unwrap();
-
-        input.splice(
-            split_at..,
-            other.mutator_bytes()[split_at..].iter().copied(),
-        );
+        // `split_at <= last_diff < min_len <= input.len()`, so `resize` only shrinks.
+        input.resize(split_at, 0);
+        input.extend(&other_bytes[split_at..]);
 
         Ok(MutationResult::Mutated)
     }
@@ -2125,5 +2150,129 @@ mod tests {
                 < 500
         }));
         Ok(())
+    }
+
+    #[test]
+    fn test_locate_diffs() {
+        assert_eq!(locate_diffs(b"", b""), None);
+        assert_eq!(locate_diffs(b"", b"abc"), None);
+        assert_eq!(locate_diffs(b"abc", b"abcdef"), None);
+        assert_eq!(locate_diffs(b"axc", b"aycdef"), Some((1, 1)));
+        assert_eq!(locate_diffs(b"axcd", b"aycz"), Some((1, 3)));
+
+        // Exercise 32-byte chunk and remainder boundaries across single and paired diffs.
+        let positions = [0, 1, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96, 99];
+        for len in [1, 31, 32, 33, 63, 64, 65, 96, 100] {
+            let base = vec![0x42u8; len];
+            assert_eq!(locate_diffs(&base, &base), None);
+            for &p1 in &positions {
+                if p1 >= len {
+                    continue;
+                }
+                for &p2 in &positions {
+                    if p2 < p1 || p2 >= len {
+                        continue;
+                    }
+                    let mut other = base.clone();
+                    other[p1] ^= 1;
+                    if p2 != p1 {
+                        other[p2] ^= 2;
+                    }
+                    assert_eq!(locate_diffs(&base, &other), Some((p1, p2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rand_range_from_raw() {
+        let mut state: StdState<_, BytesInput, StdRand, InMemoryCorpus<BytesInput>> =
+            StdState::new(
+                StdRand::with_seed(0x5eed),
+                InMemoryCorpus::new(),
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+        let mut raw_rand = StdRand::with_seed(0x5eed);
+        let mut ref_rand = StdRand::with_seed(0x5eed);
+
+        for upper in [0, 1, 2, 7, 32] {
+            for max_len in [nonzero!(1), nonzero!(2), nonzero!(5), nonzero!(64)] {
+                for _ in 0..8 {
+                    let r_len = raw_rand.next();
+                    let r_off = raw_rand.next();
+                    // Compare against the `Rand::below` / `Rand::below_or_zero` formula.
+                    let len = 1 + ref_rand.below(max_len);
+                    let offset2 = 1 + ref_rand.below_or_zero(upper + len - 1);
+                    let expected = offset2.saturating_sub(len)..min(offset2, upper);
+
+                    assert_eq!(rand_range_from_raw(r_len, r_off, upper, max_len), expected);
+                    assert_eq!(rand_range(&mut state, upper, max_len), expected);
+                }
+            }
+        }
+        assert_eq!(rand_range_from_raw(0, u64::MAX, 0, nonzero!(1)), 0..0);
+        assert_eq!(rand_range_from_raw(0, 0, 5, nonzero!(3)), 0..1);
+        assert_eq!(
+            rand_range_from_raw(u64::MAX, u64::MAX, 5, nonzero!(3)),
+            4..5
+        );
+    }
+
+    #[test]
+    fn test_splice_mutator() {
+        let other = b"a1234567";
+        let mut corpus = InMemoryCorpus::new();
+        let other_id = corpus.add(BytesInput::new(other.to_vec()).into()).unwrap();
+        let mut state: StdState<_, BytesInput, StdRand, InMemoryCorpus<BytesInput>> =
+            StdState::new(
+                StdRand::with_seed(0x99),
+                corpus,
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+        let mut ref_rand = StdRand::with_seed(0x99);
+        let mut mutator = SpliceMutator::new();
+
+        // Exercise both growing (shorter input) and shrinking (longer input) splices.
+        for orig in [b"aXYZ4".as_slice(), b"aXYZ4567890".as_slice()] {
+            for _ in 0..8 {
+                let mut input = BytesInput::new(orig.to_vec());
+                let _ = ref_rand.below_or_zero(1);
+                let split_at = ref_rand.between(1, 3);
+                assert_eq!(
+                    mutator.mutate(&mut state, &mut input).unwrap(),
+                    MutationResult::Mutated
+                );
+                let mut expected = orig[..split_at].to_vec();
+                expected.extend_from_slice(&other[split_at..]);
+                assert_eq!(input.as_ref(), &expected);
+            }
+        }
+
+        // Skip on prefix, single diff, `last_diff < 2`, and the current corpus entry.
+        for orig in [
+            b"a123".as_slice(),
+            b"a12X4567".as_slice(),
+            b"XY234567".as_slice(),
+        ] {
+            let mut input = BytesInput::new(orig.to_vec());
+            assert_eq!(
+                mutator.mutate(&mut state, &mut input).unwrap(),
+                MutationResult::Skipped
+            );
+            assert_eq!(input.as_ref(), orig);
+        }
+        *state.corpus_mut().current_mut() = Some(other_id);
+        let mut input = BytesInput::new(b"aXYZ4".to_vec());
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(input.as_ref(), b"aXYZ4");
     }
 }

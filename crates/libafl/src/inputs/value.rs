@@ -36,8 +36,22 @@ impl<T> PrimitiveInputConverter<T> {
 /// Newtype pattern wrapper around an underlying structure to implement inputs
 ///
 /// This does not blanket implement [`super::Input`], because for certain inputs, writing them to disk does not make sense, because they don't own their data (like [`super::MutVecInput`])
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct ValueInput<T>(T);
+
+// Forward `clone_from` so non-`Copy` inner types (e.g. `BytesInput`) reuse their allocation.
+#[expect(clippy::expl_impl_clone_on_copy)]
+impl<T: Clone> Clone for ValueInput<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.0.clone_from(&source.0);
+    }
+}
 
 impl<T> From<T> for ValueInput<T> {
     fn from(value: T) -> Self {
@@ -308,5 +322,29 @@ mod tests {
                 .convert(&mut (), invalid_bytes.as_slice().into())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_value_input_clone_from_reuses_capacity() {
+        use alloc::vec::Vec;
+
+        use super::ValueInput;
+
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"initial");
+        let mut dst = ValueInput::new(buf);
+        let ptr = dst.as_ref().as_ptr();
+        let cap = dst.as_ref().capacity();
+
+        let src = ValueInput::new(b"short".to_vec());
+        dst.clone_from(&src);
+        assert_eq!(dst.as_ref(), b"short");
+        assert_eq!(dst.as_ref().as_ptr(), ptr);
+        assert_eq!(dst.as_ref().capacity(), cap);
+
+        let larger = ValueInput::new(vec![0xab; cap + 16]);
+        dst.clone_from(&larger);
+        assert_eq!(dst.as_ref(), larger.as_ref());
+        assert!(dst.as_ref().capacity() >= cap + 16);
     }
 }

@@ -51,6 +51,18 @@ pub trait MutatedTransform<I, S>: Sized {
 
     /// Transform this instance back into the original input type
     fn try_transform_into(self, state: &S) -> Result<(I, Self::Post), Error>;
+
+    /// Optionally recycle an executed input back into `Self` to reuse its allocation across
+    /// mutational iterations.
+    ///
+    /// Callers overwrite the returned value via [`Clone::clone_from`], so implementations may
+    /// return stale or empty contents that retain the underlying capacity. Returns `None` by
+    /// default; the reflexive implementation returns `Some(untransformed)`.
+    #[must_use]
+    #[inline]
+    fn recycle(_untransformed: I) -> Option<Self> {
+        None
+    }
 }
 
 // reflexive definition
@@ -70,6 +82,11 @@ where
     #[inline]
     fn try_transform_into(self, _state: &S) -> Result<(I, Self::Post), Error> {
         Ok((self, ()))
+    }
+
+    #[inline]
+    fn recycle(untransformed: I) -> Option<Self> {
+        Some(untransformed)
     }
 }
 
@@ -229,6 +246,62 @@ where
     }
 }
 
+/// Runs `num` mutational iterations on the current corpus testcase, reusing `mutated_input`'s
+/// allocation across iterations via `Clone::clone_from` and [`MutatedTransform::recycle`].
+pub(super) fn perform_mutational_iterations<E, EM, I1, I2, M, S, Z>(
+    mutator: &mut M,
+    fuzzer: &mut Z,
+    executor: &mut E,
+    state: &mut S,
+    manager: &mut EM,
+    num: usize,
+) -> Result<(), Error>
+where
+    I1: MutatedTransform<I2, S> + Clone,
+    M: Mutator<I1, S>,
+    S: HasRand + HasCurrentTestcase<I2> + MaybeHasClientPerfMonitor,
+    Z: Evaluator<E, EM, I2, S>,
+{
+    let mut testcase = state.current_testcase_mut()?;
+
+    let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
+        return Ok(());
+    };
+    drop(testcase);
+    mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
+
+    let mut scratch: Option<I1> = None;
+    for _ in 0..num {
+        let mut mutated_input = match scratch.take() {
+            Some(mut buf) => {
+                buf.clone_from(&input);
+                buf
+            }
+            None => input.clone(),
+        };
+
+        start_timer!(state);
+        let mutated = mutator.mutate(state, &mut mutated_input)?;
+        mark_feature_time!(state, PerfFeature::Mutate);
+
+        if mutated == MutationResult::Skipped {
+            scratch = Some(mutated_input);
+            continue;
+        }
+
+        let (untransformed, post) = mutated_input.try_transform_into(state)?;
+        let (_, corpus_id) = fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
+        scratch = I1::recycle(untransformed);
+
+        start_timer!(state);
+        mutator.post_exec(state, corpus_id)?;
+        post.post_exec(state, corpus_id)?;
+        mark_feature_time!(state, PerfFeature::MutatePostExec);
+    }
+
+    Ok(())
+}
+
 impl<E, EM, I1, I2, M, S, Z> StdMutationalStage<E, EM, I1, I2, M, S, Z>
 where
     I1: MutatedTransform<I2, S> + Clone,
@@ -254,36 +327,7 @@ where
             .saturating_sub(self.execs_since_progress_start(state)?);
         */
         let num = self.iterations(state)?;
-        let mut testcase = state.current_testcase_mut()?;
-
-        let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
-            return Ok(());
-        };
-        drop(testcase);
-        mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-
-        for _ in 0..num {
-            let mut input = input.clone();
-
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
-
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
-
-            let (untransformed, post) = input.try_transform_into(state)?;
-            let (_, corpus_id) =
-                fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
-        }
-
-        Ok(())
+        perform_mutational_iterations(self.mutator_mut(), fuzzer, executor, state, manager, num)
     }
 }
 /// A mutational stage that operates on multiple inputs, as returned by [`MultiMutator::multi_mutate`].
@@ -373,5 +417,181 @@ impl<E, EM, I, M, S, Z> MultiMutationalStage<E, EM, I, M, S, Z> {
             mutator,
             phantom: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use alloc::{borrow::Cow, vec::Vec};
+
+    use libafl_bolts::{Named, rands::Rand};
+
+    use super::{MutatedTransform, StdMutationalStage};
+    use crate::{
+        Error,
+        corpus::{Corpus, CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+        fuzzer::{Evaluator, ExecuteInputResult},
+        inputs::{BytesInput, GeneralizedInputMetadata},
+        mutators::{MutationResult, Mutator},
+        nonzero,
+        stages::Stage,
+        state::StdState,
+    };
+
+    #[derive(Debug)]
+    struct MaxRand;
+
+    impl Rand for MaxRand {
+        fn set_seed(&mut self, _seed: u64) {}
+
+        fn next(&mut self) -> u64 {
+            u64::MAX
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TrackingMutator {
+        call: usize,
+        expected_ptr: Option<*const u8>,
+        expected_cap: usize,
+    }
+
+    impl Named for TrackingMutator {
+        fn name(&self) -> &Cow<'static, str> {
+            static NAME: Cow<'static, str> = Cow::Borrowed("TrackingMutator");
+            &NAME
+        }
+    }
+
+    impl<S> Mutator<BytesInput, S> for TrackingMutator {
+        fn mutate(
+            &mut self,
+            _state: &mut S,
+            input: &mut BytesInput,
+        ) -> Result<MutationResult, Error> {
+            // Every iteration must start with a fresh copy of the base input.
+            assert_eq!(input.as_ref(), b"seed");
+            let idx = self.call;
+            self.call += 1;
+            if idx == 0 {
+                input.as_mut().reserve(256);
+                self.expected_ptr = Some(input.as_ref().as_ptr());
+                self.expected_cap = input.as_ref().capacity();
+                input.as_mut().extend_from_slice(b"_mut0");
+                return Ok(MutationResult::Mutated);
+            }
+            assert_eq!(Some(input.as_ref().as_ptr()), self.expected_ptr);
+            assert_eq!(input.as_ref().capacity(), self.expected_cap);
+            if idx == 1 {
+                return Ok(MutationResult::Skipped);
+            }
+            input.as_mut().extend_from_slice(b"_mut");
+            Ok(MutationResult::Mutated)
+        }
+
+        fn post_exec(
+            &mut self,
+            _state: &mut S,
+            _new_corpus_id: Option<CorpusId>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(in crate::stages) struct RecordingEvaluator {
+        pub(in crate::stages) seen: Vec<Vec<u8>>,
+    }
+
+    impl<E, EM, S> Evaluator<E, EM, BytesInput, S> for RecordingEvaluator {
+        fn evaluate_filtered(
+            &mut self,
+            _state: &mut S,
+            _executor: &mut E,
+            _manager: &mut EM,
+            input: &BytesInput,
+        ) -> Result<(ExecuteInputResult, Option<CorpusId>), Error> {
+            self.seen.push(input.as_ref().clone());
+            Ok((ExecuteInputResult::None, None))
+        }
+
+        fn evaluate_input(
+            &mut self,
+            state: &mut S,
+            executor: &mut E,
+            manager: &mut EM,
+            input: &BytesInput,
+        ) -> Result<(ExecuteInputResult, Option<CorpusId>), Error> {
+            self.evaluate_filtered(state, executor, manager, input)
+        }
+
+        fn add_input(
+            &mut self,
+            _state: &mut S,
+            _executor: &mut E,
+            _manager: &mut EM,
+            _input: BytesInput,
+        ) -> Result<CorpusId, Error> {
+            unreachable!()
+        }
+
+        fn add_disabled_input(
+            &mut self,
+            _state: &mut S,
+            _input: BytesInput,
+        ) -> Result<CorpusId, Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn mutated_transform_recycle_and_stage_buffer_reuse() {
+        type TestState =
+            StdState<InMemoryCorpus<BytesInput>, BytesInput, MaxRand, InMemoryCorpus<BytesInput>>;
+
+        // Reflexive `recycle` returns the input with its original buffer intact.
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"abc");
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        let recycled =
+            <BytesInput as MutatedTransform<BytesInput, TestState>>::recycle(BytesInput::new(buf))
+                .unwrap();
+        assert_eq!(recycled.as_ref().as_ptr(), ptr);
+        assert_eq!(recycled.as_ref().capacity(), cap);
+
+        // Default `recycle` returns `None` for non-reflexive transforms.
+        assert!(
+            <GeneralizedInputMetadata as MutatedTransform<BytesInput, TestState>>::recycle(
+                recycled
+            )
+            .is_none()
+        );
+
+        // `StdMutationalStage` reuses the scratch buffer across both `Mutated` and `Skipped` runs.
+        let mut corpus = InMemoryCorpus::new();
+        let id = corpus
+            .add(Testcase::new(BytesInput::new(b"seed".to_vec())))
+            .unwrap();
+        let mut state: TestState =
+            StdState::new(MaxRand, corpus, InMemoryCorpus::new(), &mut (), &mut ()).unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        let mut evaluator = RecordingEvaluator::default();
+        let mut stage =
+            StdMutationalStage::with_max_iterations(TrackingMutator::default(), nonzero!(4));
+        stage
+            .perform(&mut evaluator, &mut (), &mut state, &mut ())
+            .unwrap();
+
+        assert_eq!(stage.mutator.call, 4);
+        assert_eq!(
+            evaluator.seen,
+            vec![
+                b"seed_mut0".to_vec(),
+                b"seed_mut".to_vec(),
+                b"seed_mut".to_vec(),
+            ]
+        );
     }
 }

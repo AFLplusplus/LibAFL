@@ -82,6 +82,7 @@ where
 
     /// New default implementation for mutate.
     /// Implementations must forward `mutate()` to this method
+    #[inline]
     fn scheduled_mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let mut r = MutationResult::Skipped;
         let num = self.iterations(state, input);
@@ -145,11 +146,13 @@ where
     S: HasRand,
 {
     /// Compute the number of iterations used to apply stacked mutations
+    #[inline]
     fn iterations(&self, _state: &mut S, _: &I) -> u64 {
         1
     }
 
     /// Get the next mutation to apply
+    #[inline]
     fn schedule(&self, state: &mut S, _: &I) -> MutationId {
         debug_assert_ne!(self.mutations.len(), 0);
         // # Safety
@@ -227,11 +230,13 @@ where
     S: HasRand,
 {
     /// Compute the number of iterations used to apply stacked mutations
+    #[inline]
     fn iterations(&self, state: &mut S, _: &I) -> u64 {
         1 << (1 + state.rand_mut().below_or_zero(self.max_stack_pow))
     }
 
     /// Get the next mutation to apply
+    #[inline]
     fn schedule(&self, state: &mut S, _: &I) -> MutationId {
         debug_assert_ne!(self.mutations.len(), 0);
         // # Safety

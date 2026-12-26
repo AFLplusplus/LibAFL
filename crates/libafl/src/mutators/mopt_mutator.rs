@@ -145,6 +145,7 @@ impl Debug for MOpt {
 }
 
 const PERIOD_PILOT_COEF: f64 = 5000.0;
+const LINEAR_COUNT_MAX_OPS: usize = 64;
 
 impl MOpt {
     /// Creates a new [`struct@MOpt`] instance.
@@ -231,9 +232,7 @@ impl MOpt {
                         self.probability_now[swarm][i - 1] + self.x_now[swarm][i];
                 }
             }
-            if self.probability_now[swarm][self.operator_num - 1] < 0.99
-                || self.probability_now[swarm][self.operator_num - 1] > 1.01
-            {
+            if !(0.99..=1.01).contains(&self.probability_now[swarm][self.operator_num - 1]) {
                 return Err(Error::illegal_state(
                     "MOpt: Error in pso_update".to_string(),
                 ));
@@ -294,9 +293,7 @@ impl MOpt {
                         self.probability_now[swarm][i - 1] + self.x_now[swarm][i];
                 }
             }
-            if self.probability_now[swarm][self.operator_num - 1] < 0.99
-                || self.probability_now[swarm][self.operator_num - 1] > 1.01
-            {
+            if !(0.99..=1.01).contains(&self.probability_now[swarm][self.operator_num - 1]) {
                 return Err(Error::illegal_state(
                     "MOpt: Error in pso_update".to_string(),
                 ));
@@ -310,38 +307,39 @@ impl MOpt {
 
     /// This function is used to decide the operator that we want to apply next
     /// see <https://github.com/puppet-meteor/MOpt-AFL/blob/master/MOpt/afl-fuzz.c#L397>
+    ///
+    /// Returns `Err` if the sampled probability is non-finite or if no valid cumulative
+    /// bucket strictly exceeds it (for example on `NaN`, all-zero, or negative entries).
     pub fn select_algorithm(&mut self) -> Result<MutationId, Error> {
-        let mut res = 0;
-        let mut sentry = 0;
-
         let operator_num = self.operator_num;
+        let probs = &self.probability_now[self.swarm_now][..operator_num];
 
         // Fetch a random sele value
-        let select_prob: f64 =
-            self.probability_now[self.swarm_now][operator_num - 1] * self.rand.next_float();
-
-        for (i, &prob) in self.probability_now[self.swarm_now][..operator_num]
-            .iter()
-            .enumerate()
-        {
-            if select_prob < prob {
-                res = i;
-                if i != 0 {
-                    sentry = 1;
-                }
-                break;
-            }
-        }
-
-        if (sentry == 1 && select_prob < self.probability_now[self.swarm_now][res - 1])
-            || (res + 1 < operator_num
-                && select_prob > self.probability_now[self.swarm_now][res + 1])
-        {
+        let select_prob: f64 = probs[operator_num - 1] * self.rand.next_float();
+        if !select_prob.is_finite() {
             return Err(Error::illegal_state(
-                "MOpt: Error in select_algorithm".to_string(),
+                "MOpt: non-finite select_prob in select_algorithm",
             ));
         }
-        Ok(res.into())
+
+        // `probs` is a monotone cumulative distribution. For typical MOpt operator tables
+        // (`<= 64` entries), a branchless vectorized count has much lower load-to-use latency
+        // before indirect mutator dispatch than binary search; fall back to `partition_point`
+        // for larger tables. Verify `probs[res - 1] <= select_prob < probs[res]` to reject
+        // `NaN` buckets and overruns.
+        let res = if probs.len() <= LINEAR_COUNT_MAX_OPS {
+            probs
+                .iter()
+                .fold(0usize, |acc, &prob| acc + usize::from(prob <= select_prob))
+        } else {
+            probs.partition_point(|&prob| prob <= select_prob)
+        };
+        match probs.get(res) {
+            Some(&prob) if select_prob < prob && (res == 0 || probs[res - 1] <= select_prob) => {
+                Ok(res.into())
+            }
+            _ => Err(Error::illegal_state("MOpt: Error in select_algorithm")),
+        }
     }
 }
 
@@ -520,31 +518,72 @@ impl<MT> StdMOptMutator<MT> {
             max_stack_pow,
         })
     }
-    fn core_mutate<I, S>(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error>
+    #[inline]
+    fn mutate_with_cycles<const CORE: bool, I, S>(
+        &mut self,
+        state: &mut S,
+        input: &mut I,
+    ) -> Result<MutationResult, Error>
     where
         S: HasMetadata + HasRand + HasSolutions<I> + HasCorpus<I>,
         MT: MutatorsTuple<I, S>,
     {
         let mut r = MutationResult::Skipped;
-        let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-        for i in 0..mopt.operator_num {
-            mopt.core_operator_cycles_v3[i] = mopt.core_operator_cycles_v2[i];
-        }
+        let swarm_now = {
+            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+            let swarm_now = mopt.swarm_now;
+            let operator_num = mopt.operator_num;
+            let (v2, v3) = if CORE {
+                (
+                    &mopt.core_operator_cycles_v2[..operator_num],
+                    &mut mopt.core_operator_cycles_v3[..operator_num],
+                )
+            } else {
+                (
+                    &mopt.pilot_operator_cycles_v2[swarm_now][..operator_num],
+                    &mut mopt.pilot_operator_cycles_v3[swarm_now][..operator_num],
+                )
+            };
+            v3.copy_from_slice(v2);
+            swarm_now
+        };
 
+        let mut prev_idx: Option<MutationId> = None;
         for _i in 0..self.iterations(state, input) {
-            let idx = self.schedule(state, input);
+            let idx = {
+                let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+                if let Some(prev) = prev_idx {
+                    if CORE {
+                        mopt.core_operator_cycles_v2[prev.0] += 1;
+                    } else {
+                        mopt.pilot_operator_cycles_v2[swarm_now][prev.0] += 1;
+                    }
+                }
+                mopt.select_algorithm()?
+            };
             let outcome = self.mutations_mut().get_and_mutate(idx, state, input)?;
             if outcome == MutationResult::Mutated {
                 r = MutationResult::Mutated;
             }
-
-            state
-                .metadata_map_mut()
-                .get_mut::<MOpt>()
-                .unwrap()
-                .core_operator_cycles_v2[idx.0] += 1;
+            prev_idx = Some(idx);
+        }
+        if let Some(prev) = prev_idx {
+            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+            if CORE {
+                mopt.core_operator_cycles_v2[prev.0] += 1;
+            } else {
+                mopt.pilot_operator_cycles_v2[swarm_now][prev.0] += 1;
+            }
         }
         Ok(r)
+    }
+
+    fn core_mutate<I, S>(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error>
+    where
+        S: HasMetadata + HasRand + HasSolutions<I> + HasCorpus<I>,
+        MT: MutatorsTuple<I, S>,
+    {
+        self.mutate_with_cycles::<true, _, _>(state, input)
     }
 
     fn pilot_mutate<I, S>(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error>
@@ -552,33 +591,7 @@ impl<MT> StdMOptMutator<MT> {
         S: HasMetadata + HasRand + HasSolutions<I> + HasCorpus<I>,
         MT: MutatorsTuple<I, S>,
     {
-        let mut r = MutationResult::Skipped;
-        let swarm_now;
-        {
-            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-            swarm_now = mopt.swarm_now;
-
-            for i in 0..mopt.operator_num {
-                mopt.pilot_operator_cycles_v3[swarm_now][i] =
-                    mopt.pilot_operator_cycles_v2[swarm_now][i];
-            }
-        }
-
-        for _i in 0..self.iterations(state, input) {
-            let idx = self.schedule(state, input);
-            let outcome = self.mutations_mut().get_and_mutate(idx, state, input)?;
-            if outcome == MutationResult::Mutated {
-                r = MutationResult::Mutated;
-            }
-
-            state
-                .metadata_map_mut()
-                .get_mut::<MOpt>()
-                .unwrap()
-                .pilot_operator_cycles_v2[swarm_now][idx.0] += 1;
-        }
-
-        Ok(r)
+        self.mutate_with_cycles::<false, _, _>(state, input)
     }
 }
 
@@ -631,5 +644,93 @@ where
             MOptMode::Corefuzzing => self.core_mutate(state, input),
             MOptMode::Pilotfuzzing => self.pilot_mutate(state, input),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use libafl_bolts::rands::{Rand, StdRand};
+
+    use super::{LINEAR_COUNT_MAX_OPS, MOpt, MutationId};
+
+    #[test]
+    fn select_algorithm_matches_linear_scan() {
+        let mut mopt = MOpt::new(4, 1, 0x1234).unwrap();
+        let probs = vec![0.1, 0.35, 0.35, 1.0];
+        mopt.probability_now[0].clone_from(&probs);
+        mopt.rand = StdRand::with_seed(0xabcd);
+        let mut expected_rand = StdRand::with_seed(0xabcd);
+
+        for _ in 0..64 {
+            let sample = probs[probs.len() - 1] * expected_rand.next_float();
+            let expected = probs.iter().position(|&p| sample < p).unwrap();
+            assert_eq!(mopt.select_algorithm().unwrap(), MutationId(expected));
+        }
+
+        // Also exercise the `> 64` binary-search path.
+        let large_n = 80u32;
+        let mut large = MOpt::new(large_n as usize, 1, 0x5678).unwrap();
+        let large_probs: Vec<f64> = (1..=large_n)
+            .map(|i| f64::from(i) / f64::from(large_n))
+            .collect();
+        large.probability_now[0].clone_from(&large_probs);
+        large.rand = StdRand::with_seed(0x9999);
+        let mut expected_large = StdRand::with_seed(0x9999);
+        for _ in 0..64 {
+            let sample = large_probs[large_n as usize - 1] * expected_large.next_float();
+            let expected = large_probs.iter().position(|&p| sample < p).unwrap();
+            assert_eq!(large.select_algorithm().unwrap(), MutationId(expected));
+        }
+    }
+
+    #[test]
+    fn select_algorithm_rejects_invalid_probabilities() {
+        for operator_num in [3, LINEAR_COUNT_MAX_OPS + 16] {
+            let mut mopt = MOpt::new(operator_num, 1, 0x42).unwrap();
+            let count_f64 = f64::from(u32::try_from(operator_num).unwrap());
+            let base: Vec<f64> = (1..=operator_num)
+                .map(|i| f64::from(u32::try_from(i).unwrap()) / count_f64)
+                .collect();
+
+            // Trailing NaN.
+            let mut probs = base.clone();
+            probs[operator_num - 1] = f64::NAN;
+            mopt.probability_now[0] = probs;
+            assert!(mopt.select_algorithm().is_err());
+
+            // Interior NaN at the selected slot: for every `select_prob` in `[0.0, 1.0)`,
+            // both the `<= LINEAR_COUNT_MAX_OPS` linear count and the `> LINEAR_COUNT_MAX_OPS`
+            // `partition_point` search land on index `mid`.
+            let mid = operator_num / 2;
+            let mut probs = vec![1.0; operator_num];
+            probs[..mid].fill(0.0);
+            probs[mid] = f64::NAN;
+            mopt.probability_now[0] = probs;
+            assert!(mopt.select_algorithm().is_err());
+
+            // Non-finite tail (`+inf` and `-inf`).
+            for tail in [f64::INFINITY, f64::NEG_INFINITY] {
+                let mut probs = base.clone();
+                probs[operator_num - 1] = tail;
+                mopt.probability_now[0] = probs;
+                assert!(mopt.select_algorithm().is_err());
+            }
+
+            // All-zero and negative cumulative distributions.
+            mopt.probability_now[0] = vec![0.0; operator_num];
+            assert!(mopt.select_algorithm().is_err());
+
+            mopt.probability_now[0] = base.iter().map(|&p| p - 1.1).collect();
+            assert!(mopt.select_algorithm().is_err());
+        }
+    }
+
+    #[test]
+    fn pso_update_rejects_nan() {
+        let mut mopt = MOpt::new(3, 1, 0x7).unwrap();
+        mopt.g_max = 0.0;
+        assert!(mopt.pso_update().is_err());
     }
 }
