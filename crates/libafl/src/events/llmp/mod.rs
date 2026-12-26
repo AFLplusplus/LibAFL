@@ -50,21 +50,49 @@ pub(crate) const _LLMP_TAG_NO_RESTART: Tag = Tag(0x57A7EE71);
 #[cfg(feature = "llmp_compression")]
 pub const COMPRESS_THRESHOLD: usize = 1024;
 
-/// Maximum length retained by the reusable compression scratch buffer after a send.
+/// Maximum capacity retained by the reusable compression scratch buffer after a send.
 #[cfg(feature = "llmp_compression")]
 const EVENT_BUFFER_MAX_RETAINED: usize = 16 * 1024 * 1024;
 
-/// Serialize and send an [`EventWithStats`] on `sender` under `tag`.
+/// RAII guard for a reusable scratch buffer: grows it to at least `needed` initialized bytes
+/// without exceeding `max_retained` via doubling (or over-allocating oversized requests), and
+/// releases it on drop if its capacity exceeds `max_retained`.
+#[cfg(feature = "llmp_compression")]
+struct ScratchBufferGuard<'a> {
+    buf: &'a mut Vec<u8>,
+    max_retained: usize,
+}
+
+#[cfg(feature = "llmp_compression")]
+impl<'a> ScratchBufferGuard<'a> {
+    fn prepare(buf: &'a mut Vec<u8>, needed: usize, max_retained: usize) -> Self {
+        let guard = Self { buf, max_retained };
+        if needed > guard.buf.capacity() {
+            let target = needed.max(guard.buf.capacity().saturating_mul(2).min(max_retained));
+            guard.buf.reserve_exact(target - guard.buf.len());
+        }
+        if guard.buf.len() < needed {
+            guard.buf.resize(needed, 0);
+        }
+        guard
+    }
+}
+
+#[cfg(feature = "llmp_compression")]
+impl Drop for ScratchBufferGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.buf.capacity() > self.max_retained {
+            *self.buf = Vec::new();
+        }
+    }
+}
+
+/// Serialize and send an [`EventWithStats`] on `sender` under `tag` in a single pass into the
+/// active page's spare capacity (compressing in place under `llmp_compression` when beneficial).
 ///
-/// Measures the exact `postcard` length first (without copying payload bytes). Events that will
-/// not be compressed are serialized directly into a shared-memory reservation of exactly that
-/// length (zero heap allocations, zero intermediate copies).
-///
-/// With `llmp_compression`, events at or above the compressor threshold are serialized directly
-/// into the active page's spare capacity when they fit (so incompressible events are committed in
-/// place), and otherwise into the reusable `event_buffer` scratch buffer (grown without per-send
-/// zero-filling and retained up to [`EVENT_BUFFER_MAX_RETAINED`]). [`LLMP_FLAG_COMPRESSED`] is
-/// emitted only when the compressed output is strictly smaller than the serialized bytes.
+/// Falls back on page overflow to rolling over or compressing via `event_buffer` (retained up to
+/// [`EVENT_BUFFER_MAX_RETAINED`] capacity).
 #[inline]
 pub(crate) fn send_event_with_stats<I, SHM, SP>(
     sender: &mut LlmpSender<SHM, SP>,
@@ -78,26 +106,48 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    let len = postcard::serialize_with_flavor(event, postcard::ser_flavors::Size::default())?;
-    #[cfg(feature = "llmp_compression")]
-    if len >= compressor.threshold() {
-        return send_compressible_event(sender, tag, event, len, compressor, event_buffer);
+    #[cfg(not(feature = "llmp_compression"))]
+    {
+        sender.send_serialized(tag, event).map(|_| ())
     }
-    let mut grant = sender.reserve(len)?;
-    let written = postcard::to_slice(event, &mut grant)?.len();
-    grant.truncate(written);
-    grant.commit(tag)
+    #[cfg(feature = "llmp_compression")]
+    {
+        if let Some(mut grant) = sender.try_reserve_spare() {
+            match postcard::to_slice(event, &mut grant) {
+                Ok(written) => {
+                    let written_len = written.len();
+                    if written_len >= compressor.threshold() {
+                        let compressed = compressor.compress(&grant[..written_len]);
+                        if compressed.len() < written_len {
+                            grant[..compressed.len()].copy_from_slice(&compressed);
+                            grant.truncate(compressed.len());
+                            return grant.commit_with_flags(
+                                tag,
+                                LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
+                            );
+                        }
+                    }
+                    grant.truncate(written_len);
+                    return grant.commit(tag);
+                }
+                Err(postcard::Error::SerializeBufferFull) => drop(grant),
+                Err(e) => return Err(Error::from(e)),
+            }
+        }
+
+        send_event_with_stats_cold(sender, tag, event, compressor, event_buffer)
+    }
 }
 
-/// Compress-and-send path of [`send_event_with_stats`] for events of `len` serialized bytes at or
-/// above the compressor threshold.
+/// Overflow fallback of [`send_event_with_stats`] when the active page's remaining spare capacity
+/// cannot hold the serialized event.
 #[cfg(feature = "llmp_compression")]
+#[cold]
 #[inline(never)]
-fn send_compressible_event<I, SHM, SP>(
+fn send_event_with_stats_cold<I, SHM, SP>(
     sender: &mut LlmpSender<SHM, SP>,
     tag: Tag,
     event: &EventWithStats<I>,
-    len: usize,
     compressor: &GzipCompressor,
     event_buffer: &mut Vec<u8>,
 ) -> Result<(), Error>
@@ -106,45 +156,28 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    if let Some(mut grant) = sender.try_reserve_spare()
-        && grant.len() >= len
-    {
-        let written = postcard::to_slice(event, &mut grant[..len])?.len();
-        let compressed = compressor.compress(&grant[..written]);
-        if compressed.len() < written {
-            grant[..compressed.len()].copy_from_slice(&compressed);
-            grant.truncate(compressed.len());
-            return grant.commit_with_flags(tag, LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED);
-        }
-        grant.truncate(written);
-        return grant.commit(tag);
+    let len = postcard::serialize_with_flavor(event, postcard::ser_flavors::Size::default())?;
+    if len >= compressor.threshold() {
+        // Compress from `event_buffer` so compressible events avoid rolling over for the
+        // uncompressed size; `len` tracks its initialized high-water mark.
+        let guard = ScratchBufferGuard::prepare(event_buffer, len, EVENT_BUFFER_MAX_RETAINED);
+        let serialized = postcard::to_slice(event, &mut guard.buf[..len])?;
+        let compressed = compressor.compress(serialized);
+        let (flags, payload) = if compressed.len() < serialized.len() {
+            (
+                LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
+                compressed.as_slice(),
+            )
+        } else {
+            (LLMP_FLAG_INITIALIZED, &*serialized)
+        };
+        return sender.send_buf_with_flags(tag, flags, payload);
     }
 
-    // The event does not fit in the active page: compress from the scratch buffer so compressible
-    // events do not force a page rollover sized for the uncompressed payload. `event_buffer.len()`
-    // tracks its initialized high-water mark, so only newly grown bytes are zero-filled.
-    if event_buffer.len() < len {
-        event_buffer.resize(len, 0);
-    }
-    let res = match postcard::to_slice(event, &mut event_buffer[..len]) {
-        Ok(serialized) => {
-            let compressed = compressor.compress(serialized);
-            if compressed.len() < serialized.len() {
-                sender.send_buf_with_flags(
-                    tag,
-                    LLMP_FLAG_INITIALIZED | LLMP_FLAG_COMPRESSED,
-                    &compressed,
-                )
-            } else {
-                sender.send_buf(tag, serialized)
-            }
-        }
-        Err(e) => Err(Error::from(e)),
-    };
-    if event_buffer.len() > EVENT_BUFFER_MAX_RETAINED {
-        *event_buffer = Vec::new();
-    }
-    res
+    let mut grant = sender.reserve(len)?;
+    let written_len = postcard::to_slice(event, &mut grant)?.len();
+    grant.truncate(written_len);
+    grant.commit(tag)
 }
 
 /// A manager-like llmp client that converts between input types
@@ -931,13 +964,12 @@ where
         }
     }
 
-    #[cfg(feature = "llmp_compression")]
     fn fire(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
         if self.converter.is_none() {
             return Ok(());
         }
 
-        // Filter out non interestign events and convert `NewTestcase`
+        // Filter out non-interesting events and convert `NewTestcase`
         let converted_event = EventWithStats::new(
             match event.event {
                 Event::NewTestcase {
@@ -970,53 +1002,12 @@ where
             self.llmp.sender_mut(),
             LLMP_TAG_EVENT_TO_BOTH,
             &converted_event,
+            #[cfg(feature = "llmp_compression")]
             &self.compressor,
+            #[cfg(feature = "llmp_compression")]
             &mut self.event_buffer,
         )?;
         self.last_sent = libafl_bolts::current_time();
-        Ok(())
-    }
-
-    #[cfg(not(feature = "llmp_compression"))]
-    fn fire(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
-        if self.converter.is_none() {
-            return Ok(());
-        }
-
-        // Filter out non interestign events and convert `NewTestcase`
-        let converted_event = EventWithStats::new(
-            match event.event {
-                Event::NewTestcase {
-                    input,
-                    client_config,
-                    exit_kind,
-                    corpus_size,
-                    observers_buf,
-                    forward_id,
-                    #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
-                    node_id,
-                } => Event::NewTestcase {
-                    input: self.converter.as_mut().unwrap().convert(state, input)?,
-                    client_config,
-                    exit_kind,
-                    corpus_size,
-                    observers_buf,
-                    forward_id,
-                    #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
-                    node_id,
-                },
-                _ => {
-                    return Ok(());
-                }
-            },
-            event.stats,
-        );
-
-        send_event_with_stats(
-            self.llmp.sender_mut(),
-            LLMP_TAG_EVENT_TO_BOTH,
-            &converted_event,
-        )?;
         Ok(())
     }
 }
@@ -1373,7 +1364,7 @@ mod tests {
             assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
             assert_eq!(flags & LLMP_FLAG_COMPRESSED, LLMP_FLAG_COMPRESSED);
             assert!(mgr.event_buffer.len() > 1536 * 1024);
-            assert!(mgr.event_buffer.len() <= EVENT_BUFFER_MAX_RETAINED);
+            assert!(mgr.event_buffer.capacity() <= EVENT_BUFFER_MAX_RETAINED);
             match decode_event(flags, buf, &decompressor) {
                 Event::NewTestcase {
                     input,
@@ -1436,5 +1427,184 @@ mod tests {
                 other => panic!("expected Event::NewTestcase, got {other:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "llmp_compression")]
+    #[test]
+    fn scratch_buffer_growth_bounded_and_oversized_released() {
+        const MAX: usize = 4096;
+
+        // Multi-step growth up to `MAX` never overshoots via 2x doubling and stays retained.
+        let mut buf = alloc::vec::Vec::new();
+        for needed in [1000, 1001, 2001, 3500, 4001, MAX] {
+            let guard = super::ScratchBufferGuard::prepare(&mut buf, needed, MAX);
+            assert!(guard.buf.len() >= needed && guard.buf.capacity() <= MAX);
+            drop(guard);
+            assert!((needed..=MAX).contains(&buf.capacity()));
+        }
+
+        // Smaller subsequent request preserves the initialized high-water mark and capacity.
+        let retained = (buf.len(), buf.capacity());
+        drop(super::ScratchBufferGuard::prepare(&mut buf, 512, MAX));
+        assert_eq!((buf.len(), buf.capacity()), retained);
+
+        // Oversized requests (from retained and from empty) allocate exact capacity and release.
+        for oversized in [MAX + 1, MAX + 1024] {
+            let guard = super::ScratchBufferGuard::prepare(&mut buf, oversized, MAX);
+            assert_eq!(
+                (guard.buf.len(), guard.buf.capacity()),
+                (oversized, oversized)
+            );
+            drop(guard);
+            assert_eq!((buf.len(), buf.capacity()), (0, 0));
+        }
+
+        // Tiny cap below `Vec<u8>`'s minimum amortized capacity (8) still stays bounded.
+        let mut tiny = alloc::vec::Vec::new();
+        for needed in [3, 4] {
+            drop(super::ScratchBufferGuard::prepare(&mut tiny, needed, 4));
+            assert_eq!(tiny.len(), needed);
+            assert!((needed..=4).contains(&tiny.capacity()));
+        }
+    }
+
+    #[cfg(any(windows, all(unix, not(target_os = "haiku"))))]
+    #[test]
+    #[serial_test::serial]
+    #[cfg_attr(miri, ignore)]
+    fn send_event_with_stats_single_serialize_fast_path() {
+        use alloc::vec::Vec;
+        use core::{cell::Cell, time::Duration};
+
+        use libafl_bolts::{
+            ClientId,
+            llmp::{LlmpReceiver, LlmpSender, LlmpSharedMap},
+            rands::{Rand, StdRand},
+            shmem::{ShMem, ShMemProvider, StdShMemProvider},
+        };
+        use serde::{Serialize, Serializer};
+
+        use super::*;
+        use crate::events::ExecStats;
+
+        struct CountingInput<'a> {
+            bytes: Option<&'a [u8]>,
+            calls: &'a Cell<usize>,
+        }
+
+        impl Serialize for CountingInput<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.calls.set(self.calls.get() + 1);
+                match self.bytes {
+                    Some(bytes) => bytes.serialize(serializer),
+                    None => Err(serde::ser::Error::custom("injected serialize error")),
+                }
+            }
+        }
+
+        let mut sp = StdShMemProvider::new().unwrap();
+        let out_shm = sp.new_shmem(64 * 1024).unwrap();
+        let out_desc = out_shm.description();
+        drop(LlmpSharedMap::new(
+            ClientId(1),
+            sp.shmem_from_description(out_desc).unwrap(),
+        ));
+        let mut sender = LlmpSender::on_existing_shmem(sp.clone(), out_shm, None).unwrap();
+        let rx_shm = sp.shmem_from_description(out_desc).unwrap();
+        let mut rx = LlmpReceiver::on_existing_shmem(sp, rx_shm, None).unwrap();
+        let initial_page_id = rx.recv_cursor().0;
+
+        #[cfg(feature = "llmp_compression")]
+        let compressor = GzipCompressor::with_threshold(COMPRESS_THRESHOLD);
+        #[cfg(feature = "llmp_compression")]
+        let mut event_buffer = Vec::new();
+        let calls = Cell::new(0);
+
+        macro_rules! send {
+            ($bytes:expr) => {
+                send_event_with_stats(
+                    &mut sender,
+                    LLMP_TAG_EVENT_TO_BOTH,
+                    &EventWithStats::new(
+                        Event::Objective {
+                            input: Some(CountingInput {
+                                bytes: $bytes,
+                                calls: &calls,
+                            }),
+                            objective_size: 1,
+                        },
+                        ExecStats::new(Duration::ZERO, 0),
+                    ),
+                    #[cfg(feature = "llmp_compression")]
+                    &compressor,
+                    #[cfg(feature = "llmp_compression")]
+                    &mut event_buffer,
+                )
+            };
+        }
+
+        let assert_received = |rx: &mut LlmpReceiver<_, _>, expected: &[u8], expect_comp: bool| {
+            let (_, tag, flags, buf) = rx.recv_buf_with_flags().unwrap().unwrap();
+            assert_eq!(tag, LLMP_TAG_EVENT_TO_BOTH);
+            #[cfg(feature = "llmp_compression")]
+            let raw;
+            #[cfg(feature = "llmp_compression")]
+            let slice = if expect_comp {
+                assert_eq!(flags & LLMP_FLAG_COMPRESSED, LLMP_FLAG_COMPRESSED);
+                assert!(buf.len() < expected.len());
+                raw = compressor.decompress(buf).unwrap();
+                raw.as_slice()
+            } else {
+                assert_eq!(flags & LLMP_FLAG_COMPRESSED, libafl_bolts::llmp::Flags(0));
+                buf
+            };
+            #[cfg(not(feature = "llmp_compression"))]
+            let slice = {
+                let _ = (flags, expect_comp);
+                buf
+            };
+            let decoded: EventWithStats<Vec<u8>> = postcard::from_bytes(slice).unwrap();
+            assert!(matches!(
+                decoded.event(),
+                Event::Objective { input: Some(input), .. } if input == expected
+            ));
+        };
+
+        // 1-3. In-place fast path (below threshold, compressible, incompressible): single
+        //      `Serialize::serialize` pass and no scratch-buffer allocation.
+        let mut rand = StdRand::with_seed(0x9e37_79b9_7f4a_7c15);
+        let incomp: Vec<u8> = (0..2048).map(|_| rand.next() as u8).collect();
+        for (payload, expect_comp) in [
+            (alloc::vec![0x11_u8; 32], false),
+            (alloc::vec![b'a'; 4096], true),
+            (incomp, false),
+        ] {
+            send!(Some(payload.as_slice())).unwrap();
+            assert_eq!(calls.replace(0), 1);
+            #[cfg(feature = "llmp_compression")]
+            assert_eq!(event_buffer.capacity(), 0);
+            assert_received(&mut rx, &payload, expect_comp);
+        }
+
+        // 4. Non-buffer-full serialization error fails immediately without falling back.
+        assert!(send!(None).is_err());
+        assert_eq!(calls.replace(0), 1);
+        assert!(rx.recv_buf_with_flags().unwrap().is_none());
+
+        // 5. Small event overflowing remaining spare rolls over via exact reservation without
+        //    allocating `event_buffer`.
+        let spare = sender.try_reserve_spare().unwrap().len();
+        sender
+            .send_buf(LLMP_TAG_EVENT_TO_BOTH, &alloc::vec![0_u8; spare - 128])
+            .unwrap();
+        let _ = rx.recv_buf_with_flags().unwrap().unwrap();
+
+        let rollover = alloc::vec![0x5A_u8; 256];
+        send!(Some(rollover.as_slice())).unwrap();
+        assert!(calls.replace(0) >= 2);
+        #[cfg(feature = "llmp_compression")]
+        assert_eq!(event_buffer.capacity(), 0);
+        assert_received(&mut rx, &rollover, false);
+        assert_ne!(rx.recv_cursor().0, initial_page_id);
     }
 }

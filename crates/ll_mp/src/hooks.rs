@@ -22,9 +22,9 @@ pub enum LlmpMsgHookResult {
 ///
 /// A hook may update `msg_tag` / `msg_flags` before returning
 /// [`LlmpMsgHookResult::ForwardToClients`] to forward the unchanged payload with a new tag or new
-/// flags. To rewrite a payload, push the replacement `(tag, flags, payload)` to `new_msgs` and
-/// return [`LlmpMsgHookResult::Handled`]; every entry in `new_msgs` is broadcast to all clients
-/// after the hook tuple returns.
+/// flags (preserving sender and broker IDs). To rewrite a payload, push `(tag, flags, payload)`
+/// to `new_msgs` and return [`LlmpMsgHookResult::Handled`]; entries in `new_msgs` are broadcast
+/// with the broker's ID (`ClientId(0)`, local broker) instead of the original sender/broker ID.
 ///
 /// Forwarded tags and tags in `new_msgs` must not be reserved internal LLMP framing tags, or the
 /// broker returns an [`Error`].
