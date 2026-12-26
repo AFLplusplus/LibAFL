@@ -282,9 +282,9 @@ async fn main() -> io::Result<()> {
     );
     let rust_excluded_directories = RegexSet::new([
         r".*target.*",
-        r".*utils/noaslr.*",
-        r".*docs/listings/baby_fuzzer/listing-.*",
-        r".*LibAFL/Cargo.toml.*",
+        r".*utils[/\\]noaslr.*",
+        r".*docs[/\\]listings[/\\]baby_fuzzer[/\\]listing-.*",
+        r".*LibAFL[/\\]Cargo.toml.*",
         r".*AFLplusplus.*",
     ])
     .expect("Could not create the regex set from the given regex");
