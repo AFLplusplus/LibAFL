@@ -7,7 +7,7 @@ and forwards them over unix domain sockets.
 
 use alloc::{
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{Arc, Weak as ArcWeak},
 };
 #[cfg(feature = "std")]
 use alloc::{
@@ -403,8 +403,21 @@ fn recv_exact_fd(stream: &UnixStream, buf: &mut [u8]) -> Result<Option<OwnedFd>,
 /// Env variable. If set, we won't try to spawn the service
 const AFL_SHMEM_SERVICE_STARTED: &str = "AFL_SHMEM_SERVICE_STARTED";
 
+/// The service thread of this process, shared by all of its providers.
+struct LocalService {
+    /// Stays `true` until the thread has fully stopped, so it outlasts the last strong `thread` ref.
+    running: bool,
+    thread: ArcWeak<Mutex<ShMemServiceThread>>,
+}
+
 /// Serializes in-process [`ShMemService`] startup and teardown.
-static SHMEM_SERVICE_RUNNING: Mutex<bool> = Mutex::new(false);
+static LOCAL_SERVICE: Mutex<LocalService> = Mutex::new(LocalService {
+    running: false,
+    thread: ArcWeak::new(),
+});
+
+/// Notified once a stopping service has released the service address.
+static LOCAL_SERVICE_STOPPED: Condvar = Condvar::new();
 
 ///     s out served shared maps, as used on Android.
 #[derive(Debug)]
@@ -590,7 +603,13 @@ where
     /// wrap the provider in [`crate::RcShMemProvider`] to share one connection).
     fn clone(&self) -> Self {
         let mut cloned = Self::new().unwrap();
-        cloned.service = self.service.clone();
+        // Keep `self`'s live service handle if `Self::new()` returned `Failed` (e.g. when
+        // `AFL_SHMEM_SERVICE_STARTED` is set), without replacing a `Started` handle in `cloned`.
+        if matches!(cloned.service, ShMemService::Failed { .. })
+            && matches!(self.service, ShMemService::Started { .. })
+        {
+            cloned.service = self.service.clone();
+        }
         cloned
     }
 }
@@ -601,8 +620,8 @@ where
 {
     type ShMem = ServedShMem<SP::ShMem>;
 
-    /// Connect to the server and return a new [`ServedShMemProvider`]
-    /// Will try to spawn a [`ShMemService`]. This will only work for the first try.
+    /// Connect to the server and return a new [`ServedShMemProvider`].
+    /// Joins an existing in-process [`ShMemService`], or tries to start one if none is running yet.
     fn new() -> Result<Self, Error> {
         // Needed for `MacOS` and Android to get sharedmaps working.
         let service = ShMemService::<SP>::start();
@@ -760,10 +779,11 @@ pub struct ShMemServiceThread {
 
 impl Drop for ShMemServiceThread {
     fn drop(&mut self) {
+        let mut service = LOCAL_SERVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `None` in forked children, where the service belongs to the parent.
         if let Some(handle) = self.join_handle.take() {
-            let mut running = SHMEM_SERVICE_RUNNING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             log::info!("Stopping ShMemService");
             if let Ok(addr) = service_addr()
                 && let Ok(stream) = UnixStream::connect_addr(&addr)
@@ -780,9 +800,10 @@ impl Drop for ShMemServiceThread {
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             remove_socket_file();
-
-            *running = false;
         }
+        service.running = false;
+        service.thread = ArcWeak::new();
+        LOCAL_SERVICE_STOPPED.notify_all();
     }
 }
 
@@ -790,8 +811,9 @@ impl<SP> ShMemService<SP>
 where
     SP: ShMemProvider,
 {
-    /// Create a new [`ShMemService`], then listen and service incoming connections in a new thread.
-    /// Returns [`ShMemService::Failed`] on error.
+    /// Join the [`ShMemService`] of this process, or start one that serves connections in a new thread.
+    /// It stops once the last [`ShMemService::Started`] handle is dropped.
+    /// Returns [`ShMemService::Failed`] on error, or if another process already runs the service.
     #[must_use]
     pub fn start() -> Self {
         if env::var_os(AFL_SHMEM_SERVICE_STARTED).is_some() {
@@ -800,14 +822,20 @@ where
                 phantom: PhantomData,
             };
         }
-        let mut running = SHMEM_SERVICE_RUNNING
+        let mut service = LOCAL_SERVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *running {
-            return Self::Failed {
-                err_msg: "ShMemService already started".to_string(),
-                phantom: PhantomData,
-            };
+        while service.running {
+            if let Some(bg_thread) = service.thread.upgrade() {
+                return Self::Started {
+                    bg_thread,
+                    phantom: PhantomData,
+                };
+            }
+            // The last handle is gone but its service is still stopping.
+            service = LOCAL_SERVICE_STOPPED
+                .wait(service)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
 
         let syncpair = Arc::new((Mutex::new(ShMemServiceStatus::Starting), Condvar::new()));
@@ -844,12 +872,14 @@ where
         match status {
             ShMemServiceStatus::Starting => panic!("Unreachable"),
             ShMemServiceStatus::Started => {
-                *running = true;
                 log::info!("Started ShMem Service");
+                let bg_thread = Arc::new(Mutex::new(ShMemServiceThread {
+                    join_handle: Some(join_handle),
+                }));
+                service.running = true;
+                service.thread = Arc::downgrade(&bg_thread);
                 Self::Started {
-                    bg_thread: Arc::new(Mutex::new(ShMemServiceThread {
-                        join_handle: Some(join_handle),
-                    })),
+                    bg_thread,
                     phantom: PhantomData,
                 }
             }
