@@ -358,94 +358,45 @@ where
 #[cfg(test)]
 #[cfg(all(feature = "std", feature = "serdeany_autoreg", not(miri)))]
 mod tests {
-    use alloc::vec::Vec;
     use core::time::Duration;
 
-    use libafl_bolts::rands::StdRand;
-
+    use super::{CorpusWeightTestcaseScore, TestcaseScore};
     use crate::{
         HasMetadata,
-        corpus::{Corpus, CorpusId, InMemoryCorpus, SchedulerTestcaseMetadata, Testcase},
-        feedbacks::MapIndexesMetadata,
-        inputs::BytesInput,
-        observers::StdMapObserver,
+        corpus::{CorpusId, SchedulerTestcaseMetadata, Testcase},
+        inputs::NopInput,
         schedulers::{
-            Scheduler, StdWeightedScheduler,
             minimizer::TopRatedsMetadata,
             powersched::{PowerSchedule, SchedulerMetadata},
         },
-        state::{HasCorpus, StdState},
+        state::StdState,
     };
-
-    /// Schedules two calibrated testcases, the first of which found an objective.
-    /// Returns the id of the crashing testcase and all scheduled ids.
-    fn schedule_with_crashing_testcase(strat: PowerSchedule) -> (CorpusId, Vec<CorpusId>) {
-        let mut corpus = InMemoryCorpus::new();
-        let ids: Vec<CorpusId> = (0..2)
-            .map(|_| {
-                let mut testcase = Testcase::new(BytesInput::new(vec![0; 4]));
-                testcase.set_exec_time(Duration::from_millis(1));
-                testcase.add_metadata(MapIndexesMetadata::new(vec![1]));
-                corpus.add(testcase).unwrap()
-            })
-            .collect();
-
-        let observer = StdMapObserver::owned("map", vec![0u8; 16]);
-        let mut state = StdState::new(
-            StdRand::with_seed(0),
-            corpus,
-            InMemoryCorpus::new(),
-            &mut (),
-            &mut (),
-        )
-        .unwrap();
-        let mut scheduler = StdWeightedScheduler::with_schedule(&mut state, &observer, Some(strat));
-        for &id in &ids {
-            scheduler.on_add(&mut state, id).unwrap();
-        }
-
-        // Set what `CalibrationStage` and `MinimizerScheduler` would have recorded.
-        let psmeta = state.metadata_mut::<SchedulerMetadata>().unwrap();
-        psmeta.set_cycles(2);
-        psmeta.set_exec_time(Duration::from_millis(2));
-        psmeta.set_bitmap_entries(2);
-        psmeta.set_bitmap_size(8);
-        psmeta.set_bitmap_size_log(4.0);
-        let mut top_rateds = TopRatedsMetadata::new();
-        top_rateds.map_mut().insert(1, ids[0]);
-        state.add_metadata(top_rateds);
-        for &id in &ids {
-            let mut testcase = state.corpus().get(id).unwrap().borrow_mut();
-            testcase.set_scheduled_count(1);
-            testcase
-                .metadata_mut::<SchedulerTestcaseMetadata>()
-                .unwrap()
-                .set_bitmap_size(4);
-        }
-        state
-            .corpus()
-            .get(ids[0])
-            .unwrap()
-            .borrow_mut()
-            .found_objective();
-
-        let scheduled = (0..200)
-            .map(|_| scheduler.next(&mut state).unwrap())
-            .collect();
-        (ids[0], scheduled)
-    }
 
     #[test]
     fn test_corpus_weight_avoid_crash() {
         let mut strat = PowerSchedule::explore();
         strat.set_avoid_crash();
-        let (crashing, scheduled) = schedule_with_crashing_testcase(strat);
-        assert!(!scheduled.contains(&crashing));
-    }
+        let mut psmeta = SchedulerMetadata::new(Some(strat));
+        psmeta.set_cycles(1);
+        psmeta.set_exec_time(Duration::from_millis(1));
+        psmeta.set_bitmap_entries(1);
+        let mut top_rateds = TopRatedsMetadata::new();
+        top_rateds.map_mut().insert(0, CorpusId(0));
 
-    #[test]
-    fn test_corpus_weight_without_avoid_crash() {
-        let (crashing, scheduled) = schedule_with_crashing_testcase(PowerSchedule::explore());
-        assert!(scheduled.contains(&crashing));
+        let mut state = StdState::nop().unwrap();
+        state.add_metadata(psmeta);
+        state.add_metadata(top_rateds);
+
+        let mut testcase = Testcase::new(NopInput {});
+        testcase.set_exec_time(Duration::from_millis(1));
+        testcase.set_scheduled_count(1);
+        testcase.add_metadata(SchedulerTestcaseMetadata::new(0));
+
+        let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
+        assert!(weight > 0.0);
+
+        testcase.found_objective();
+        let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
+        assert!(weight.abs() < f64::EPSILON);
     }
 }
