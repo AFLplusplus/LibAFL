@@ -531,7 +531,7 @@ where
                         state,
                         EventWithStats::with_current_time(
                             Event::Objective {
-                                input: self.share_objectives.then_some(input.clone()),
+                                input: self.share_objectives.then(|| input.clone()),
                                 objective_size: state.solutions().count(),
                             },
                             *state.executions(),
@@ -832,7 +832,7 @@ where
                 state,
                 EventWithStats::with_current_time(
                     Event::Objective {
-                        input: self.share_objectives.then_some(input.clone()),
+                        input: self.share_objectives.then_some(input),
                         objective_size: state.solutions().count(),
                     },
                     *state.executions(),
@@ -892,7 +892,7 @@ where
     }
 
     fn add_disabled_input(&mut self, state: &mut S, input: I) -> Result<CorpusId, Error> {
-        let mut testcase = Testcase::from(input.clone());
+        let mut testcase = Testcase::from(input);
         testcase.set_executions(*state.executions());
         testcase.set_disabled(true);
         // Add the disabled input to the main corpus

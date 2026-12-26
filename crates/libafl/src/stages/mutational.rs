@@ -51,6 +51,15 @@ pub trait MutatedTransform<I, S>: Sized {
 
     /// Transform this instance back into the original input type
     fn try_transform_into(self, state: &S) -> Result<(I, Self::Post), Error>;
+
+    /// Optionally recycle an executed input back into `Self` to reuse its allocation across
+    /// mutational iterations (overwritten via [`Clone::clone_from`]).
+    /// Returns `None` by default; the reflexive impl returns `Some(untransformed)`.
+    #[must_use]
+    #[inline]
+    fn recycle(_untransformed: I) -> Option<Self> {
+        None
+    }
 }
 
 // reflexive definition
@@ -70,6 +79,11 @@ where
     #[inline]
     fn try_transform_into(self, _state: &S) -> Result<(I, Self::Post), Error> {
         Ok((self, ()))
+    }
+
+    #[inline]
+    fn recycle(untransformed: I) -> Option<Self> {
+        Some(untransformed)
     }
 }
 
@@ -163,7 +177,9 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        self.perform_mutational(fuzzer, executor, state, manager)
+        start_timer!(state);
+        let num = self.iterations(state)?;
+        perform_mutational_iterations(self.mutator_mut(), fuzzer, executor, state, manager, num)
     }
 }
 
@@ -229,63 +245,93 @@ where
     }
 }
 
-impl<E, EM, I1, I2, M, S, Z> StdMutationalStage<E, EM, I1, I2, M, S, Z>
+/// Executes a single mutational iteration on `input`, reusing `scratch`'s allocation via
+/// `Clone::clone_from` and [`MutatedTransform::recycle`].
+#[inline]
+pub(super) fn perform_mutational_step<E, EM, I1, I2, M, S, Z>(
+    mutator: &mut M,
+    fuzzer: &mut Z,
+    executor: &mut E,
+    state: &mut S,
+    manager: &mut EM,
+    input: &I1,
+    scratch: &mut Option<I1>,
+) -> Result<(), Error>
 where
     I1: MutatedTransform<I2, S> + Clone,
-    I2: Input,
     M: Mutator<I1, S>,
-    S: HasRand + HasCurrentTestcase<I2> + MaybeHasClientPerfMonitor,
+    S: MaybeHasClientPerfMonitor,
     Z: Evaluator<E, EM, I2, S>,
 {
-    /// Runs this (mutational) stage for the given testcase
-    fn perform_mutational(
-        &mut self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-    ) -> Result<(), Error> {
-        start_timer!(state);
-
-        // Here saturating_sub is needed as self.iterations() might be actually smaller than the previous value before reset.
-        /*
-        let num = self
-            .iterations(state)?
-            .saturating_sub(self.execs_since_progress_start(state)?);
-        */
-        let num = self.iterations(state)?;
-        let mut testcase = state.current_testcase_mut()?;
-
-        let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
-            return Ok(());
-        };
-        drop(testcase);
-        mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-
-        for _ in 0..num {
-            let mut input = input.clone();
-
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
-
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
-
-            let (untransformed, post) = input.try_transform_into(state)?;
-            let (_, corpus_id) =
-                fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
+    let mut mutated_input = match scratch.take() {
+        Some(mut buf) => {
+            buf.clone_from(input);
+            buf
         }
+        None => input.clone(),
+    };
 
-        Ok(())
+    start_timer!(state);
+    let mutated = mutator.mutate(state, &mut mutated_input)?;
+    mark_feature_time!(state, PerfFeature::Mutate);
+
+    if mutated == MutationResult::Skipped {
+        *scratch = Some(mutated_input);
+        return Ok(());
     }
+
+    let (untransformed, post) = mutated_input.try_transform_into(state)?;
+    let (_, corpus_id) = fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
+    *scratch = I1::recycle(untransformed);
+
+    start_timer!(state);
+    mutator.post_exec(state, corpus_id)?;
+    post.post_exec(state, corpus_id)?;
+    mark_feature_time!(state, PerfFeature::MutatePostExec);
+
+    Ok(())
 }
+
+/// Runs `num` mutational iterations on the current corpus testcase, reusing `mutated_input`'s
+/// allocation across iterations via `Clone::clone_from` and [`MutatedTransform::recycle`].
+pub(super) fn perform_mutational_iterations<E, EM, I1, I2, M, S, Z>(
+    mutator: &mut M,
+    fuzzer: &mut Z,
+    executor: &mut E,
+    state: &mut S,
+    manager: &mut EM,
+    num: usize,
+) -> Result<(), Error>
+where
+    I1: MutatedTransform<I2, S> + Clone,
+    M: Mutator<I1, S>,
+    S: HasCurrentTestcase<I2> + MaybeHasClientPerfMonitor,
+    Z: Evaluator<E, EM, I2, S>,
+{
+    let mut testcase = state.current_testcase_mut()?;
+
+    let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
+        return Ok(());
+    };
+    drop(testcase);
+    mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
+
+    let mut scratch = None;
+    for _ in 0..num {
+        perform_mutational_step(
+            mutator,
+            fuzzer,
+            executor,
+            state,
+            manager,
+            &input,
+            &mut scratch,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// A mutational stage that operates on multiple inputs, as returned by [`MultiMutator::multi_mutate`].
 #[derive(Debug, Clone)]
 pub struct MultiMutationalStage<E, EM, I, M, S, Z> {
@@ -373,5 +419,99 @@ impl<E, EM, I, M, S, Z> MultiMutationalStage<E, EM, I, M, S, Z> {
             mutator,
             phantom: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{borrow::Cow, vec::Vec};
+
+    use libafl_bolts::{Named, rands::StdRand};
+
+    use super::{MutatedTransform, perform_mutational_iterations};
+    use crate::{
+        Error, StdFuzzer,
+        corpus::{Corpus, CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        feedbacks::ConstFeedback,
+        inputs::{BytesInput, GeneralizedInputMetadata},
+        mutators::{MutationResult, Mutator},
+        schedulers::QueueScheduler,
+        state::{HasCorpus, StdState},
+    };
+
+    #[derive(Default)]
+    struct TrackingMutator {
+        call: usize,
+        buf: Option<(*const u8, usize)>,
+    }
+
+    impl Named for TrackingMutator {
+        fn name(&self) -> &Cow<'static, str> {
+            static NAME: Cow<'static, str> = Cow::Borrowed("TrackingMutator");
+            &NAME
+        }
+    }
+
+    impl<S> Mutator<BytesInput, S> for TrackingMutator {
+        fn mutate(&mut self, _s: &mut S, input: &mut BytesInput) -> Result<MutationResult, Error> {
+            assert_eq!(input.as_ref(), b"seed");
+            let idx = self.call;
+            self.call += 1;
+            if idx == 0 {
+                input.as_mut().reserve(256);
+                self.buf = Some((input.as_ref().as_ptr(), input.as_ref().capacity()));
+                input.as_mut().extend_from_slice(b"_0");
+                return Ok(MutationResult::Mutated);
+            }
+            let cur = Some((input.as_ref().as_ptr(), input.as_ref().capacity()));
+            assert_eq!(cur, self.buf);
+            if idx == 1 {
+                return Ok(MutationResult::Skipped);
+            }
+            input.as_mut().extend_from_slice(b"_2");
+            Ok(MutationResult::Mutated)
+        }
+
+        fn post_exec(&mut self, _s: &mut S, _id: Option<CorpusId>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mutated_transform_recycle_and_stage_buffer_reuse() {
+        type S =
+            StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
+
+        let none = <GeneralizedInputMetadata as MutatedTransform<BytesInput, S>>::recycle(
+            BytesInput::new(b"a".to_vec()),
+        );
+        assert!(none.is_none());
+
+        let (mut fb, mut obj) = (ConstFeedback::new(true), ());
+        let mut corpus = InMemoryCorpus::new();
+        let id = corpus
+            .add(Testcase::new(BytesInput::new(b"seed".to_vec())))
+            .unwrap();
+        let sol = InMemoryCorpus::new();
+        let mut st: S =
+            StdState::new(StdRand::with_seed(0), corpus, sol, &mut fb, &mut obj).unwrap();
+        st.set_corpus_id(id).unwrap();
+
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb, obj);
+        let (mut exec, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
+        let mut mutator = TrackingMutator::default();
+        perform_mutational_iterations(&mut mutator, &mut fuzzer, &mut exec, &mut st, &mut mgr, 3)
+            .unwrap();
+
+        assert_eq!(mutator.call, 3);
+        let stored: Vec<Vec<u8>> = st
+            .corpus()
+            .ids()
+            .map(|cid| st.corpus().cloned_input_for_id(cid).unwrap().into())
+            .collect();
+        // Neither seed nor newly stored corpus entries may be aliased/clobbered by recycled buffers.
+        assert_eq!(stored, [b"seed".as_slice(), b"seed_0", b"seed_2"]);
     }
 }

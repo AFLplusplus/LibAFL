@@ -2,11 +2,13 @@
 
 use alloc::{
     borrow::{Cow, ToOwned},
+    collections::VecDeque,
     vec::Vec,
 };
 use core::{marker::PhantomData, time::Duration};
 use std::path::{Path, PathBuf};
 
+use hashbrown::HashSet;
 use libafl_bolts::{
     Named, current_time,
     fs::find_new_files_rec,
@@ -40,8 +42,9 @@ pub const SYNC_FROM_DISK_STAGE_NAME: &str = "sync";
 pub struct SyncFromDiskMetadata {
     /// The last time the sync was done
     pub last_time: Duration,
-    /// The paths that are left to sync
-    pub left_to_sync: Vec<PathBuf>,
+    /// The paths that are left to sync, stored deduplicated in first-seen (FIFO) order so
+    /// [`SyncFromDiskStage`] pops and evaluates them from the front.
+    pub left_to_sync: VecDeque<PathBuf>,
 }
 
 libafl_bolts::impl_serdeany!(SyncFromDiskMetadata);
@@ -49,10 +52,10 @@ libafl_bolts::impl_serdeany!(SyncFromDiskMetadata);
 impl SyncFromDiskMetadata {
     /// Create a new [`struct@SyncFromDiskMetadata`]
     #[must_use]
-    pub fn new(last_time: Duration, left_to_sync: Vec<PathBuf>) -> Self {
+    pub fn new(last_time: Duration, left_to_sync: impl Into<VecDeque<PathBuf>>) -> Self {
         Self {
             last_time,
-            left_to_sync,
+            left_to_sync: left_to_sync.into(),
         }
     }
 }
@@ -113,27 +116,37 @@ where
             new_files.extend(new_dir_files);
         }
 
+        // Single-dir `find_new_files_rec` yields distinct paths; deduplicate multi-dir syncs in FIFO order.
+        if self.sync_dirs.len() > 1 && new_files.len() > 1 {
+            let mut seen = HashSet::with_capacity(new_files.len());
+            let mut keep = new_files
+                .iter()
+                .map(|p| seen.insert(p.as_path()))
+                .collect::<Vec<_>>()
+                .into_iter();
+            drop(seen);
+            new_files.retain(|_| keep.next().unwrap_or(false));
+        }
         let sync_from_disk_metadata = state
-            .metadata_or_insert_with(|| SyncFromDiskMetadata::new(new_max_time, new_files.clone()));
-
-        // At the very first sync, last_time and file_to_sync are set twice
+            .metadata_or_insert_with(|| SyncFromDiskMetadata::new(new_max_time, VecDeque::new()));
         sync_from_disk_metadata.last_time = new_max_time;
-        sync_from_disk_metadata.left_to_sync = new_files;
+        sync_from_disk_metadata.left_to_sync = VecDeque::from(new_files);
 
-        // Iterate over the paths of files left to sync.
+        // Iterate over the paths of files left to sync in first-seen (FIFO) order via `pop_front()`.
         // By keeping track of these files, we ensure that no file is missed during synchronization,
         // even in the event of a target restart.
-        let to_sync = sync_from_disk_metadata.left_to_sync.clone();
-        log::debug!("Number of files to sync: {:?}", to_sync.len());
-        for path in to_sync {
-            // Removing each path from the `left_to_sync` Vec before evaluating
+        log::debug!(
+            "Number of files to sync: {:?}",
+            sync_from_disk_metadata.left_to_sync.len()
+        );
+        while let Some(path) = state
+            .metadata_mut::<SyncFromDiskMetadata>()?
+            .left_to_sync
+            .pop_front()
+        {
+            // Removing each path from `left_to_sync` before evaluating
             // prevents duplicate processing and ensures that each file is evaluated only once. This approach helps
             // avoid potential infinite loops that may occur if a file is an objective or an invalid input.
-            state
-                .metadata_mut::<SyncFromDiskMetadata>()
-                .unwrap()
-                .left_to_sync
-                .retain(|p| p != &path);
             let input = match (self.load_callback)(fuzzer, state, &path) {
                 Ok(input) => input,
                 Err(Error::InvalidInput(reason, _)) => {
@@ -341,5 +354,107 @@ impl<I, IC, ICB, S, SHM, SP> SyncFromBrokerStage<I, IC, ICB, S, SHM, SP> {
     #[must_use]
     pub fn new(client: LlmpEventConverter<I, IC, ICB, S, SHM, SP>) -> Self {
         Self { client }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::VecDeque, vec::Vec};
+    use core::time::Duration;
+    use std::{fs, path::PathBuf};
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::{SyncFromDiskMetadata, SyncFromDiskStage};
+    use crate::{
+        HasMetadata, StdFuzzer,
+        corpus::{Corpus, InMemoryCorpus},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        feedbacks::ConstFeedback,
+        inputs::{BytesInput, Input},
+        schedulers::QueueScheduler,
+        stages::Stage,
+        state::{HasCorpus, StdState},
+    };
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sync_from_disk_preserves_first_seen_order_and_deduplicates() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            static REG: std::sync::Once = std::sync::Once::new();
+            // SAFETY: non-autoreg tests run single-threaded.
+            REG.call_once(|| unsafe {
+                libafl_bolts::serdeany::RegistryBuilder::register::<SyncFromDiskMetadata>();
+            });
+        }
+
+        let root = std::env::temp_dir().join(format!("libafl_sync_dedup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _guard = TempDirGuard(root.clone());
+
+        let (d1, d2) = (root.join("d1"), root.join("d2"));
+        let d1_sub = d1.join("sub");
+        for (dir, name, data) in [(&d1_sub, "a", b"aaa"), (&d2, "b", b"bbb")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), data).unwrap();
+        }
+        let (fa, fb) = (d1_sub.join("a"), d2.join("b"));
+
+        let (mut fb_true, mut obj) = (ConstFeedback::new(true), ());
+        let (c, s) = (InMemoryCorpus::new(), InMemoryCorpus::new());
+        let mut st = StdState::new(StdRand::with_seed(1), c, s, &mut fb_true, &mut obj).unwrap();
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb_true, obj);
+        let (mut exec, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
+
+        let (mut visited, mut remaining) = (Vec::new(), Vec::new());
+        let mut stage = SyncFromDiskStage::new(
+            vec![d1, d2.clone(), d1_sub, d2],
+            |_: &mut _, s: &mut StdState<_, _, _, _>, p: &std::path::Path| {
+                visited.push(p.to_path_buf());
+                let meta = s.metadata::<SyncFromDiskMetadata>().unwrap();
+                remaining.push(meta.left_to_sync.clone());
+                BytesInput::from_file(p)
+            },
+            Duration::ZERO,
+            "test",
+        );
+        stage
+            .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
+            .unwrap();
+
+        let corpus_bytes = |st: &StdState<InMemoryCorpus<BytesInput>, _, _, _>| -> Vec<Vec<u8>> {
+            let c = st.corpus();
+            c.ids()
+                .map(|id| c.cloned_input_for_id(id).unwrap().into())
+                .collect()
+        };
+        assert_eq!(visited, vec![fa.clone(), fb.clone()]);
+        assert_eq!(remaining, vec![VecDeque::from([fb]), VecDeque::new()]);
+        assert_eq!(corpus_bytes(&st), [b"aaa", b"bbb"]);
+        assert_eq!(
+            SyncFromDiskMetadata::new(Duration::ZERO, vec![fa])
+                .left_to_sync
+                .len(),
+            1
+        );
+
+        // Single-dir sync skips dedup and still loads all files.
+        st.remove_metadata::<SyncFromDiskMetadata>();
+        let mut single = SyncFromDiskStage::with_from_file(vec![root], Duration::ZERO);
+        single
+            .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
+            .unwrap();
+        let mut all = corpus_bytes(&st);
+        all.sort();
+        assert_eq!(all, [b"aaa", b"aaa", b"bbb", b"bbb"]);
     }
 }
