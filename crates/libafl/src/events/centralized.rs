@@ -104,7 +104,8 @@ pub struct CentralizedEventManager<EM, I, S, SHM, SP> {
     link: CentralizedLink<SHM, SP>,
     #[cfg(feature = "llmp_compression")]
     compressor: GzipCompressor,
-    /// Lazy fallback serialization buffer for `forward_to_main`, cleared and capped after send.
+    /// Reusable fallback serialization scratch buffer for `forward_to_main`, retained up to
+    /// `EVENT_BUFFER_MAX_RETAINED` capacity between sends.
     #[cfg(feature = "llmp_compression")]
     event_buffer: Vec<u8>,
     phantom: PhantomData<(I, S)>,

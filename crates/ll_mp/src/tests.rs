@@ -3719,6 +3719,76 @@ fn test_llmp_hook_dyn_compat_rewrite_and_fairness() {
 }
 
 #[test]
+fn test_broker_new_msgs_buf_capacity_capped() {
+    use alloc::vec::Vec;
+
+    use libafl_core::Error;
+    use tuple_list::tuple_list;
+
+    use crate::{
+        Flags, LlmpHook, LlmpMsgHookResult, PageRetention, broker::NEW_MSGS_BUF_MAX_RETAINED,
+        unlink_tests::InMemShMemProvider,
+    };
+
+    const BURST_OVERFLOW: usize = 32;
+    const BURST_COUNT: usize = NEW_MSGS_BUF_MAX_RETAINED + BURST_OVERFLOW;
+    const BURST_EMIT_TAG: Tag = Tag(0x70);
+    const BURST_ERR_TAG: Tag = Tag(0xEE);
+    const BURST_TRIGGER_TAG: Tag = Tag(1);
+    const BURST_BROKER_MAP_SIZE: usize = 64 * 1024;
+    const BURST_CLIENT_MAP_SIZE: usize = 4096;
+
+    struct BurstEmitHook;
+    impl LlmpHook for BurstEmitHook {
+        fn on_new_message(
+            &mut self,
+            _client_id: ClientId,
+            msg_tag: &mut Tag,
+            _msg_flags: &mut Flags,
+            _msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            for i in 0..BURST_COUNT {
+                new_msgs.push((BURST_EMIT_TAG, Flags(0), (i as u32).to_le_bytes().to_vec()));
+            }
+            if *msg_tag == BURST_ERR_TAG {
+                return Err(Error::illegal_state("burst error"));
+            }
+            Ok(LlmpMsgHookResult::Handled)
+        }
+    }
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+    let (mut broker, mut sender, mut out) = in_mem_broker_with_client(
+        &mut sp,
+        tuple_list!(BurstEmitHook),
+        BURST_BROKER_MAP_SIZE,
+        PageRetention::PruneWhenDrained,
+        BURST_CLIENT_MAP_SIZE,
+    );
+
+    // Normal burst exceeding `NEW_MSGS_BUF_MAX_RETAINED` drains and shrinks back to the cap.
+    sender.send_buf(BURST_TRIGGER_TAG, b"burst").unwrap();
+    assert!(broker.broker_once().unwrap());
+    assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+    assert!(broker.new_msgs_buf_capacity_for_test() <= NEW_MSGS_BUF_MAX_RETAINED);
+    let mut emitted_count = 0_usize;
+    while let Some((sender_id, tag, _)) = out.recv_buf().unwrap() {
+        assert_eq!(sender_id, ClientId(0));
+        assert_eq!(tag, BURST_EMIT_TAG);
+        emitted_count += 1;
+    }
+    assert_eq!(emitted_count, BURST_COUNT);
+
+    // Error exit after bursting also clears and shrinks back to the cap.
+    sender.send_buf(BURST_ERR_TAG, b"burst-err").unwrap();
+    assert!(broker.broker_once().is_err());
+    assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+    assert!(broker.new_msgs_buf_capacity_for_test() <= NEW_MSGS_BUF_MAX_RETAINED);
+    assert!(out.recv_buf().unwrap().is_none());
+}
+
+#[test]
 fn test_broker_rejects_reserved_tags_from_hooks() {
     use alloc::{boxed::Box, vec::Vec};
 

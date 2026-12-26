@@ -51,6 +51,9 @@ use crate::{
 /// pass.
 pub(crate) const MAX_MSGS_PER_CLIENT_TURN: usize = 256;
 
+/// Maximum outer capacity retained by [`LlmpBroker::new_msgs_buf`] after clearing or draining.
+pub(crate) const NEW_MSGS_BUF_MAX_RETAINED: usize = 64;
+
 /// The llmp broker registers a signal handler for cleanups on `SIGINT`.
 #[cfg(any(unix, all(windows, feature = "std")))]
 static LLMP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -156,11 +159,11 @@ impl<HT, SHM, SP> Drop for FlushOnDrop<'_, HT, SHM, SP> {
     }
 }
 
-/// Clears a reusable `Vec` on scope exit (normal return, `Err`, or panic unwind) while keeping its
-/// allocated capacity.
-struct ClearOnDrop<'a, T>(&'a mut Vec<T>);
+/// Clears a reusable `Vec` on scope exit (normal return, `Err`, or panic unwind) and caps its
+/// retained outer capacity at `MAX_RETAINED`.
+struct ClearOnDrop<'a, T, const MAX_RETAINED: usize>(&'a mut Vec<T>);
 
-impl<'a, T> ClearOnDrop<'a, T> {
+impl<'a, T, const MAX_RETAINED: usize> ClearOnDrop<'a, T, MAX_RETAINED> {
     #[inline]
     fn new(buf: &'a mut Vec<T>) -> Self {
         debug_assert!(buf.is_empty());
@@ -168,11 +171,20 @@ impl<'a, T> ClearOnDrop<'a, T> {
     }
 }
 
-impl<T> Drop for ClearOnDrop<'_, T> {
+#[cold]
+#[inline(never)]
+fn shrink_vec_to_cap<T>(buf: &mut Vec<T>, max_retained: usize) {
+    buf.shrink_to(max_retained);
+}
+
+impl<T, const MAX_RETAINED: usize> Drop for ClearOnDrop<'_, T, MAX_RETAINED> {
     #[inline]
     fn drop(&mut self) {
         if !self.0.is_empty() {
             self.0.clear();
+        }
+        if self.0.capacity() > MAX_RETAINED {
+            shrink_vec_to_cap(self.0, MAX_RETAINED);
         }
     }
 }
@@ -671,6 +683,12 @@ where
         self.new_msgs_buf.len()
     }
 
+    /// Returns the outer capacity of `new_msgs_buf` for retention-cap tests.
+    #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
+    pub(crate) fn new_msgs_buf_capacity_for_test(&self) -> usize {
+        self.new_msgs_buf.capacity()
+    }
+
     /// Loops unitl the last client quit,
     /// forwarding and handling all incoming messages from clients.
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
@@ -1080,7 +1098,8 @@ where
                         if HT::HAS_HOOKS {
                             let mut local_tag = tag;
                             let mut local_flags = orig_flags;
-                            let new_msgs = ClearOnDrop::new(new_msgs_buf);
+                            let new_msgs =
+                                ClearOnDrop::<_, NEW_MSGS_BUF_MAX_RETAINED>::new(new_msgs_buf);
                             let hook_result = hooks.on_new_message_all(
                                 client_id,
                                 &mut local_tag,
