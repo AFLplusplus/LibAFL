@@ -105,7 +105,7 @@ where
 
 impl<MT, SHM, SP> LlmpConnection<MT, SHM, SP>
 where
-    MT: LlmpHookTuple<SHM, SP>,
+    MT: LlmpHookTuple,
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {

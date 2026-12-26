@@ -14,9 +14,13 @@ use core::fmt::Debug;
 use core::ptr;
 #[cfg(any(unix, all(windows, feature = "std")))]
 use core::sync::atomic::AtomicBool;
-#[cfg(any(unix, feature = "std"))]
-use core::sync::atomic::Ordering;
-use core::{mem::size_of, num::NonZeroUsize, slice, time::Duration};
+use core::{
+    mem::{offset_of, size_of},
+    num::NonZeroUsize,
+    slice,
+    sync::atomic::Ordering,
+    time::Duration,
+};
 #[cfg(feature = "std")]
 use core::{net::SocketAddr, sync::atomic::AtomicU32};
 #[cfg(feature = "std")]
@@ -31,14 +35,21 @@ use exceptional::windows_exceptions::{CtrlHandler, setup_ctrl_handler};
 use libafl_core::{ClientId, Error, format};
 use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
-#[cfg(feature = "std")]
-use crate::transport::{ListenerTracker, ShutdownOutcome};
 use crate::{
-    BrokerId, ExpectedPage, Flags, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_SLOW_RECEIVER_PANIC,
-    LLMP_TAG_CLIENT_EXIT, LLMP_TAG_EXITING, LLMP_TAG_NEW_SHM_CLIENT, LlmpHookTuple,
-    LlmpMsgHookResult, LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap,
-    PageRetention, PublishMode, ReceiverMode, Tag, llmp_msg_buf_mut_ptr,
+    AtomicMsgId, BrokerControlTag, ExpectedPage, Flags, LLMP_CFG_INITIAL_MAP_SIZE,
+    LLMP_TAG_EXITING, LlmpHookTuple, LlmpMsg, LlmpMsgHookResult, LlmpPayloadSharedMapInfo,
+    LlmpReceiver, LlmpSender, LlmpSharedMap, MsgIdInt, PageRetention, PublishMode, ReceiverMode,
+    Tag, llmp_msg_buf_mut_ptr,
 };
+#[cfg(feature = "std")]
+use crate::{
+    RetentionState,
+    transport::{ListenerTracker, ShutdownOutcome},
+};
+
+/// Fairness cap: maximum messages drained from a single client per [`LlmpBroker::broker_once`]
+/// pass.
+pub(crate) const MAX_MSGS_PER_CLIENT_TURN: usize = 256;
 
 /// The llmp broker registers a signal handler for cleanups on `SIGINT`.
 #[cfg(any(unix, all(windows, feature = "std")))]
@@ -91,36 +102,155 @@ struct LlmpClientExitInfo {
 
 const _: () = assert!(size_of::<LlmpClientExitInfo>() == size_of::<u32>() + 4);
 
+#[cold]
+#[inline(never)]
+fn err_reserved_hook_tag(tag: Tag) -> Error {
+    Error::illegal_argument(format!("Hook returned reserved LLMP tag ({tag:?})"))
+}
+
+/// Compact hot polling entry kept in parallel with `llmp_clients` so idle scans avoid striding
+/// across full [`LlmpReceiver`] structs.
+#[derive(Debug, Copy, Clone)]
+struct ClientPollSlot {
+    cur_msg_id: *const AtomicMsgId,
+    last_msg_id: MsgIdInt,
+}
+
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+const _: () =
+    assert!(size_of::<ClientPollSlot>() == size_of::<*const AtomicMsgId>() + size_of::<MsgIdInt>());
+
+impl ClientPollSlot {
+    #[inline]
+    fn from_receiver<SHM, SP>(rx: &LlmpReceiver<SHM, SP>) -> Self {
+        Self {
+            cur_msg_id: rx.current_msg_id_ptr,
+            last_msg_id: rx.last_msg_id.0,
+        }
+    }
+}
+
+/// RAII guard refreshing a client's [`ClientPollSlot`] whenever the per-client burst block exits
+/// (normal return, `Err`, `break` before invoking the internal-tag handler, or panic
+/// unwind), so `cur_msg_id` can never dangle after an EOP unmaps the previous page.
+struct PollSlotGuard<'a, SHM, SP> {
+    client: &'a mut LlmpReceiver<SHM, SP>,
+    slot: &'a mut ClientPollSlot,
+}
+
+impl<SHM, SP> Drop for PollSlotGuard<'_, SHM, SP> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.slot = ClientPollSlot::from_receiver(self.client);
+    }
+}
+
+/// Ensures deferred broadcast writes in `broker_once_active` are published on normal exit, `Err`,
+/// and panic unwind.
+struct FlushOnDrop<'a, HT, SHM, SP>(&'a mut LlmpBroker<HT, SHM, SP>);
+
+impl<HT, SHM, SP> Drop for FlushOnDrop<'_, HT, SHM, SP> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.inner.llmp_out.flush();
+    }
+}
+
+/// Clears a reusable `Vec` on scope exit (normal return, `Err`, or panic unwind) while keeping its
+/// allocated capacity.
+struct ClearOnDrop<'a, T>(&'a mut Vec<T>);
+
+impl<'a, T> ClearOnDrop<'a, T> {
+    #[inline]
+    fn new(buf: &'a mut Vec<T>) -> Self {
+        debug_assert!(buf.is_empty());
+        Self(buf)
+    }
+}
+
+impl<T> Drop for ClearOnDrop<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            self.0.clear();
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_hook_emitted_msgs<SHM, SP>(
+    llmp_out: &mut LlmpSender<SHM, SP>,
+    new_msgs_buf: &mut Vec<(Tag, Flags, Vec<u8>)>,
+    publish: PublishMode,
+) -> Result<(), Error>
+where
+    SHM: ShMem,
+    SP: ShMemProvider<ShMem = SHM>,
+{
+    // `Drain::drop` clears any remaining queued messages if `send_buf_inner` returns `Err`.
+    for (new_msg_tag, new_msg_flag, new_msg) in new_msgs_buf.drain(..) {
+        llmp_out.send_buf_inner(new_msg_tag, new_msg_flag, new_msg.as_ref(), publish)?;
+    }
+    Ok(())
+}
+
+/// Scan `slots` starting at `start` to find the first client whose `current_msg_id > last_msg_id`
+/// using a `Relaxed` load (matching `LlmpReceiver`'s fast-path check; `recv_checked` performs the
+/// `Acquire` synchronization before reading message contents).
+///
+/// # Safety
+/// Every slot's `cur_msg_id` must point to a live, valid [`AtomicMsgId`] on the page currently
+/// owned by the corresponding receiver in `llmp_clients`.
+#[inline]
+unsafe fn find_first_active_slot(slots: &[ClientPollSlot], start: usize) -> Option<usize> {
+    slots
+        .get(start..)?
+        .iter()
+        .position(|s| {
+            // # Safety
+            // The caller guarantees every slot's `cur_msg_id` points to a live `AtomicMsgId`.
+            unsafe { (*s.cur_msg_id).load(Ordering::Relaxed) > s.last_msg_id }
+        })
+        .map(|off| start + off)
+}
+
+/// Hot idle-poll fields packed into the start of [`LlmpBrokerInner`] so idle
+/// [`LlmpBroker::broker_once`] scans stay within the first 64-byte cache line.
+#[derive(Debug)]
+#[repr(C)]
+struct BrokerHotPoll {
+    /// Compact hot-poll metadata kept strictly parallel to `llmp_clients`.
+    poll_slots: Vec<ClientPollSlot>,
+    /// Clients that should be removed soon.
+    clients_to_remove: Vec<ClientId>,
+    /// Cached flag so idle `broker_once` skips touching `llmp_out` for non-unlink retention.
+    #[cfg(feature = "std")]
+    has_unlink_retention: bool,
+}
+
 /// The inner state of [`LlmpBroker`]
 #[derive(Debug)]
+#[repr(C)]
 pub struct LlmpBrokerInner<SHM, SP> {
+    /// Hot idle-poll state pinned at offset 0 for single-cache-line idle polls.
+    hot: BrokerHotPoll,
     /// Broadcast map from broker to all clients
     pub(crate) llmp_out: LlmpSender<SHM, SP>,
-    /// Users of Llmp can add message handlers in the broker.
-    /// This allows us to intercept messages right in the broker.
-    /// This keeps the out map clean.
-    /// The backing values of `llmp_clients` [`ClientId`]s will always be sorted (but not gapless)
-    /// Make sure to always increase `num_clients_seen` when pushing a new [`LlmpReceiver`] to  `llmp_clients`!
-    pub(crate) llmp_clients: Vec<LlmpReceiver<SHM, SP>>,
+    /// Registered client receivers, kept strictly sorted (not gapless) by [`ClientId`] and
+    /// strictly parallel to `hot.poll_slots`. Always increment `num_clients_seen` when inserting.
+    llmp_clients: Vec<LlmpReceiver<SHM, SP>>,
     /// The own listeners we spawned via `launch_listener` or `crate_attach_to_tcp`.
     /// Listeners will be ignored for `exit_cleanly_after` and they are never considered to have timed out.
     pub(crate) listeners: Vec<ClientId>,
     /// The total amount of clients we had, historically, including those that disconnected, and our listeners.
     pub(crate) num_clients_seen: usize,
-    /// Monotonic counter used to atomically reserve unique [`ClientId`]s across the broker and background listener threads.
-    #[cfg(feature = "std")]
-    next_client_id: Arc<AtomicU32>,
-    /// Monotonic counter used to assign unique [`ClientId`]s in `no_std` builds.
-    #[cfg(not(feature = "std"))]
-    next_client_id: u32,
     /// The amount of total clients that should have connected and (and disconnected)
     /// after which the broker loop should quit gracefully.
     pub exit_cleanly_after: Option<NonZeroUsize>,
-    /// Clients that should be removed soon
-    clients_to_remove: Vec<ClientId>,
-    /// PID that created this broker, so forked children skip shutting down the parent's threads.
+    /// Monotonic counter used to atomically reserve unique [`ClientId`]s across the broker and background listener threads.
     #[cfg(feature = "std")]
-    owner_pid: u32,
+    next_client_id: Arc<AtomicU32>,
     /// Coordinates clean shutdown of spawned listener and B2B proxy threads on [`Drop`].
     #[cfg(feature = "std")]
     pub(crate) listener_tracker: Arc<ListenerTracker>,
@@ -130,9 +260,27 @@ pub struct LlmpBrokerInner<SHM, SP> {
     /// Internally spawned listener thread handles joined on [`Drop`].
     #[cfg(feature = "std")]
     pub(crate) listener_threads: Vec<thread::JoinHandle<()>>,
+    /// PID that created this broker, so forked children skip shutting down the parent's threads.
+    #[cfg(feature = "std")]
+    owner_pid: u32,
+    /// Monotonic counter used to assign unique [`ClientId`]s in `no_std` builds.
+    #[cfg(not(feature = "std"))]
+    next_client_id: u32,
     /// The `ShMemProvider` to use
     pub(crate) shmem_provider: SP,
 }
+
+const _: () = assert!(offset_of!(LlmpBrokerInner<(), ()>, hot) == 0);
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+const _: () = assert!(size_of::<BrokerHotPoll>() <= crate::page::MIN_CACHE_LINE_SIZE);
+#[cfg(all(
+    feature = "std",
+    any(target_pointer_width = "32", target_pointer_width = "64")
+))]
+const _: () = assert!(
+    offset_of!(LlmpBrokerInner<(), ()>, hot) + offset_of!(BrokerHotPoll, has_unlink_retention)
+        < crate::page::MIN_CACHE_LINE_SIZE
+);
 
 impl<SHM, SP> Drop for LlmpBrokerInner<SHM, SP> {
     fn drop(&mut self) {
@@ -178,8 +326,8 @@ pub struct LlmpBroker<HT, SHM, SP> {
     pub(crate) inner: LlmpBrokerInner<SHM, SP>,
     /// Llmp hooks
     hooks: HT,
-    /// Reusable staging buffer for message payload copies before invoking hooks
-    staging_buf: Vec<u8>,
+    /// Reusable buffer for messages emitted by hooks
+    new_msgs_buf: Vec<(Tag, Flags, Vec<u8>)>,
 }
 
 /// The trait for brokers.
@@ -214,7 +362,7 @@ pub trait Broker {
 
 impl<HT, SHM, SP> Broker for LlmpBroker<HT, SHM, SP>
 where
-    HT: LlmpHookTuple<SHM, SP>,
+    HT: LlmpHookTuple,
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
@@ -308,12 +456,12 @@ impl<SHM, SP> LlmpBroker<(), SHM, SP> {
     /// We do not support replacing hooks for now.
     pub fn add_hooks<HT>(self, hooks: HT) -> LlmpBroker<HT, SHM, SP>
     where
-        HT: LlmpHookTuple<SHM, SP>,
+        HT: LlmpHookTuple,
     {
         LlmpBroker {
             inner: self.inner,
             hooks,
-            staging_buf: self.staging_buf,
+            new_msgs_buf: self.new_msgs_buf,
         }
     }
 }
@@ -371,13 +519,14 @@ impl Brokers {
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
-        #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
+        #[cfg(any(all(unix, not(miri)), windows))]
         setup_shutdown_handlers();
 
         let has_primary = self.llmp_brokers.iter().any(|(_, primary)| *primary);
         let mut last_activity = Instant::now();
 
         loop {
+            let mut did_work = false;
             self.llmp_brokers.retain_mut(|(broker, _)| {
                 if broker.is_shutting_down() {
                     broker.send_buf(LLMP_TAG_EXITING, &[]).expect(
@@ -398,6 +547,7 @@ impl Brokers {
                     .broker_once()
                     .expect("An error occurred when brokering. Exiting.")
                 {
+                    did_work = true;
                     last_activity = Instant::now();
                 }
 
@@ -428,14 +578,8 @@ impl Brokers {
                 break;
             }
 
-            #[cfg(feature = "std")]
-            if let Some(time) = sleep_time {
+            if !did_work && let Some(time) = sleep_time {
                 thread::sleep(time);
-            }
-
-            #[cfg(not(feature = "std"))]
-            if let Some(time) = sleep_time {
-                panic!("Cannot sleep on no_std platform (requested {time:?})");
             }
         }
     }
@@ -443,7 +587,7 @@ impl Brokers {
 
 impl<HT, SHM, SP> LlmpBroker<HT, SHM, SP>
 where
-    HT: LlmpHookTuple<SHM, SP>,
+    HT: LlmpHookTuple,
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
@@ -475,7 +619,7 @@ where
                 initial_map_size,
             )?,
             hooks,
-            staging_buf: Vec::new(),
+            new_msgs_buf: Vec::new(),
         })
     }
 
@@ -488,7 +632,7 @@ where
         Ok(LlmpBroker {
             inner,
             hooks,
-            staging_buf: Vec::new(),
+            new_msgs_buf: Vec::new(),
         })
     }
 
@@ -507,7 +651,7 @@ where
                 retention,
             )?,
             hooks,
-            staging_buf: Vec::new(),
+            new_msgs_buf: Vec::new(),
         })
     }
 
@@ -521,6 +665,12 @@ where
         &mut self.inner
     }
 
+    /// Returns the number of queued messages remaining in `new_msgs_buf` for cleanup tests.
+    #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
+    pub(crate) fn new_msgs_buf_len_for_test(&self) -> usize {
+        self.new_msgs_buf.len()
+    }
+
     /// Loops unitl the last client quit,
     /// forwarding and handling all incoming messages from clients.
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
@@ -530,7 +680,8 @@ where
         setup_shutdown_handlers();
 
         while !self.inner.is_shutting_down() {
-            self.broker_once()
+            let did_work = self
+                .broker_once()
                 .expect("An error occurred when brokering. Exiting.");
 
             if let Some(exit_after_count) = self.inner.exit_cleanly_after
@@ -544,13 +695,16 @@ where
             }
 
             #[cfg(feature = "std")]
-            if let Some(time) = sleep_time {
+            if !did_work && let Some(time) = sleep_time {
                 thread::sleep(time);
             }
 
             #[cfg(not(feature = "std"))]
-            if let Some(time) = sleep_time {
-                panic!("Cannot sleep on no_std platform (requested {time:?})");
+            {
+                let _ = did_work;
+                if let Some(time) = sleep_time {
+                    panic!("Cannot sleep on no_std platform (requested {time:?})");
+                }
             }
         }
         self.inner
@@ -566,7 +720,7 @@ where
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
-        #[cfg(any(all(unix, feature = "alloc", not(miri)), all(windows, feature = "std")))]
+        #[cfg(any(all(unix, not(miri)), windows))]
         setup_shutdown_handlers();
 
         let mut last_activity = Instant::now();
@@ -579,10 +733,10 @@ where
                 last_activity = Instant::now();
             }
 
-            if self
+            let did_work = self
                 .broker_once()
-                .expect("An error occurred when brokering. Exiting.")
-            {
+                .expect("An error occurred when brokering. Exiting.");
+            if did_work {
                 last_activity = Instant::now();
             }
 
@@ -604,14 +758,8 @@ where
                 }
             }
 
-            #[cfg(feature = "std")]
-            if let Some(time) = sleep_time {
+            if !did_work && let Some(time) = sleep_time {
                 thread::sleep(time);
-            }
-
-            #[cfg(not(feature = "std"))]
-            if let Some(time) = sleep_time {
-                panic!("Cannot sleep on no_std platform (requested {time:?})");
             }
         }
         self.inner
@@ -620,267 +768,371 @@ where
             .expect("Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.");
     }
 
-    /// The broker walks all pages and looks for changes, then broadcasts them on
-    /// its own shared page, once.
     #[inline]
-    pub fn broker_once(&mut self) -> Result<bool, Error> {
-        let mut new_messages = false;
-        let mut i = 0;
-        while i < self.inner.llmp_clients.len() {
-            let client_id = self.inner.llmp_clients[i].id;
-            match unsafe { self.handle_new_msgs(client_id) } {
-                Ok(has_messages) => {
-                    new_messages |= has_messages;
-                }
-                Err(Error::ShuttingDown) => {
-                    self.inner.clients_to_remove.push(client_id);
-                }
-                Err(err) => return Err(err),
-            }
-            if self
-                .inner
-                .llmp_clients
-                .get(i)
-                .is_some_and(|c| c.id == client_id)
-            {
-                i += 1;
-            } else {
-                // Re-sync if a client with a smaller ID was inserted before `i` (e.g. in `no_std`).
-                i = self
-                    .inner
-                    .llmp_clients
-                    .partition_point(|c| c.id <= client_id);
-            }
+    fn finish_broker_turn(&mut self) {
+        if !self.inner.hot.clients_to_remove.is_empty() {
+            self.remove_queued_clients();
         }
-
-        let possible_remove = self.inner.clients_to_remove.len();
-        if possible_remove > 0 {
-            self.inner.clients_to_remove.sort_unstable();
-            self.inner.clients_to_remove.dedup();
-            log::trace!("Removing {:#?}", self.inner.clients_to_remove);
-            // rev() to make it works
-            // commit the change to llmp_clients
-            for idx in (0..self.inner.llmp_clients.len()).rev() {
-                let client_id = self.inner.llmp_clients[idx].id;
-                if self.inner.clients_to_remove.contains(&client_id) {
-                    log::info!("Client {client_id:#?} wants to exit. Removing.");
-                    self.inner.llmp_clients.remove(idx);
-                }
-            }
-            // log::trace!("{:#?}", self.llmp_clients);
-        }
-
-        self.inner.clients_to_remove.clear();
         #[cfg(feature = "std")]
-        {
+        if self.inner.hot.has_unlink_retention {
             let evicted = self.inner.llmp_out.prune_expired_pages();
             if evicted > 0 {
                 log::debug!("LLMP broker unlinked {evicted} expired broadcast page(s)");
             }
         }
+    }
+
+    /// The broker walks all pages and looks for changes, then broadcasts them on
+    /// its own shared page, once.
+    ///
+    /// Idle clients are skipped via a compact poll-slot scan without touching full
+    /// [`LlmpReceiver`] structs. Hooks borrow payloads directly from the client's page, and
+    /// forwards share a batched `Ordering::Release` publish on the broadcast page (flushed on page
+    /// rollover, on return, on error, and on unwind).
+    ///
+    /// For fairness, each client is capped at 256 messages per call; call `broker_once` again
+    /// while it returns `Ok(true)` to drain deeper backlogs.
+    #[inline]
+    pub fn broker_once(&mut self) -> Result<bool, Error> {
+        debug_assert_eq!(
+            self.inner.llmp_clients.len(),
+            self.inner.hot.poll_slots.len()
+        );
+        // # Safety
+        // `poll_slots` is kept strictly in sync with `llmp_clients` on insert, remove, and via
+        // `PollSlotGuard` on every exit of the `recv_checked` burst block.
+        if let Some(first_active) = unsafe { find_first_active_slot(&self.inner.hot.poll_slots, 0) }
+        {
+            return self.broker_once_active(first_active);
+        }
+        self.finish_broker_turn();
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn broker_once_active(&mut self, first_active: usize) -> Result<bool, Error> {
+        let mut new_messages = false;
+        let guard = FlushOnDrop(self);
+        let mut i = first_active;
+        loop {
+            let client_id = guard.0.inner.llmp_clients[i].id;
+            // # Safety
+            // `i < llmp_clients.len()` and `llmp_clients[i].id == client_id`; `PollSlotGuard`
+            // inside `handle_client_msgs` refreshes `poll_slots` on every exit path.
+            let res = unsafe { guard.0.handle_client_msgs(i, client_id, &mut new_messages) };
+            let next_i = if guard
+                .0
+                .inner
+                .llmp_clients
+                .get(i)
+                .is_some_and(|c| c.id == client_id)
+            {
+                i + 1
+            } else {
+                // Re-sync if a control message inserted or removed a client before `i`.
+                guard
+                    .0
+                    .inner
+                    .llmp_clients
+                    .partition_point(|c| c.id <= client_id)
+            };
+            match res {
+                Ok(()) => {}
+                Err(Error::ShuttingDown) => {
+                    guard.0.inner.hot.clients_to_remove.push(client_id);
+                }
+                Err(err) => return Err(err),
+            }
+            i = next_i;
+
+            debug_assert_eq!(
+                guard.0.inner.llmp_clients.len(),
+                guard.0.inner.hot.poll_slots.len()
+            );
+            // # Safety
+            // `PollSlotGuard` already refreshed the active slot before `handle_client_msgs`
+            // returned, and client insertion maintains the same invariant.
+            let Some(next_active) =
+                (unsafe { find_first_active_slot(&guard.0.inner.hot.poll_slots, i) })
+            else {
+                break;
+            };
+            i = next_active;
+        }
+
+        // Flush any batched forwards with a single Release barrier before removing clients or
+        // pruning expired broadcast pages.
+        drop(guard);
+        self.finish_broker_turn();
         Ok(new_messages)
     }
 
-    /// Broker broadcast to its own page for all others to read
-    /// Returns `true` if new messages were broker-ed
-    /// It is supposed that the message is never unmapped.
-    #[inline]
-    #[expect(clippy::too_many_lines)]
-    pub(crate) unsafe fn handle_new_msgs(&mut self, client_id: ClientId) -> Result<bool, Error> {
-        unsafe {
-            let mut new_messages = false;
+    #[cold]
+    #[inline(never)]
+    fn remove_queued_clients(&mut self) {
+        self.inner.hot.clients_to_remove.sort_unstable();
+        self.inner.hot.clients_to_remove.dedup();
+        log::trace!("Removing {:#?}", self.inner.hot.clients_to_remove);
+        for idx in (0..self.inner.llmp_clients.len()).rev() {
+            let client_id = self.inner.llmp_clients[idx].id;
+            if self
+                .inner
+                .hot
+                .clients_to_remove
+                .binary_search(&client_id)
+                .is_ok()
+            {
+                log::info!("Client {client_id:#?} wants to exit. Removing.");
+                self.inner.llmp_clients.remove(idx);
+                self.inner.hot.poll_slots.remove(idx);
+            }
+        }
+        self.inner.hot.clients_to_remove.clear();
+    }
 
-            // TODO: We could memcpy a range of pending messages, instead of one by one.
-            loop {
-                // log::trace!("{:#?}", self.llmp_clients);
-                let (msg, tag, checked_len) = {
-                    let pos = if (client_id.0 as usize) < self.inner.llmp_clients.len()
-                        && self.inner.llmp_clients[client_id.0 as usize].id == client_id
-                    {
-                        // Fast path when no client before this one was removed
-                        client_id.0 as usize
-                    } else if let Ok(pos) = self
+    /// Handle internal LLMP broker control messages.
+    #[cold]
+    #[inline(never)]
+    unsafe fn handle_internal_tag(
+        &mut self,
+        client_id: ClientId,
+        msg: *mut LlmpMsg,
+        ctrl: BrokerControlTag,
+        checked_len: usize,
+    ) -> Result<(), Error> {
+        unsafe {
+            match ctrl {
+                BrokerControlTag::SlowReceiverPanic => Err(Error::unknown(format!(
+                    "The broker was too slow to handle messages of client {client_id:?} in time, so it quit. Either the client sent messages too fast, or we (the broker) got stuck!"
+                ))),
+                BrokerControlTag::ClientExit => {
+                    if checked_len < size_of::<LlmpClientExitInfo>() {
+                        log::info!(
+                            "Ignoring broken CLIENT_EXIT msg due to incorrect size. Expected {} but got {checked_len}",
+                            size_of::<LlmpClientExitInfo>(),
+                        );
+                        #[cfg(not(feature = "std"))]
+                        return Err(Error::unknown(format!(
+                            "Broken CLIENT_EXIT msg with incorrect size received. Expected {} but got {checked_len}",
+                            size_of::<LlmpClientExitInfo>(),
+                        )));
+                        #[cfg(feature = "std")]
+                        return Ok(());
+                    }
+                    let exitinfo = llmp_msg_buf_mut_ptr(msg)
+                        .cast::<LlmpClientExitInfo>()
+                        .read_unaligned();
+                    let exit_id = ClientId(exitinfo.client_id);
+                    log::info!(
+                        "Client exit message received!, we are removing clients whose client_group_id is {exit_id:#?}"
+                    );
+                    self.inner.hot.clients_to_remove.push(exit_id);
+                    Ok(())
+                }
+                BrokerControlTag::NewShmClient => {
+                    /* This client informs us about yet another new client
+                    add it to the list! Also, no need to forward this msg. */
+                    #[cfg(feature = "std")]
+                    if !self.inner.listeners.contains(&client_id) {
+                        log::info!("Ignoring CLIENT_ADDED msg from non-listener {client_id:?}");
+                        return Ok(());
+                    }
+                    if checked_len < size_of::<LlmpNewClientInfo>() {
+                        log::info!(
+                            "Ignoring broken CLIENT_ADDED msg due to incorrect size. Expected {} but got {checked_len}",
+                            size_of::<LlmpNewClientInfo>(),
+                        );
+                        #[cfg(not(feature = "std"))]
+                        return Err(Error::unknown(format!(
+                            "Broken CLIENT_ADDED msg with incorrect size received. Expected {} but got {checked_len}",
+                            size_of::<LlmpNewClientInfo>(),
+                        )));
+                        #[cfg(feature = "std")]
+                        return Ok(());
+                    }
+                    let info = llmp_msg_buf_mut_ptr(msg)
+                        .cast::<LlmpNewClientInfo>()
+                        .read_unaligned();
+                    let reserved_id = ClientId(info.client_id);
+                    let duplicate = self
                         .inner
                         .llmp_clients
-                        .binary_search_by_key(&client_id, |x| x.id)
-                    {
-                        pos
-                    } else {
-                        // Client was removed or `self.inner` was replaced by an earlier hook.
-                        return Ok(new_messages);
-                    };
-                    let client = &mut self.inner.llmp_clients[pos];
-                    let Some((msg, tag, checked_len)) = client.recv_checked()? else {
-                        // We're done handling this client
-                        return Ok(new_messages);
-                    };
-                    (msg, tag, checked_len)
-                };
-                new_messages = true;
-
-                match tag {
-                    // first, handle the special, llmp-internal messages
-                    LLMP_SLOW_RECEIVER_PANIC => {
-                        return Err(Error::unknown(format!(
-                            "The broker was too slow to handle messages of client {client_id:?} in time, so it quit. Either the client sent messages too fast, or we (the broker) got stuck!"
-                        )));
-                    }
-                    LLMP_TAG_CLIENT_EXIT => {
-                        if checked_len < size_of::<LlmpClientExitInfo>() {
-                            log::info!(
-                                "Ignoring broken CLIENT_EXIT msg due to incorrect size. Expected {} but got {checked_len}",
-                                size_of::<LlmpClientExitInfo>(),
-                            );
-                            #[cfg(not(feature = "std"))]
-                            return Err(Error::unknown(format!(
-                                "Broken CLIENT_EXIT msg with incorrect size received. Expected {} but got {checked_len}",
-                                size_of::<LlmpClientExitInfo>(),
-                            )));
-                            #[cfg(feature = "std")]
-                            continue;
-                        }
-                        let exitinfo = llmp_msg_buf_mut_ptr(msg)
-                            .cast::<LlmpClientExitInfo>()
-                            .read_unaligned();
-                        let client_id = ClientId(exitinfo.client_id);
+                        .binary_search_by_key(&reserved_id, |c| c.id)
+                        .is_ok();
+                    #[cfg(feature = "std")]
+                    let unreserved =
+                        reserved_id.0 >= self.inner.next_client_id.load(Ordering::Relaxed);
+                    #[cfg(not(feature = "std"))]
+                    let unreserved = false;
+                    if duplicate || unreserved {
                         log::info!(
-                            "Client exit message received!, we are removing clients whose client_group_id is {client_id:#?}"
+                            "Ignoring invalid CLIENT_ADDED msg for {reserved_id:?} (duplicate={duplicate}, unreserved={unreserved})"
                         );
-
-                        self.inner.clients_to_remove.push(client_id);
-                    }
-                    LLMP_TAG_NEW_SHM_CLIENT => {
-                        /* This client informs us about yet another new client
-                        add it to the list! Also, no need to forward this msg. */
-                        #[cfg(feature = "std")]
-                        if !self.inner.listeners.contains(&client_id) {
-                            log::info!("Ignoring CLIENT_ADDED msg from non-listener {client_id:?}");
-                            continue;
-                        }
-                        if checked_len < size_of::<LlmpNewClientInfo>() {
-                            log::info!(
-                                "Ignoring broken CLIENT_ADDED msg due to incorrect size. Expected {} but got {checked_len}",
-                                size_of::<LlmpNewClientInfo>(),
-                            );
-                            #[cfg(not(feature = "std"))]
-                            return Err(Error::unknown(format!(
-                                "Broken CLIENT_ADDED msg with incorrect size received. Expected {} but got {checked_len}",
-                                size_of::<LlmpNewClientInfo>(),
-                            )));
-                            #[cfg(feature = "std")]
-                            continue;
-                        }
-                        let info = llmp_msg_buf_mut_ptr(msg)
-                            .cast::<LlmpNewClientInfo>()
-                            .read_unaligned();
-                        let reserved_id = ClientId(info.client_id);
-                        let duplicate = self
-                            .inner
-                            .llmp_clients
-                            .binary_search_by_key(&reserved_id, |c| c.id)
-                            .is_ok();
-                        #[cfg(feature = "std")]
-                        let unreserved =
-                            reserved_id.0 >= self.inner.next_client_id.load(Ordering::Relaxed);
                         #[cfg(not(feature = "std"))]
-                        let unreserved = false;
-                        if duplicate || unreserved {
-                            log::info!(
-                                "Ignoring invalid CLIENT_ADDED msg for {reserved_id:?} (duplicate={duplicate}, unreserved={unreserved})"
-                            );
-                            #[cfg(not(feature = "std"))]
-                            return Err(Error::unknown(format!(
-                                "Duplicate CLIENT_ADDED msg for {reserved_id:?}"
-                            )));
-                            #[cfg(feature = "std")]
-                            continue;
-                        }
-                        let mut client_provider = self.inner.shmem_provider.clone();
-                        match client_provider.shmem_from_id_and_size(
-                            ShMemId::from_array(&info.map_info.shm_str),
-                            info.map_info.map_size,
-                        ) {
-                            Ok(new_shmem) => {
-                                match LlmpSharedMap::try_existing_matching(
-                                    new_shmem,
-                                    ExpectedPage::Unanchored,
-                                ) {
-                                    Ok(validated) => {
-                                        self.inner.register_client_with_id(
-                                            reserved_id,
-                                            validated,
-                                            client_provider,
-                                        );
-                                    }
-                                    Err(rejected) => {
-                                        let e = rejected.release_into(&mut client_provider);
-                                        log::warn!("Rejected invalid client map: {e:?}");
-                                        #[cfg(not(feature = "std"))]
-                                        return Err(e);
-                                    }
+                        return Err(Error::unknown(format!(
+                            "Duplicate CLIENT_ADDED msg for {reserved_id:?}"
+                        )));
+                        #[cfg(feature = "std")]
+                        return Ok(());
+                    }
+                    let mut client_provider = self.inner.shmem_provider.clone();
+                    match client_provider.shmem_from_id_and_size(
+                        ShMemId::from_array(&info.map_info.shm_str),
+                        info.map_info.map_size,
+                    ) {
+                        Ok(new_shmem) => {
+                            match LlmpSharedMap::try_existing_matching(
+                                new_shmem,
+                                ExpectedPage::Unanchored,
+                            ) {
+                                Ok(validated) => {
+                                    self.inner.register_client_with_id(
+                                        reserved_id,
+                                        validated,
+                                        client_provider,
+                                    );
+                                }
+                                Err(rejected) => {
+                                    let e = rejected.release_into(&mut client_provider);
+                                    log::warn!("Rejected invalid client map: {e:?}");
+                                    #[cfg(not(feature = "std"))]
+                                    return Err(e);
                                 }
                             }
-                            Err(e) => {
-                                log::info!("Error adding client! Ignoring: {e:?}");
-                                #[cfg(not(feature = "std"))]
-                                return Err(Error::unknown(format!(
-                                    "Error adding client! PANIC! {e:?}"
-                                )));
-                            }
+                        }
+                        Err(e) => {
+                            log::info!("Error adding client! Ignoring: {e:?}");
+                            #[cfg(not(feature = "std"))]
+                            return Err(Error::unknown(format!(
+                                "Error adding client! PANIC! {e:?}"
+                            )));
                         }
                     }
-                    // handle all other messages
-                    _ => {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn resync_client_pos(&self, pos: usize, client_id: ClientId) -> Option<usize> {
+        if self
+            .inner
+            .llmp_clients
+            .get(pos)
+            .is_some_and(|c| c.id == client_id)
+        {
+            Some(pos)
+        } else {
+            self.inner
+                .llmp_clients
+                .binary_search_by_key(&client_id, |c| c.id)
+                .ok()
+        }
+    }
+
+    /// Per-client drain loop (capped at [`MAX_MSGS_PER_CLIENT_TURN`]): hooks borrow payloads
+    /// directly from the client's page, and forwards use batched deferred publish
+    /// (`PublishMode::Deferred`).
+    #[inline]
+    unsafe fn handle_client_msgs(
+        &mut self,
+        mut pos: usize,
+        client_id: ClientId,
+        new_messages: &mut bool,
+    ) -> Result<(), Error> {
+        unsafe {
+            let mut count = 0_usize;
+            while count < MAX_MSGS_PER_CLIENT_TURN {
+                let mut internal = None;
+
+                {
+                    // Hoist disjoint borrows outside the inner burst loop so `client` and
+                    // `llmp_out` stay in registers with zero per-message Vec bounds checks.
+                    // `slot_guard` refreshes `poll_slots[pos]` on normal exit, `Err`, `break`
+                    // (before `handle_internal_tag`), and unwind.
+                    let slot_guard = PollSlotGuard {
+                        client: &mut self.inner.llmp_clients[pos],
+                        slot: &mut self.inner.hot.poll_slots[pos],
+                    };
+                    let llmp_out = &mut self.inner.llmp_out;
+                    let hooks = &mut self.hooks;
+                    let new_msgs_buf = &mut self.new_msgs_buf;
+
+                    while count < MAX_MSGS_PER_CLIENT_TURN {
+                        let Some((msg, tag, checked_len)) = slot_guard.client.recv_checked()?
+                        else {
+                            return Ok(());
+                        };
+                        *new_messages = true;
+                        count += 1;
+
+                        if let Some(ctrl) = tag.as_broker_control() {
+                            internal = Some((msg, ctrl, checked_len));
+                            break;
+                        }
+
                         let orig_sender = (*msg).sender;
                         let orig_broker = (*msg).broker;
-                        let mut local_tag = tag;
-                        let mut local_flags = (*msg).flags;
-
+                        let orig_flags = (*msg).flags;
                         let payload = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
-                        if HT::HAS_HOOKS {
-                            self.staging_buf.clear();
-                            self.staging_buf.extend_from_slice(payload);
 
-                            let mut new_msgs: Vec<(Tag, Flags, Vec<u8>)> = Vec::new();
-                            if let LlmpMsgHookResult::ForwardToClients =
-                                self.hooks.on_new_message_all(
-                                    &mut self.inner,
-                                    client_id,
-                                    &mut local_tag,
-                                    &mut local_flags,
-                                    &mut self.staging_buf,
-                                    &mut new_msgs,
-                                )?
-                            {
-                                self.inner.forward_msg(
+                        if HT::HAS_HOOKS {
+                            let mut local_tag = tag;
+                            let mut local_flags = orig_flags;
+                            let new_msgs = ClearOnDrop::new(new_msgs_buf);
+                            let hook_result = hooks.on_new_message_all(
+                                client_id,
+                                &mut local_tag,
+                                &mut local_flags,
+                                payload,
+                                new_msgs.0,
+                            )?;
+                            if let LlmpMsgHookResult::ForwardToClients = hook_result {
+                                if local_tag != tag && local_tag.is_reserved_internal() {
+                                    return Err(err_reserved_hook_tag(local_tag));
+                                }
+                                llmp_out.forward_buf_inner(
                                     orig_sender,
                                     orig_broker,
                                     local_tag,
                                     local_flags,
-                                    &self.staging_buf,
+                                    payload,
+                                    PublishMode::Deferred,
                                 )?;
                             }
-
-                            log::debug!("New msg vector: {}", new_msgs.len());
-                            for (new_msg_tag, new_msg_flag, new_msg) in new_msgs {
-                                self.inner.llmp_out.send_buf_with_flags(
-                                    new_msg_tag,
-                                    new_msg_flag,
-                                    new_msg.as_ref(),
+                            if !new_msgs.0.is_empty() {
+                                flush_hook_emitted_msgs(
+                                    llmp_out,
+                                    new_msgs.0,
+                                    PublishMode::Deferred,
                                 )?;
                             }
                         } else {
-                            self.inner.forward_msg(
+                            llmp_out.forward_buf_inner(
                                 orig_sender,
                                 orig_broker,
-                                local_tag,
-                                local_flags,
+                                tag,
+                                orig_flags,
                                 payload,
+                                PublishMode::Deferred,
                             )?;
                         }
                     }
                 }
+
+                let Some((msg, ctrl, checked_len)) = internal else {
+                    return Ok(());
+                };
+                self.handle_internal_tag(client_id, msg, ctrl, checked_len)?;
+                if count < MAX_MSGS_PER_CLIENT_TURN {
+                    let Some(new_pos) = self.resync_client_pos(pos, client_id) else {
+                        return Ok(());
+                    };
+                    pos = new_pos;
+                }
             }
+            Ok(())
         }
     }
 }
@@ -917,10 +1169,17 @@ where
             retention,
             initial_map_size,
         )?;
+        #[cfg(feature = "std")]
+        let has_unlink_retention = matches!(llmp_out.retention, RetentionState::UnlinkAfter(_));
         Ok(LlmpBrokerInner {
+            hot: BrokerHotPoll {
+                poll_slots: vec![],
+                clients_to_remove: Vec::new(),
+                #[cfg(feature = "std")]
+                has_unlink_retention,
+            },
             llmp_out,
             llmp_clients: vec![],
-            clients_to_remove: Vec::new(),
             listeners: vec![],
             exit_cleanly_after: None,
             num_clients_seen: 0,
@@ -1021,6 +1280,8 @@ where
             self.llmp_clients.get(pos).is_none_or(|c| c.id != id),
             "Duplicate ClientId {id:?} inserted into llmp_clients"
         );
+        let slot = ClientPollSlot::from_receiver(&client_receiver);
+        self.hot.poll_slots.insert(pos, slot);
         self.llmp_clients.insert(pos, client_receiver);
         self.num_clients_seen += 1;
         #[cfg(not(feature = "std"))]
@@ -1068,19 +1329,6 @@ where
         id
     }
 
-    /// For internal use: Forward a validated, broker-staged message to the broadcast out map.
-    fn forward_msg(
-        &mut self,
-        sender: ClientId,
-        broker: BrokerId,
-        tag: Tag,
-        flags: Flags,
-        payload: &[u8],
-    ) -> Result<(), Error> {
-        self.llmp_out
-            .forward_buf_inner(sender, broker, tag, flags, payload, PublishMode::Immediate)
-    }
-
     /// Internal function, returns true when shuttdown is requested by a `SIGINT` signal
     #[inline]
     #[cfg(any(unix, all(windows, feature = "std")))]
@@ -1103,6 +1351,18 @@ where
     #[inline]
     pub(crate) fn has_clients(&self) -> bool {
         self.llmp_clients.len() > self.listeners.len()
+    }
+
+    /// Read-only view of registered client receivers for tests.
+    #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
+    pub(crate) fn clients_for_test(&self) -> &[LlmpReceiver<SHM, SP>] {
+        &self.llmp_clients
+    }
+
+    /// Returns the cached `cur_msg_id` pointer stored in `poll_slots[idx]` for invariant tests.
+    #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
+    pub(crate) fn poll_slot_ptr_for_test(&self, idx: usize) -> *const AtomicMsgId {
+        self.hot.poll_slots[idx].cur_msg_id
     }
 
     /// Broadcasts the given buf to all clients

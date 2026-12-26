@@ -105,6 +105,7 @@ fn main() {}
 * **Lock-Free & Cache-Line Isolated**: Separates immutable page metadata, writer-hot publication cursors, and receiver refcounts onto distinct cache lines, with bounded refcounted page recycling.
 * **Configurable Page Retention**: Choose between `PageRetention::KeepForever`, `PageRetention::PruneWhenDrained`, and (under `std`) `PageRetention::UnlinkAfter`.
 * **Local & Multi-Machine Transports**: Supports shared-memory channels, TCP client registration, and broker-to-broker (B2B) proxying.
+* **Zero-Copy Broker Hooks**: `LlmpHook`s inspect each message borrowed directly from the client's page, can filter or retag it, or emit rewritten messages via `new_msgs`; the broker batches forwards and caps each client at 256 messages per turn for fairness.
 
 ## LLMP != LLVM != LLM
 

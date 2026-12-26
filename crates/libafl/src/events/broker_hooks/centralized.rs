@@ -3,7 +3,7 @@ use core::{fmt::Debug, marker::PhantomData};
 
 use libafl_bolts::{
     ClientId, Error,
-    llmp::{Flags, LlmpBrokerInner, LlmpHook, LlmpMsgHookResult, Tag},
+    llmp::{Flags, LlmpHook, LlmpMsgHookResult, Tag},
 };
 #[cfg(feature = "llmp_compression")]
 use libafl_bolts::{compress::GzipCompressor, llmp::LLMP_FLAG_COMPRESSED};
@@ -20,17 +20,16 @@ pub struct CentralizedLlmpHook<I> {
     phantom: PhantomData<I>,
 }
 
-impl<I, SHM, SP> LlmpHook<SHM, SP> for CentralizedLlmpHook<I>
+impl<I> LlmpHook for CentralizedLlmpHook<I>
 where
     I: DeserializeOwned,
 {
     fn on_new_message(
         &mut self,
-        _broker_inner: &mut LlmpBrokerInner<SHM, SP>,
         client_id: ClientId,
         msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
-        msg: &mut [u8],
+        msg: &[u8],
         _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         if *msg_tag == LLMP_TAG_TO_MAIN {
@@ -45,7 +44,7 @@ where
                 compressed = compressor.decompress(msg)?;
                 &compressed
             } else {
-                &*msg
+                msg
             };
             let event: EventWithStats<I> = postcard::from_bytes(event_bytes)?;
             match Self::handle_in_broker(client_id, &event)? {

@@ -97,11 +97,7 @@ fn err_postcard(err: postcard::Error) -> Error {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum PublishMode {
     Immediate,
-    /// Kept `pub(crate)` for broker batched forwarding and crash-recovery unit tests.
-    #[cfg_attr(
-        not(all(test, unix, feature = "std", not(target_os = "haiku"))),
-        expect(dead_code)
-    )]
+    /// Defer publishing until [`LlmpSender::flush`], [`Drop`], or page rollover.
     Deferred,
 }
 

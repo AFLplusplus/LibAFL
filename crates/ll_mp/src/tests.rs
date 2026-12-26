@@ -64,7 +64,7 @@ fn test_llmp_connection() {
     assert_eq!(arr[0], arr2[0]);
 
     // We want at least the tcp and sender clients.
-    assert_eq!(broker.inner.llmp_clients.len(), 2);
+    assert_eq!(broker.inner.clients_for_test().len(), 2);
 }
 
 #[test]
@@ -822,33 +822,28 @@ fn test_llmp_broker_hooks_and_forwarding() {
 
     #[derive(Debug)]
     struct TestHook;
-    impl<SHM: ShMem, SP: ShMemProvider<ShMem = SHM>> LlmpHook<SHM, SP> for TestHook {
+    impl LlmpHook for TestHook {
         fn on_new_message(
             &mut self,
-            inner: &mut LlmpBrokerInner<SHM, SP>,
             _client_id: ClientId,
             tag: &mut Tag,
             flags: &mut Flags,
-            msg: &mut [u8],
-            _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+            msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
         ) -> Result<LlmpMsgHookResult, libafl_core::Error> {
             match *tag {
                 Tag(0x1) => Ok(LlmpMsgHookResult::Handled),
                 Tag(0x10) => {
-                    let extra = LlmpSharedMap::new(
-                        ClientId(99),
-                        inner.shmem_provider.new_shmem(1024).unwrap(),
-                    );
-                    inner.register_client(extra);
                     *tag = Tag(0x20);
                     *flags = Flags(0x3);
-                    msg[0] ^= 0xFF;
                     Ok(LlmpMsgHookResult::ForwardToClients)
                 }
                 Tag(0x30) => {
-                    *inner = LlmpBrokerInner::new(inner.shmem_provider.clone()).unwrap();
-                    msg.reverse();
-                    Ok(LlmpMsgHookResult::ForwardToClients)
+                    // Rewrite the payload: emit a replacement and drop the original.
+                    let mut rewritten = msg.to_vec();
+                    rewritten.reverse();
+                    new_msgs.push((Tag(0x31), *flags, rewritten));
+                    Ok(LlmpMsgHookResult::Handled)
                 }
                 _ => Ok(LlmpMsgHookResult::ForwardToClients),
             }
@@ -892,24 +887,26 @@ fn test_llmp_broker_hooks_and_forwarding() {
     .unwrap();
     assert_eq!(
         out_rx.recv_buf_with_flags().unwrap().unwrap(),
-        (ClientId(1), Tag(0x20), Flags(0x3), &[0x55][..])
+        (ClientId(1), Tag(0x20), Flags(0x3), &[0xAA][..])
     );
 
-    // Replacing `*inner` mid-hook must not UAF `recv_shmem`.
+    // Payload rewrites go through `new_msgs`.
     let mut broker2 = LlmpBroker::new(sp, tuple_list!(TestHook)).unwrap();
     let mut s1 = LlmpSender::new(sp, ClientId(3), crate::PageRetention::KeepForever).unwrap();
     s1.send_buf(Tag(0x30), &[1, 2, 3, 4]).unwrap();
-    let id = broker2
+    let _id = broker2
         .inner_mut()
         .register_client(LlmpSharedMap::existing(s1.out_shmems.pop().unwrap().shmem));
-    unsafe { broker2.handle_new_msgs(id).unwrap() };
+    assert!(broker2.broker_once().unwrap());
     let mut out_rx2 = LlmpReceiver::on_existing_shmem(
         sp,
         broker2.inner_mut().llmp_out.out_shmems.pop().unwrap().shmem,
         None,
     )
     .unwrap();
-    assert_eq!(out_rx2.recv_buf().unwrap().unwrap().2, &[4, 3, 2, 1]);
+    let (_, tag, buf) = out_rx2.recv_buf().unwrap().unwrap();
+    assert_eq!((tag, buf), (Tag(0x31), &[4, 3, 2, 1][..]));
+    assert!(out_rx2.recv_buf().unwrap().is_none());
 
     // `announce_client_exit` + `exit_cleanly_after = 1`.
     let mut broker3 = LlmpBroker::new(sp, tuple_list!()).unwrap();
@@ -1065,11 +1062,18 @@ fn test_llmp_tcp_listener_ids() {
     assert_eq!(c2.sender().id(), ClientId(4));
 
     c1.send_buf(Tag(0xBEEF), b"hi").unwrap();
-    while broker.inner().llmp_clients.len() < 5 {
+    while broker.inner().clients_for_test().len() < 5 {
         broker.broker_once().unwrap();
         std::thread::yield_now();
     }
-    assert!(broker.inner().llmp_clients.iter().map(|c| c.id.0).eq(0..5));
+    assert!(
+        broker
+            .inner()
+            .clients_for_test()
+            .iter()
+            .map(|c| c.id.0)
+            .eq(0..5)
+    );
     assert_eq!(broker.inner().num_clients_seen, 5);
     broker.broker_once().unwrap();
     assert_eq!(
@@ -1079,6 +1083,7 @@ fn test_llmp_tcp_listener_ids() {
 }
 
 #[test]
+#[serial]
 fn test_recv_cursor_tracks_consumed_messages() {
     let sp = StdShMemProvider::new().unwrap();
     let mut client = LlmpClient::new_p2p(sp, ClientId(1)).unwrap();
@@ -3075,7 +3080,10 @@ fn test_b2b_connect_eop_rollover_before_broker_once() {
 
     broker.inner_mut().connect_b2b(addr).unwrap();
     assert!(
-        broker.inner().llmp_clients[0].current_recv_shmem.map_size < payload.len(),
+        broker.inner().clients_for_test()[0]
+            .current_recv_shmem
+            .map_size
+            < payload.len(),
         "payload must exceed initial page size to force an EOP rollover"
     );
     server.join().unwrap();
@@ -3395,16 +3403,27 @@ fn test_listener_handshake_limits_invalid_map_and_b2b_lifecycle() {
     .unwrap();
     let valid_id = send_local_hello(valid_sender.initial_shmem_description());
     let start = Instant::now();
-    while !broker.inner().llmp_clients.iter().any(|c| c.id == valid_id) && start.elapsed() < TIMEOUT
+    while !broker
+        .inner()
+        .clients_for_test()
+        .iter()
+        .any(|c| c.id == valid_id)
+        && start.elapsed() < TIMEOUT
     {
         broker.broker_once().unwrap();
         sleep(Duration::from_millis(1));
     }
-    assert!(broker.inner().llmp_clients.iter().any(|c| c.id == valid_id));
     assert!(
         broker
             .inner()
-            .llmp_clients
+            .clients_for_test()
+            .iter()
+            .any(|c| c.id == valid_id)
+    );
+    assert!(
+        broker
+            .inner()
+            .clients_for_test()
             .iter()
             .all(|c| c.id != invalid_id),
         "uninitialized client map must be rejected"
@@ -3431,7 +3450,7 @@ fn test_listener_handshake_limits_invalid_map_and_b2b_lifecycle() {
             .is_err()
     );
     assert_eq!(inmem_broker.inner().listeners.len(), 0);
-    assert!(inmem_broker.inner().llmp_clients.is_empty());
+    assert!(inmem_broker.inner().clients_for_test().is_empty());
     assert_eq!(inmem_tracker.lock_state().active, 0);
     assert_eq!(
         inmem_sp.map_count(),
@@ -3463,4 +3482,523 @@ fn test_listener_handshake_limits_invalid_map_and_b2b_lifecycle() {
     // Listener socket must already be dropped when `active == 0`, before `jh.join()`.
     drop(TcpListener::bind(addr).unwrap());
     jh.join().unwrap();
+}
+
+type InMemBroker<HT> =
+    crate::LlmpBroker<HT, crate::unlink_tests::InMemShMem, crate::unlink_tests::InMemShMemProvider>;
+
+fn open_in_mem_rx(
+    sp: &mut crate::unlink_tests::InMemShMemProvider,
+    desc: shmem_providers::ShMemDescription,
+) -> InMemReceiver {
+    let shm = sp.shmem_from_description(desc).unwrap();
+    crate::LlmpReceiver::on_existing_shmem(sp.clone(), shm, None).unwrap()
+}
+
+fn attach_in_mem_sender<HT>(
+    sp: &mut crate::unlink_tests::InMemShMemProvider,
+    broker: &mut InMemBroker<HT>,
+    id: ClientId,
+    retention: crate::PageRetention,
+    map_size: usize,
+) -> InMemSender
+where
+    HT: crate::LlmpHookTuple,
+{
+    let sender =
+        crate::LlmpSender::with_initial_map_size(sp.clone(), id, retention, map_size).unwrap();
+    let rx = open_in_mem_rx(sp, sender.initial_shmem_description());
+    broker.inner_mut().add_client(rx);
+    sender
+}
+
+fn in_mem_broker_with_client<HT>(
+    sp: &mut crate::unlink_tests::InMemShMemProvider,
+    hooks: HT,
+    broker_map_size: usize,
+    client_retention: crate::PageRetention,
+    client_map_size: usize,
+) -> (InMemBroker<HT>, InMemSender, InMemReceiver)
+where
+    HT: crate::LlmpHookTuple,
+{
+    let mut broker = crate::LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        hooks,
+        crate::PageRetention::KeepForever,
+        broker_map_size,
+    )
+    .unwrap();
+    let sender = attach_in_mem_sender(
+        sp,
+        &mut broker,
+        ClientId(1),
+        client_retention,
+        client_map_size,
+    );
+    let out = open_in_mem_rx(sp, broker.inner().initial_shmem_description());
+    (broker, sender, out)
+}
+
+#[test]
+fn test_llmp_hook_dyn_compat_rewrite_and_fairness() {
+    use alloc::{boxed::Box, sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use libafl_core::Error;
+    use tuple_list::tuple_list;
+
+    use crate::{
+        Flags, LlmpHook, LlmpMsgHookResult, PageRetention, broker::MAX_MSGS_PER_CLIENT_TURN,
+        unlink_tests::InMemShMemProvider,
+    };
+
+    struct FilterHook {
+        seen: Arc<AtomicUsize>,
+        timeouts: Arc<AtomicUsize>,
+    }
+
+    impl FilterHook {
+        fn new(seen: Arc<AtomicUsize>) -> Self {
+            Self {
+                seen,
+                timeouts: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl LlmpHook for FilterHook {
+        fn on_new_message(
+            &mut self,
+            _client_id: ClientId,
+            msg_tag: &mut Tag,
+            _msg_flags: &mut Flags,
+            _msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+            match *msg_tag {
+                Tag(1) => Ok(LlmpMsgHookResult::Handled),
+                Tag(4) => {
+                    new_msgs.push((Tag(5), Flags(0), b"emitted".to_vec()));
+                    Ok(LlmpMsgHookResult::ForwardToClients)
+                }
+                _ => Ok(LlmpMsgHookResult::ForwardToClients),
+            }
+        }
+
+        fn on_timeout(&mut self) -> Result<(), Error> {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Rewrites every payload by emitting the reversed bytes and dropping the original.
+    struct ReverseRewriteHook;
+
+    impl LlmpHook for ReverseRewriteHook {
+        fn on_new_message(
+            &mut self,
+            _client_id: ClientId,
+            msg_tag: &mut Tag,
+            msg_flags: &mut Flags,
+            msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            new_msgs.push((*msg_tag, *msg_flags, msg.iter().rev().copied().collect()));
+            Ok(LlmpMsgHookResult::Handled)
+        }
+    }
+
+    // 1. `dyn LlmpHook` is dyn-compatible and delegates `on_new_message` and `on_timeout`.
+    let mut sp = InMemShMemProvider::new().unwrap();
+    let dyn_seen = Arc::new(AtomicUsize::new(0));
+    let mut ro = FilterHook::new(Arc::clone(&dyn_seen));
+    let dyn_timeouts = Arc::clone(&ro.timeouts);
+    let dyn_hook: &mut dyn LlmpHook = &mut ro;
+    let mut tag = Tag(1);
+    let mut flags = Flags(0);
+    let mut new_msgs = Vec::new();
+    assert_eq!(
+        dyn_hook
+            .on_new_message(ClientId(0), &mut tag, &mut flags, b"abc", &mut new_msgs)
+            .unwrap(),
+        LlmpMsgHookResult::Handled
+    );
+    dyn_hook.on_timeout().unwrap();
+    assert_eq!(dyn_seen.load(Ordering::Relaxed), 1);
+    assert_eq!(dyn_timeouts.load(Ordering::Relaxed), 1);
+
+    // 2. Payload rewrite via `new_msgs` + `Handled`, with a boxed `dyn LlmpHook` in the tuple.
+    let mixed_seen = Arc::new(AtomicUsize::new(0));
+    let (mut mixed_broker, mut ms, mut mixed_out) = in_mem_broker_with_client(
+        &mut sp,
+        tuple_list!(
+            FilterHook::new(Arc::clone(&mixed_seen)),
+            Box::new(ReverseRewriteHook) as Box<dyn LlmpHook>
+        ),
+        16 * 1024,
+        PageRetention::PruneWhenDrained,
+        4096,
+    );
+    ms.send_buf(Tag(1), b"drop").unwrap();
+    ms.send_buf(Tag(2), b"abcd").unwrap();
+    assert!(mixed_broker.broker_once().unwrap());
+    assert_eq!(mixed_seen.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        mixed_out.recv_buf().unwrap().unwrap(),
+        (ClientId(0), Tag(2), &b"dcba"[..])
+    );
+    assert!(mixed_out.recv_buf().unwrap().is_none());
+
+    // 3. 256-msg-per-client-turn fairness cap.
+    let ro_seen = Arc::new(AtomicUsize::new(0));
+    let (mut broker, mut s1, mut out) = in_mem_broker_with_client(
+        &mut sp,
+        tuple_list!(FilterHook::new(Arc::clone(&ro_seen))),
+        64 * 1024,
+        PageRetention::PruneWhenDrained,
+        64 * 1024,
+    );
+    let mut s2 = attach_in_mem_sender(
+        &mut sp,
+        &mut broker,
+        ClientId(2),
+        PageRetention::PruneWhenDrained,
+        4096,
+    );
+
+    let extra = 10_usize;
+    for i in 0..(MAX_MSGS_PER_CLIENT_TURN + extra) {
+        s1.send_buf(Tag(2), &(i as u32).to_le_bytes()).unwrap();
+    }
+    s2.send_buf(Tag(3), b"c2").unwrap();
+
+    assert!(broker.broker_once().unwrap());
+    let mut c1_first = 0_usize;
+    let mut c2_first = 0_usize;
+    while let Some((_, t, _)) = out.recv_buf().unwrap() {
+        if t == Tag(2) {
+            c1_first += 1;
+        } else if t == Tag(3) {
+            c2_first += 1;
+        }
+    }
+    assert_eq!(c1_first, MAX_MSGS_PER_CLIENT_TURN);
+    assert_eq!(c2_first, 1);
+
+    assert!(broker.broker_once().unwrap());
+    let mut c1_second = 0_usize;
+    while let Some((_, t, _)) = out.recv_buf().unwrap() {
+        assert_eq!(t, Tag(2));
+        c1_second += 1;
+    }
+    assert_eq!(c1_second, extra);
+    assert!(!broker.broker_once().unwrap());
+    assert_eq!(
+        ro_seen.load(Ordering::Relaxed),
+        MAX_MSGS_PER_CLIENT_TURN + extra + 1
+    );
+
+    // 4. Inline emitted `new_msgs` inside a burst, and a `Handled`-only message
+    //    immediately preceding `send_exiting()` still reports `Ok(true)`.
+    s1.send_buf(Tag(4), b"orig").unwrap();
+    s1.send_buf(Tag(2), b"next").unwrap();
+    assert!(broker.broker_once().unwrap());
+    assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+    assert_eq!(out.recv_buf().unwrap().unwrap().2, b"orig");
+    assert_eq!(out.recv_buf().unwrap().unwrap().2, b"emitted");
+    assert_eq!(out.recv_buf().unwrap().unwrap().2, b"next");
+    assert!(out.recv_buf().unwrap().is_none());
+
+    s2.send_buf(Tag(1), b"handled-before-exit").unwrap();
+    s2.send_exiting().unwrap();
+    assert!(broker.broker_once().unwrap());
+    assert_eq!(broker.inner().clients_for_test().len(), 1);
+    assert!(out.recv_buf().unwrap().is_none());
+}
+
+#[test]
+fn test_broker_rejects_reserved_tags_from_hooks() {
+    use alloc::{boxed::Box, vec::Vec};
+
+    use libafl_core::Error;
+    use tuple_list::tuple_list;
+
+    use crate::{
+        Flags, LLMP_TAG_END_OF_PAGE, LLMP_TAG_NEW_SHM_CLIENT, LLMP_TAG_UNINITIALIZED,
+        LLMP_TAG_UNSET, LlmpHook, LlmpHookTuple, LlmpMsgHookResult, PageRetention,
+        llmp_page_messages_mut_ptr, unlink_tests::InMemShMemProvider,
+    };
+
+    struct RewriteTag(Tag);
+    impl LlmpHook for RewriteTag {
+        fn on_new_message(
+            &mut self,
+            _client_id: ClientId,
+            msg_tag: &mut Tag,
+            _msg_flags: &mut Flags,
+            _msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            *msg_tag = self.0;
+            new_msgs.push((Tag(0x99), Flags(0), b"side".to_vec()));
+            Ok(LlmpMsgHookResult::ForwardToClients)
+        }
+    }
+
+    fn assert_rejects_rewrite<HT: LlmpHookTuple>(
+        sp: &mut InMemShMemProvider,
+        hooks: HT,
+        reserved: Tag,
+        label: &str,
+    ) {
+        let (mut broker, mut s, mut out) =
+            in_mem_broker_with_client(sp, hooks, 16 * 1024, PageRetention::PruneWhenDrained, 4096);
+        s.send_buf(Tag(1), b"payload").unwrap();
+        assert!(
+            matches!(broker.broker_once(), Err(Error::IllegalArgument(..))),
+            "{label} hook must reject {reserved:?}"
+        );
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        assert!(out.recv_buf().unwrap().is_none());
+    }
+
+    fn assert_rejects_tampered_uninit<HT: LlmpHookTuple>(
+        sp: &mut InMemShMemProvider,
+        hooks: HT,
+        label: &str,
+    ) {
+        let (mut broker, mut s, mut out) =
+            in_mem_broker_with_client(sp, hooks, 16 * 1024, PageRetention::PruneWhenDrained, 4096);
+        s.send_buf(Tag(1), b"tampered").unwrap();
+        unsafe {
+            (*llmp_page_messages_mut_ptr(s.active_page)).tag = LLMP_TAG_UNINITIALIZED;
+        }
+        assert!(
+            matches!(
+                broker.broker_once(),
+                Err(Error::IllegalArgument(ref msg, _)) if msg.contains("Reserved tag supplied to send")
+            ),
+            "{label} path must reject unmodified LLMP_TAG_UNINITIALIZED via forward_buf_inner"
+        );
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        assert!(out.recv_buf().unwrap().is_none());
+    }
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+    for reserved in [
+        LLMP_TAG_UNSET,
+        LLMP_TAG_END_OF_PAGE,
+        LLMP_TAG_UNINITIALIZED,
+        LLMP_TAG_NEW_SHM_CLIENT,
+    ] {
+        assert_rejects_rewrite(
+            &mut sp,
+            tuple_list!(RewriteTag(reserved)),
+            reserved,
+            "static",
+        );
+        assert_rejects_rewrite(
+            &mut sp,
+            tuple_list!(Box::new(RewriteTag(reserved)) as Box<dyn LlmpHook>),
+            reserved,
+            "boxed dyn",
+        );
+    }
+
+    // Tampered client page carrying `LLMP_TAG_UNINITIALIZED` (unchanged `local_tag == tag`) is
+    // rejected consistently by `forward_buf_inner` (without blaming the hook) with and without hooks,
+    // and `new_msgs_buf` is cleared.
+    assert_rejects_tampered_uninit(&mut sp, tuple_list!(), "hookless");
+    assert_rejects_tampered_uninit(
+        &mut sp,
+        tuple_list!(RewriteTag(LLMP_TAG_UNINITIALIZED)),
+        "hooked",
+    );
+}
+
+#[test]
+fn test_broker_poll_slot_refreshed_on_eop_error_and_panic() {
+    use alloc::vec::Vec;
+
+    use libafl_core::Error;
+    use tuple_list::tuple_list;
+
+    use crate::{
+        ExpectedPage, Flags, LlmpBroker, LlmpHook, LlmpMsgHookResult, LlmpSender, PageRetention,
+        ReceiverMode, UnlinkPolicy, unlink_tests::InMemShMemProvider,
+    };
+
+    struct ErrOrPanicHook;
+    impl LlmpHook for ErrOrPanicHook {
+        fn on_new_message(
+            &mut self,
+            _client_id: ClientId,
+            msg_tag: &mut Tag,
+            _msg_flags: &mut Flags,
+            _msg: &[u8],
+            new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
+        ) -> Result<LlmpMsgHookResult, Error> {
+            match *msg_tag {
+                Tag(0xEE) => {
+                    new_msgs.push((Tag(0x99), Flags(0), b"dropped-on-err".to_vec()));
+                    Err(Error::illegal_state("injected hook error"))
+                }
+                Tag(0xFA) => {
+                    new_msgs.push((Tag(0x99), Flags(0), b"dropped-on-panic".to_vec()));
+                    panic!("injected hook panic");
+                }
+                _ => Ok(LlmpMsgHookResult::ForwardToClients),
+            }
+        }
+    }
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+
+    // 1. Refcounted EOP rollover (via `register_client`) + hook error on the new page.
+    {
+        let mut broker = LlmpBroker::with_initial_map_size(
+            sp.clone(),
+            tuple_list!(ErrOrPanicHook),
+            PageRetention::KeepForever,
+            64 * 1024,
+        )
+        .unwrap();
+        let mut rx = open_in_mem_rx(&mut sp, broker.inner().initial_shmem_description());
+        let mut client = LlmpSender::with_initial_map_size(
+            sp.clone(),
+            ClientId(1),
+            PageRetention::PruneWhenDrained,
+            4096,
+        )
+        .unwrap();
+        let raw = sp
+            .shmem_from_description(client.initial_shmem_description())
+            .unwrap();
+        let client_map = LlmpSharedMap::try_existing_matching(raw, ExpectedPage::Unanchored)
+            .unwrap_or_else(|r| panic!("attach failed: {}", r.release_into(&mut sp)));
+        broker.inner_mut().register_client(client_map);
+        let p0_ptr = broker.inner().poll_slot_ptr_for_test(0);
+
+        client.send_buf(Tag(1), &vec![0xAA_u8; 3000]).unwrap();
+        client.send_buf(Tag(1), &vec![0xBB_u8; 1024]).unwrap();
+        assert!(
+            client.out_shmems.len() >= 2,
+            "expected EOP rollover on 4 KiB page"
+        );
+        client.send_buf(Tag(0xEE), b"boom").unwrap();
+        client.send_buf(Tag(2), b"after-err").unwrap();
+
+        assert!(broker.broker_once().is_err());
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        assert!(!broker.inner().llmp_out.has_unflushed_batch);
+        let slot_ptr = broker.inner().poll_slot_ptr_for_test(0);
+        assert_eq!(
+            slot_ptr,
+            broker.inner().clients_for_test()[0].current_msg_id_ptr
+        );
+        assert_ne!(slot_ptr, p0_ptr);
+
+        assert!(broker.broker_once().unwrap());
+        let mut saw_after_err = false;
+        while let Some((_, tag, buf)) = rx.recv_buf().unwrap() {
+            if tag == Tag(2) {
+                assert_eq!(buf, b"after-err");
+                saw_after_err = true;
+            }
+        }
+        assert!(saw_after_err, "broker must poll new page after EOP + error");
+    }
+
+    // 2. More than 4 EOPs in a single turn (exceeding `MAX_CACHED_PAGES = 4`, with `KeepForever`
+    //    also skipping the receiver EOP cache) + hook error on the final page.
+    {
+        let (mut broker, mut client, mut rx) = in_mem_broker_with_client(
+            &mut sp,
+            tuple_list!(ErrOrPanicHook),
+            64 * 1024,
+            PageRetention::KeepForever,
+            4096,
+        );
+        let p0_ptr = broker.inner().poll_slot_ptr_for_test(0);
+
+        for step in 0..6_u8 {
+            client.send_buf(Tag(1), &[step]).unwrap();
+            unsafe { client.handle_out_eop(64).unwrap() };
+        }
+        assert!(client.out_shmems.len() > 6);
+        client.send_buf(Tag(0xEE), b"boom-6").unwrap();
+        client.send_buf(Tag(2), b"after-6-eops").unwrap();
+
+        assert!(broker.broker_once().is_err());
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        let slot_ptr = broker.inner().poll_slot_ptr_for_test(0);
+        assert_eq!(
+            slot_ptr,
+            broker.inner().clients_for_test()[0].current_msg_id_ptr
+        );
+        assert_ne!(slot_ptr, p0_ptr);
+        assert!(matches!(
+            &broker.inner().clients_for_test()[0].mode,
+            ReceiverMode::Refcounted { cached_maps, .. } if cached_maps.is_empty()
+        ));
+
+        assert!(broker.broker_once().unwrap());
+        let mut tags = Vec::new();
+        while let Some((_, tag, buf)) = rx.recv_buf().unwrap() {
+            tags.push((tag, buf.to_vec()));
+        }
+        assert_eq!(tags.len(), 7);
+        assert_eq!(tags[6], (Tag(2), b"after-6-eops".to_vec()));
+    }
+
+    let evict_policy = UnlinkPolicy::new(Duration::from_mins(1))
+        .with_min_retained_pages(0)
+        .with_max_retained_pages(Some(0));
+    // 3. `Anchored` receiver unmaps & frees `p0` on EOP, then the hook panics:
+    //    `PollSlotGuard` refreshes `poll_slots[0]`, `ClearOnDrop` clears `new_msgs_buf`, and
+    //    `FlushOnDrop` publishes deferred forwards.
+    #[cfg(panic = "unwind")]
+    {
+        let (mut broker, mut client, mut bcast_rx) = in_mem_broker_with_client(
+            &mut sp,
+            tuple_list!(ErrOrPanicHook),
+            16 * 1024,
+            PageRetention::UnlinkAfter(evict_policy),
+            4096,
+        );
+        let p0_id = client.out_shmems[0].id;
+        let p0_ptr = broker.inner().poll_slot_ptr_for_test(0);
+
+        client.send_buf(Tag(1), b"before-eop").unwrap();
+        unsafe { client.handle_out_eop(64).unwrap() };
+        assert!(sp.shmem_from_id_and_size(p0_id, 4096).is_err());
+        client.send_buf(Tag(2), b"before-panic").unwrap();
+        client.send_buf(Tag(0xFA), b"panic").unwrap();
+        client.send_buf(Tag(3), b"after-panic").unwrap();
+
+        let panicked =
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| broker.broker_once()));
+        assert!(panicked.is_err());
+
+        // Deferred writes prior to the panic must already be flushed, and queued side messages cleared.
+        assert!(!broker.inner().llmp_out.has_unflushed_batch);
+        assert_eq!(broker.new_msgs_buf_len_for_test(), 0);
+        assert_eq!(bcast_rx.recv_buf().unwrap().unwrap().2, b"before-eop");
+        assert_eq!(bcast_rx.recv_buf().unwrap().unwrap().2, b"before-panic");
+        assert!(bcast_rx.recv_buf().unwrap().is_none());
+
+        // Poll slot must point to the live `p1` page, not the freed `p0`.
+        let slot_ptr = broker.inner().poll_slot_ptr_for_test(0);
+        assert_eq!(
+            slot_ptr,
+            broker.inner().clients_for_test()[0].current_msg_id_ptr
+        );
+        assert_ne!(slot_ptr, p0_ptr);
+
+        assert!(broker.broker_once().unwrap());
+        assert_eq!(bcast_rx.recv_buf().unwrap().unwrap().2, b"after-panic");
+        assert!(bcast_rx.recv_buf().unwrap().is_none());
+    }
 }
