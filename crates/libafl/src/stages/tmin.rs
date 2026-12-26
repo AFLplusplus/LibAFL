@@ -6,7 +6,6 @@ use alloc::{
 };
 use core::{borrow::BorrowMut, fmt::Debug, hash::Hash, marker::PhantomData};
 
-use ahash::RandomState;
 use libafl_bolts::{
     HasLen, Named, generic_hash_std,
     tuples::{Handle, Handled, MatchName, MatchNameRef},
@@ -79,7 +78,7 @@ where
         + MaybeHasClientPerfMonitor,
     Z::Feedback: Feedback<EM, I, E::Observers, S>,
     M: Mutator<I, S>,
-    I: Input + Hash + HasLen,
+    I: Input + HasLen,
 {
     fn perform(
         &mut self,
@@ -152,7 +151,7 @@ where
         + MaybeHasClientPerfMonitor,
     Z::Feedback: Feedback<EM, I, E::Observers, S>,
     M: Mutator<I, S>,
-    I: Hash + HasLen + Input,
+    I: HasLen + Input,
 {
     /// The list of mutators, added to this stage (as mutable ref)
     #[inline]
@@ -195,7 +194,6 @@ where
         let mut base = state.current_input_cloned()?;
         // potential post operation if base is replaced by a shorter input
         let mut base_post = None;
-        let base_hash = RandomState::with_seeds(0, 0, 0, 0).hash_one(&base);
         mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
 
         fuzzer.execute_input(state, executor, manager, &base)?;
@@ -274,8 +272,7 @@ where
             i = next_i;
         }
 
-        let new_hash = RandomState::with_seeds(0, 0, 0, 0).hash_one(&base);
-        if base_hash != new_hash {
+        if let Some(base_post) = base_post {
             let exit_kind = fuzzer.execute_input(state, executor, manager, &base)?;
             let observers = executor.observers();
             // assumption: this input should not be marked interesting because it was not
@@ -295,10 +292,7 @@ where
                 .scheduler_mut()
                 .on_replace(state, base_corpus_id, &prev)?;
             // perform the post operation for the new testcase, e.g. to update metadata.
-            // base_post should be updated along with the base (and is no longer None)
-            base_post
-                .ok_or_else(|| Error::empty_optional("Failed to get the MutatedTransformPost"))?
-                .post_exec(state, Some(base_corpus_id))?;
+            base_post.post_exec(state, Some(base_corpus_id))?;
         }
 
         state.set_max_size(orig_max_size);
