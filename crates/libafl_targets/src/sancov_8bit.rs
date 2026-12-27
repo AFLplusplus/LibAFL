@@ -137,7 +137,7 @@ mod observers {
     };
     use libafl_bolts::{AsIter, AsIterMut, HasLen, Named, ownedref::OwnedMutSlice};
     use meminterval::IntervalTree;
-    use serde::{Deserialize, Serialize};
+    use serde::{Deserialize, Serialize, Serializer};
 
     use super::{counters_maps_ptr, counters_maps_ptr_mut};
 
@@ -170,19 +170,68 @@ mod observers {
         unsafe { CountersMultiMapObserver::new(name) }
     }
 
+    /// The maps of a [`CountersMultiMapObserver`].
+    #[derive(Deserialize, Debug)]
+    #[serde(from = "Vec<OwnedMutSlice<'static, u8>>")]
+    enum ObservedMaps {
+        /// The first `count` [`super::COUNTERS_MAPS`]. Maps that are registered later are ignored.
+        Registered { count: usize },
+        /// A deserialized copy of the maps.
+        Owned(Vec<OwnedMutSlice<'static, u8>>),
+    }
+
+    impl From<Vec<OwnedMutSlice<'static, u8>>> for ObservedMaps {
+        fn from(maps: Vec<OwnedMutSlice<'static, u8>>) -> Self {
+            Self::Owned(maps)
+        }
+    }
+
+    impl Serialize for ObservedMaps {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.as_slice().serialize(serializer)
+        }
+    }
+
+    impl ObservedMaps {
+        #[inline]
+        fn as_slice(&self) -> &[OwnedMutSlice<'static, u8>] {
+            match self {
+                Self::Registered { count } => {
+                    // SAFETY: The caller of the observer's constructor rules out mutable aliases.
+                    let maps = unsafe { &*counters_maps_ptr() };
+                    &maps[..maps.len().min(*count)]
+                }
+                Self::Owned(maps) => maps,
+            }
+        }
+
+        #[inline]
+        fn as_mut_slice(&mut self) -> &mut [OwnedMutSlice<'static, u8>] {
+            match self {
+                Self::Registered { count } => {
+                    // SAFETY: The caller of the observer's constructor rules out aliases.
+                    let maps = unsafe { &mut *counters_maps_ptr_mut() };
+                    let count = maps.len().min(*count);
+                    &mut maps[..count]
+                }
+                Self::Owned(maps) => maps,
+            }
+        }
+    }
+
     /// The [`CountersMultiMapObserver`] observes all the counters that may be set by
     /// `SanitizerCoverage` in [`super::COUNTERS_MAPS`].
     ///
     /// Does not implement `Clone` because two active observers could create aliasing mutable
-    /// references to [`super::COUNTERS_MAPS`].
+    /// references to [`super::COUNTERS_MAPS`]. Deserializing creates an observer with its own copy
+    /// of the counters.
     #[derive(Serialize, Deserialize, Debug)]
     pub struct CountersMultiMapObserver<const DIFFERENTIAL: bool> {
         intervals: IntervalTree<usize, usize>,
         len: usize,
         initial: u8,
         name: Cow<'static, str>,
-        #[serde(skip)]
-        active: bool,
+        maps: ObservedMaps,
     }
 
     impl<I, S> Observer<I, S> for CountersMultiMapObserver<false>
@@ -212,16 +261,13 @@ mod observers {
     impl<const DIFFERENTIAL: bool> HasLen for CountersMultiMapObserver<DIFFERENTIAL> {
         #[inline]
         fn len(&self) -> usize {
-            if self.active { self.len } else { 0 }
+            self.len
         }
     }
 
     impl<const DIFFERENTIAL: bool> Hash for CountersMultiMapObserver<DIFFERENTIAL> {
         fn hash<H: Hasher>(&self, hasher: &mut H) {
-            if !self.active {
-                return;
-            }
-            for map in unsafe { &*counters_maps_ptr() } {
+            for map in self.maps.as_slice() {
                 hasher.write(map);
             }
         }
@@ -244,26 +290,18 @@ mod observers {
 
         #[inline]
         fn get(&self, idx: usize) -> u8 {
-            assert!(
-                self.active,
-                "Deserialized CountersMultiMapObserver is detached from COUNTERS_MAPS"
-            );
             let elem = self.intervals.query(idx..=idx).next().unwrap();
             let i = elem.value;
             let j = idx - elem.interval.start;
-            unsafe { (&(*counters_maps_ptr()))[*i][j] }
+            self.maps.as_slice()[*i][j]
         }
 
         #[inline]
         fn set(&mut self, idx: usize, val: u8) {
-            assert!(
-                self.active,
-                "Deserialized CountersMultiMapObserver is detached from COUNTERS_MAPS"
-            );
-            let elem = self.intervals.query_mut(idx..=idx).next().unwrap();
+            let elem = self.intervals.query(idx..=idx).next().unwrap();
             let i = elem.value;
             let j = idx - elem.interval.start;
-            unsafe { (&mut (*counters_maps_ptr_mut()))[*i][j] = val };
+            self.maps.as_mut_slice()[*i][j] = val;
         }
 
         #[inline]
@@ -272,24 +310,17 @@ mod observers {
         }
 
         fn count_bytes(&self) -> u64 {
-            if !self.active {
-                return 0;
-            }
             let initial = self.initial();
-            unsafe { &*counters_maps_ptr() }
+            self.maps
+                .as_slice()
                 .iter()
                 .map(|map| libafl_bolts::simd::count_non_initial(map, initial))
                 .sum()
         }
 
         fn reset_map(&mut self) -> Result<(), Error> {
-            if !self.active {
-                return Err(Error::illegal_state(
-                    "Deserialized CountersMultiMapObserver cannot reset COUNTERS_MAPS",
-                ));
-            }
             let initial = self.initial();
-            for map in unsafe { &mut *counters_maps_ptr_mut() } {
+            for map in self.maps.as_mut_slice() {
                 map.fill(initial);
             }
             Ok(())
@@ -307,20 +338,11 @@ mod observers {
 
         fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
             out.clear();
-            if !self.active {
-                return;
+            out.reserve(self.len);
+            for map in self.maps.as_slice() {
+                out.extend_from_slice(map);
             }
-            let cnt = self.usable_count();
-            out.reserve(cnt);
-            for map in unsafe { &*counters_maps_ptr() } {
-                let rem = cnt - out.len();
-                if rem == 0 {
-                    break;
-                }
-                let take = map.len().min(rem);
-                out.extend_from_slice(&map[..take]);
-            }
-            debug_assert_eq!(out.len(), cnt);
+            debug_assert_eq!(out.len(), self.len);
         }
 
         /// Get the number of set entries with the specified indexes
@@ -341,9 +363,10 @@ mod observers {
         /// Creates a new [`CountersMultiMapObserver`], maybe in differential mode
         #[must_use]
         fn maybe_differential(name: &'static str) -> Self {
+            let maps = unsafe { &*counters_maps_ptr() };
             let mut idx = 0;
             let mut intervals = IntervalTree::new();
-            for (v, x) in unsafe { &*counters_maps_ptr() }.iter().enumerate() {
+            for (v, x) in maps.iter().enumerate() {
                 let l = x.len();
                 intervals.insert(idx..(idx + l), v);
                 idx += l;
@@ -353,7 +376,7 @@ mod observers {
                 len: idx,
                 name: Cow::from(name),
                 initial: u8::default(),
-                active: true,
+                maps: ObservedMaps::Registered { count: maps.len() },
             }
         }
     }
@@ -395,13 +418,7 @@ mod observers {
         type IntoIter = Flatten<Iter<'it, OwnedMutSlice<'static, u8>>>;
 
         fn as_iter(&'it self) -> Self::IntoIter {
-            if !self.active {
-                return [].iter().flatten();
-            }
-            unsafe {
-                let counters_maps = &*counters_maps_ptr();
-                counters_maps.iter().flatten()
-            }
+            self.maps.as_slice().iter().flatten()
         }
     }
 
@@ -410,13 +427,7 @@ mod observers {
         type IntoIterMut = Flatten<IterMut<'it, OwnedMutSlice<'static, u8>>>;
 
         fn as_iter_mut(&'it mut self) -> Self::IntoIterMut {
-            if !self.active {
-                return [].iter_mut().flatten();
-            }
-            unsafe {
-                let counters_maps = &mut *counters_maps_ptr_mut();
-                counters_maps.iter_mut().flatten()
-            }
+            self.maps.as_mut_slice().iter_mut().flatten()
         }
     }
 
@@ -425,10 +436,7 @@ mod observers {
         type IntoIter = Flatten<Iter<'it, OwnedMutSlice<'static, u8>>>;
 
         fn into_iter(self) -> Self::IntoIter {
-            if !self.active {
-                return [].iter().flatten();
-            }
-            unsafe { &*counters_maps_ptr() }.iter().flatten()
+            self.maps.as_slice().iter().flatten()
         }
     }
 
@@ -439,12 +447,7 @@ mod observers {
         type IntoIter = Flatten<IterMut<'it, OwnedMutSlice<'static, u8>>>;
 
         fn into_iter(self) -> Self::IntoIter {
-            if !self.active {
-                return [].iter_mut().flatten();
-            }
-            unsafe { &mut *counters_maps_ptr_mut() }
-                .iter_mut()
-                .flatten()
+            self.maps.as_mut_slice().iter_mut().flatten()
         }
     }
 
@@ -469,10 +472,10 @@ mod observers {
 
     #[cfg(test)]
     mod observer_tests {
-        use alloc::{borrow::Cow, vec, vec::Vec};
+        use alloc::{vec, vec::Vec};
 
         use libafl::observers::MapObserver;
-        use meminterval::IntervalTree;
+        use libafl_bolts::AsIterMut;
 
         use super::CountersMultiMapObserver;
         use crate::sancov_8bit::{
@@ -500,15 +503,6 @@ mod observers {
             let guard1 = unsafe { CountersRangeGuard::register(start1, start1.add(len1)) };
             let guard2 = unsafe { CountersRangeGuard::register(start2, start2.add(len2)) };
 
-            let inactive = CountersMultiMapObserver::<false> {
-                intervals: IntervalTree::new(),
-                len: len1 + len2,
-                initial: 0,
-                name: Cow::Borrowed("inactive"),
-                active: false,
-            };
-            assert_eq!(inactive.to_vec(), b"");
-
             let mut obs = unsafe { CountersMultiMapObserver::new("active") };
             expected.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
             assert_eq!(obs.usable_count(), expected.len());
@@ -517,21 +511,31 @@ mod observers {
             // A later-appended map (e.g. DSO load) must not exceed the `usable_count()` snapshot.
             let guard3 = unsafe { CountersRangeGuard::register(start3, start3.add(len3)) };
             assert_eq!(obs.to_vec(), expected);
+            assert_eq!(obs.as_iter_mut().count(), expected.len());
+            let set = expected.iter().filter(|&&count| count != 0).count();
+            assert_eq!(obs.count_bytes(), set as u64);
 
             let mut buf = Vec::with_capacity(expected.len() + 16);
             let ptr = buf.as_ptr();
             obs.copy_into_vec(&mut buf);
             assert_eq!((buf.as_slice(), buf.as_ptr()), (expected.as_slice(), ptr));
-            inactive.copy_into_vec(&mut buf);
-            assert_eq!((buf.as_slice(), buf.as_ptr()), (&[][..], ptr));
 
+            // A deserialized observer has its own copy of the counters.
+            let mut copy: CountersMultiMapObserver<false> =
+                postcard::from_bytes(&postcard::to_allocvec(&obs).unwrap()).unwrap();
+            let last = expected.len() - 1;
+            assert_eq!(copy.get(last), expected[last]);
+            copy.set(last, 1);
+            assert_eq!(obs.to_vec(), expected);
             obs.reset_map().unwrap();
             assert_eq!(obs.to_vec(), vec![0u8; expected.len()]);
+            expected[last] = 1;
+            assert_eq!(copy.to_vec(), expected);
 
             drop((obs, guard3, guard2, guard1));
             assert_eq!(buf1, [0u8; 3]);
             assert_eq!(buf2, [0u8; 4]);
-            assert_eq!(buf3, [0u8; 2]);
+            assert_eq!(buf3, [0x88u8, 0x99]);
         }
     }
 }

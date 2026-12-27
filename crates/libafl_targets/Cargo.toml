@@ -221,5 +221,8 @@ serde = { workspace = true, default-features = false, features = [
 meminterval = { workspace = true, features = ["serde"], optional = true }
 backtrace = { workspace = true, optional = true }
 
+[dev-dependencies]
+postcard = { workspace = true }
+
 [lints]
 workspace = true
