@@ -2,13 +2,11 @@
 
 use alloc::{
     borrow::{Cow, ToOwned},
-    collections::VecDeque,
     vec::Vec,
 };
 use core::{marker::PhantomData, time::Duration};
 use std::path::{Path, PathBuf};
 
-use hashbrown::HashSet;
 use libafl_bolts::{
     Named, current_time,
     fs::find_new_files_rec,
@@ -42,9 +40,8 @@ pub const SYNC_FROM_DISK_STAGE_NAME: &str = "sync";
 pub struct SyncFromDiskMetadata {
     /// The last time the sync was done
     pub last_time: Duration,
-    /// The paths that are left to sync, stored deduplicated in first-seen (FIFO) order so
-    /// [`SyncFromDiskStage`] pops and evaluates them from the front.
-    pub left_to_sync: VecDeque<PathBuf>,
+    /// The paths that are left to sync, the next one last
+    pub left_to_sync: Vec<PathBuf>,
 }
 
 libafl_bolts::impl_serdeany!(SyncFromDiskMetadata);
@@ -52,10 +49,10 @@ libafl_bolts::impl_serdeany!(SyncFromDiskMetadata);
 impl SyncFromDiskMetadata {
     /// Create a new [`struct@SyncFromDiskMetadata`]
     #[must_use]
-    pub fn new(last_time: Duration, left_to_sync: impl Into<VecDeque<PathBuf>>) -> Self {
+    pub fn new(last_time: Duration, left_to_sync: Vec<PathBuf>) -> Self {
         Self {
             last_time,
-            left_to_sync: left_to_sync.into(),
+            left_to_sync,
         }
     }
 }
@@ -96,72 +93,31 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let (last, has_pending) = state
-            .metadata_map()
-            .get::<SyncFromDiskMetadata>()
-            .map_or((None, false), |m| {
-                (Some(m.last_time), !m.left_to_sync.is_empty())
-            });
-
-        let scan_due = last.is_none_or(|last| current_time().saturating_sub(last) >= self.interval);
-        if !scan_due && !has_pending {
-            return Ok(());
-        }
-
-        if scan_due {
+        let metadata = state.metadata_map().get::<SyncFromDiskMetadata>();
+        if metadata.is_none_or(|m| m.left_to_sync.is_empty()) {
+            let last = metadata.map(|m| m.last_time);
             let new_max_time = current_time();
+            if last.is_some_and(|last| new_max_time.saturating_sub(last) < self.interval) {
+                return Ok(());
+            }
 
-            let mut new_files = Vec::new();
+            let mut new_files = vec![];
             for dir in &self.sync_dirs {
                 log::debug!("Syncing from dir: {}", dir.display());
-                let new_dir_files = find_new_files_rec(dir, &last)?;
-                new_files.extend(new_dir_files);
+                new_files.extend(find_new_files_rec(dir, &last)?);
             }
-
-            let sync_from_disk_metadata = state.metadata_or_insert_with(|| {
-                SyncFromDiskMetadata::new(new_max_time, VecDeque::new())
-            });
-            sync_from_disk_metadata.last_time = new_max_time;
-
-            if sync_from_disk_metadata.left_to_sync.is_empty() && self.sync_dirs.len() <= 1 {
-                sync_from_disk_metadata.left_to_sync = VecDeque::from(new_files);
-            } else if !new_files.is_empty() {
-                // Preserve any queued paths remaining from an interrupted run before appending
-                // newly discovered files, deduplicating in first-seen (FIFO) order.
-                let mut seen = HashSet::with_capacity(
-                    sync_from_disk_metadata.left_to_sync.len() + new_files.len(),
-                );
-                for existing in &sync_from_disk_metadata.left_to_sync {
-                    seen.insert(existing.as_path());
-                }
-                let keep: Vec<bool> = new_files.iter().map(|p| seen.insert(p.as_path())).collect();
-                drop(seen);
-                for (path, keep) in new_files.into_iter().zip(keep) {
-                    if keep {
-                        sync_from_disk_metadata.left_to_sync.push_back(path);
-                    }
-                }
-            }
+            log::debug!("Number of files to sync: {:?}", new_files.len());
+            new_files.reverse();
+            state.add_metadata(SyncFromDiskMetadata::new(new_max_time, new_files));
         }
 
-        // Iterate over the paths of files left to sync in first-seen (FIFO) order via `pop_front()`.
-        // By keeping track of these files, we ensure that no file is missed during synchronization,
-        // even in the event of a target restart.
-        log::debug!(
-            "Number of files to sync: {:?}",
-            state
-                .metadata_map()
-                .get::<SyncFromDiskMetadata>()
-                .map_or(0, |m| m.left_to_sync.len())
-        );
+        // Each path leaves `left_to_sync` before it is evaluated. If the target crashes, the stage
+        // resumes with the remaining files, and no file is missed or evaluated twice.
         while let Some(path) = state
             .metadata_mut::<SyncFromDiskMetadata>()?
             .left_to_sync
-            .pop_front()
+            .pop()
         {
-            // Removing each path from `left_to_sync` before evaluating
-            // prevents duplicate processing and ensures that each file is evaluated only once. This approach helps
-            // avoid potential infinite loops that may occur if a file is an objective or an invalid input.
             let input = match (self.load_callback)(fuzzer, state, &path) {
                 Ok(input) => input,
                 Err(Error::InvalidInput(reason, _)) => {
@@ -187,16 +143,13 @@ where
 {
     #[inline]
     fn should_restart(&mut self, state: &mut S) -> Result<bool, Error> {
-        // Each path is popped from `left_to_sync` before evaluation, so resuming while queued
-        // paths remain advances strictly past any crashing file without looping.
-        if state
-            .metadata_map()
-            .get::<SyncFromDiskMetadata>()
-            .is_some_and(|meta| !meta.left_to_sync.is_empty())
-        {
-            return Ok(true);
-        }
-        RetryCountRestartHelper::no_retry(state, &self.name)
+        // Resuming the queue is not a retry, as the file that crashed already left it.
+        let resume = state.has_named_metadata::<RetryCountRestartHelper>(&self.name)
+            && state
+                .metadata_map()
+                .get::<SyncFromDiskMetadata>()
+                .is_some_and(|m| !m.left_to_sync.is_empty());
+        Ok(resume || RetryCountRestartHelper::no_retry(state, &self.name)?)
     }
 
     #[inline]
@@ -381,194 +334,94 @@ impl<I, IC, ICB, S, SHM, SP> SyncFromBrokerStage<I, IC, ICB, S, SHM, SP> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::VecDeque, vec::Vec};
+    use alloc::{
+        string::{String, ToString},
+        vec::Vec,
+    };
     use core::time::Duration;
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs::{self, File},
+        path::Path,
+        time::SystemTime,
+    };
 
-    use libafl_bolts::rands::StdRand;
+    use libafl_bolts::current_time;
 
     use super::{SyncFromDiskMetadata, SyncFromDiskStage};
     use crate::{
-        HasMetadata, StdFuzzer,
-        corpus::{Corpus, InMemoryCorpus},
+        Error, HasMetadata, StdFuzzer,
+        corpus::{Corpus, HasCurrentCorpusId, Testcase},
         events::NopEventManager,
         executors::nop::NopExecutor,
-        feedbacks::ConstFeedback,
-        inputs::{BytesInput, Input},
+        inputs::NopInput,
         schedulers::QueueScheduler,
-        stages::Stage,
+        stages::RestartableStage,
         state::{HasCorpus, StdState},
     };
 
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    const FILES: [&str; 4] = ["crash_0", "crash_1", "ok_0", "ok_1"];
 
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn sync_from_disk_preserves_first_seen_order_and_deduplicates() {
+    /// Restarts a sync stage until it is done, with `queued` files already in the queue.
+    /// Returns the names of all loaded files.
+    fn sync(test: &str, queued: &[&str]) -> Vec<String> {
         #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
-        {
-            static REG: std::sync::Once = std::sync::Once::new();
-            // SAFETY: non-autoreg tests run single-threaded.
-            REG.call_once(|| unsafe {
-                libafl_bolts::serdeany::RegistryBuilder::register::<SyncFromDiskMetadata>();
-            });
+        // # Safety
+        // Tests without `serdeany_autoreg` run on a single thread.
+        unsafe {
+            SyncFromDiskMetadata::register();
+            crate::stages::RetryCountRestartHelper::register();
         }
 
-        let root = std::env::temp_dir().join(format!("libafl_sync_dedup_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let _guard = TempDirGuard(root.clone());
-
-        let (d1, d2) = (root.join("d1"), root.join("d2"));
-        let d1_sub = d1.join("sub");
-        for (dir, name, data) in [(&d1_sub, "a", b"aaa"), (&d2, "b", b"bbb")] {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join(name), data).unwrap();
-        }
-        let (fa, fb) = (d1_sub.join("a"), d2.join("b"));
-
-        let (mut fb_true, mut obj) = (ConstFeedback::new(true), ());
-        let (c, s) = (InMemoryCorpus::new(), InMemoryCorpus::new());
-        let mut st = StdState::new(StdRand::with_seed(1), c, s, &mut fb_true, &mut obj).unwrap();
-        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb_true, obj);
-        let (mut exec, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
-
-        let (mut visited, mut remaining) = (Vec::new(), Vec::new());
-        let mut stage = SyncFromDiskStage::new(
-            vec![d1, d2.clone(), d1_sub, d2],
-            |_: &mut _, s: &mut StdState<_, _, _, _>, p: &std::path::Path| {
-                visited.push(p.to_path_buf());
-                let meta = s.metadata::<SyncFromDiskMetadata>().unwrap();
-                remaining.push(meta.left_to_sync.clone());
-                BytesInput::from_file(p)
-            },
-            Duration::ZERO,
-            "test",
-        );
-        stage
-            .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
-            .unwrap();
-
-        let corpus_bytes = |st: &StdState<InMemoryCorpus<BytesInput>, _, _, _>| -> Vec<Vec<u8>> {
-            let c = st.corpus();
-            c.ids()
-                .map(|id| c.cloned_input_for_id(id).unwrap().into())
-                .collect()
-        };
-        assert_eq!(visited, vec![fa.clone(), fb.clone()]);
-        assert_eq!(remaining, vec![VecDeque::from([fb]), VecDeque::new()]);
-        assert_eq!(corpus_bytes(&st), [b"aaa", b"bbb"]);
-        assert_eq!(
-            SyncFromDiskMetadata::new(Duration::ZERO, vec![fa])
-                .left_to_sync
-                .len(),
-            1
-        );
-
-        // Single-dir sync skips dedup and still loads all files.
-        st.remove_metadata::<SyncFromDiskMetadata>();
-        let mut single = SyncFromDiskStage::with_from_file(vec![root], Duration::ZERO);
-        single
-            .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
-            .unwrap();
-        let mut all = corpus_bytes(&st);
-        all.sort();
-        assert_eq!(all, [b"aaa", b"aaa", b"bbb", b"bbb"]);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn sync_from_disk_resumes_remaining_queue_after_interruption() {
-        use alloc::vec;
-
-        use crate::stages::Restartable;
-
-        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
-        {
-            static REG: std::sync::Once = std::sync::Once::new();
-            // SAFETY: non-autoreg tests run single-threaded.
-            REG.call_once(|| unsafe {
-                libafl_bolts::serdeany::RegistryBuilder::register::<SyncFromDiskMetadata>();
-            });
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "libafl_sync_resume_interrupted_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let _guard = TempDirGuard(root.clone());
-        let dir = root.join("queue");
+        let dir = std::env::temp_dir().join(format!("libafl_{test}_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        for i in 0..6u8 {
-            fs::write(dir.join(format!("id_{i}")), [i]).unwrap();
+        for file in FILES {
+            // Files from the future are new in every scan.
+            let modified = SystemTime::now() + Duration::from_secs(600);
+            let file = File::create(dir.join(file)).unwrap();
+            file.set_len(1).unwrap();
+            file.set_modified(modified).unwrap();
         }
 
-        // Both non-zero interval (no rescan) and zero interval (rescan + dedup) must preserve
-        // remaining `left_to_sync` entries after an interruption mid-batch.
-        for interval in [Duration::from_secs(600), Duration::ZERO] {
-            let (mut fb_true, mut obj) = (ConstFeedback::new(true), ());
-            let mut st = StdState::new(
-                StdRand::with_seed(2),
-                InMemoryCorpus::new(),
-                InMemoryCorpus::new(),
-                &mut fb_true,
-                &mut obj,
-            )
-            .unwrap();
-            let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb_true, obj);
-            let (mut exec, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
-            let mut aborted_once = false;
+        let mut state = StdState::nop().unwrap();
+        let id = state.corpus_mut().add(Testcase::new(NopInput {})).unwrap();
+        state.set_corpus_id(id).unwrap();
+        if !queued.is_empty() {
+            let queued = queued.iter().map(|file| dir.join(file)).collect();
+            state.add_metadata(SyncFromDiskMetadata::new(current_time(), queued));
+        }
 
-            let mut stage = SyncFromDiskStage::new(
-                vec![dir.clone()],
-                |_: &mut _, _s: &mut StdState<_, _, _, _>, p: &std::path::Path| {
-                    if !aborted_once && p.file_name().is_some_and(|n| n == "id_2") {
-                        aborted_once = true;
-                        return Err(crate::Error::unknown("simulated crash on id_2"));
-                    }
-                    BytesInput::from_file(p)
-                },
-                interval,
-                "resume_test",
-            );
-
-            assert!(
-                stage
-                    .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
-                    .is_err()
-            );
-            assert!(
-                !st.metadata::<SyncFromDiskMetadata>()
-                    .unwrap()
-                    .left_to_sync
-                    .is_empty()
-            );
-            assert!(stage.should_restart(&mut st).unwrap());
-
+        let mut loaded = vec![];
+        let load = |_: &mut _, _: &mut _, path: &Path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            loaded.push(name.clone());
+            if name.starts_with("crash") {
+                return Err(Error::unknown(name));
+            }
+            Ok(NopInput {})
+        };
+        let mut stage = SyncFromDiskStage::new(vec![dir.clone()], load, Duration::ZERO, test);
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), ());
+        let (mut executor, mut manager) = (NopExecutor::ok(), NopEventManager::new());
+        let done = (0..=FILES.len()).any(|_| {
             stage
-                .perform(&mut fuzzer, &mut exec, &mut st, &mut mgr)
-                .unwrap();
-            assert!(
-                st.metadata::<SyncFromDiskMetadata>()
-                    .unwrap()
-                    .left_to_sync
-                    .is_empty()
-            );
-            let mut got: Vec<u8> = st
-                .corpus()
-                .ids()
-                .map(|id| {
-                    let b: Vec<u8> = st.corpus().cloned_input_for_id(id).unwrap().into();
-                    b[0]
-                })
-                .collect();
-            got.sort_unstable();
-            assert_eq!(got, vec![0, 1, 3, 4, 5]);
-        }
+                .perform_restartable(&mut fuzzer, &mut executor, &mut state, &mut manager)
+                .is_ok()
+        });
+        fs::remove_dir_all(dir).unwrap();
+        assert!(done, "still crashing");
+        loaded.sort();
+        loaded
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn crashing_files_are_skipped() {
+        assert_eq!(sync("sync_crash", &[]), FILES);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn queued_files_are_synced_first() {
+        assert_eq!(sync("sync_queued", &["ok_0"]), ["ok_0"]);
     }
 }
