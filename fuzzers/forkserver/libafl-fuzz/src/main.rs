@@ -314,8 +314,7 @@ struct Opt {
     #[clap(skip)]
     crash_seed_as_new_crash: bool,
 
-    // Cmplog config
-    // TODO: actually use this config
+    /// `CmpLog` config (e.g. `2AT`): `0`/`1` = 4 KiB, `2` = 64 KiB, `3` = all, `A` = arith, `T` = transform.
     #[arg(short='l', value_parser=parse_cmplog_args)]
     cmplog_opts: Option<CmplogOpts>,
 
@@ -361,42 +360,102 @@ struct Opt {
     non_instrumented_mode: bool,
 }
 
-#[expect(dead_code, clippy::struct_excessive_bools)]
-#[derive(Debug, Clone)]
+/// `CmpLog` settings from `-l`, e.g. `-l 2AT`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CmplogOpts {
-    file_size: CmplogFileSize,
-    arith_solving: bool,
-    transform_solving: bool,
-    exterme_transform_solving: bool,
-    random_colorization: bool,
+    pub file_size: CmplogFileSize,
+    pub arith_solving: bool,
+    pub transform_solving: bool,
 }
 
-#[derive(Debug, Clone)]
+impl Default for CmplogOpts {
+    /// Used when `-l` is not given: solve everything, whatever its size.
+    fn default() -> Self {
+        Self {
+            file_size: CmplogFileSize::All,
+            arith_solving: true,
+            transform_solving: true,
+        }
+    }
+}
+
+/// Largest testcase to run `CmpLog` on.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum CmplogFileSize {
     Small,
     Larger,
     All,
 }
 
-impl From<&str> for CmplogFileSize {
-    fn from(value: &str) -> Self {
-        if value.contains('1') {
-            Self::Small
-        } else if value.contains('3') {
-            Self::All
-        } else {
-            Self::Larger
+impl CmplogFileSize {
+    /// The size limit in bytes. AFL++ derives its limits from the seed corpus instead.
+    #[must_use]
+    pub const fn max_input_len(self) -> Option<usize> {
+        match self {
+            Self::Small => Some(4 * 1024),
+            Self::Larger => Some(64 * 1024),
+            Self::All => None,
         }
     }
 }
 
-#[expect(clippy::unnecessary_wraps)] // we need to be compatible with Clap's value_parser
 fn parse_cmplog_args(s: &str) -> Result<CmplogOpts, String> {
-    Ok(CmplogOpts {
-        file_size: s.into(),
-        arith_solving: s.contains('A'),
-        transform_solving: s.contains('T'),
-        exterme_transform_solving: s.contains('X'),
-        random_colorization: s.contains('R'),
-    })
+    if s.is_empty() {
+        return Err("empty -l option".to_string());
+    }
+    let mut opts = CmplogOpts {
+        file_size: CmplogFileSize::Larger,
+        arith_solving: false,
+        transform_solving: false,
+    };
+    for c in s.chars() {
+        match c.to_ascii_uppercase() {
+            '0' | '1' => opts.file_size = CmplogFileSize::Small,
+            '2' => opts.file_size = CmplogFileSize::Larger,
+            '3' => opts.file_size = CmplogFileSize::All,
+            'A' => opts.arith_solving = true,
+            'T' => opts.transform_solving = true,
+            'S' | 'X' | 'R' | 'M' | 'Z' => {
+                return Err(format!("-l option '{c}' is not supported yet"));
+            }
+            _ => return Err(format!("unknown -l option '{c}'")),
+        }
+    }
+    Ok(opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cmplog_args, CmplogFileSize, CmplogOpts};
+
+    #[test]
+    fn parse_cmplog_args_valid_and_invalid() {
+        let two_at = CmplogOpts {
+            file_size: CmplogFileSize::Larger,
+            arith_solving: true,
+            transform_solving: true,
+        };
+        assert_eq!(parse_cmplog_args("2AT").unwrap(), two_at);
+        assert_eq!(parse_cmplog_args("2at").unwrap(), two_at);
+        assert_eq!(
+            parse_cmplog_args("0").unwrap().file_size,
+            CmplogFileSize::Small
+        );
+        assert_eq!(
+            parse_cmplog_args("1").unwrap().file_size,
+            CmplogFileSize::Small
+        );
+        assert_eq!(
+            parse_cmplog_args("3").unwrap().file_size,
+            CmplogFileSize::All
+        );
+        assert!(parse_cmplog_args("").is_err());
+        assert!(parse_cmplog_args("2X")
+            .unwrap_err()
+            .contains("not supported"));
+        assert!(parse_cmplog_args("r")
+            .unwrap_err()
+            .contains("not supported"));
+        assert!(parse_cmplog_args("2Q").unwrap_err().contains("unknown"));
+    }
 }
