@@ -128,21 +128,22 @@ where
 }
 
 #[inline]
-fn record_unstable_entries_chunked<T: Bounded + Clone + Default + PartialEq>(
+fn record_unstable_entries_chunked<T: Bounded + Clone + PartialEq>(
     first: &[T],
     cur: &[T],
+    initial: &T,
     history_map: &mut Vec<T>,
     num_covered: &mut usize,
     unstable_entries: &mut Vec<usize>,
 ) {
     const CHUNK: usize = 32;
     if history_map.len() < first.len() {
-        history_map.resize(first.len(), T::default());
+        history_map.resize(first.len(), initial.clone());
     }
     let mut record = |f_slice: &[T], c_slice: &[T], h_slice: &mut [T], base: usize| {
         for (j, ((f, c), h)) in f_slice.iter().zip(c_slice).zip(h_slice).enumerate() {
             if *f != *c && *h != T::max_value() {
-                *num_covered += usize::from(*h == T::default());
+                *num_covered += usize::from(h == initial);
                 *h = T::max_value();
                 unstable_entries.push(base + j);
             }
@@ -275,9 +276,11 @@ where
                     map.copy_into_vec(&mut cur_owned);
                     &cur_owned
                 };
+                let initial = map.initial();
                 record_unstable_entries_chunked(
                     &map_first_entries,
                     cur_slice,
+                    &initial,
                     &mut map_state.history_map,
                     &mut map_state.num_covered_map_indexes,
                     &mut unstable_entries,
@@ -635,11 +638,29 @@ mod tests {
         let (mut first, mut cur, mut hist) = (vec![0u8; 35], vec![0u8; 10], vec![0u8; 2]);
         (first[1], first[34], cur[0], cur[1], hist[1]) = (1, 7, 2, 1, 1);
         let (mut cov, mut unstable) = (1, Vec::new());
-        record_unstable_entries_chunked(&first, &cur, &mut hist, &mut cov, &mut unstable);
+        record_unstable_entries_chunked(&first, &cur, &0, &mut hist, &mut cov, &mut unstable);
         assert_eq!(
             (hist.len(), &unstable[..], hist[0], cov),
             (35, &[0][..], u8::MAX, 2)
         );
+
+        // Non-zero observer initial value is respected when resizing and tallying `num_covered`.
+        let nz_initial = 0x5Au8;
+        let nz_first = vec![nz_initial; 4];
+        let nz_cur = vec![0x01, nz_initial, 0x02, nz_initial];
+        let mut nz_hist = vec![nz_initial, 0x01];
+        let (mut nz_covered, mut nz_unstable) = (1, Vec::new());
+        record_unstable_entries_chunked(
+            &nz_first,
+            &nz_cur,
+            &nz_initial,
+            &mut nz_hist,
+            &mut nz_covered,
+            &mut nz_unstable,
+        );
+        assert_eq!(nz_unstable, [0, 2]);
+        assert_eq!(nz_hist, [u8::MAX, 0x01, u8::MAX, nz_initial]);
+        assert_eq!(nz_covered, 3);
     }
 
     #[test]

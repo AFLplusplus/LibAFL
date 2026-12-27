@@ -293,10 +293,7 @@ where
     #[inline]
     fn post_exec(&mut self, state: &mut S, input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
         for mut item in self.as_iter_mut() {
-            let v = *item;
-            if v > 2 {
-                *item = COUNT_CLASS_LOOKUP[v as usize];
-            }
+            *item = COUNT_CLASS_LOOKUP[*item as usize];
         }
 
         self.base.post_exec(state, input, exit_kind)
