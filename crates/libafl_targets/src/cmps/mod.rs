@@ -13,7 +13,10 @@ use core::{
     ptr, slice,
 };
 
-use libafl::observers::{CmpMap, CmpValues, CmplogBytes, cmp::AflppCmpLogHeader};
+use libafl::observers::{
+    CmpMap, CmpValues, CmpValuesMetadata, CmplogBytes,
+    cmp::{AflppCmpLogHeader, is_loop_counter},
+};
 use libafl_bolts::{Error, HasLen, ownedref::OwnedRefMut};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shmem_providers::ShMem;
@@ -89,7 +92,7 @@ unsafe extern "C" {
         len: usize,
     );
     /// Pointer to the extended `CmpLog` map
-    pub static mut libafl_cmplog_map_extended_ptr: *mut CmpLogMap;
+    pub static mut libafl_cmplog_map_extended_ptr: *mut AflppCmpLogMap;
 }
 
 #[cfg(feature = "cmplog_extended_instrumentation")]
@@ -194,9 +197,22 @@ impl AflppCmpLogOperands {
     }
 
     #[must_use]
-    /// 128bit second cmp operand
+    /// 128bit second cmp operand (high 64 bits)
     pub fn v1_128(&self) -> u64 {
         self.v1_128
+    }
+
+    #[inline]
+    #[must_use]
+    /// Full 128-bit first cmp operand (`v0` low, `v0_128` high).
+    pub fn v0_u128(&self) -> u128 {
+        u128::from(self.v0) | (u128::from(self.v0_128) << 64)
+    }
+    #[inline]
+    #[must_use]
+    /// Full 128-bit second cmp operand (`v1` low, `v1_128` high).
+    pub fn v1_u128(&self) -> u128 {
+        u128::from(self.v1) | (u128::from(self.v1_128) << 64)
     }
 
     /// Set the v0 (left) side of the comparison
@@ -296,17 +312,23 @@ impl AflppCmpLogFnOperands {
         self.v1[..self.v1_len as usize].copy_from_slice(&v1[..self.v1_len as usize]);
     }
 
+    /// Return borrowed `(v0, v1)` slices, stripping the high string-flag bit (`0x80`) and clamping
+    /// each length to [`CMPLOG_RTN_LEN`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn decode_slices(&self) -> (&[u8], &[u8]) {
+        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        (&self.v0[..v0_len], &self.v1[..v1_len])
+    }
+
     /// Decode both routine operands into [`CmpValues::Bytes`], stripping the high string-flag bit
     /// (`0x80`) and clamping each length to [`CMPLOG_RTN_LEN`].
     #[inline]
     #[must_use]
     pub(crate) fn decode(&self) -> CmpValues {
-        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
-        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
-        CmpValues::Bytes((
-            CmplogBytes::from_slice(&self.v0[..v0_len]),
-            CmplogBytes::from_slice(&self.v1[..v1_len]),
-        ))
+        let (v0, v1) = self.decode_slices();
+        CmpValues::Bytes((CmplogBytes::from_slice(v0), CmplogBytes::from_slice(v1)))
     }
 }
 
@@ -318,7 +340,24 @@ pub struct CmpLogInstruction(u64, u64, u8);
 /// The routine arguments logged during `CmpLog`.
 #[repr(C)]
 #[derive(Default, Debug, Copy, Clone)]
-pub struct CmpLogRoutine([u8; CMPLOG_RTN_LEN], [u8; CMPLOG_RTN_LEN]);
+pub struct CmpLogRoutine {
+    v0: [u8; CMPLOG_RTN_LEN],
+    v1: [u8; CMPLOG_RTN_LEN],
+    v0_len: u8,
+    v1_len: u8,
+}
+
+const _: () = assert!(size_of::<CmpLogRoutine>() == 2 * CMPLOG_RTN_LEN + 2);
+
+impl CmpLogRoutine {
+    #[inline]
+    #[must_use]
+    fn decode_slices(&self) -> (&[u8], &[u8]) {
+        let v0_len = usize::from(self.v0_len.min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from(self.v1_len.min(CMPLOG_RTN_LEN as u8));
+        (&self.v0[..v0_len], &self.v1[..v1_len])
+    }
+}
 
 /// Union of cmplog operands and routines
 #[repr(C)]
@@ -393,13 +432,87 @@ impl CmpLogMap {
     #[inline(never)]
     fn routine_values_of(&self, idx: usize, execution: usize) -> CmpValues {
         // SAFETY: `idx`'s header kind is `CMPLOG_KIND_RTN`, so the row holds routine operands
-        // (any bit pattern is a valid `[u8; CMPLOG_RTN_LEN]`).
-        let rtn = unsafe { &self.vals.routines[idx][execution] };
-        CmpValues::Bytes((
-            CmplogBytes::from_buf_and_len(rtn.0, CMPLOG_RTN_LEN as u8),
-            CmplogBytes::from_buf_and_len(rtn.1, CMPLOG_RTN_LEN as u8),
-        ))
+        // (any bit pattern is a valid `CmpLogRoutine`).
+        let (v0, v1) = unsafe { self.vals.routines[idx][execution].decode_slices() };
+        CmpValues::Bytes((CmplogBytes::from_slice(v0), CmplogBytes::from_slice(v1)))
     }
+}
+
+#[inline]
+fn decode_u64_cmp(shape: u8, v0: u64, v1: u64, is_const: bool) -> Option<CmpValues> {
+    match shape {
+        0 => Some(CmpValues::U8((v0 as u8, v1 as u8, is_const))),
+        1 => Some(CmpValues::U16((v0 as u16, v1 as u16, is_const))),
+        2..=3 => Some(CmpValues::U32((v0 as u32, v1 as u32, is_const))),
+        4..=7 => Some(CmpValues::U64((v0, v1, is_const))),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn u128_shape_mask(shape: u8) -> u128 {
+    let bits = (usize::from(shape) + 1) * 8;
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+/// Dispatches `$shape` to `$emit!($arg, $ops_fn, cast, mask)` using native `u64` operands for
+/// `<= 64`-bit shapes and `u128` only for `65..=128`-bit shapes.
+macro_rules! dispatch_int_shape {
+    (
+        $shape:expr,
+        $emit:ident,
+        $op64:expr,
+        $op128:expr,
+        $u8:tt,
+        $u16:tt,
+        $u32:tt,
+        $u64:tt,
+        $u128:tt
+    ) => {
+        match $shape {
+            0 => $emit!($u8, $op64, |v: u64| v as u8, u64::from(u8::MAX)),
+            1 => $emit!($u16, $op64, |v: u64| v as u16, u64::from(u16::MAX)),
+            2..=3 => $emit!($u32, $op64, |v: u64| v as u32, u64::from(u32::MAX)),
+            4..=7 => $emit!($u64, $op64, |v: u64| v, u64::MAX),
+            shape @ 8..=15 => $emit!(
+                $u128,
+                $op128,
+                |v: u128| v,
+                $crate::cmps::u128_shape_mask(shape)
+            ),
+            _ => {}
+        }
+    };
+}
+pub(crate) use dispatch_int_shape;
+
+/// Appends a row of integer comparisons to `meta`, unless it is a loop counter.
+fn push_int_row<T>(
+    ops: &[T],
+    shape: u8,
+    op64: impl Fn(&T) -> [u64; 2],
+    op128: impl Fn(&T) -> [u128; 2],
+    v0_is_const: impl Fn(&T) -> bool,
+    meta: &mut CmpValuesMetadata,
+) {
+    macro_rules! emit {
+        ($push:ident, $ops_fn:expr, $cast:expr, $mask:expr) => {{
+            let (ops_fn, cast, mask) = ($ops_fn, $cast, $mask);
+            if !is_loop_counter(ops.iter().map(&ops_fn), mask) {
+                for op in ops {
+                    let [v0, v1] = ops_fn(op).map(|v| cast(v & mask));
+                    meta.$push(v0, v1, v0_is_const(op));
+                }
+            }
+        }};
+    }
+    dispatch_int_shape!(
+        shape, emit, &op64, &op128, push_u8, push_u16, push_u32, push_u64, push_u128
+    );
 }
 
 impl Default for CmpLogMap {
@@ -548,24 +661,35 @@ impl CmpMap for CmpLogMap {
         )
     }
 
-    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
-    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
+    #[inline]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
         if self.headers[idx].kind == CMPLOG_KIND_INS {
             let CmpLogInstruction(v0, v1, is_const) = unsafe { self.vals.operands[idx][execution] };
-            let c = is_const == 1;
-            match self.headers[idx].shape {
-                0 => Some(CmpValues::U8((v0 as u8, v1 as u8, c))),
-                1 => Some(CmpValues::U16((v0 as u16, v1 as u16, c))),
-                2..=3 => Some(CmpValues::U32((v0 as u32, v1 as u32, c))),
-                4..=7 => Some(CmpValues::U64((v0, v1, c))),
-                // Wider comparison shapes (e.g. 128/256/512-bit) are ignored.
-                _ => None,
-            }
+            decode_u64_cmp(self.headers[idx].shape, v0, v1, is_const == 1)
         } else {
             Some(self.routine_values_of(idx, execution))
+        }
+    }
+
+    fn extract_row(&self, idx: usize, execs: usize, meta: &mut CmpValuesMetadata) {
+        let header = self.headers[idx];
+        if header.kind == CMPLOG_KIND_INS {
+            if header.shape < 8 {
+                let ops = unsafe { &self.vals.operands[idx][..execs.min(CMPLOG_MAP_H)] };
+                push_int_row(
+                    ops,
+                    header.shape,
+                    |o| [o.0, o.1],
+                    |o| [o.0.into(), o.1.into()],
+                    |o| o.2 == 1,
+                    meta,
+                );
+            }
+        } else {
+            let rtns = unsafe { &self.vals.routines[idx][..execs.min(CMPLOG_MAP_RTN_H)] };
+            rtns.iter()
+                .map(CmpLogRoutine::decode_slices)
+                .for_each(|(v0, v1)| meta.push_bytes(v0, v1));
         }
     }
 
@@ -791,31 +915,49 @@ impl CmpMap for AflppCmpLogMap {
         )
     }
 
-    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
-    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
+    #[inline]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
         let header = self.headers[idx];
         if header.type_().value() == CMPLOG_KIND_INS {
             let shape = header.shape().value();
-            let (v0, v1) = unsafe {
-                (
-                    self.vals.operands[idx][execution].v0,
-                    self.vals.operands[idx][execution].v1,
-                )
-            };
             match shape {
-                0 => Some(CmpValues::U8((v0 as u8, v1 as u8, false))),
-                1 => Some(CmpValues::U16((v0 as u16, v1 as u16, false))),
-                2..=3 => Some(CmpValues::U32((v0 as u32, v1 as u32, false))),
-                4..=7 => Some(CmpValues::U64((v0, v1, false))),
-                // TODO handle 128 bits & 256 bits & 512 bits cmps
-                8..=63 => None,
+                0..=7 => {
+                    let op = unsafe { self.vals.operands[idx][execution] };
+                    decode_u64_cmp(shape, op.v0, op.v1, false)
+                }
+                8..=15 => {
+                    let op = unsafe { self.vals.operands[idx][execution] };
+                    let mask = u128_shape_mask(shape);
+                    Some(CmpValues::U128((
+                        op.v0_u128() & mask,
+                        op.v1_u128() & mask,
+                        false,
+                    )))
+                }
+                16..=63 => None,
                 _ => panic!("Invalid CmpLog shape {shape}"),
             }
         } else {
             Some(self.routine_values_of(idx, execution))
+        }
+    }
+
+    fn extract_row(&self, idx: usize, execs: usize, meta: &mut CmpValuesMetadata) {
+        let header = self.headers[idx];
+        if header.type_().value() == CMPLOG_KIND_INS {
+            push_int_row(
+                &self.values().operands()[idx][..execs.min(CMPLOG_MAP_H)],
+                header.shape().value(),
+                |op| [op.v0(), op.v1()],
+                |op| [op.v0_u128(), op.v1_u128()],
+                |_| false,
+                meta,
+            );
+        } else {
+            let rtns = &self.values().fn_operands()[idx][..execs.min(CMPLOG_MAP_RTN_EXTENDED_H)];
+            rtns.iter()
+                .map(AflppCmpLogFnOperands::decode_slices)
+                .for_each(|(v0, v1)| meta.push_bytes(v0, v1));
         }
     }
 
@@ -966,5 +1108,62 @@ mod tests {
         AflppCmpLogMap::deserialize_in_place(BytesDe::new(unaligned), &mut *boxed).unwrap();
         let op = &boxed.values().operands()[0][0];
         assert_eq!((op.v0(), op.v1()), (0x1122, 0x3344));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cmplog_extract_row_parity_and_wraparound() {
+        use libafl::observers::{CmpValuesMetadata, cmp::CmpValuesRef};
+
+        use super::{CMPLOG_RTN_LEN, CmpLogInstruction, CmpLogRoutine};
+
+        if CMPLOG_MAP_W < 10 || CMPLOG_MAP_H < 6 {
+            return;
+        }
+        let mut map: Box<CmpLogMap> = unsafe { Box::new_zeroed().assume_init() };
+        for (i, sh) in [(0, 7), (1, 0), (2, 3)] {
+            map.headers[i] = hdr(6, sh, CMPLOG_KIND_INS);
+        }
+        let vals = [10u64, 99, 3, 77, 1, 50];
+        for j in 0..6 {
+            let v = vals[j];
+            unsafe {
+                map.vals.operands[0][j] =
+                    CmpLogInstruction([u64::MAX - 1, u64::MAX, 0, 1, 2, 3][j], 42, 0);
+                map.vals.operands[1][j] =
+                    CmpLogInstruction(7, [1u64, 0, 255, 254, 253, 252][j] | 0xaa00, 1);
+                map.vals.operands[2][j] = CmpLogInstruction(v, v ^ 0xff, (j % 2) as u8);
+            }
+        }
+        if CMPLOG_MAP_RTN_H > 0 {
+            map.headers[3] = hdr(2, 4, CMPLOG_KIND_RTN);
+            unsafe {
+                map.vals.routines[3][0] = CmpLogRoutine {
+                    v0: [b'x'; CMPLOG_RTN_LEN],
+                    v1: [b'y'; CMPLOG_RTN_LEN],
+                    v0_len: 5,
+                    v1_len: 250,
+                };
+            }
+        }
+        let mut fast = CmpValuesMetadata::new();
+        fast.add_from(10, &*map);
+        let mut exp: Vec<_> = vals
+            .into_iter()
+            .enumerate()
+            .map(|(j, v)| CmpValuesRef::U32((v as u32, (v ^ 0xff) as u32, j % 2 == 1)))
+            .collect();
+        if CMPLOG_MAP_RTN_H > 0 {
+            exp.push(CmpValuesRef::Bytes((&[b'x'; 5], &[b'y'; CMPLOG_RTN_LEN])));
+            if CMPLOG_MAP_RTN_H > 1 {
+                exp.push(CmpValuesRef::Bytes((b"", b"")));
+            }
+        }
+        assert_eq!(fast.iter().collect::<Vec<_>>(), exp);
+        for (slot, cap) in [(2, CMPLOG_MAP_H), (3, CMPLOG_MAP_RTN_H)] {
+            fast.clear();
+            map.extract_row(slot, cap + 100, &mut fast);
+            assert_eq!(fast.len(), cap);
+        }
     }
 }
