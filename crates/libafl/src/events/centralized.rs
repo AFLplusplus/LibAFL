@@ -18,8 +18,8 @@ use std::process;
 use libafl_bolts::{
     ClientId,
     llmp::{
-        Broker, Brokers, LlmpBroker, LlmpClient, LlmpClientDescription, LlmpSender, PageRetention,
-        Tag,
+        Broker, Brokers, LlmpBroker, LlmpClient, LlmpClientDescription, LlmpHookTuple, LlmpSender,
+        PageRetention, Tag,
     },
     shmem::{ShMem, ShMemProvider},
     tuples::tuple_list,
@@ -40,7 +40,7 @@ use crate::{
         CentralizedLlmpHook, DEFAULT_BROKER_PAGE_RETENTION, Event, EventConfig, EventFirer,
         EventManagerHooksTuple, EventManagerId, EventReceiver, EventRestarter, HasEventManagerId,
         LlmpEventManagerBuilder, LlmpRestartingEventManager, LogSeverity, ProgressReporter,
-        RestartingMgr, SendExiting, StdLlmpEventHook,
+        RestartableEventManager, RestartingMgr, Restorable, SendExiting, StdLlmpEventHook,
         launcher::{ClientDescription, LaunchableEventManager, SpawnMode},
         llmp::{BROKER_IDLE_SLEEP, BROKER_LOOP_TIMEOUT, send_event_with_stats},
         std_maybe_report_progress, std_report_progress,
@@ -57,8 +57,6 @@ pub(crate) const LLMP_TAG_TO_MAIN: Tag = Tag(0x3453453);
 
 /// Default TCP port used by the secondary centralized LLMP broker.
 pub const DEFAULT_CENTRALIZED_BROKER_PORT: u16 = 1338;
-
-type RestartingLlmpBuilder<EMH, MT, SP> = RestartingMgr<LlmpEventManagerBuilder<EMH, MT, SP>, SP>;
 
 /// Standard inner manager type used by [`CentralizedEventManagerBuilder`].
 pub type StdCentralizedInnerMgr<I, S, SHM, SP> = LlmpRestartingEventManager<(), I, S, SHM, SP>;
@@ -120,8 +118,8 @@ impl CentralizedEventManager<(), (), (), (), ()> {
 
 /// Builder for [`CentralizedEventManager`].
 ///
-/// Call [`Self::build_on_port`] / [`Self::build_from_client`] directly, or attach a restarting
-/// [`LlmpEventManagerBuilder`] via [`Self::inner`] and pass the builder to
+/// Call [`Self::build_on_port`] / [`Self::build_from_client`] directly, or attach a
+/// [`CentralizedInnerBackend`] via [`Self::inner`] and pass the builder to
 /// [`crate::events::Launcher::launch`]. The first launched client (`client.id() == 1`) becomes the
 /// main evaluator node; all others attach as sender-only secondary nodes.
 #[derive(Debug)]
@@ -156,16 +154,10 @@ impl CentralizedEventManagerBuilder {
         }
     }
 
-    /// Attach the restarting LLMP builder used for the main broadcast channel when launching via
-    /// [`crate::events::Launcher::launch`].
+    /// Attach the backend used for the main broadcast channel when launching via
+    /// [`crate::events::Launcher::launch`], usually a restarting [`LlmpEventManagerBuilder`].
     #[must_use]
-    pub fn inner<EMH, MT, SP>(
-        self,
-        inner: RestartingLlmpBuilder<EMH, MT, SP>,
-    ) -> CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, MT, SP>>
-    where
-        SP: ShMemProvider,
-    {
+    pub fn inner<B>(self, inner: B) -> CentralizedEventManagerBuilder<B> {
         CentralizedEventManagerBuilder {
             is_main: self.is_main,
             inner,
@@ -326,44 +318,154 @@ where
     }
 }
 
-impl<EMH, I, MT, S, SP> LaunchableEventManager<I, S>
-    for CentralizedEventManagerBuilder<RestartingLlmpBuilder<EMH, MT, SP>>
+/// Backend for the main broadcast channel of a launched [`CentralizedEventManager`].
+///
+/// Implement this together with [`LaunchableEventManager`] to use a custom inner event manager. It
+/// has to connect to the LLMP broker described by [`Self::into_llmp`].
+pub trait CentralizedInnerBackend<I, S>: LaunchableEventManager<I, S> {
+    /// Hooks of the LLMP builder.
+    type Hooks;
+    /// Monitor of the broker.
+    type Monitor: Monitor + 'static;
+    /// Provider for the shared memory of the brokers and the centralized connections.
+    type ShMemProvider: ShMemProvider + 'static;
+
+    /// The configuration of the broker for the broadcast channel.
+    fn into_llmp(self) -> LlmpEventManagerBuilder<Self::Hooks, Self::Monitor, Self::ShMemProvider>;
+
+    /// The provider for a client's centralized connection. It has to be usable after a fork.
+    fn client_shmem_provider(manager: &Self::Manager) -> Self::ShMemProvider;
+}
+
+impl<EMH, I, MT, S, SP> CentralizedInnerBackend<I, S> for LlmpEventManagerBuilder<EMH, MT, SP>
 where
     EMH: EventManagerHooksTuple<I, S>,
-    I: Input + Send + Sync + 'static,
+    I: Input + 'static,
     MT: Monitor + 'static,
-    S: Serialize
-        + DeserializeOwned
-        + HasExecutions
-        + HasMetadata
-        + HasImported
-        + HasSolutions<I>
-        + HasCurrentTestcase<I>,
+    S: HasExecutions + HasMetadata + HasImported + HasSolutions<I> + HasCurrentTestcase<I>,
     SP: ShMemProvider + 'static,
 {
+    type Hooks = EMH;
+    type Monitor = MT;
+    type ShMemProvider = SP;
+
+    fn into_llmp(self) -> Self {
+        self
+    }
+
+    fn client_shmem_provider(manager: &Self::Manager) -> SP {
+        manager.llmp.shmem_provider().clone()
+    }
+}
+
+impl<B, I, S, SP> CentralizedInnerBackend<I, S> for RestartingMgr<B, SP>
+where
+    B: CentralizedInnerBackend<I, S> + RestartableEventManager<I, S>,
+    B::Manager: Restorable,
+    S: Serialize + DeserializeOwned,
+    SP: ShMemProvider,
+{
+    type Hooks = B::Hooks;
+    type Monitor = B::Monitor;
+    type ShMemProvider = B::ShMemProvider;
+
+    fn into_llmp(self) -> LlmpEventManagerBuilder<B::Hooks, B::Monitor, B::ShMemProvider> {
+        self.into_inner().into_llmp()
+    }
+
+    fn client_shmem_provider(manager: &Self::Manager) -> B::ShMemProvider {
+        B::client_shmem_provider(&manager.inner)
+    }
+}
+
+impl<B> CentralizedEventManagerBuilder<B> {
+    /// Runs the centralized broker, and the broadcast broker unless another process runs it.
+    fn run_brokers<CHT, HT, I, S>(
+        self,
+        centralized_hooks: CHT,
+        broadcast_hooks: HT,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error>
+    where
+        B: CentralizedInnerBackend<I, S>,
+        CHT: LlmpHookTuple + 'static,
+        HT: LlmpHookTuple + 'static,
+        I: Input + 'static,
+    {
+        let llmp = self.inner.into_llmp();
+        let spawn_broker = llmp.broker.spawn_broker;
+        let exit_after = llmp.broker.exit_cleanly_after.unwrap_or(expected_clients);
+        let centralized_broker = Box::new(LlmpBroker::with_page_retention_attach_to_tcp(
+            llmp.shmem_provider.clone(),
+            centralized_hooks,
+            self.centralized_broker_port,
+            self.centralized_page_retention,
+        )?);
+        let mut brokers = Brokers::new();
+        if spawn_broker {
+            let monitor = llmp.monitor.ok_or_else(|| {
+                Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
+            })?;
+            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
+                llmp.shmem_provider,
+                (
+                    StdLlmpEventHook::<I, B::Monitor>::new(monitor)?,
+                    broadcast_hooks,
+                ),
+                llmp.broker.broker_port,
+                llmp.broker.page_retention,
+            )?;
+            if let Some(remote_broker_addr) = llmp.broker.remote_broker_addr {
+                log::info!("B2b: Connecting to {remote_broker_addr:?}");
+                broker.inner_mut().connect_b2b(remote_broker_addr)?;
+            }
+            broker.set_exit_after(exit_after);
+            // Keep centralized_broker alive across client restarts; the primary broadcast broker
+            // governs clean exit once all expected workers have exited.
+            brokers.add_auxiliary(centralized_broker);
+            brokers.add(Box::new(broker));
+        } else {
+            brokers.add(centralized_broker);
+        }
+
+        brokers.loop_with_timeouts_until(
+            BROKER_LOOP_TIMEOUT,
+            Some(BROKER_IDLE_SLEEP),
+            |attached| {
+                // Clients of other launchers only use the broadcast broker.
+                let is_shared = spawn_broker
+                    && (exit_after > expected_clients || attached > expected_clients.get());
+                !is_shared && all_clients_exited()
+            },
+        );
+        #[cfg(feature = "llmp_debug")]
+        log::info!("The last client quit. Exiting.");
+        Err(Error::shutting_down())
+    }
+}
+
+impl<B, I, S> LaunchableEventManager<I, S> for CentralizedEventManagerBuilder<B>
+where
+    B: CentralizedInnerBackend<I, S>,
+    B::Manager: SendExiting,
+    I: Input + Send + Sync + 'static,
+{
     type Manager = CentralizedEventManager<
-        LlmpRestartingEventManager<EMH, I, S, SP::ShMem, SP>,
+        B::Manager,
         I,
         S,
-        SP::ShMem,
-        SP,
+        <B::ShMemProvider as ShMemProvider>::ShMem,
+        B::ShMemProvider,
     >;
 
     fn validate(&self) -> Result<(), Error> {
         // The centralized broker always runs locally in `run_broker`, so validate its retention
         // policy regardless of whether the main broadcast broker is spawned here.
         self.centralized_page_retention.validate_for_tcp_broker()?;
-        let llmp = self.inner.inner();
-        if llmp.broker.spawn_broker {
-            llmp.broker.page_retention.validate_for_tcp_broker()?;
-            if llmp.monitor.is_none() {
-                return Err(Error::illegal_argument(
-                    "Monitor must be provided when spawning a centralized LLMP broker",
-                ));
-            }
-        }
+        self.inner.validate()?;
         #[cfg(feature = "multi_machine")]
-        if self.multi_machine_node_descriptor.is_some() && !llmp.broker.spawn_broker {
+        if self.multi_machine_node_descriptor.is_some() && !self.inner.spawns_broker() {
             return Err(Error::illegal_argument(
                 "Multi-machine mode requires spawn_broker to be enabled.",
             ));
@@ -375,23 +477,12 @@ where
         true
     }
 
-    fn prepare_launch(&mut self) -> Result<(), Error> {
-        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::prepare_launch(
-            &mut self.inner,
-        )
-    }
-
     fn pre_fork(&mut self) -> Result<(), Error> {
-        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::pre_fork(
-            &mut self.inner,
-        )
+        self.inner.pre_fork()
     }
 
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
-        <RestartingLlmpBuilder<EMH, MT, SP> as LaunchableEventManager<I, S>>::post_fork(
-            &mut self.inner,
-            is_child,
-        )
+        self.inner.post_fork(is_child)
     }
 
     fn build_client(
@@ -402,7 +493,7 @@ where
         let (state, mut inner_mgr) = self.inner.build_client(client, spawn_mode)?;
         // Clone after `build_client` returns so forked children using `ServedShMemProvider`
         // (macOS/Android) get a fresh client handle instead of inheriting a pre-fork socket fd.
-        let shmem_provider = inner_mgr.inner.llmp.shmem_provider().clone();
+        let shmem_provider = B::client_shmem_provider(&inner_mgr);
         let port = self.centralized_broker_port;
         let link_res = if client.id() == 1 {
             LlmpClient::create_attach_to_tcp(shmem_provider, port).map(CentralizedLink::Main)
@@ -415,113 +506,41 @@ where
                 if let Err(err) = inner_mgr.send_exiting() {
                     log::warn!("Failed to notify inner event manager of shutdown: {err}");
                 }
-                inner_mgr.staterestorer.send_exiting();
                 return Err(Error::shutting_down());
             }
-            Err(err) => {
-                inner_mgr.staterestorer.reset();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
         let c_mgr = CentralizedEventManagerBuilder::<(), ()>::build_from_link(inner_mgr, link);
         Ok((state, c_mgr))
     }
 
-    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
-        let llmp = self.inner.into_inner();
-        let exit_after = llmp.broker.exit_cleanly_after.unwrap_or(expected_clients);
-        let mut brokers = Brokers::new();
-
+    fn run_broker(
+        self,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
+        let centralized_hook = CentralizedLlmpHook::<I>::new()?;
         #[cfg(feature = "multi_machine")]
-        if let Some(node_descriptor) = self.multi_machine_node_descriptor {
-            if !llmp.broker.spawn_broker {
-                return Err(Error::illegal_argument(
-                    "Multi-machine mode requires spawn_broker to be enabled.",
-                ));
-            }
-            let monitor = llmp.monitor.ok_or_else(|| {
-                Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
-            })?;
+        if let Some(node_descriptor) = self.multi_machine_node_descriptor.clone() {
             // SAFETY: The shared-memory region backing incoming messages outlives the async worker.
-            let TcpMultiMachineHooks {
-                sender: multi_machine_sender_hook,
-                receiver: multi_machine_receiver_hook,
-            } = unsafe {
+            let TcpMultiMachineHooks { sender, receiver } = unsafe {
                 TcpMultiMachineHooks::builder()
                     .node_descriptor(node_descriptor)
                     .build::<I>()?
             };
-
-            let centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
-                llmp.shmem_provider.clone(),
-                tuple_list!(
-                    CentralizedLlmpHook::<I>::new()?,
-                    multi_machine_receiver_hook
-                ),
-                self.centralized_broker_port,
-                self.centralized_page_retention,
-            )?;
-            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
-                llmp.shmem_provider,
-                tuple_list!(
-                    StdLlmpEventHook::<I, MT>::new(monitor)?,
-                    multi_machine_sender_hook,
-                ),
-                llmp.broker.broker_port,
-                llmp.broker.page_retention,
-            )?;
-            if let Some(remote_broker_addr) = llmp.broker.remote_broker_addr {
-                log::info!("B2b: Connecting to {remote_broker_addr:?}");
-                broker.inner_mut().connect_b2b(remote_broker_addr)?;
-            }
-            broker.set_exit_after(exit_after);
-            // Keep centralized_broker alive across client restarts; the primary broadcast broker
-            // governs clean exit once all expected workers have exited.
-            brokers.add_auxiliary(Box::new(centralized_broker));
-            brokers.add(Box::new(broker));
-
-            brokers.loop_with_timeouts(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP));
-            #[cfg(feature = "llmp_debug")]
-            log::info!("The last client quit. Exiting.");
-            return Err(Error::shutting_down());
+            return self.run_brokers(
+                tuple_list!(centralized_hook, receiver),
+                tuple_list!(sender),
+                expected_clients,
+                all_clients_exited,
+            );
         }
-
-        let centralized_broker = LlmpBroker::with_page_retention_attach_to_tcp(
-            llmp.shmem_provider.clone(),
-            tuple_list!(CentralizedLlmpHook::<I>::new()?),
-            self.centralized_broker_port,
-            self.centralized_page_retention,
-        )?;
-
-        if llmp.broker.spawn_broker {
-            let monitor = llmp.monitor.ok_or_else(|| {
-                Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
-            })?;
-            let mut broker = LlmpBroker::with_page_retention_attach_to_tcp(
-                llmp.shmem_provider,
-                tuple_list!(StdLlmpEventHook::<I, MT>::new(monitor)?),
-                llmp.broker.broker_port,
-                llmp.broker.page_retention,
-            )?;
-            if let Some(remote_broker_addr) = llmp.broker.remote_broker_addr {
-                log::info!("B2b: Connecting to {remote_broker_addr:?}");
-                broker.inner_mut().connect_b2b(remote_broker_addr)?;
-            }
-            broker.set_exit_after(exit_after);
-            // Keep centralized_broker alive across client restarts; the primary broadcast broker
-            // governs clean exit once all expected workers have exited.
-            brokers.add_auxiliary(Box::new(centralized_broker));
-            brokers.add(Box::new(broker));
-        } else {
-            // Keep centralized_broker alive across client restarts when the broadcast broker is
-            // hosted externally; shutdown is governed externally via signals.
-            brokers.add(Box::new(centralized_broker));
-        }
-
-        brokers.loop_with_timeouts(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP));
-        #[cfg(feature = "llmp_debug")]
-        log::info!("The last client quit. Exiting.");
-        Err(Error::shutting_down())
+        self.run_brokers(
+            tuple_list!(centralized_hook),
+            (),
+            expected_clients,
+            all_clients_exited,
+        )
     }
 }
 
@@ -599,6 +618,8 @@ where
         // the centralized broker immediately instead of stranding a dead client slot.
         self.link.sender_mut().send_exiting()?;
         self.link.sender().await_safe_to_unmap_blocking();
+        // The process usually exits without dropping the sender.
+        self.link.sender_mut().unlink_out_maps();
         Ok(())
     }
 }

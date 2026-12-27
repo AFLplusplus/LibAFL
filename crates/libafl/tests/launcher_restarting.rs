@@ -16,13 +16,17 @@ mod unix_suite {
         thread,
     };
 
+    #[cfg(feature = "multi_machine")]
+    use libafl::events::multi_machine::NodeDescriptor;
     use libafl::{
         Error,
         corpus::{Corpus, InMemoryCorpus, Testcase},
         events::{
-            AwaitRestartSafe, CentralizedEventManager, EventConfig, EventFirer, EventReceiver,
-            EventRestarter, HasEventManagerId, Launcher, LlmpEventManager, NopEventManager,
-            ProgressReporter, SendExiting, ShouldSaveState, SimpleEventManager, SpawnMode,
+            AwaitRestartSafe, CentralizedEventManager, CentralizedInnerBackend, ClientDescription,
+            EventConfig, EventFirer, EventReceiver, EventRestarter, HasEventManagerId,
+            LaunchableEventManager, Launcher, LlmpEventManager, LlmpEventManagerBuilder,
+            NopEventManager, ProgressReporter, RestartingMgr, SendExiting, ShouldSaveState,
+            SimpleEventManager, SpawnMode,
         },
         executors::{
             Executor, ExitKind, ForkserverExecutor, InProcessExecutor, forkserver::FORKSRV_FD,
@@ -95,9 +99,35 @@ mod unix_suite {
         }
     }
 
+    /// Bind a free port outside the OS ephemeral range (`32768..=65535`) so outbound connections
+    /// cannot steal it before a child subprocess binds it.
+    fn bind_free_port() -> TcpListener {
+        use core::sync::atomic::{AtomicU16, Ordering};
+        const BASE: u16 = 15_000;
+        const SPAN: u16 = 15_000;
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        let seed = ((std::process::id() as u16).wrapping_mul(251)) % SPAN;
+        for _ in 0..256 {
+            let off = NEXT.fetch_add(1, Ordering::Relaxed);
+            let port = BASE + seed.wrapping_add(off) % SPAN;
+            if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+                return listener;
+            }
+        }
+        TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port")
+    }
+
     fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        listener.local_addr().expect("local_addr").port()
+        bind_free_port().local_addr().expect("local_addr").port()
+    }
+
+    fn free_port_pair() -> (u16, u16) {
+        let l1 = bind_free_port();
+        let l2 = bind_free_port();
+        (
+            l1.local_addr().expect("local_addr").port(),
+            l2.local_addr().expect("local_addr").port(),
+        )
     }
 
     fn first_core() -> CoreId {
@@ -1085,7 +1115,7 @@ mod unix_suite {
         broker.loop_with_timeouts(Duration::from_millis(50), Some(Duration::from_millis(5)));
     }
 
-    fn scenario_centralized_external_broker_survives() {
+    fn scenario_centralized_external_broker(save_state: ShouldSaveState) {
         use libafl::events::{CentralizedEventManager, LlmpEventManager};
 
         let dir = read_env_path();
@@ -1108,7 +1138,7 @@ mod unix_suite {
             "external broker ready",
         );
 
-        let done_path = dir.join("ext_survives.done");
+        let done_path = dir.join("ext_client.done");
         let crashed_path = dir.join("ext_crashed");
         let dir_child = dir.clone();
         let done_child = done_path.clone();
@@ -1117,6 +1147,7 @@ mod unix_suite {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
+            let launcher_pid = std::process::id();
             let sp = StdShMemProvider::new().expect("child shmem");
             let llmp = LlmpEventManager::builder()
                 .shmem_provider(sp)
@@ -1124,6 +1155,7 @@ mod unix_suite {
                 .broker_port(port)
                 .spawn_broker(false)
                 .restarting()
+                .save_state(save_state)
                 .state_restorer_size(TEST_RESTORER_BYTES);
             let backend = CentralizedEventManager::builder()
                 .inner(llmp)
@@ -1137,17 +1169,24 @@ mod unix_suite {
                     let mut st = state.unwrap_or_else(make_initial_state);
                     if !crashed_path.exists() {
                         fs::write(&crashed_path, "1").expect("write ext_crashed");
+                        if save_state.oom_safe() {
+                            mgr.report_progress(&mut st)?;
+                            sigkill_self();
+                        }
                         mgr.on_restart(&mut st)?;
                         std::process::abort();
                     }
                     mgr.report_progress(&mut st)?;
                     fs::write(&done_child, format!("ok:{}", desc.id()))
-                        .expect("write ext_survives.done");
+                        .expect("write ext_client.done");
                     mgr.send_exiting()?;
                     Ok(())
                 });
-            fs::write(dir_child.join("ext_launch.res"), format!("{res:?}"))
-                .expect("write ext_launch.res");
+            // `launch` also returns in the forked clients.
+            if std::process::id() == launcher_pid {
+                fs::write(dir_child.join("ext_launch.res"), format!("{res:?}"))
+                    .expect("write ext_launch.res");
+            }
             // SAFETY: Exit forked launcher child immediately.
             unsafe { libc::_exit(0) };
         }
@@ -1165,34 +1204,12 @@ mod unix_suite {
             );
         }
 
-        // Give the broker a moment to observe client exit, then verify it is still alive.
-        // Note: on macOS, `StdShMemProvider` uses `ServedShMemProvider`, so a fresh provider
-        // in the parent cannot attach to shmem descriptions served by the forked broker child.
-        thread::sleep(Duration::from_millis(150));
+        // The restart must not end the centralized broker, but the launcher has to return on its
+        // own once the client finished, even though the broadcast broker keeps running.
         let mut status: libc::c_int = 0;
-        assert!(
-            !waitpid_child(pid, &mut status, libc::WNOHANG),
-            "centralized broker process with spawn_broker(false) exited unexpectedly; status={status}, res={}",
-            read_launch_res(&dir)
-        );
-        let probe = std::net::TcpStream::connect(("127.0.0.1", cport));
-        assert!(
-            probe.is_ok(),
-            "centralized broker with spawn_broker(false) stopped listening on cport: {probe:?}"
-        );
-        drop(probe);
-        thread::sleep(Duration::from_millis(50));
-        assert!(
-            !waitpid_child(pid, &mut status, libc::WNOHANG),
-            "centralized broker process exited after TCP probe; status={status}, res={}",
-            read_launch_res(&dir)
-        );
-
-        // Shut down the centralized launcher and external broker cleanly.
-        signal_child(pid, libc::SIGTERM);
-        let term_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut reaped = waitpid_child(pid, &mut status, libc::WNOHANG);
-        while !reaped && std::time::Instant::now() < term_deadline {
+        while !reaped && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
             reaped = waitpid_child(pid, &mut status, libc::WNOHANG);
         }
@@ -1200,6 +1217,120 @@ mod unix_suite {
             kill_and_reap(pid);
         }
         stop_child(&mut ext_broker);
+        assert!(
+            reaped,
+            "launcher with spawn_broker(false) did not return after its client finished"
+        );
+        assert_eq!(read_launch_res(&dir), "Ok(())");
+    }
+
+    /// Launches a client that gets killed and cannot be restored.
+    fn scenario_sigkill<B>(backend: B)
+    where
+        B: LaunchableEventManager<BytesInput, TestState>,
+        B::Manager: ProgressReporter<TestState>,
+    {
+        let dir = read_env_path();
+        Launcher::builder()
+            .cores(&Cores::from(vec![first_core().0]))
+            .build()
+            .launch(backend, |state, mut mgr, _desc| {
+                mgr.report_progress(&mut state.unwrap_or_else(make_initial_state))?;
+                fs::write(dir.join("killed"), "1")?;
+                sigkill_self();
+            })
+            .expect("launcher with a killed client");
+    }
+
+    fn sigkill_llmp_builder() -> RestartingMgr<TestLlmpBuilder, StdShMemProvider> {
+        LlmpEventManager::builder()
+            .shmem_provider(StdShMemProvider::new().expect("shmem provider"))
+            .configuration(EventConfig::AlwaysUnique)
+            .monitor(NopMonitor::new())
+            .broker_port(read_env_port(PORT_ENV))
+            .restarting()
+            .state_restorer_size(TEST_RESTORER_BYTES)
+    }
+
+    fn scenario_centralized_sigkill() {
+        let backend = CentralizedEventManager::builder()
+            .inner(sigkill_llmp_builder())
+            .centralized_broker_port(read_env_port(PORT2_ENV));
+        #[cfg(feature = "multi_machine")]
+        let backend = backend.multi_machine_node_descriptor(
+            NodeDescriptor::builder()
+                .parent_addr(None)
+                .node_listening_port(Some(free_port()))
+                .build(),
+        );
+        scenario_sigkill(backend);
+    }
+
+    type TestLlmpBuilder = LlmpEventManagerBuilder<(), NopMonitor, StdShMemProvider>;
+
+    /// Runs centralized clients without a [`RestartingMgr`].
+    struct CustomInner(TestLlmpBuilder);
+
+    impl LaunchableEventManager<BytesInput, TestState> for CustomInner {
+        type Manager = <TestLlmpBuilder as LaunchableEventManager<BytesInput, TestState>>::Manager;
+
+        fn spawns_broker(&self) -> bool {
+            true
+        }
+
+        fn pre_fork(&mut self) -> Result<(), Error> {
+            LaunchableEventManager::<BytesInput, TestState>::pre_fork(&mut self.0)
+        }
+
+        fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
+            LaunchableEventManager::<BytesInput, TestState>::post_fork(&mut self.0, is_child)
+        }
+
+        fn build_client(
+            self,
+            _client: &ClientDescription,
+            _spawn_mode: SpawnMode,
+        ) -> Result<(Option<TestState>, Self::Manager), Error> {
+            Ok((None, self.0.build_on_port()?))
+        }
+    }
+
+    impl CentralizedInnerBackend<BytesInput, TestState> for CustomInner {
+        type Hooks = ();
+        type Monitor = NopMonitor;
+        type ShMemProvider = StdShMemProvider;
+
+        fn into_llmp(self) -> TestLlmpBuilder {
+            self.0
+        }
+
+        fn client_shmem_provider(manager: &Self::Manager) -> StdShMemProvider {
+            manager.llmp.shmem_provider().clone()
+        }
+    }
+
+    fn scenario_centralized_custom_inner() {
+        let dir = read_env_path();
+        let llmp = LlmpEventManager::builder()
+            .shmem_provider(StdShMemProvider::new().expect("shmem provider"))
+            .configuration(EventConfig::AlwaysUnique)
+            .monitor(NopMonitor::new())
+            .broker_port(read_env_port(PORT_ENV));
+        let backend = CentralizedEventManager::builder()
+            .inner(CustomInner(llmp))
+            .centralized_broker_port(read_env_port(PORT2_ENV));
+        let (cores, overcommit) = two_cores_or_overcommit();
+        Launcher::builder()
+            .cores(&cores)
+            .overcommit(overcommit)
+            .build()
+            .launch(backend, |_state, mut mgr, _desc| {
+                mgr.report_progress(&mut make_initial_state())?;
+                let role = if mgr.is_main() { "main" } else { "sec" };
+                fs::write(dir.join(format!("{role}.done")), "1")?;
+                mgr.send_exiting()
+            })
+            .expect("centralized launch with custom inner backend");
     }
 
     fn scenario_centralized_oom_shutting_down() {
@@ -1482,11 +1613,17 @@ mod unix_suite {
                 "llmp_external_broker" => scenario_llmp_external_broker(),
                 "llmp_standalone_broker" | "llmp_standalone_client" => scenario_llmp_standalone(),
                 "centralized_multicore_crash" => scenario_centralized_multicore_crash(),
-                "centralized_external_broker_survives" => {
-                    scenario_centralized_external_broker_survives();
+                "centralized_external_broker" => {
+                    scenario_centralized_external_broker(ShouldSaveState::OnRestart);
                 }
+                "centralized_external_broker_sigkill" => {
+                    scenario_centralized_external_broker(ShouldSaveState::OOMSafeOnRestart);
+                }
+                "centralized_sigkill" => scenario_centralized_sigkill(),
+                "centralized_custom_inner" => scenario_centralized_custom_inner(),
                 "centralized_oom_shutting_down" => scenario_centralized_oom_shutting_down(),
                 "llmp_oom_rx_cursor_sigkill" => scenario_llmp_oom_rx_cursor_sigkill(),
+                "llmp_sigkill" => scenario_sigkill(sigkill_llmp_builder()),
                 "forkserver_target" => scenario_forkserver_target(),
                 "forkserver_multicore" => scenario_forkserver_multicore(),
                 #[cfg(feature = "tcp_manager")]
@@ -1495,6 +1632,16 @@ mod unix_suite {
                 "tcp_client" => scenario_tcp_standalone("client"),
                 #[cfg(feature = "tcp_manager")]
                 "tcp_launcher_multicore_crash" => scenario_tcp_launcher_multicore_crash(),
+                #[cfg(feature = "tcp_manager")]
+                "tcp_sigkill" => scenario_sigkill(
+                    libafl::events::tcp::TcpEventManager::builder()
+                        .configuration(EventConfig::AlwaysUnique)
+                        .monitor(NopMonitor::new())
+                        .broker_port(read_env_port(PORT_ENV))
+                        .restarting()
+                        .expect("shmem provider")
+                        .state_restorer_size(TEST_RESTORER_BYTES),
+                ),
                 other => panic!("unknown scenario: {other}"),
             }
             return;
@@ -1538,16 +1685,20 @@ mod unix_suite {
                 2,
                 &["main.done", "sec.done", "monitor.log"],
             ),
+            ScenarioCase::new("centralized_external_broker", 2, &["ext_client.done"]),
             ScenarioCase::new(
-                "centralized_external_broker_survives",
+                "centralized_external_broker_sigkill",
                 2,
-                &["ext_survives.done"],
+                &["ext_client.done"],
             ),
+            ScenarioCase::new("centralized_sigkill", 2, &["killed"]),
+            ScenarioCase::new("centralized_custom_inner", 2, &["main.done", "sec.done"]),
             ScenarioCase::new(
                 "centralized_oom_shutting_down",
                 2,
                 &["oom_shutting_down.done"],
             ),
+            ScenarioCase::new("llmp_sigkill", 1, &["killed"]),
             ScenarioCase::new(
                 "forkserver_multicore",
                 1,
@@ -1559,11 +1710,19 @@ mod unix_suite {
                 1,
                 &["tcp_1.done", "tcp_2.done", "monitor.log"],
             ),
+            #[cfg(feature = "tcp_manager")]
+            ScenarioCase::new("tcp_sigkill", 1, &["killed"]),
         ];
         for case in cases {
             let d = TempDirGuard::new(case.name);
-            let p1 = (case.ports >= 1).then(free_port);
-            let p2 = (case.ports >= 2).then(free_port);
+            let (p1, p2) = match case.ports {
+                0 => (None, None),
+                1 => (Some(free_port()), None),
+                _ => {
+                    let (a, b) = free_port_pair();
+                    (Some(a), Some(b))
+                }
+            };
             run_and_wait(case.name, d.path(), p1, p2);
             for file in case.expected {
                 assert_non_empty(&d.path().join(file));
