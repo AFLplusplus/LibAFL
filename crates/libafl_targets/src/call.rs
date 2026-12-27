@@ -1,15 +1,49 @@
+#[cfg(all(unix, not(miri)))]
+use core::mem::ManuallyDrop;
 use core::{cell::Cell, marker::PhantomData};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use hashbrown::HashMap;
 use libafl::executors::hooks::ExecutorHook;
 
 /// The list of functions that this execution has observed, synchronized across threads.
-pub static FUNCTION_LIST: LazyLock<Mutex<HashMap<usize, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+///
+/// On Unix, do not fork while holding the lock.
+pub static FUNCTION_LIST: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: The callbacks only take and release the lock.
+    let res =
+        unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
+    #[cfg(all(unix, not(miri)))]
+    assert_eq!(res, 0, "Failed to register the fork callbacks");
+    Mutex::new(HashMap::new())
+});
 
 std::thread_local! {
     static IN_CALL_HOOK: Cell<bool> = const { Cell::new(false) };
+    /// `ManuallyDrop`, so that this stays usable while the thread exits.
+    #[cfg(all(unix, not(miri)))]
+    static FORK_GUARD: Cell<Option<ManuallyDrop<FunctionListGuard>>> = const { Cell::new(None) };
+}
+
+type FunctionListGuard = MutexGuard<'static, HashMap<usize, usize>>;
+
+fn lock_function_list() -> FunctionListGuard {
+    FUNCTION_LIST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Holds the lock during a fork, or the child could inherit it from a thread that it does not have.
+#[cfg(all(unix, not(miri)))]
+extern "C" fn before_fork() {
+    // Within the hook, this thread holds the lock already.
+    if !IN_CALL_HOOK.get() {
+        FORK_GUARD.set(Some(ManuallyDrop::new(lock_function_list())));
+    }
+}
+
+#[cfg(all(unix, not(miri)))]
+extern "C" fn after_fork() {
+    drop(FORK_GUARD.take().map(ManuallyDrop::into_inner));
 }
 
 struct CallHookGuard;
@@ -32,9 +66,7 @@ pub unsafe extern "C" fn __libafl_target_call_hook(id: usize) {
         return;
     }
     let _guard = CallHookGuard;
-    let mut list = FUNCTION_LIST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut list = lock_function_list();
     let count = list.entry(id).or_insert(0);
     *count = count.saturating_add(1);
 }
@@ -56,13 +88,13 @@ impl<I, S> CallHook<I, S> {
 }
 
 impl<I, S> ExecutorHook<I, S> for CallHook<I, S> {
-    fn init(&mut self, _state: &mut S) {}
+    fn init(&mut self, _state: &mut S) {
+        // Registers the fork callbacks before the target starts any threads.
+        LazyLock::force(&FUNCTION_LIST);
+    }
 
     fn pre_exec(&mut self, _state: &mut S, _input: &I) {
-        FUNCTION_LIST
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        lock_function_list().clear();
     }
 
     fn post_exec(&mut self, _state: &mut S, _input: &I) {}
@@ -70,6 +102,8 @@ impl<I, S> ExecutorHook<I, S> for CallHook<I, S> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, not(miri)))]
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use libafl::executors::hooks::ExecutorHook;
@@ -78,6 +112,9 @@ mod tests {
 
     #[test]
     fn test_call_hook_concurrent_access() {
+        /// Only this test uses this id. Other tests may add their own ones at any time.
+        const ID: usize = 0xDEAD_BEEF;
+
         let mut hook = CallHook::<(), ()>::new();
         hook.pre_exec(&mut (), &());
 
@@ -100,10 +137,45 @@ mod tests {
         });
 
         unsafe {
-            __libafl_target_call_hook(0xDEAD_BEEF);
+            __libafl_target_call_hook(ID);
         }
-        assert!(!FUNCTION_LIST.lock().unwrap().is_empty());
+        assert!(FUNCTION_LIST.lock().unwrap().contains_key(&ID));
         hook.pre_exec(&mut (), &());
-        assert!(FUNCTION_LIST.lock().unwrap().is_empty());
+        assert!(!FUNCTION_LIST.lock().unwrap().contains_key(&ID));
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn test_call_hook_works_in_forked_child() {
+        const FORKS: usize = 64;
+        const TIMEOUT_SECS: libc::c_uint = 5;
+
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    unsafe { __libafl_target_call_hook(0) };
+                }
+            });
+            let mut status = 0;
+            for _ in 0..FORKS {
+                // SAFETY: The child only calls the hook, and exits.
+                unsafe {
+                    let pid = libc::fork();
+                    assert!(pid >= 0);
+                    if pid == 0 {
+                        libc::alarm(TIMEOUT_SECS);
+                        __libafl_target_call_hook(1);
+                        libc::_exit(0);
+                    }
+                    assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+                }
+                if status != 0 {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(status, 0);
+        });
     }
 }
