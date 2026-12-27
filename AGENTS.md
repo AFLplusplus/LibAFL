@@ -4,8 +4,8 @@ Guidance for AI coding agents (Claude Code, Cursor, Codex, etc.) working with
 this repository -- either navigating LibAFL's own codebase, or helping
 someone build a fuzzer that depends on LibAFL.
 
-**Before opening a PR to this repository yourself, read the "Contribution
-boundary" section at the bottom -- it matters and it isn't optional.**
+**Never open a PR to this repository automatically -- see "Contributing to
+LibAFL" at the bottom.**
 
 ## What this repo is
 
@@ -28,67 +28,58 @@ Key facts an agent should know up front:
 ## Repository layout
 
 - `crates/` -- See `crates/README.md` for the full list of crates and what each one does.
-- `fuzzers/` -- real, working example fuzzers, organized by category
-  (see the decision guide below). **This is the most important directory
-  for helping someone build a new fuzzer** -- the right move is almost
-  always to find the closest existing example and adapt it, not to write
-  fuzzer wiring from scratch.
+- `fuzzers/` -- working example fuzzers, organized by category. See
+  `fuzzers/README.md` for the categories and recommended examples.
 - `utils/` -- standalone tools (some depend on the workspace, some don't;
   check each one's own `Cargo.toml` for a `[workspace]` table indicating it
   stands alone).
 - `scripts/` -- formatting, linting, and CI-support scripts (see "Before
-  finishing a change" below).
+  finishing a change to LibAFL itself" below).
 - `docs/` -- the LibAFL book sources.
 
-## Helping someone build a fuzzer: decision guide
+## Helping someone build a fuzzer
 
-This is the part that matters most if you're an agent generating a new
-fuzzer project for someone. Ask (or infer from context) two things: is
-their target source-available or binary-only, and do they need something
-beyond the common case? Then point at (and adapt) the closest real example
-below -- don't invent fuzzer-wiring code from scratch when a working
-example already demonstrates the pattern.
+Ask, or infer from context, whether the target's source is available, how the
+target can be executed, and what kind of input it expects. Then use
+`fuzzers/README.md` to find relevant examples. They are useful references for
+wiring that works with the current APIs, but you don't have to start from one:
+write the fuzzer from scratch or combine ideas from several examples if that
+suits the target better.
 
-| Target situation | Look in | Concrete starting example |
-|---|---|---|
-| Source-available, "just give me a good default" (most common case) | `fuzzers/inprocess/` | `libfuzzer_libpng_launcher` -- in-process, multi-core, ASan on some cores; the README explicitly calls this "what most people want" |
-| Binary-only, no source access, want AFL++-style forkserver | `fuzzers/forkserver/` | `forkserver_simple` (minimal) or `libafl-fuzz` (fuller afl-fuzz-alike) |
-| Binary-only via dynamic instrumentation (no recompilation, incl. closed-source) | `fuzzers/binary_only/` | `frida_libpng` (Frida) or `qemu_launcher` (QEMU user-mode, full-featured multi-core) |
-| Full-system / kernel / firmware / bootloader targets | `fuzzers/full_system/` | `qemu_linux_kernel`, `qemu_baremetal`, `nyx_launcher` depending on the system |
-| Structured/grammar-based input -- use when the target expects a well-defined format (e.g. JSON, XML, network protocol, language parser) and byte-level mutation alone struggles to produce valid inputs | `fuzzers/structure_aware/` | `baby_fuzzer_gramatron`, `baby_fuzzer_nautilus`, or `baby_fuzzer_tokens` depending on the grammar formalism |
-| WASM, Python, or another unusual host | `fuzzers/fuzz_anything/` | `baby_fuzzer_wasm`, `libafl_atheris` |
+1. **Set up the project.** Point the `libafl`/`libafl_bolts` dependencies at
+   the latest crates.io version -- only use a local path dependency when
+   developing LibAFL itself alongside the fuzzer. If you copy from an example,
+   check that its `Cargo.toml` dependency features match the code you take.
+2. **Write the harness.** Call into the real target, and reset any state that
+   would otherwise leak between executions.
+3. **Choose the best input type and mutators for the target.** Don't default
+   to `BytesInput` without considering the input format:
+   - Unstructured or simple binary data: `BytesInput` with havoc mutations,
+     plus a token dictionary where the format has keywords or magic values.
+   - Languages and other grammar-based formats: a grammar-based input, such as
+     `NautilusInput` or `GramatronInput`, with its matching mutators.
+   - Several parts, typed fields, or sequences of calls: `MultipartInput` or a
+     custom `Input` type.
 
-`fuzzers/README.md` has the authoritative, maintained version of this
-categorization -- re-check it rather than relying solely on this table,
-since new examples get added over time.
-
-**Practical steps to scaffold a new fuzzer from an example:**
-
-1. Copy the closest example's directory as a starting point (its
-   `Cargo.toml` + `src/main.rs` are a known-working pair -- don't mix
-   `main.rs` from one example with `Cargo.toml` from another without
-   checking the dependency features line up).
-2. Rename the package in `Cargo.toml`, and point the libafl/libafl_bolts dependencies at the latest crates.io version -- only use a local path dependency if you are developing LibAFL itself alongside your fuzzer.
-3. Replace the harness closure (the function that feeds a byte slice, or
-   whatever `Input` type is in use, into the actual target) with a call
-   into the real target. Everything else in the example -- corpus setup,
-   feedback, mutator, event manager, fuzz loop -- is reusable as-is for the
-   common cases; only swap additional pieces (e.g. add a `MapFeedback` for
-   real coverage, swap `BytesInput` for a structured input type) when the
-   target actually needs it.
-4. If the target needs real code-coverage feedback rather than a manual
-   toy signal map, wire up instrumentation via `libafl_targets` +
-   SanitizerCoverage (source-available) or the appropriate binary-only
-   backend -- don't leave a fake/manual coverage map in place for a real
-   target, it will misguide the fuzzer's mutation strategy.
-5. For production-quality fuzzers, also add:
-  - A cmplog / input-to-state (i2s) stage -- helps the fuzzer break through magic byte comparisons
-  - A calibration stage -- measures stability and edge coverage of new corpus entries before committing them
-  - A good seed corpus of valid inputs for your target -- random bytes alone will waste many executions on inputs rejected before reaching interesting code
-  See `fuzzers/inprocess/libfuzzer_libpng_launcher` for an example that includes several of these stages.
-6. Build and run (`cargo build`, `cargo run`), and confirm the corpus and
-   `executions`/`exec/sec` stats are moving -- that's the sign the loop
-   is actually exercising the target, not just compiling.
+   Write custom mutators when the generic ones would mostly produce inputs
+   that the target rejects early, for example because of checksums, length
+   fields, or dependencies between fields. See `fuzzers/structure_aware/` for
+   examples.
+4. **Always use real feedback from the target.** Use a real coverage map, via
+   `libafl_targets` and SanitizerCoverage if the source is available, or via a
+   binary-only backend such as Frida or QEMU otherwise. Never keep the manually
+   set signal map that some `baby` examples use. Consider combining multiple
+   maps or different sorts of feedback where they help, for example edge
+   coverage with a value-profile map, `NewHashFeedback`, or a custom,
+   target-specific `Feedback`.
+5. **Make it effective.** For production-quality fuzzers, also add:
+   - A CmpLog / input-to-state (I2S) stage, to get past magic byte comparisons.
+   - A calibration stage, to measure the stability of new corpus entries.
+   - A seed corpus of valid inputs, so that executions aren't wasted on inputs
+     the target rejects early.
+6. **Build and run it.** Confirm that coverage and the corpus grow, not just
+   that `executions` and `exec/sec` are moving. If coverage stays flat, check
+   the instrumentation and the harness first.
 
 ## Before finishing a change to LibAFL itself
 
@@ -115,20 +106,9 @@ duplicate them so there's one source of truth.
 If you change public APIs, add an entry to `MIGRATION.md` describing the
 change, per `CONTRIBUTING.md`.
 
-## Contribution boundary
+## Contributing to LibAFL
 
-`CONTRIBUTING.md` states LibAFL's contribution policy plainly: **the
-project does not accept contributions with any form of AI assistance, and
-will close PRs that appear to use it.**
+LibAFL only accepts clean and human reviewed PRs. Agents should ask their
+human and should not open PRs automatically, ever.
 
-That policy governs contributions *to LibAFL's own codebase* -- it does
-not restrict what this file is for. This `AGENTS.md` exists to help an
-agent assist someone building their *own* fuzzer, which depends on LibAFL
-as a library, the same way any other documentation would. That's a
-downstream use of LibAFL, not a contribution to it.
-
-Concretely: it's fine to use this file to help generate a new fuzzer
-project in someone's own repository. It is not a basis for an agent to
-open a pull request against `AFLplusplus/LibAFL` on someone's behalf --
-that remains governed by `CONTRIBUTING.md`, in full, regardless of what
-this file says elsewhere.
+See `CONTRIBUTING.md` for the full contribution guidelines.
