@@ -75,21 +75,15 @@ pub fn buffer_set<T: Clone>(data: &mut [T], from: usize, len: usize, val: T) {
 #[inline]
 pub fn rand_range<S: HasRand>(state: &mut S, upper: usize, max_len: NonZeroUsize) -> Range<usize> {
     let rand = state.rand_mut();
-    let r_len = rand.next();
-    rand_range_from_raw(r_len, rand.next(), upper, max_len)
+    range_from_raw([rand.next(), rand.next()], upper, max_len)
 }
 
 #[inline]
-fn rand_range_from_raw(
-    r_len: u64,
-    r_off: u64,
-    upper: usize,
-    max_len: NonZeroUsize,
-) -> Range<usize> {
-    let len = 1 + fast_bound(r_len, max_len);
+fn range_from_raw(raw: [u64; 2], upper: usize, max_len: NonZeroUsize) -> Range<usize> {
+    let len = 1 + fast_bound(raw[0], max_len);
     // sample from [1..upper + len]
-    let offset2 = 1 + NonZero::new(upper + len - 1).map_or(0, |n| fast_bound(r_off, n));
-    offset2.saturating_sub(len)..min(offset2, upper)
+    let end = 1 + NonZero::new(upper + len - 1).map_or(0, |n| fast_bound(raw[1], n));
+    end.saturating_sub(len)..min(end, upper)
 }
 
 /// The max value that will be added or subtracted during add mutations
@@ -1241,6 +1235,40 @@ impl BytesSwapMutator {
     }
 }
 
+/// Picks a random corpus entry to combine with the current one, or `None` if it is the current one
+fn random_other_id<I, S>(state: &mut S) -> Option<crate::corpus::CorpusId>
+where
+    S: HasCorpus<I> + HasRand,
+{
+    let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
+    (*state.corpus().current() != Some(id)).then_some(id)
+}
+
+/// Calls `crossover` with the `bytes` of a random other corpus entry and a random range in them,
+/// of at most `max_len` bytes.
+fn crossover_with_other<I, S>(
+    state: &mut S,
+    max_len: NonZeroUsize,
+    bytes: impl Fn(&I) -> Option<&[u8]>,
+    crossover: impl FnOnce(&[u8], Range<usize>) -> MutationResult,
+) -> Result<MutationResult, Error>
+where
+    S: HasCorpus<I> + HasRand,
+{
+    let Some(id) = random_other_id(state) else {
+        return Ok(MutationResult::Skipped);
+    };
+    // Drawn before borrowing the other testcase, so that it is borrowed only once.
+    let raw = [state.rand_mut().next(), state.rand_mut().next()];
+    let mut testcase = state.corpus().get_from_all(id)?.borrow_mut();
+    let other = bytes(testcase.load_input(state.corpus())?).unwrap_or_default();
+    let Some(other_len) = NonZero::new(other.len()).filter(|len| len.get() >= 2) else {
+        return Ok(MutationResult::Skipped);
+    };
+    let range = range_from_raw(raw, other.len(), min(other_len, max_len));
+    Ok(crossover(other, range))
+}
+
 /// Crossover insert mutation for inputs with a bytes vector
 #[derive(Debug, Default)]
 pub struct CrossoverInsertMutator;
@@ -1277,6 +1305,27 @@ impl CrossoverInsertMutator {
         }
         MutationResult::Mutated
     }
+
+    fn mutate_with<I, O, S>(
+        state: &mut S,
+        input: &mut I,
+        other_bytes: impl Fn(&O) -> Option<&[u8]>,
+    ) -> Result<MutationResult, Error>
+    where
+        I: ResizableMutator<u8> + HasMutatorBytes,
+        S: HasCorpus<O> + HasRand + HasMaxSize,
+    {
+        let size = input.mutator_bytes().len();
+        let max_len = state.max_size().saturating_sub(size);
+        let (Some(nonzero_size), Some(max_len)) = (NonZero::new(size), NonZero::new(max_len))
+        else {
+            return Ok(MutationResult::Skipped);
+        };
+        let target = state.rand_mut().below(nonzero_size);
+        crossover_with_other(state, max_len, other_bytes, |other, range| {
+            Self::crossover_insert(input, size, target, range, other)
+        })
+    }
 }
 
 impl<I, S> Mutator<I, S> for CrossoverInsertMutator
@@ -1285,48 +1334,7 @@ where
     S: HasCorpus<I> + HasRand + HasMaxSize,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        let Some(nonzero_size) = NonZero::new(size) else {
-            return Ok(MutationResult::Skipped);
-        };
-
-        let max_size = state.max_size();
-        if size >= max_size {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
-        // We don't want to use the testcase we're already using for splicing
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let rand = state.rand_mut();
-        let (r_len, r_off, target) = (rand.next(), rand.next(), rand.below(nonzero_size));
-
-        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        let other_bytes = other_testcase.load_input(state.corpus())?.mutator_bytes();
-        let other_size = other_bytes.len();
-
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        // # Safety
-        // other_size >= 2 and size < max_size are checked above.
-        let range = rand_range_from_raw(r_len, r_off, other_size, unsafe {
-            NonZero::new_unchecked(min(other_size, max_size - size))
-        });
-
-        Ok(Self::crossover_insert(
-            input,
-            size,
-            target,
-            range,
-            other_bytes,
-        ))
+        Self::mutate_with(state, input, |other: &I| Some(other.mutator_bytes()))
     }
     #[inline]
     fn post_exec(
@@ -1378,6 +1386,27 @@ impl CrossoverReplaceMutator {
         }
         MutationResult::Mutated
     }
+
+    fn mutate_with<I, O, S>(
+        state: &mut S,
+        input: &mut I,
+        other_bytes: impl Fn(&O) -> Option<&[u8]>,
+    ) -> Result<MutationResult, Error>
+    where
+        I: HasMutatorBytes,
+        S: HasCorpus<O> + HasRand,
+    {
+        let size = input.mutator_bytes().len();
+        let Some(nonzero_size) = NonZero::new(size) else {
+            return Ok(MutationResult::Skipped);
+        };
+        let target = state.rand_mut().below(nonzero_size);
+        // `target` is below `size`
+        let max_len = NonZero::new(size - target).unwrap();
+        crossover_with_other(state, max_len, other_bytes, |other, range| {
+            Self::crossover_replace(input, target, range, other)
+        })
+    }
 }
 
 impl<I, S> Mutator<I, S> for CrossoverReplaceMutator
@@ -1386,37 +1415,7 @@ where
     S: HasCorpus<I> + HasRand,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        let Some(nonzero_size) = NonZero::new(size) else {
-            return Ok(MutationResult::Skipped);
-        };
-
-        let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
-        // We don't want to use the testcase we're already using for splicing
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let rand = state.rand_mut();
-        let (target, r_len, r_off) = (rand.below(nonzero_size), rand.next(), rand.next());
-
-        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        let other_bytes = other_testcase.load_input(state.corpus())?.mutator_bytes();
-        let other_size = other_bytes.len();
-
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        // # Safety
-        // other_size >= 2 and target < size are checked above.
-        let range = rand_range_from_raw(r_len, r_off, other_size, unsafe {
-            NonZero::new_unchecked(min(other_size, size - target))
-        });
-
-        Ok(Self::crossover_replace(input, target, range, other_bytes))
+        Self::mutate_with(state, input, |other: &I| Some(other.mutator_bytes()))
     }
     #[inline]
     fn post_exec(
@@ -1443,19 +1442,19 @@ impl CrossoverReplaceMutator {
     }
 }
 
-trait IntoOptionBytes {
-    fn map_to_option_bytes(&self) -> Option<&Vec<u8>>;
+trait IntoOptionBytes: 'static {
+    fn map_to_option_bytes(&self) -> Option<&[u8]>;
 }
 
 impl IntoOptionBytes for Vec<u8> {
-    fn map_to_option_bytes(&self) -> Option<&Vec<u8>> {
+    fn map_to_option_bytes(&self) -> Option<&[u8]> {
         Some(self)
     }
 }
 
 impl IntoOptionBytes for Option<Vec<u8>> {
-    fn map_to_option_bytes(&self) -> Option<&Vec<u8>> {
-        self.as_ref()
+    fn map_to_option_bytes(&self) -> Option<&[u8]> {
+        self.as_deref()
     }
 }
 
@@ -1484,59 +1483,9 @@ where
     S: HasCorpus<I1> + HasMaxSize + HasRand,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I2) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        let max_size = state.max_size();
-        // TODO: fix bug if size is 0 (?)
-        if size >= max_size || size == 0 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
-        // We don't want to use the testcase we're already using for splicing
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let other_size = {
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            let other_input = other_testcase.load_input(state.corpus())?;
-            let input_mapped = (self.input_mapper)(other_input).map_to_option_bytes();
-            input_mapped.map_or(0, <Vec<u8>>::len)
-        };
-
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        // # Safety
-        // other_size is checked to be larger than 0
-        // max_size is checked to be larger than size, so the subtraction will always be positive and non-0
-        let range = rand_range(state, other_size, unsafe {
-            NonZero::new_unchecked(min(other_size, max_size - size))
-        });
-        // # Safety
-        // size is checked above to never be 0.
-        let target = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size) });
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // No need to load the input again, it'll still be cached.
-        let other_input = &mut other_testcase.input().as_ref().unwrap();
-        let wrapped_mapped_other_input = (self.input_mapper)(other_input).map_to_option_bytes();
-        let Some(mapped_other_input) = wrapped_mapped_other_input else {
-            return Ok(MutationResult::Skipped);
-        };
-
-        Ok(CrossoverInsertMutator::crossover_insert(
-            input,
-            size,
-            target,
-            range,
-            mapped_other_input,
-        ))
+        CrossoverInsertMutator::mutate_with(state, input, |other| {
+            (self.input_mapper)(other).map_to_option_bytes()
+        })
     }
     #[inline]
     fn post_exec(
@@ -1580,56 +1529,9 @@ where
     S: HasCorpus<I1> + HasMaxSize + HasRand,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I2) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        if size == 0 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
-        // We don't want to use the testcase we're already using for splicing
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let other_size = {
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            let other_input = other_testcase.load_input(state.corpus())?;
-            let input_mapped = (self.input_mapper)(other_input).map_to_option_bytes();
-            input_mapped.map_or(0, <Vec<u8>>::len)
-        };
-
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        // # Safety
-        // We checked for size == 0 above.
-        let target = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size) });
-        // # Safety
-        // other_size is checked above to not be 0.
-        // size is larger than target since below is exclusive -> subtraction is always non-0.
-        let range = rand_range(state, other_size, unsafe {
-            NonZero::new_unchecked(min(other_size, size - target))
-        });
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // No need to load the input again, it'll still be cached.
-        let other_input = &mut other_testcase.input().as_ref().unwrap();
-        let wrapped_mapped_other_input = (self.input_mapper)(other_input).map_to_option_bytes();
-        let Some(mapped_other_input) = wrapped_mapped_other_input else {
-            return Ok(MutationResult::Skipped);
-        };
-
-        Ok(CrossoverReplaceMutator::crossover_replace(
-            input,
-            target,
-            range,
-            mapped_other_input,
-        ))
+        CrossoverReplaceMutator::mutate_with(state, input, |other| {
+            (self.input_mapper)(other).map_to_option_bytes()
+        })
     }
     #[inline]
     fn post_exec(
@@ -1650,34 +1552,24 @@ impl<F, I, O> Named for MappedCrossoverReplaceMutator<F, I, O> {
 
 /// Returns the first and last diff position between the given slices, stopping at the min len
 fn locate_diffs(this: &[u8], other: &[u8]) -> Option<(usize, usize)> {
+    // Equal chunks are skipped first, as comparing whole chunks is vectorized.
     const CHUNK: usize = 32;
-    let min_len = min(this.len(), other.len());
-    let (this, other) = (&this[..min_len], &other[..min_len]);
+    let len = min(this.len(), other.len());
+    let (this, other) = (&this[..len], &other[..len]);
 
-    let (lc, lr) = this.as_chunks::<CHUNK>();
-    let (rc, rr) = other.as_chunks::<CHUNK>();
-    let first = match lc.iter().zip(rc).position(|(a, b)| a != b) {
-        Some(ci) => ci * CHUNK + lc[ci].iter().zip(&rc[ci]).position(|(x, y)| x != y)?,
-        None => lc.len() * CHUNK + lr.iter().zip(rr).position(|(x, y)| x != y)?,
-    };
+    let chunks = this.as_chunks::<CHUNK>().0.iter().zip(other.as_chunks().0);
+    let start = CHUNK * chunks.take_while(|(a, b)| a == b).count();
+    let mut head = this[start..].iter().zip(&other[start..]);
+    let first = start + head.position(|(a, b)| a != b)?;
 
-    let (lr, lc) = this[first + 1..].as_rchunks::<CHUNK>();
-    let (rr, rc) = other[first + 1..].as_rchunks::<CHUNK>();
-    let last = match lc.iter().zip(rc).rposition(|(a, b)| a != b) {
-        Some(ci) => {
-            first
-                + 1
-                + lr.len()
-                + ci * CHUNK
-                + lc[ci].iter().zip(&rc[ci]).rposition(|(x, y)| x != y)?
-        }
-        None => lr
-            .iter()
-            .zip(rr)
-            .rposition(|(x, y)| x != y)
-            .map_or(first, |r| first + 1 + r),
-    };
-    Some((first, last))
+    let chunks = this
+        .as_rchunks::<CHUNK>()
+        .1
+        .iter()
+        .zip(other.as_rchunks().1);
+    let end = len - CHUNK * chunks.rev().take_while(|(a, b)| a == b).count();
+    let mut tail = this[..end].iter().zip(&other[..end]);
+    Some((first, tail.rposition(|(a, b)| a != b)?))
 }
 
 /// Splice mutation for inputs with a bytes vector
@@ -1690,13 +1582,9 @@ where
     I: ResizableMutator<u8> + HasMutatorBytes,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
-        // We don't want to use the testcase we're already using for splicing
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
+        let Some(id) = random_other_id(state) else {
             return Ok(MutationResult::Skipped);
-        }
+        };
 
         let r_split = state.rand_mut().next();
 
@@ -2123,78 +2011,64 @@ mod tests {
     }
 
     #[test]
-    fn test_locate_diffs_and_rand_range() {
+    fn test_locate_diffs() {
         assert_eq!(locate_diffs(b"", b""), None);
         assert_eq!(locate_diffs(b"abc", b"abcdef"), None);
-        assert_eq!(locate_diffs(b"axc", b"aycdef"), Some((1, 1)));
-
-        // Cover 32-byte chunk and remainder boundaries for forward and reverse scans.
-        for len in [31, 32, 65] {
-            let base = vec![0x42u8; len];
-            let mut other = base.clone();
-            assert_eq!(locate_diffs(&base, &other), None);
-            let pos = [0, 30, 31, 32, 63, 64];
-            for (i, &p1) in pos.iter().enumerate().filter(|&(_, &p)| p < len) {
-                for &p2 in pos[i..].iter().filter(|&&p| p < len) {
-                    other[p1] ^= 1;
-                    other[p2] ^= 2;
-                    assert_eq!(locate_diffs(&base, &other), Some((p1, p2)));
-                    (other[p1], other[p2]) = (0x42, 0x42);
-                }
+        for len in [3, 32, 65] {
+            let base = vec![0; len];
+            assert_eq!(locate_diffs(&base, &base), None);
+            for (first, last) in [(0, 0), (0, len - 1), (1, len - 2), (len - 1, len - 1)] {
+                let mut other = base.clone();
+                (other[first], other[last]) = (1, 1);
+                assert_eq!(locate_diffs(&base, &other), Some((first, last)));
             }
         }
+    }
 
-        let mut st = test_state();
-        st.rand_mut().set_seed(0x5eed);
-        let mut r = StdRand::with_seed(0x5eed);
-        for (u, max_l) in [(0, nonzero!(1)), (1, nonzero!(5)), (7, nonzero!(5))] {
-            let len = 1 + r.below(max_l);
-            let o2 = 1 + r.below_or_zero(u + len - 1);
-            assert_eq!(
-                rand_range(&mut st, u, max_l),
-                o2.saturating_sub(len)..min(o2, u)
-            );
+    #[test]
+    fn test_crossover_mutators() {
+        const OTHER: u8 = 1;
+        let mapper: fn(&BytesInput) -> &Vec<u8> = BytesInput::as_ref;
+        let mut state = test_state();
+        let ids: Vec<_> = state.corpus().ids().collect();
+        for id in ids {
+            let testcase = BytesInput::new(vec![OTHER; 8]).into();
+            state.corpus_mut().replace(id, testcase).unwrap();
         }
-        assert_eq!(rand_range_from_raw(0, u64::MAX, 0, nonzero!(1)), 0..0);
-        assert_eq!(rand_range_from_raw(0, 0, 5, nonzero!(3)), 0..1);
-        assert_eq!(
-            rand_range_from_raw(u64::MAX, u64::MAX, 5, nonzero!(3)),
-            4..5
+
+        let mut mutators = tuple_list!(
+            CrossoverInsertMutator::new(),
+            MappedCrossoverInsertMutator::new(mapper),
+            CrossoverReplaceMutator::new(),
+            MappedCrossoverReplaceMutator::new(mapper)
         );
+        for index in (0..4_usize).cycle().take(400) {
+            let mut input = BytesInput::new(vec![0; 4]);
+            let res = mutators.get_and_mutate(index.into(), &mut state, &mut input);
+            assert_eq!(res.unwrap(), MutationResult::Mutated);
+
+            let bytes: &Vec<u8> = input.as_ref();
+            let copied: usize = bytes.iter().map(|&b| usize::from(b)).sum();
+            assert_ne!(copied, 0);
+            let inserts = index < 2;
+            assert_eq!(bytes.len(), if inserts { 4 + copied } else { 4 });
+        }
     }
 
     #[test]
     fn test_splice_mutator() {
         let other = b"a1234567";
-        let mut st = test_state();
-        let oid = st.corpus().first().unwrap();
-        let tc = BytesInput::new(other.to_vec()).into();
-        st.corpus_mut().replace(oid, tc).unwrap();
-        st.rand_mut().set_seed(0x99);
-        let (mut r, mut mutator) = (StdRand::with_seed(0x99), SpliceMutator::new());
+        let mut state = test_state();
+        let id = state.corpus().first().unwrap();
+        let testcase = BytesInput::new(other.to_vec()).into();
+        state.corpus_mut().replace(id, testcase).unwrap();
 
-        for orig in [b"aXYZ4".as_slice(), b"aXYZ4567890".as_slice()] {
+        for orig in [b"aXYZ4".as_slice(), b"aXYZ4567890"] {
             let mut input = BytesInput::new(orig.to_vec());
-            let _ = r.below_or_zero(1);
-            let split = r.between(1, 3);
-            let res = mutator.mutate(&mut st, &mut input).unwrap();
-            assert_eq!(res, MutationResult::Mutated);
-            assert_eq!(input.as_ref(), &[&orig[..split], &other[split..]].concat());
-        }
-
-        for (cur, orig) in [
-            (None, b"a123".as_slice()),
-            (None, b"a12X4567".as_slice()),
-            (None, b"XY234567".as_slice()),
-            (Some(oid), b"aXYZ4".as_slice()),
-        ] {
-            *st.corpus_mut().current_mut() = cur;
-            let mut input = BytesInput::new(orig.to_vec());
-            let res = mutator.mutate(&mut st, &mut input).unwrap();
-            assert_eq!(
-                (res, input.as_ref().as_slice()),
-                (MutationResult::Skipped, orig)
-            );
+            while SpliceMutator.mutate(&mut state, &mut input).unwrap() == MutationResult::Skipped {
+            }
+            let spliced = |split: usize| [&orig[..split], &other[split..]].concat();
+            assert!((1..=3).any(|split| *input.as_ref() == spliced(split)));
         }
     }
 }

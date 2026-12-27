@@ -214,7 +214,6 @@ where
     Head: Mutator<I, S>,
     Tail: MutatorsTuple<I, S>,
 {
-    #[inline]
     fn mutate_all(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let r = self.0.mutate(state, input)?;
         if self.1.mutate_all(state, input)? == MutationResult::Mutated {
@@ -224,7 +223,6 @@ where
         }
     }
 
-    #[inline]
     fn post_exec_all(
         &mut self,
         state: &mut S,
@@ -234,7 +232,6 @@ where
         self.1.post_exec_all(state, new_corpus_id)
     }
 
-    #[inline]
     fn get_and_mutate(
         &mut self,
         index: MutationId,
@@ -248,7 +245,6 @@ where
         }
     }
 
-    #[inline]
     fn get_and_post_exec(
         &mut self,
         index: usize,
@@ -286,12 +282,10 @@ impl<Tail, I, S> MutatorsTuple<I, S> for (Tail,)
 where
     Tail: MutatorsTuple<I, S>,
 {
-    #[inline]
     fn mutate_all(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         self.0.mutate_all(state, input)
     }
 
-    #[inline]
     fn post_exec_all(
         &mut self,
         state: &mut S,
@@ -300,7 +294,6 @@ where
         self.0.post_exec_all(state, new_corpus_id)
     }
 
-    #[inline]
     fn get_and_mutate(
         &mut self,
         index: MutationId,
@@ -310,7 +303,6 @@ where
         self.0.get_and_mutate(index, state, input)
     }
 
-    #[inline]
     fn get_and_post_exec(
         &mut self,
         index: usize,
