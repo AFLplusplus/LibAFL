@@ -399,11 +399,14 @@ where
             .expect("waiting on child failed")
             .map(|status| self.configurator.exit_kind_from_status(&status))
             .unwrap_or_else(|| {
-                // if this fails, there is not much we can do. let's hope it failed because the process finished
-                // in the meantime.
-                drop(child.kill());
-                // finally, try to wait to properly clean up system resources.
-                drop(child.wait());
+                if let Err(err) = child.kill()
+                    && err.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    log::warn!("Failed to kill timed-out child process: {err}");
+                }
+                if let Err(err) = child.wait() {
+                    log::warn!("Failed to reap timed-out child process: {err}");
+                }
                 ExitKind::Timeout
             });
 

@@ -272,7 +272,14 @@ where
                     "Could not restore state from file {filename}"
                 )));
             }
-            drop(fs::remove_file(&tmpfile));
+            if let Err(err) = fs::remove_file(&tmpfile)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Failed to remove restored state file {}: {err}",
+                    tmpfile.display()
+                );
+            }
             state = &file_content;
         }
         let deserialized = postcard::from_bytes(state)?;

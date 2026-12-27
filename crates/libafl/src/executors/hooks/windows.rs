@@ -1,6 +1,5 @@
 /// In-Process crash handling for `Windows`
 pub mod windows_asan_handler {
-    use alloc::string::String;
     use core::sync::atomic::{Ordering, compiler_fence};
 
     use libafl_bolts::os::SIGNAL_RECURSION_EXIT;
@@ -71,10 +70,7 @@ pub mod windows_asan_handler {
                 #[cfg(feature = "std")]
                 {
                     log::error!("Type QUIT to restart the child");
-                    let mut line = String::new();
-                    while line.trim() != "QUIT" {
-                        let _ = std::io::stdin().read_line(&mut line);
-                    }
+                    crate::executors::hooks::wait_for_quit();
                 }
 
                 // TODO tell the parent to not restart
@@ -113,7 +109,7 @@ pub mod windows_asan_handler {
 pub mod windows_exception_handler {
     #[cfg(feature = "std")]
     use alloc::boxed::Box;
-    use alloc::{string::String, vec::Vec};
+    use alloc::vec::Vec;
     use core::{
         ffi::c_void,
         mem::transmute,
@@ -494,10 +490,7 @@ pub mod windows_exception_handler {
             #[cfg(feature = "std")]
             {
                 log::error!("Type QUIT to restart the child");
-                let mut line = String::new();
-                while line.trim() != "QUIT" {
-                    let _ = std::io::stdin().read_line(&mut line);
-                }
+                crate::executors::hooks::wait_for_quit();
             }
 
             // TODO tell the parent to not restart

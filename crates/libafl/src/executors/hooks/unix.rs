@@ -1,7 +1,7 @@
 /// The inprocess executor singal handling code for unix
 #[cfg(unix)]
 pub mod unix_signal_handler {
-    use alloc::{boxed::Box, string::String, vec::Vec};
+    use alloc::{boxed::Box, vec::Vec};
     use core::mem::transmute;
     use std::{io::Write, panic};
 
@@ -320,8 +320,8 @@ pub mod unix_signal_handler {
                             _info,
                             _context.as_deref(),
                         );
-                        if bsod.is_err() {
-                            log::error!("generate_minibsod failed");
+                        if let Err(err) = bsod {
+                            log::error!("generate_minibsod failed: {err}");
                         }
                         let _ = writer.flush();
                     }
@@ -360,8 +360,8 @@ pub mod unix_signal_handler {
                                 _info,
                                 _context.as_deref(),
                             );
-                            if bsod.is_err() {
-                                log::error!("generate_minibsod failed");
+                            if let Err(err) = bsod {
+                                log::error!("generate_minibsod failed: {err}");
                             }
                             let _ = writer.flush();
                         }
@@ -373,10 +373,7 @@ pub mod unix_signal_handler {
 
                 {
                     log::error!("Type QUIT to restart the child");
-                    let mut line = String::new();
-                    while line.trim() != "QUIT" {
-                        let _ = std::io::stdin().read_line(&mut line);
-                    }
+                    crate::executors::hooks::wait_for_quit();
                 }
 
                 // TODO tell the parent to not restart

@@ -600,22 +600,23 @@ where
     fn next_file(&mut self) -> Result<PathBuf, Error> {
         loop {
             if let Some(path) = self.remaining_initial_files.as_mut().and_then(Vec::pop) {
-                let filename = path.file_name().unwrap().to_string_lossy();
-                if filename.starts_with('.')
-                // || filename
-                //     .rsplit_once('-')
-                //     .is_some_and(|(_, s)| u64::from_str(s).is_ok())
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
                 {
                     continue;
                 }
 
-                let attributes = fs::metadata(&path);
-
-                if attributes.is_err() {
-                    continue;
-                }
-
-                let attr = attributes?;
+                let attr = match fs::symlink_metadata(&path) {
+                    Ok(attr) => attr,
+                    Err(err) => {
+                        log::warn!(
+                            "Skipping unreadable initial input path {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
 
                 if attr.is_file() && attr.len() > 0 {
                     return Ok(path);
@@ -624,16 +625,22 @@ where
                     path.read_dir()?
                         .try_for_each(|entry| entry.map(|e| files.push(e.path())))?;
                 } else if attr.is_symlink() {
-                    let path = fs::canonicalize(path)?;
+                    let target = match fs::canonicalize(&path) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            log::warn!("Skipping unreadable symlink {}: {err}", path.display());
+                            continue;
+                        }
+                    };
                     let dont_reenter = self.dont_reenter.get_or_insert_with(Default::default);
-                    if dont_reenter.iter().any(|p| path.starts_with(p)) {
+                    if dont_reenter.iter().any(|p| target.starts_with(p)) {
                         continue;
                     }
-                    if path.is_dir() {
-                        dont_reenter.push(path.clone());
+                    if target.is_dir() {
+                        dont_reenter.push(target.clone());
                     }
                     let files = self.remaining_initial_files.as_mut().unwrap();
-                    files.push(path);
+                    files.push(target);
                 }
             } else {
                 return Err(Error::iterator_end("No remaining files to load."));
@@ -1352,5 +1359,64 @@ mod test {
     #[test]
     fn test_std_state() {
         StdState::nop().expect("couldn't instantiate the test state");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_next_file_handles_symlink_cycle_and_broken_symlink() {
+        use alloc::vec::Vec;
+        use std::{fs, os::unix::fs::symlink};
+
+        use libafl_bolts::rands::StdRand;
+
+        use crate::{Error, corpus::InMemoryCorpus, inputs::BytesInput};
+
+        let root = std::env::temp_dir().join(format!(
+            "libafl_next_file_symlink_cycle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let seed = root.join("seed.bin");
+        fs::write(&seed, b"hello").unwrap();
+        symlink(&root, root.join("loop_to_root")).unwrap();
+        symlink(root.join("missing_target"), root.join("broken_link")).unwrap();
+
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::<BytesInput>::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        state
+            .canonicalize_input_dirs(core::slice::from_ref(&root))
+            .unwrap();
+
+        let mut loaded = Vec::new();
+        loop {
+            match state.next_file() {
+                Ok(path) => loaded.push(path),
+                Err(Error::IteratorEnd(_, _)) => break,
+                Err(err) => panic!("unexpected next_file error: {err}"),
+            }
+        }
+        assert_eq!(loaded, vec![seed.canonicalize().unwrap()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_testcase_drop_handles_path_without_file_name() {
+        use alloc::string::ToString;
+
+        use crate::{corpus::Testcase, inputs::BytesInput};
+
+        for bad_name in ["", "/", ".."] {
+            let mut tc = Testcase::new(BytesInput::new(vec![1, 2, 3]));
+            *tc.filename_mut() = Some(bad_name.to_string());
+            drop(tc);
+        }
     }
 }

@@ -719,9 +719,18 @@ impl<I> Drop for Testcase<I> {
     fn drop(&mut self) {
         if let Some(filename) = &self.filename {
             let mut path = PathBuf::from(filename);
-            let lockname = format!(".{}.lafl_lock", path.file_name().unwrap().to_str().unwrap());
-            path.set_file_name(lockname);
-            let _ = std::fs::remove_file(path);
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lockname = format!(".{name}.lafl_lock");
+                path.set_file_name(lockname);
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!(
+                        "Failed to remove testcase lockfile {}: {err}",
+                        path.display()
+                    );
+                }
+            }
         }
     }
 }
