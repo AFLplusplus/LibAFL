@@ -2,7 +2,7 @@
 //!
 //! It uses a modified Particle Swarm Optimization algorithm to determine an optimal distribution of mutators.
 //! See <https://github.com/puppet-meteor/MOpt-AFL> and <https://www.usenix.org/conference/usenixsecurity19/presentation/lyu>
-use alloc::{borrow::Cow, string::ToString, vec::Vec};
+use alloc::{borrow::Cow, vec::Vec};
 use core::fmt::{self, Debug};
 
 use libafl_bolts::{
@@ -188,17 +188,45 @@ impl MOpt {
         Ok(mopt)
     }
 
-    /// initialize pso
-    pub fn pso_initialize(&mut self) -> Result<(), Error> {
+    fn update_w_now(&mut self) {
         if self.g_now > self.g_max {
             self.g_now = 0.0;
         }
         self.w_now =
             (self.w_init - self.w_end) * (self.g_max - self.g_now) / self.g_max + self.w_end;
+    }
+
+    /// Moves the particles of `swarm` and recalculates its cumulative probabilities
+    fn pso_step(&mut self, swarm: usize) -> Result<(), Error> {
+        let mut x_sum = 0.0;
+        for i in 0..self.operator_num {
+            self.v_now[swarm][i] = self.w_now * self.v_now[swarm][i]
+                + self.rand.next_float() * (self.l_best[swarm][i] - self.x_now[swarm][i])
+                + self.rand.next_float() * (self.g_best[i] - self.x_now[swarm][i]);
+            self.x_now[swarm][i] =
+                (self.x_now[swarm][i] + self.v_now[swarm][i]).clamp(V_MIN, V_MAX);
+            x_sum += self.x_now[swarm][i];
+        }
+
+        let mut total = 0.0;
+        for i in 0..self.operator_num {
+            self.x_now[swarm][i] /= x_sum;
+            total += self.x_now[swarm][i];
+            self.probability_now[swarm][i] = total;
+        }
+        // Also rejects `NaN`
+        if !(0.99..=1.01).contains(&total) {
+            return Err(Error::illegal_state("MOpt: Error in pso_step"));
+        }
+        Ok(())
+    }
+
+    /// initialize pso
+    pub fn pso_initialize(&mut self) -> Result<(), Error> {
+        self.update_w_now();
 
         for swarm in 0..self.swarm_num {
             let mut total_x_now = 0.0;
-            let mut x_sum = 0.0;
             for i in 0..self.operator_num {
                 self.x_now[swarm][i] = 0.7 * self.rand.next_float() + 0.1;
                 total_x_now += self.x_now[swarm][i];
@@ -211,33 +239,7 @@ impl MOpt {
                 self.x_now[swarm][i] /= total_x_now;
             }
 
-            for i in 0..self.operator_num {
-                self.v_now[swarm][i] = self.w_now * self.v_now[swarm][i]
-                    + self.rand.next_float() * (self.l_best[swarm][i] - self.x_now[swarm][i])
-                    + self.rand.next_float() * (self.g_best[i] - self.x_now[swarm][i]);
-                self.x_now[swarm][i] += self.v_now[swarm][i];
-
-                self.x_now[swarm][i] = self.x_now[swarm][i].clamp(V_MIN, V_MAX);
-
-                x_sum += self.x_now[swarm][i];
-            }
-
-            for i in 0..self.operator_num {
-                self.x_now[swarm][i] /= x_sum;
-                if i == 0 {
-                    self.probability_now[swarm][i] = self.x_now[swarm][i];
-                } else {
-                    self.probability_now[swarm][i] =
-                        self.probability_now[swarm][i - 1] + self.x_now[swarm][i];
-                }
-            }
-            if self.probability_now[swarm][self.operator_num - 1] < 0.99
-                || self.probability_now[swarm][self.operator_num - 1] > 1.01
-            {
-                return Err(Error::illegal_state(
-                    "MOpt: Error in pso_update".to_string(),
-                ));
-            }
+            self.pso_step(swarm)?;
         }
         Ok(())
     }
@@ -247,11 +249,7 @@ impl MOpt {
     #[expect(clippy::cast_precision_loss)]
     pub fn pso_update(&mut self) -> Result<(), Error> {
         self.g_now += 1.0;
-        if self.g_now > self.g_max {
-            self.g_now = 0.0;
-        }
-        self.w_now =
-            ((self.w_init - self.w_end) * (self.g_max - self.g_now) / self.g_max) + self.w_end;
+        self.update_w_now();
 
         let mut operator_finds_sum = 0;
 
@@ -272,35 +270,7 @@ impl MOpt {
         }
 
         for swarm in 0..self.swarm_num {
-            let mut x_sum = 0.0;
-            for i in 0..self.operator_num {
-                self.probability_now[swarm][i] = 0.0;
-                self.v_now[swarm][i] = self.w_now * self.v_now[swarm][i]
-                    + self.rand.next_float() * (self.l_best[swarm][i] - self.x_now[swarm][i])
-                    + self.rand.next_float() * (self.g_best[i] - self.x_now[swarm][i]);
-                self.x_now[swarm][i] += self.v_now[swarm][i];
-
-                self.x_now[swarm][i] = self.x_now[swarm][i].clamp(V_MIN, V_MAX);
-
-                x_sum += self.x_now[swarm][i];
-            }
-
-            for i in 0..self.operator_num {
-                self.x_now[swarm][i] /= x_sum;
-                if i == 0 {
-                    self.probability_now[swarm][i] = self.x_now[swarm][i];
-                } else {
-                    self.probability_now[swarm][i] =
-                        self.probability_now[swarm][i - 1] + self.x_now[swarm][i];
-                }
-            }
-            if self.probability_now[swarm][self.operator_num - 1] < 0.99
-                || self.probability_now[swarm][self.operator_num - 1] > 1.01
-            {
-                return Err(Error::illegal_state(
-                    "MOpt: Error in pso_update".to_string(),
-                ));
-            }
+            self.pso_step(swarm)?;
         }
         self.swarm_now = 0;
 
@@ -311,37 +281,16 @@ impl MOpt {
     /// This function is used to decide the operator that we want to apply next
     /// see <https://github.com/puppet-meteor/MOpt-AFL/blob/master/MOpt/afl-fuzz.c#L397>
     pub fn select_algorithm(&mut self) -> Result<MutationId, Error> {
-        let mut res = 0;
-        let mut sentry = 0;
-
-        let operator_num = self.operator_num;
-
+        let probs = &self.probability_now[self.swarm_now][..self.operator_num];
         // Fetch a random sele value
-        let select_prob: f64 =
-            self.probability_now[self.swarm_now][operator_num - 1] * self.rand.next_float();
-
-        for (i, &prob) in self.probability_now[self.swarm_now][..operator_num]
-            .iter()
-            .enumerate()
-        {
-            if select_prob < prob {
-                res = i;
-                if i != 0 {
-                    sentry = 1;
-                }
-                break;
-            }
+        let select_prob = probs[self.operator_num - 1] * self.rand.next_float();
+        let idx = probs.partition_point(|&prob| prob <= select_prob);
+        // No bucket matches if the probabilities are invalid, e.g., `NaN`
+        if probs.get(idx).is_some_and(|&prob| select_prob < prob) {
+            Ok(idx.into())
+        } else {
+            Err(Error::illegal_state("MOpt: Error in select_algorithm"))
         }
-
-        if (sentry == 1 && select_prob < self.probability_now[self.swarm_now][res - 1])
-            || (res + 1 < operator_num
-                && select_prob > self.probability_now[self.swarm_now][res + 1])
-        {
-            return Err(Error::illegal_state(
-                "MOpt: Error in select_algorithm".to_string(),
-            ));
-        }
-        Ok(res.into())
     }
 }
 
@@ -520,66 +469,6 @@ impl<MT> StdMOptMutator<MT> {
             max_stack_pow,
         })
     }
-    fn core_mutate<I, S>(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error>
-    where
-        S: HasMetadata + HasRand + HasSolutions<I> + HasCorpus<I>,
-        MT: MutatorsTuple<I, S>,
-    {
-        let mut r = MutationResult::Skipped;
-        let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-        for i in 0..mopt.operator_num {
-            mopt.core_operator_cycles_v3[i] = mopt.core_operator_cycles_v2[i];
-        }
-
-        for _i in 0..self.iterations(state, input) {
-            let idx = self.schedule(state, input);
-            let outcome = self.mutations_mut().get_and_mutate(idx, state, input)?;
-            if outcome == MutationResult::Mutated {
-                r = MutationResult::Mutated;
-            }
-
-            state
-                .metadata_map_mut()
-                .get_mut::<MOpt>()
-                .unwrap()
-                .core_operator_cycles_v2[idx.0] += 1;
-        }
-        Ok(r)
-    }
-
-    fn pilot_mutate<I, S>(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error>
-    where
-        S: HasMetadata + HasRand + HasSolutions<I> + HasCorpus<I>,
-        MT: MutatorsTuple<I, S>,
-    {
-        let mut r = MutationResult::Skipped;
-        let swarm_now;
-        {
-            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-            swarm_now = mopt.swarm_now;
-
-            for i in 0..mopt.operator_num {
-                mopt.pilot_operator_cycles_v3[swarm_now][i] =
-                    mopt.pilot_operator_cycles_v2[swarm_now][i];
-            }
-        }
-
-        for _i in 0..self.iterations(state, input) {
-            let idx = self.schedule(state, input);
-            let outcome = self.mutations_mut().get_and_mutate(idx, state, input)?;
-            if outcome == MutationResult::Mutated {
-                r = MutationResult::Mutated;
-            }
-
-            state
-                .metadata_map_mut()
-                .get_mut::<MOpt>()
-                .unwrap()
-                .pilot_operator_cycles_v2[swarm_now][idx.0] += 1;
-        }
-
-        Ok(r)
-    }
 }
 
 impl<MT> ComposedByMutations for StdMOptMutator<MT> {
@@ -627,9 +516,50 @@ where
 
     fn scheduled_mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let mode = self.mode;
+        let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+        let swarm_now = mopt.swarm_now;
         match mode {
-            MOptMode::Corefuzzing => self.core_mutate(state, input),
-            MOptMode::Pilotfuzzing => self.pilot_mutate(state, input),
+            MOptMode::Corefuzzing => mopt
+                .core_operator_cycles_v3
+                .clone_from(&mopt.core_operator_cycles_v2),
+            MOptMode::Pilotfuzzing => mopt.pilot_operator_cycles_v3[swarm_now]
+                .clone_from(&mopt.pilot_operator_cycles_v2[swarm_now]),
         }
+
+        let mut r = MutationResult::Skipped;
+        for _ in 0..self.iterations(state, input) {
+            // Select and count the mutation in one go, to look up the metadata only once.
+            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+            let idx = mopt.select_algorithm()?;
+            let cycles = match mode {
+                MOptMode::Corefuzzing => &mut mopt.core_operator_cycles_v2,
+                MOptMode::Pilotfuzzing => &mut mopt.pilot_operator_cycles_v2[swarm_now],
+            };
+            cycles[idx.0] += 1;
+            if self.mutations_mut().get_and_mutate(idx, state, input)? == MutationResult::Mutated {
+                r = MutationResult::Mutated;
+            }
+        }
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MOpt;
+
+    #[test]
+    fn invalid_probabilities_are_errors() {
+        let mut mopt = MOpt::new(3, 1, 0x42).unwrap();
+        assert!(mopt.select_algorithm().is_ok());
+        for total in [0.0, f64::NAN] {
+            mopt.probability_now[0] = vec![0.0, 0.0, total];
+            assert!(mopt.select_algorithm().is_err());
+        }
+
+        // Makes the inertia weight, and with it all probabilities, `NaN`.
+        mopt.g_max = 0.0;
+        assert!(mopt.pso_initialize().is_err());
+        assert!(mopt.pso_update().is_err());
     }
 }

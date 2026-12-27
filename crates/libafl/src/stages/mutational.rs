@@ -163,7 +163,7 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        self.perform_mutational(fuzzer, executor, state, manager)
+        perform_mutational::<_, _, I1, _, _, _, _>(self, fuzzer, executor, state, manager)
     }
 }
 
@@ -229,63 +229,80 @@ where
     }
 }
 
-impl<E, EM, I1, I2, M, S, Z> StdMutationalStage<E, EM, I1, I2, M, S, Z>
+/// Mutates and evaluates the current testcase [`MutationalStage::iterations`] times
+pub(super) fn perform_mutational<E, EM, I1, I2, S, ST, Z>(
+    stage: &mut ST,
+    fuzzer: &mut Z,
+    executor: &mut E,
+    state: &mut S,
+    manager: &mut EM,
+) -> Result<(), Error>
 where
     I1: MutatedTransform<I2, S> + Clone,
-    I2: Input,
-    M: Mutator<I1, S>,
-    S: HasRand + HasCurrentTestcase<I2> + MaybeHasClientPerfMonitor,
+    S: HasCurrentTestcase<I2> + MaybeHasClientPerfMonitor,
+    ST: MutationalStage<S>,
+    ST::Mutator: Mutator<I1, S>,
     Z: Evaluator<E, EM, I2, S>,
 {
-    /// Runs this (mutational) stage for the given testcase
-    fn perform_mutational(
-        &mut self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-    ) -> Result<(), Error> {
-        start_timer!(state);
+    start_timer!(state);
+    let num = stage.iterations(state)?;
+    let mut testcase = state.current_testcase_mut()?;
 
-        // Here saturating_sub is needed as self.iterations() might be actually smaller than the previous value before reset.
-        /*
-        let num = self
-            .iterations(state)?
-            .saturating_sub(self.execs_since_progress_start(state)?);
-        */
-        let num = self.iterations(state)?;
-        let mut testcase = state.current_testcase_mut()?;
+    let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
+        return Ok(());
+    };
+    drop(testcase);
+    mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
 
-        let Ok(input) = I1::try_transform_from(&mut testcase, state) else {
-            return Ok(());
-        };
-        drop(testcase);
-        mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-
-        for _ in 0..num {
-            let mut input = input.clone();
-
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
-
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
-
-            let (untransformed, post) = input.try_transform_into(state)?;
-            let (_, corpus_id) =
-                fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
-        }
-
-        Ok(())
+    for _ in 0..num {
+        perform_mutation(
+            stage.mutator_mut(),
+            fuzzer,
+            executor,
+            state,
+            manager,
+            &input,
+        )?;
     }
+    Ok(())
 }
+
+/// Mutates a copy of `input` and evaluates it, unless the mutation was skipped
+pub(super) fn perform_mutation<E, EM, I1, I2, M, S, Z>(
+    mutator: &mut M,
+    fuzzer: &mut Z,
+    executor: &mut E,
+    state: &mut S,
+    manager: &mut EM,
+    input: &I1,
+) -> Result<(), Error>
+where
+    I1: MutatedTransform<I2, S> + Clone,
+    M: Mutator<I1, S>,
+    S: MaybeHasClientPerfMonitor,
+    Z: Evaluator<E, EM, I2, S>,
+{
+    let mut input = input.clone();
+
+    start_timer!(state);
+    let mutated = mutator.mutate(state, &mut input)?;
+    mark_feature_time!(state, PerfFeature::Mutate);
+
+    if mutated == MutationResult::Skipped {
+        return Ok(());
+    }
+
+    let (untransformed, post) = input.try_transform_into(state)?;
+    let (_, corpus_id) = fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
+
+    start_timer!(state);
+    mutator.post_exec(state, corpus_id)?;
+    post.post_exec(state, corpus_id)?;
+    mark_feature_time!(state, PerfFeature::MutatePostExec);
+
+    Ok(())
+}
+
 /// A mutational stage that operates on multiple inputs, as returned by [`MultiMutator::multi_mutate`].
 #[derive(Debug, Clone)]
 pub struct MultiMutationalStage<E, EM, I, M, S, Z> {

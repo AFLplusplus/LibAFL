@@ -17,6 +17,7 @@
 - `Testcase` adds `is_metadata_offloaded()` under `std` and panics (in both debug and release builds) if `metadata_map` / `metadata_map_mut` is called while metadata is offloaded; borrow the `&RefCell<Testcase<I>>` returned by `Corpus::get` / `get_from_all` before calling `get`, `get_from_all`, or `Serialize` again.
 - `Testcase` (under `std`), `CachedOnDiskCorpus`, and `OnDiskCorpus` changed their serialized field layout, so serialized snapshots from older versions are incompatible.
 - `InMemoryOnDiskCorpus` and `OnDiskCorpus` now resolve `dir_path` via `std::path::absolute` (so stored paths survive `chdir` across restarts and re-forks; an empty path now returns an error). `InMemoryOnDiskCorpus::disable` and `enable` now only flush dirty metadata instead of calling `save_testcase` (so they no longer rewrite inputs, bump lock counters, or re-persist `exec_time`/`executions` for clean entries). With `locking = true`, `save_testcase` holds the lock across metadata and input writes, retries if the lockfile was concurrently unlinked on Unix, and picks the first unused `.<name>_<slot>.metadata` slot; `remove_testcase` truncates the decremented counter and deletes the removed entry's `.metadata` file even when the refcount remains above 1.
+- `SyncFromDiskStage` now resumes with the files left in its queue after a crash or restart, and only scans for new files once the queue is empty. `SyncFromDiskMetadata::left_to_sync` is processed from the back.
 
 ### libafl_bolts & libafl (SIMD)
 

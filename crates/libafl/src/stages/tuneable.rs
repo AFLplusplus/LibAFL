@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::monitors::stats::PerfFeature;
 use crate::{
     Error, Evaluator, HasMetadata, HasNamedMetadata, mark_feature_time,
-    mutators::{MutationResult, Mutator},
+    mutators::Mutator,
     nonzero,
     stages::{
         ExecutionCountRestartHelper, MutationalStage, Restartable, Stage,
-        mutational::{DEFAULT_MUTATIONAL_MAX_ITERATIONS, MutatedTransform, MutatedTransformPost},
+        mutational::{DEFAULT_MUTATIONAL_MAX_ITERATIONS, MutatedTransform, perform_mutation},
     },
     start_timer,
     state::{HasCurrentTestcase, HasExecutions, HasRand, MaybeHasClientPerfMonitor},
@@ -258,44 +258,22 @@ where
         drop(testcase);
         mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
 
-        match (fuzz_time, iters) {
-            (Some(fuzz_time), Some(iters)) => {
-                // perform n iterations or fuzz for provided time, whichever comes first
-                let start_time = current_time();
-                for _ in 1..=iters {
-                    if current_time().checked_sub(start_time).unwrap_or(fuzz_time) >= fuzz_time {
-                        break;
-                    }
-
-                    self.perform_mutation(fuzzer, executor, state, manager, &input)?;
-                }
+        // perform n iterations or fuzz for provided time, whichever comes first
+        let iters = match (fuzz_time, iters) {
+            (_, Some(iters)) => iters,
+            (Some(_), None) => u64::MAX,
+            // fall back to random
+            (None, None) => (self.iterations(state)? as u64)
+                .saturating_sub(self.execs_since_progress_start(state)?),
+        };
+        let start_time = current_time();
+        for _ in 0..iters {
+            if fuzz_time.is_some_and(|fuzz_time| {
+                current_time().checked_sub(start_time).unwrap_or(fuzz_time) >= fuzz_time
+            }) {
+                break;
             }
-            (Some(fuzz_time), None) => {
-                // fuzz for provided time
-                let start_time = current_time();
-                for _ in 1.. {
-                    if current_time().checked_sub(start_time).unwrap_or(fuzz_time) >= fuzz_time {
-                        break;
-                    }
-
-                    self.perform_mutation(fuzzer, executor, state, manager, &input)?;
-                }
-            }
-            (None, Some(iters)) => {
-                // perform n iterations
-                for _ in 1..=iters {
-                    self.perform_mutation(fuzzer, executor, state, manager, &input)?;
-                }
-            }
-            (None, None) => {
-                // fall back to random
-                let iters = self
-                    .iterations(state)?
-                    .saturating_sub(self.execs_since_progress_start(state)? as usize);
-                for _ in 1..=iters {
-                    self.perform_mutation(fuzzer, executor, state, manager, &input)?;
-                }
-            }
+            perform_mutation(self.mutator_mut(), fuzzer, executor, state, manager, &input)?;
         }
         Ok(())
     }
@@ -423,35 +401,6 @@ where
         S: HasNamedMetadata,
     {
         reset_by_name(state, name)
-    }
-
-    fn perform_mutation(
-        &mut self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-        input: &I,
-    ) -> Result<(), Error> {
-        let mut input = input.clone();
-
-        start_timer!(state);
-        let mutated = self.mutator_mut().mutate(state, &mut input)?;
-        mark_feature_time!(state, PerfFeature::Mutate);
-
-        if mutated == MutationResult::Skipped {
-            return Ok(());
-        }
-
-        let (untransformed, post) = input.try_transform_into(state)?;
-        let (_, corpus_id) = fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-        start_timer!(state);
-        self.mutator_mut().post_exec(state, corpus_id)?;
-        post.post_exec(state, corpus_id)?;
-        mark_feature_time!(state, PerfFeature::MutatePostExec);
-
-        Ok(())
     }
 }
 

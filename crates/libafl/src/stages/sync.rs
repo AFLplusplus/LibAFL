@@ -40,7 +40,7 @@ pub const SYNC_FROM_DISK_STAGE_NAME: &str = "sync";
 pub struct SyncFromDiskMetadata {
     /// The last time the sync was done
     pub last_time: Duration,
-    /// The paths that are left to sync
+    /// The paths that are left to sync, the next one last
     pub left_to_sync: Vec<PathBuf>,
 }
 
@@ -93,47 +93,31 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let last = state
-            .metadata_map()
-            .get::<SyncFromDiskMetadata>()
-            .map(|m| m.last_time);
+        let metadata = state.metadata_map().get::<SyncFromDiskMetadata>();
+        if metadata.is_none_or(|m| m.left_to_sync.is_empty()) {
+            let last = metadata.map(|m| m.last_time);
+            let new_max_time = current_time();
+            if last.is_some_and(|last| new_max_time.saturating_sub(last) < self.interval) {
+                return Ok(());
+            }
 
-        if let Some(last) = last
-            && current_time().saturating_sub(last) < self.interval
+            let mut new_files = vec![];
+            for dir in &self.sync_dirs {
+                log::debug!("Syncing from dir: {}", dir.display());
+                new_files.extend(find_new_files_rec(dir, &last)?);
+            }
+            log::debug!("Number of files to sync: {:?}", new_files.len());
+            new_files.reverse();
+            state.add_metadata(SyncFromDiskMetadata::new(new_max_time, new_files));
+        }
+
+        // Each path leaves `left_to_sync` before it is evaluated. If the target crashes, the stage
+        // resumes with the remaining files, and no file is missed or evaluated twice.
+        while let Some(path) = state
+            .metadata_mut::<SyncFromDiskMetadata>()?
+            .left_to_sync
+            .pop()
         {
-            return Ok(());
-        }
-
-        let new_max_time = current_time();
-
-        let mut new_files = vec![];
-        for dir in &self.sync_dirs {
-            log::debug!("Syncing from dir: {}", dir.display());
-            let new_dir_files = find_new_files_rec(dir, &last)?;
-            new_files.extend(new_dir_files);
-        }
-
-        let sync_from_disk_metadata = state
-            .metadata_or_insert_with(|| SyncFromDiskMetadata::new(new_max_time, new_files.clone()));
-
-        // At the very first sync, last_time and file_to_sync are set twice
-        sync_from_disk_metadata.last_time = new_max_time;
-        sync_from_disk_metadata.left_to_sync = new_files;
-
-        // Iterate over the paths of files left to sync.
-        // By keeping track of these files, we ensure that no file is missed during synchronization,
-        // even in the event of a target restart.
-        let to_sync = sync_from_disk_metadata.left_to_sync.clone();
-        log::debug!("Number of files to sync: {:?}", to_sync.len());
-        for path in to_sync {
-            // Removing each path from the `left_to_sync` Vec before evaluating
-            // prevents duplicate processing and ensures that each file is evaluated only once. This approach helps
-            // avoid potential infinite loops that may occur if a file is an objective or an invalid input.
-            state
-                .metadata_mut::<SyncFromDiskMetadata>()
-                .unwrap()
-                .left_to_sync
-                .retain(|p| p != &path);
             let input = match (self.load_callback)(fuzzer, state, &path) {
                 Ok(input) => input,
                 Err(Error::InvalidInput(reason, _)) => {
@@ -159,9 +143,13 @@ where
 {
     #[inline]
     fn should_restart(&mut self, state: &mut S) -> Result<bool, Error> {
-        // TODO: Needs proper crash handling for when an imported testcase crashes
-        // For now, Make sure we don't get stuck crashing on this testcase
-        RetryCountRestartHelper::no_retry(state, &self.name)
+        // Resuming the queue is not a retry, as the file that crashed already left it.
+        let resume = state.has_named_metadata::<RetryCountRestartHelper>(&self.name)
+            && state
+                .metadata_map()
+                .get::<SyncFromDiskMetadata>()
+                .is_some_and(|m| !m.left_to_sync.is_empty());
+        Ok(resume || RetryCountRestartHelper::no_retry(state, &self.name)?)
     }
 
     #[inline]
@@ -341,5 +329,99 @@ impl<I, IC, ICB, S, SHM, SP> SyncFromBrokerStage<I, IC, ICB, S, SHM, SP> {
     #[must_use]
     pub fn new(client: LlmpEventConverter<I, IC, ICB, S, SHM, SP>) -> Self {
         Self { client }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{
+        string::{String, ToString},
+        vec::Vec,
+    };
+    use core::time::Duration;
+    use std::{
+        fs::{self, File},
+        path::Path,
+        time::SystemTime,
+    };
+
+    use libafl_bolts::current_time;
+
+    use super::{SyncFromDiskMetadata, SyncFromDiskStage};
+    use crate::{
+        Error, HasMetadata, StdFuzzer,
+        corpus::{Corpus, HasCurrentCorpusId, Testcase},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        inputs::NopInput,
+        schedulers::QueueScheduler,
+        stages::RestartableStage,
+        state::{HasCorpus, StdState},
+    };
+
+    const FILES: [&str; 4] = ["crash_0", "crash_1", "ok_0", "ok_1"];
+
+    /// Restarts a sync stage until it is done, with `queued` files already in the queue.
+    /// Returns the names of all loaded files.
+    fn sync(test: &str, queued: &[&str]) -> Vec<String> {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        // # Safety
+        // Tests without `serdeany_autoreg` run on a single thread.
+        unsafe {
+            SyncFromDiskMetadata::register();
+            crate::stages::RetryCountRestartHelper::register();
+        }
+
+        let dir = std::env::temp_dir().join(format!("libafl_{test}_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for file in FILES {
+            // Files from the future are new in every scan.
+            let modified = SystemTime::now() + Duration::from_secs(600);
+            let file = File::create(dir.join(file)).unwrap();
+            file.set_len(1).unwrap();
+            file.set_modified(modified).unwrap();
+        }
+
+        let mut state = StdState::nop().unwrap();
+        let id = state.corpus_mut().add(Testcase::new(NopInput {})).unwrap();
+        state.set_corpus_id(id).unwrap();
+        if !queued.is_empty() {
+            let queued = queued.iter().map(|file| dir.join(file)).collect();
+            state.add_metadata(SyncFromDiskMetadata::new(current_time(), queued));
+        }
+
+        let mut loaded = vec![];
+        let load = |_: &mut _, _: &mut _, path: &Path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            loaded.push(name.clone());
+            if name.starts_with("crash") {
+                return Err(Error::unknown(name));
+            }
+            Ok(NopInput {})
+        };
+        let mut stage = SyncFromDiskStage::new(vec![dir.clone()], load, Duration::ZERO, test);
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), ());
+        let (mut executor, mut manager) = (NopExecutor::ok(), NopEventManager::new());
+        let done = (0..=FILES.len()).any(|_| {
+            stage
+                .perform_restartable(&mut fuzzer, &mut executor, &mut state, &mut manager)
+                .is_ok()
+        });
+        fs::remove_dir_all(dir).unwrap();
+        assert!(done, "still crashing");
+        loaded.sort();
+        loaded
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn crashing_files_are_skipped() {
+        assert_eq!(sync("sync_crash", &[]), FILES);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn queued_files_are_synced_first() {
+        assert_eq!(sync("sync_queued", &["ok_0"]), ["ok_0"]);
     }
 }

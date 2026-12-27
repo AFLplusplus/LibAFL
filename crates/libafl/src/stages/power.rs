@@ -8,21 +8,17 @@ use core::{fmt::Debug, marker::PhantomData};
 
 use libafl_bolts::Named;
 
-#[cfg(feature = "introspection")]
-use crate::monitors::stats::PerfFeature;
 use crate::{
     Error, HasMetadata, HasNamedMetadata,
     corpus::HasCurrentCorpusId,
     executors::{Executor, HasObservers},
     fuzzer::Evaluator,
-    mark_feature_time,
-    mutators::{MutationResult, Mutator},
+    mutators::Mutator,
     schedulers::{TestcaseScore, testcase_score::CorpusPowerTestcaseScore},
     stages::{
         MutationalStage, Restartable, RetryCountRestartHelper, Stage,
-        mutational::{MutatedTransform, MutatedTransformPost},
+        mutational::{MutatedTransform, perform_mutational},
     },
-    start_timer,
     state::{HasCurrentTestcase, HasExecutions, HasRand, MaybeHasClientPerfMonitor},
 };
 
@@ -90,7 +86,6 @@ where
     I: MutatedTransform<I, S> + Clone,
 {
     #[inline]
-    #[expect(clippy::let_and_return)]
     fn perform(
         &mut self,
         fuzzer: &mut Z,
@@ -98,8 +93,7 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let ret = self.perform_mutational(fuzzer, executor, state, manager);
-        ret
+        perform_mutational::<_, _, I, _, _, _, _>(self, fuzzer, executor, state, manager)
     }
 }
 
@@ -136,55 +130,6 @@ where
             mutator,
             phantom: PhantomData,
         }
-    }
-
-    /// Runs this (mutational) stage for the given testcase
-    fn perform_mutational(
-        &mut self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-    ) -> Result<(), Error> {
-        start_timer!(state);
-
-        // Here saturating_sub is needed as self.iterations() might be actually smaller than the previous value before reset.
-        /*
-        let num = self
-            .iterations(state)?
-            .saturating_sub(self.execs_since_progress_start(state)?);
-        */
-        let num = self.iterations(state)?;
-        let mut testcase = state.current_testcase_mut()?;
-
-        let Ok(input) = I::try_transform_from(&mut testcase, state) else {
-            return Ok(());
-        };
-        drop(testcase);
-        mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-
-        for _ in 0..num {
-            let mut input = input.clone();
-
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
-
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
-
-            let (untransformed, post) = input.try_transform_into(state)?;
-            let (_, corpus_id) =
-                fuzzer.evaluate_filtered(state, executor, manager, &untransformed)?;
-
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
-        }
-
-        Ok(())
     }
 }
 
