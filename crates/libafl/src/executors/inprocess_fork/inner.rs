@@ -13,12 +13,13 @@ use libafl_bolts::{
     tuples::{Merge, RefIndexable, tuple_list},
 };
 use nix::{
+    errno::Errno,
     sys::wait::{WaitStatus, waitpid},
     unistd::Pid,
 };
 
 #[cfg(all(unix, not(target_os = "linux")))]
-use crate::executors::hooks::timer::{ITIMER_REAL, Itimerval, Timeval, setitimer};
+use crate::executors::hooks::timer::{ITIMER_REAL, Itimerval, setitimer};
 use crate::{
     Error,
     executors::{
@@ -82,23 +83,6 @@ fn parse_itimerspec(timeout: Duration) -> libc::itimerspec {
         tv_nsec: 0,
     };
     libc::itimerspec {
-        it_interval,
-        it_value,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn parse_itimerval(timeout: Duration) -> Itimerval {
-    let milli_sec = timeout.as_millis();
-    let it_value = Timeval {
-        tv_sec: (milli_sec / 1000) as i64,
-        tv_usec: (milli_sec % 1000) as i64,
-    };
-    let it_interval = Timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    Itimerval {
         it_interval,
         it_value,
     }
@@ -178,6 +162,14 @@ where
 
             libc::_exit(0);
         }
+    }
+
+    /// Completes the `pre_fork` of the provider after `fork` failed.
+    pub(super) fn fork_failed(&mut self, err: Errno) -> Error {
+        if let Err(post_err) = self.shmem_provider.post_fork(false) {
+            log::warn!("Failed to run post_fork after fork failed: {post_err}");
+        }
+        err.into()
     }
 
     pub(super) fn parent(&mut self, child: Pid) -> Result<ExitKind, Error> {
@@ -294,7 +286,7 @@ where
         let mut hooks = tuple_list!(default_hooks).merge(userhooks);
         hooks.init_all(state);
 
-        let itimerval = parse_itimerval(timeout);
+        let itimerval = Itimerval::once(timeout);
 
         Ok(Self {
             shmem_provider,

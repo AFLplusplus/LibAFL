@@ -17,6 +17,8 @@
 - `Testcase` adds `is_metadata_offloaded()` under `std` and panics (in both debug and release builds) if `metadata_map` / `metadata_map_mut` is called while metadata is offloaded, and returns an error from `metadata`, `metadata_mut`, and `try_add_metadata`; borrow the `&RefCell<Testcase<I>>` returned by `Corpus::get` / `get_from_all` before calling `get` or `get_from_all` again.
 - `Testcase` (under `std`), `CachedOnDiskCorpus`, and `OnDiskCorpus` changed their serialized field layout, so serialized snapshots from older versions are incompatible.
 - `InMemoryOnDiskCorpus` and `OnDiskCorpus` now resolve `dir_path` via `std::path::absolute` (so stored paths survive `chdir` across restarts and re-forks; an empty path now returns an error). `InMemoryOnDiskCorpus::disable` and `enable` now only flush dirty metadata instead of calling `save_testcase` (so they no longer rewrite inputs, bump lock counters, or re-persist `exec_time`/`executions` for clean entries). With `locking = true`, `save_testcase` holds the lock across metadata and input writes, retries if the lockfile was concurrently unlinked on Unix, and picks the first unused `.<name>_<slot>.metadata` slot; `remove_testcase` truncates the decremented counter and deletes the removed entry's `.metadata` file even when the refcount remains above 1.
+- `setup_panic_hook`, `setup_child_panic_hook`, and `GenericInProcessForkExecutorInner::enter_target` are now `unsafe`.
+- `ProxyObserversTuple` takes the generics `<A, B, DOT, OTA, OTB>`.
 - `SyncFromDiskStage` now resumes with the files left in its queue after a crash or restart, and only scans for new files once the queue is empty. `SyncFromDiskMetadata::left_to_sync` is processed from the back.
 
 ### libafl_bolts & libafl (SIMD)
@@ -109,6 +111,12 @@
 - `CmpLogMap::values_of` returns `None` for wider/unknown comparison shapes instead of panicking, and `sanitizer_cov_pc_table` now iterates over a cloned snapshot of registered tables.
 - Under `pointer_maps`, `__sanitizer_cov_trace_pc_guard_init` caps `MAX_EDGES_FOUND` at `EDGES_MAP_ALLOCATED_SIZE` instead of wrapping it back down.
 - `start_forkserver`, `map_shared_memory`, `map_input_shared_memory`, `map_cmplog_shared_memory`, and `CmpLogObserver::new` are now `unsafe`. They access global maps and fixed file descriptors that the caller has to keep exclusive.
+
+### ownedref, tuple_list_ex, and minibsod
+
+- The raw variants of `OwnedRef`, `OwnedRefMut`, `OwnedPtr`, and `OwnedMutPtr` can no longer be constructed directly. Use the `unsafe` constructors, such as `OwnedRef::from_ptr`. `UnsafeMarker`, `OwnedMutSliceInner`, and `OwnedMutSizedSliceInner` are no longer public.
+- `ExtractFirstRefType` and `ExtractFirstRefMutType` take the lifetime of the borrow as a parameter.
+- `generate_minibsod` and `generate_minibsod_to_vec` are now `unsafe`, and so is `dump_registers` on Apple platforms.
 
 ### libafl (nautilus)
 

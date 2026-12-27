@@ -130,7 +130,7 @@ where
                     // Parent
                     self.inner.parent(child)
                 }
-                Err(e) => Err(Error::from(e)),
+                Err(err) => Err(self.inner.fork_failed(err)),
             }
         }
     }
