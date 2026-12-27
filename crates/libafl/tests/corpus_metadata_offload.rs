@@ -978,3 +978,86 @@ fn serialize_drops_cached_inputs_and_ondisk_and_inmemory_helpers() {
     let od_decoded: OnDiskCorpus<BytesInput> = postcard::from_bytes(&od_bytes).unwrap();
     assert_eq!(od_decoded.dir_path(), &expected_dir);
 }
+
+fn has_input(corpus: &impl Corpus<BytesInput>, id: CorpusId) -> bool {
+    let testcase = corpus.get_from_all(id).unwrap().borrow();
+    testcase.input().is_some()
+}
+
+#[test]
+fn only_inmemory_ondisk_corpus_keeps_enabled_inputs() {
+    fn check<C: Corpus<BytesInput> + EnableDisableCorpus>(mut corpus: C, keeps_inputs: bool) {
+        let testcase = |byte| Testcase::new(BytesInput::new(vec![byte]));
+        let id = corpus.add(testcase(1)).unwrap();
+        assert_eq!(has_input(&corpus, id), keeps_inputs);
+        let disabled_id = corpus.add_disabled(testcase(2)).unwrap();
+        assert!(!has_input(&corpus, disabled_id));
+
+        // Replace with another filename, and with the same one.
+        for _ in 0..2 {
+            corpus.replace(id, testcase(3)).unwrap();
+            assert_eq!(has_input(&corpus, id), keeps_inputs);
+        }
+
+        corpus.disable(id).unwrap();
+        assert!(!has_input(&corpus, id));
+        corpus.enable(id).unwrap();
+        let mut enabled = corpus.get(id).unwrap().borrow_mut();
+        assert_eq!(
+            enabled.load_input(&corpus).unwrap(),
+            &BytesInput::new(vec![3])
+        );
+    }
+
+    let root = TempDirGuard::new("input_retention");
+    let dir = |name| root.path().join(name);
+    check(InMemoryOnDiskCorpus::no_meta(dir("all")).unwrap(), true);
+    check(
+        CachedOnDiskCorpus::no_meta(dir("cached"), 4).unwrap(),
+        false,
+    );
+    check(OnDiskCorpus::no_meta(dir("none")).unwrap(), false);
+}
+
+#[test]
+fn snapshots_only_contain_inputs_that_are_not_on_disk() {
+    const INPUT_LEN: usize = 4096;
+    let root = TempDirGuard::new("input_snapshots");
+    let named = |byte, name: &str| {
+        Testcase::with_filename(BytesInput::new(vec![byte; INPUT_LEN]), name.to_string())
+    };
+    // Returns the snapshot's size, and whether it contains the input of `id`.
+    let restart = |corpus: &InMemoryOnDiskCorpus<BytesInput>, id, byte| {
+        let snapshot = postcard::to_allocvec(corpus).unwrap();
+        let restored: InMemoryOnDiskCorpus<BytesInput> = postcard::from_bytes(&snapshot).unwrap();
+        let in_snapshot = has_input(&restored, id);
+        let mut testcase = restored.get_from_all(id).unwrap().borrow_mut();
+        let input = testcase.load_input(&restored).unwrap();
+        assert_eq!(input, &BytesInput::new(vec![byte; INPUT_LEN]));
+        (snapshot.len(), in_snapshot)
+    };
+
+    let mut corpus = InMemoryOnDiskCorpus::no_meta(root.path().join("locking")).unwrap();
+    let id = corpus.add(named(1, "same")).unwrap();
+    let borrowed = corpus.get(id).unwrap().borrow();
+    let (snapshot_len, in_snapshot) = restart(&corpus, id, 1);
+    assert!(snapshot_len < INPUT_LEN && !in_snapshot);
+    drop(borrowed);
+    assert!(has_input(&corpus, id));
+
+    // The file is shared by testcases with the same name, but only if they have the same input.
+    let same_id = corpus.add(named(1, "same")).unwrap();
+    assert!(!restart(&corpus, same_id, 1).1);
+    let other_id = corpus.add_disabled(named(2, "same")).unwrap();
+    assert!(restart(&corpus, other_id, 2).1);
+    corpus.replace(same_id, named(3, "new")).unwrap();
+    assert!(!restart(&corpus, same_id, 3).1);
+
+    // Without locking, a failed write is only logged.
+    let dir = root.path().join("no_locking");
+    fs::create_dir_all(dir.join("blocked")).unwrap();
+    let mut corpus =
+        InMemoryOnDiskCorpus::with_meta_format_and_prefix(dir, None, None, false).unwrap();
+    let id = corpus.add_disabled(named(4, "blocked")).unwrap();
+    assert!(restart(&corpus, id, 4).1);
+}
