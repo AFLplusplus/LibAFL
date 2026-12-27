@@ -398,7 +398,10 @@ static inline size_t clamp_cstr_len(const uint8_t *ptr, size_t valid) {
 static inline void cmplog_rtn_len_common(uintptr_t k, const uint8_t *ptr1,
                                          const uint8_t *ptr2, size_t len,
                                          int extended) {
-  if (!libafl_cmplog_enabled || len == 0) { return; }
+  if (!libafl_cmplog_enabled ||
+      unlikely(!ptr1 || !ptr2 || ptr1 == ptr2 || len == 0)) {
+    return;
+  }
   size_t cap = len > CMPLOG_RTN_LEN ? CMPLOG_RTN_LEN : len;
   size_t l1 = 0;
   size_t l2 = 0;
@@ -419,7 +422,8 @@ static inline void cmplog_rtn_common(uintptr_t k, const uint8_t *ptr1,
 static inline void cmplog_rtn_str_common(uintptr_t k, const uint8_t *ptr1,
                                          const uint8_t *ptr2, size_t cap,
                                          int extended) {
-  if (!libafl_cmplog_enabled || unlikely(!ptr1 || !ptr2 || cap == 0)) {
+  if (!libafl_cmplog_enabled ||
+      unlikely(!ptr1 || !ptr2 || ptr1 == ptr2 || cap == 0)) {
     return;
   }
   if (cap > CMPLOG_RTN_LEN) { cap = CMPLOG_RTN_LEN; }
@@ -621,7 +625,7 @@ typedef const uint8_t *(*stdstring_data_fn)(const uint8_t *);
 static inline void cmplog_stdstring_cstring(
     uintptr_t k, const uint8_t *stdstring, const uint8_t *cstring,
     size_t hdr_size, stdstring_data_fn get_data, int extended) {
-  if (!libafl_cmplog_enabled) { return; }
+  if (!libafl_cmplog_enabled || unlikely(!stdstring || !cstring)) { return; }
   if (area_is_valid(stdstring, hdr_size) < hdr_size) { return; }
   const uint8_t *str_ptr = get_data(stdstring);
   cmplog_rtn_str_common(k, str_ptr, cstring, CMPLOG_RTN_LEN, extended);
@@ -630,7 +634,10 @@ static inline void cmplog_stdstring_cstring(
 static inline void cmplog_stdstring_stdstring(
     uintptr_t k, const uint8_t *stdstring1, const uint8_t *stdstring2,
     size_t hdr_size, stdstring_data_fn get_data, int extended) {
-  if (!libafl_cmplog_enabled) { return; }
+  if (!libafl_cmplog_enabled ||
+      unlikely(!stdstring1 || !stdstring2 || stdstring1 == stdstring2)) {
+    return;
+  }
   size_t h1 = 0;
   size_t h2 = 0;
   if (!area_pair_valid(stdstring1, stdstring2, hdr_size, &h1, &h2) ||

@@ -5,23 +5,32 @@
 //! [`Evaluator::evaluate_filtered`] instead of materializing a `Vec<I>` up front, and uses
 //! feedback from each evaluation to short-circuit redundant fallback passes.
 
+mod dedup;
 mod index;
 mod int;
 mod rtn;
+mod std_cmp;
 #[cfg(test)]
 mod tests;
 
 use alloc::{borrow::Cow, format, vec::Vec};
+#[cfg(feature = "std")]
+use core::{cell::Cell, time::Duration};
 use core::{
     fmt::{self, Debug},
     marker::PhantomData,
     ops::Range,
 };
+#[cfg(feature = "std")]
+use std::time::Instant;
 
+pub(crate) use dedup::SeenCmps;
 pub(crate) use index::FirstByteIndex;
+use index::cap_retained_vec;
 use int::{CmpAttr, process_int_row};
 use libafl_bolts::Named;
-use rtn::process_rtn_row;
+use rtn::{RtnRow, process_rtn_row};
+pub use std_cmp::{CMP_VALUES_REDQUEEN_STAGE_NAME, CmpValuesRedQueenMode, CmpValuesRedQueenStage};
 
 use crate::{
     Error, HasMetadata, HasNamedMetadata,
@@ -36,16 +45,69 @@ use crate::{
 
 /// Default stage name prefix for [`AflppRedQueenStage`].
 pub const REDQUEEN_STAGE_NAME: &str = "redqueen";
+/// Retained scratch above this size is shrunk once a smaller testcase arrives so a single large
+/// input does not pin megabytes of idle buffers.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
 static REDQUEEN_STAGE_ID: StageIdCounter = StageIdCounter::new();
 
-/// Number of candidates a sink may still emit (`None` for unlimited).
-#[derive(Debug, Copy, Clone)]
-pub(crate) struct Budget(pub(crate) Option<usize>);
+/// Poll the monotonic clock at most once per 256 inner-loop checks to avoid a `clock_gettime`
+/// storm while scanning non-matching comparisons.
+#[cfg(feature = "std")]
+const BUDGET_TIME_CHECK_MASK: u32 = 0xff;
+
+/// Candidate count and optional monotonic wall-clock deadline for a `RedQueen` pass.
+#[derive(Debug, Clone)]
+pub(crate) struct Budget {
+    remaining: Option<usize>,
+    #[cfg(feature = "std")]
+    deadline: Option<Instant>,
+    #[cfg(feature = "std")]
+    timed_out: Cell<bool>,
+    #[cfg(feature = "std")]
+    polls: Cell<u32>,
+}
 
 impl Budget {
     #[inline]
+    pub(crate) const fn new(remaining: Option<usize>) -> Self {
+        Self {
+            remaining,
+            #[cfg(feature = "std")]
+            deadline: None,
+            #[cfg(feature = "std")]
+            timed_out: Cell::new(false),
+            #[cfg(feature = "std")]
+            polls: Cell::new(0),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn with_max_duration(mut self, max_duration: Option<Duration>) -> Self {
+        self.deadline = max_duration.and_then(|d| Instant::now().checked_add(d));
+        self
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn check_deadline_now(&self) -> bool {
+        if self.timed_out.get() {
+            return true;
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.timed_out.set(true);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
     pub(crate) fn take(&mut self) -> bool {
-        match &mut self.0 {
+        #[cfg(feature = "std")]
+        if self.check_deadline_now() {
+            return false;
+        }
+        match &mut self.remaining {
             Some(0) => false,
             Some(left) => {
                 *left -= 1;
@@ -55,9 +117,32 @@ impl Budget {
         }
     }
 
+    /// Exact exhaustion check for pass entry and outer row boundaries.
     #[inline]
-    pub(crate) fn is_exhausted(self) -> bool {
-        self.0 == Some(0)
+    pub(crate) fn is_exhausted_now(&self) -> bool {
+        #[cfg(feature = "std")]
+        if self.check_deadline_now() {
+            return true;
+        }
+        self.remaining == Some(0)
+    }
+
+    /// Amortized exhaustion check for hot inner loops: reads the clock every 256 polls and stays
+    /// latched once expired.
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        #[cfg(feature = "std")]
+        if self.deadline.is_some() {
+            if self.timed_out.get() {
+                return true;
+            }
+            let polls = self.polls.get();
+            self.polls.set(polls.wrapping_add(1));
+            if (polls & BUDGET_TIME_CHECK_MASK) == 0 && self.check_deadline_now() {
+                return true;
+            }
+        }
+        self.remaining == Some(0)
     }
 }
 
@@ -89,6 +174,11 @@ pub(crate) trait RedQueenSink {
         replacement: &[u8],
     ) -> Result<CandidateAction, Error>;
     fn is_stopped(&self) -> bool;
+    /// Exact stop check for pass entry and outer comparison-site boundaries.
+    #[inline]
+    fn is_stopped_at_row(&self) -> bool {
+        self.is_stopped()
+    }
     fn add_autotoken(&mut self, token: &[u8]);
 }
 
@@ -235,6 +325,7 @@ fn taint_len_at(
 
 /// Scans indexed byte positions anchored at `anchor_k`, enforcing bounds, `min_width` taint
 /// coverage, and stop conditions before calling `visit(off, taint_len, state, sink)`.
+#[inline]
 fn scan_anchored_positions<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     positions: &[u32],
@@ -282,16 +373,18 @@ pub(crate) struct RedQueenPass<'a> {
 pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
     pass: &RedQueenPass<'_>,
     index: &mut FirstByteIndex,
+    dedup: &mut SeenCmps,
     sink: &mut S,
 ) -> Result<(), Error> {
     let new_bytes = pass.taint_meta.input_vec();
     if pass.orig_bytes.is_empty()
         || new_bytes.is_empty()
         || pass.cmp_meta.headers().is_empty()
-        || sink.is_stopped()
+        || sink.is_stopped_at_row()
     {
         return Ok(());
     }
+    dedup.reset();
     index.build(pass.orig_bytes, new_bytes, pass.cfg.enable_transform);
     let is_text = check_if_text(pass.orig_bytes, pass.orig_bytes.len()).is_ascii_or_utf8();
     let mut ctx = PassContext {
@@ -304,27 +397,39 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
         index,
     };
 
-    for (_w_idx, header, orig_row, new_row) in pass.cmp_meta.iter_paired_rows() {
-        if sink.is_stopped() {
+    for (w_idx, header, orig_row, new_row) in pass.cmp_meta.iter_paired_rows() {
+        if sink.is_stopped_at_row() {
             break;
         }
         let hshape = (header.shape().value() + 1) as usize;
         let attr = CmpAttr::from_raw(header.attribute().value());
         match (orig_row, new_row) {
             (CmpRowRef::U16(o), CmpRowRef::U16(n)) => {
-                process_int_row(&mut ctx, o, n, hshape, attr, sink)?;
+                process_int_row(&mut ctx, o, n, hshape, attr, dedup, sink)?;
             }
             (CmpRowRef::U32(o), CmpRowRef::U32(n)) => {
-                process_int_row(&mut ctx, o, n, hshape, attr, sink)?;
+                process_int_row(&mut ctx, o, n, hshape, attr, dedup, sink)?;
             }
             (CmpRowRef::U64(o), CmpRowRef::U64(n)) => {
-                process_int_row(&mut ctx, o, n, hshape, attr, sink)?;
+                process_int_row(&mut ctx, o, n, hshape, attr, dedup, sink)?;
             }
             (CmpRowRef::U128(o), CmpRowRef::U128(n)) => {
-                process_int_row(&mut ctx, o, n, hshape, attr, sink)?;
+                process_int_row(&mut ctx, o, n, hshape, attr, dedup, sink)?;
             }
             (CmpRowRef::Bytes(o), CmpRowRef::Bytes(n)) => {
-                process_rtn_row(&ctx, o, n, hshape, is_text, sink)?;
+                process_rtn_row(
+                    &ctx,
+                    RtnRow {
+                        cmp_meta: pass.cmp_meta,
+                        map_idx: w_idx,
+                        orig: o,
+                        new: n,
+                        hshape,
+                        is_ascii_or_utf8: is_text,
+                    },
+                    dedup,
+                    sink,
+                )?;
             }
             (o, n) => log::debug!("Skipping mismatched CmpRowRef variants: {o:?} vs {n:?}"),
         }
@@ -332,28 +437,41 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
     Ok(())
 }
 
-/// Streaming AFL++ `RedQueen` [`Stage`].
+/// Marker type selecting colorized [`AflppCmpValuesMetadata`] solving in [`RedQueenStage`].
+#[derive(Debug, Default, Copy, Clone)]
+pub struct AflppRedQueenMode;
+
+/// Streaming `RedQueen` [`Stage`] parameterized by comparison source mode `M`.
 ///
 /// Unlike `MultiMutationalStage<AflppRedQueen>`, this stage never allocates a `Vec<I>` of cloned
 /// inputs: it patches and restores an exact-size testcase clone in place for overwrites, evaluates
 /// each candidate immediately via [`Evaluator::evaluate_filtered`], and short-circuits redundant
 /// fallback passes when a candidate yields new coverage or a solution.
-pub struct AflppRedQueenStage<E, EM, I, S, Z> {
+pub struct RedQueenStage<M, E, EM, I, S, Z> {
+    debug_label: &'static str,
     name: Cow<'static, str>,
-    config: RedQueenConfig,
+    pub(super) config: RedQueenConfig,
     max_count: Option<usize>,
-    orig_buf: Vec<u8>,
-    index: FirstByteIndex,
-    phantom: PhantomData<(E, EM, I, S, Z)>,
+    #[cfg(feature = "std")]
+    max_duration: Option<Duration>,
+    pub(super) dedup: SeenCmps,
+    pub(super) orig_buf: Vec<u8>,
+    pub(super) index: FirstByteIndex,
+    phantom: PhantomData<(M, E, EM, I, S, Z)>,
 }
 
-impl<E, EM, I, S, Z> Debug for AflppRedQueenStage<E, EM, I, S, Z> {
+/// Streaming AFL++ `RedQueen` [`Stage`] backed by [`AflppCmpValuesMetadata`] and [`TaintMetadata`].
+pub type AflppRedQueenStage<E, EM, I, S, Z> = RedQueenStage<AflppRedQueenMode, E, EM, I, S, Z>;
+
+impl<M, E, EM, I, S, Z> Debug for RedQueenStage<M, E, EM, I, S, Z> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AflppRedQueenStage")
-            .field("name", &self.name)
+        let mut s = f.debug_struct(self.debug_label);
+        s.field("name", &self.name)
             .field("config", &self.config)
-            .field("max_count", &self.max_count)
-            .finish_non_exhaustive()
+            .field("max_count", &self.max_count);
+        #[cfg(feature = "std")]
+        s.field("max_duration", &self.max_duration);
+        s.finish_non_exhaustive()
     }
 }
 
@@ -363,31 +481,33 @@ impl<E, EM, I, S, Z> Default for AflppRedQueenStage<E, EM, I, S, Z> {
     }
 }
 
-impl<E, EM, I, S, Z> Named for AflppRedQueenStage<E, EM, I, S, Z> {
+impl<M, E, EM, I, S, Z> Named for RedQueenStage<M, E, EM, I, S, Z> {
     fn name(&self) -> &Cow<'static, str> {
         &self.name
     }
 }
 
-impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
-    /// Creates a new [`AflppRedQueenStage`] with transform and arithmetic passes disabled.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_cmplog_options(false, false)
-    }
-
-    /// Creates a new [`AflppRedQueenStage`] with the given transform and arithmetic options.
-    #[must_use]
-    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
-        let stage_id = REDQUEEN_STAGE_ID.next();
+impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
+    pub(super) fn init(
+        debug_label: &'static str,
+        prefix: &'static str,
+        counter: &StageIdCounter,
+        transform: bool,
+        arith: bool,
+    ) -> Self {
+        let stage_id = counter.next();
         Self {
-            name: Cow::Owned(format!("{REDQUEEN_STAGE_NAME}:{stage_id}")),
+            debug_label,
+            name: Cow::Owned(format!("{prefix}:{stage_id}")),
             config: RedQueenConfig {
                 enable_transform: transform,
                 enable_arith: arith,
                 early_exit_on_find: true,
             },
             max_count: None,
+            #[cfg(feature = "std")]
+            max_duration: None,
+            dedup: SeenCmps::default(),
             orig_buf: Vec::new(),
             index: FirstByteIndex::default(),
             phantom: PhantomData,
@@ -398,6 +518,14 @@ impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
     #[must_use]
     pub fn with_max_count(mut self, max_count: Option<usize>) -> Self {
         self.max_count = max_count;
+        self
+    }
+
+    /// Sets an optional wall-clock time budget per testcase (default: `None`).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn with_max_duration(mut self, max_duration: Option<Duration>) -> Self {
+        self.max_duration = max_duration;
         self
     }
 
@@ -415,17 +543,72 @@ impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
         self.name = name;
         self
     }
+
+    /// Runs a streaming pass after checking budgets, work availability, and loading an exact-size
+    /// testcase clone (`capacity == len` so `ASan` still catches small over-reads).
+    pub(super) fn perform_pass(
+        &mut self,
+        state: &mut S,
+        has_work: impl FnOnce(&S) -> bool,
+        run: impl FnOnce(&mut Self, &mut S, I, Budget) -> Result<(), Error>,
+    ) -> Result<(), Error>
+    where
+        I: HasMutatorBytes + Clone,
+        S: HasCorpus<I> + HasCurrentTestcase<I>,
+    {
+        let budget = Budget::new(self.max_count);
+        #[cfg(feature = "std")]
+        let budget = budget.with_max_duration(self.max_duration);
+        if budget.is_exhausted_now() || !has_work(state) {
+            return Ok(());
+        }
+        let scratch = {
+            let mut tc = state.current_testcase_mut()?;
+            let input = tc.load_input(state.corpus())?;
+            let bytes = input.mutator_bytes();
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.orig_buf.clear();
+            cap_retained_vec(&mut self.orig_buf, bytes.len(), MAX_RETAINED_SCRATCH_BYTES);
+            self.orig_buf.extend_from_slice(bytes);
+            input.clone()
+        };
+        let res = run(self, state, scratch, budget);
+        self.dedup.reset();
+        res
+    }
 }
 
-struct EvalSink<'a, E, EM, I, S, Z> {
-    fuzzer: &'a mut Z,
-    executor: &'a mut E,
-    state: &'a mut S,
-    manager: &'a mut EM,
-    orig: &'a [u8],
+impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
+    /// Creates a new [`AflppRedQueenStage`] with transform and arithmetic passes disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_cmplog_options(false, false)
+    }
+
+    /// Creates a new [`AflppRedQueenStage`] with the given transform and arithmetic options.
+    #[must_use]
+    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
+        Self::init(
+            "AflppRedQueenStage",
+            REDQUEEN_STAGE_NAME,
+            &REDQUEEN_STAGE_ID,
+            transform,
+            arith,
+        )
+    }
+}
+
+pub(super) struct EvalSink<'a, E, EM, I, S, Z> {
+    pub(super) fuzzer: &'a mut Z,
+    pub(super) executor: &'a mut E,
+    pub(super) state: &'a mut S,
+    pub(super) manager: &'a mut EM,
+    pub(super) orig: &'a [u8],
     /// Exact-size clone of the active testcase (`capacity == len`) so `ASan` still sees over-reads.
-    scratch: I,
-    budget: Budget,
+    pub(super) scratch: I,
+    pub(super) budget: Budget,
 }
 
 impl<E, EM, I, S, Z> RedQueenSink for EvalSink<'_, E, EM, I, S, Z>
@@ -473,6 +656,11 @@ where
         self.budget.is_exhausted()
     }
 
+    #[inline]
+    fn is_stopped_at_row(&self) -> bool {
+        self.budget.is_exhausted_now()
+    }
+
     fn add_autotoken(&mut self, token: &[u8]) {
         // Written straight to the state so a crashing target cannot lose the dictionary.
         self.state
@@ -494,77 +682,62 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        if self.max_count == Some(0)
-            || state
-                .metadata_map()
-                .get::<TaintMetadata>()
-                .is_none_or(|m| m.input_vec().is_empty())
-            || state
-                .metadata_map()
-                .get::<AflppCmpValuesMetadata>()
-                .is_none_or(|m| m.headers().is_empty())
-        {
-            return Ok(());
-        }
-
-        let scratch = {
-            let mut tc = state.current_testcase_mut()?;
-            let input = tc.load_input(state.corpus())?;
-            let bytes = input.mutator_bytes();
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            self.orig_buf.clear();
-            self.orig_buf.extend_from_slice(bytes);
-            input.clone()
-        };
-
-        // Move metadata out in O(1) so `evaluate_filtered(state, ...)` can borrow `state` mutably.
-        let cmp_meta = core::mem::take(
-            state
-                .metadata_map_mut()
-                .get_mut::<AflppCmpValuesMetadata>()
-                .unwrap(),
-        );
-        let taint_meta =
-            core::mem::take(state.metadata_map_mut().get_mut::<TaintMetadata>().unwrap());
-        let max_size = state.max_size();
-
-        let pass_res = {
-            let mut sink = EvalSink {
-                fuzzer,
-                executor,
-                state,
-                manager,
-                orig: &self.orig_buf,
-                scratch,
-                budget: Budget(self.max_count),
-            };
-            run_redqueen_pass(
-                &RedQueenPass {
-                    cfg: self.config,
-                    cmp_meta: &cmp_meta,
-                    taint_meta: &taint_meta,
-                    orig_bytes: &self.orig_buf,
-                    max_size,
-                },
-                &mut self.index,
-                &mut sink,
-            )
-        };
-
-        // Always restore metadata before propagating any error.
-        if let Some(slot) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
-            *slot = cmp_meta;
-        }
-        if let Some(slot) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
-            *slot = taint_meta;
-        }
-        pass_res
+        self.perform_pass(
+            state,
+            |s| {
+                s.metadata_map()
+                    .get::<TaintMetadata>()
+                    .is_some_and(|m| !m.input_vec().is_empty())
+                    && s.metadata_map()
+                        .get::<AflppCmpValuesMetadata>()
+                        .is_some_and(|m| !m.headers().is_empty())
+            },
+            |stage, state, scratch, budget| {
+                // Move metadata out in O(1) so `evaluate_filtered(state, ...)` can borrow `state`
+                // mutably.
+                let cmp_meta = core::mem::take(
+                    state
+                        .metadata_map_mut()
+                        .get_mut::<AflppCmpValuesMetadata>()
+                        .unwrap(),
+                );
+                let taint_meta =
+                    core::mem::take(state.metadata_map_mut().get_mut::<TaintMetadata>().unwrap());
+                let max_size = state.max_size();
+                let mut sink = EvalSink {
+                    fuzzer,
+                    executor,
+                    state,
+                    manager,
+                    orig: &stage.orig_buf,
+                    scratch,
+                    budget,
+                };
+                let pass_res = run_redqueen_pass(
+                    &RedQueenPass {
+                        cfg: stage.config,
+                        cmp_meta: &cmp_meta,
+                        taint_meta: &taint_meta,
+                        orig_bytes: &stage.orig_buf,
+                        max_size,
+                    },
+                    &mut stage.index,
+                    &mut stage.dedup,
+                    &mut sink,
+                );
+                if let Some(slot) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
+                    *slot = cmp_meta;
+                }
+                if let Some(slot) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
+                    *slot = taint_meta;
+                }
+                pass_res
+            },
+        )
     }
 }
 
-impl<E, EM, I, S, Z> Restartable<S> for AflppRedQueenStage<E, EM, I, S, Z>
+impl<M, E, EM, I, S, Z> Restartable<S> for RedQueenStage<M, E, EM, I, S, Z>
 where
     S: HasMetadata + HasNamedMetadata + HasCurrentCorpusId,
 {
