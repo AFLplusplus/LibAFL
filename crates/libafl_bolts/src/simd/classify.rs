@@ -119,10 +119,7 @@ with_hw_simd_pred!(cfg_classify_hw_or_test!(
     #[cfg(any(
         not(all(
             any(target_arch = "x86", target_arch = "x86_64"),
-            any(
-                target_feature = "avx2",
-                all(not(feature = "std"), target_feature = "ssse3")
-            ),
+            any(target_feature = "avx2", target_feature = "ssse3"),
         )),
         test
     ))]
@@ -423,12 +420,20 @@ pub(super) fn classify_counts_simd(map: &mut [u8]) {
                 unsafe { classify_counts_x86_avx2(map) };
                 return;
             }
-            if std::arch::is_x86_feature_detected!("ssse3") {
-                // SAFETY: Runtime check above confirmed `ssse3` support.
+            #[cfg(target_feature = "ssse3")]
+            {
+                // SAFETY: `ssse3` is enabled at compile time.
                 unsafe { classify_counts_x86_ssse3(map) };
-                return;
             }
-            classify_counts_chunks::<wide::u8x16>(map, classify_u8x16_horner);
+            #[cfg(not(target_feature = "ssse3"))]
+            {
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    // SAFETY: Runtime check above confirmed `ssse3` support.
+                    unsafe { classify_counts_x86_ssse3(map) };
+                    return;
+                }
+                classify_counts_chunks::<wide::u8x16>(map, classify_u8x16_horner);
+            }
         }
         #[cfg(all(
             any(target_arch = "x86", target_arch = "x86_64"),
