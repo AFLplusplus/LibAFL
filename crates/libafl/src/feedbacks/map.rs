@@ -7,12 +7,27 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-use libafl_bolts::simd::vector::u8x16;
+#[cfg(all(
+    feature = "simd",
+    not(any(
+        target_feature = "avx2",
+        all(target_arch = "aarch64", target_feature = "neon"),
+    ))
+))]
+use libafl_bolts::simd::vector::u8x16 as SimdVec;
+// `aarch64` + `neon` selects `u8x32` (2x `u8x16`) as it measured faster in `covmap_update_history_simd`.
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_feature = "avx2",
+        all(target_arch = "aarch64", target_feature = "neon"),
+    )
+))]
+use libafl_bolts::simd::vector::u8x32 as SimdVec;
 #[cfg(not(feature = "simd"))]
 use libafl_bolts::simd::{MinReducer, OrReducer};
 #[cfg(feature = "simd")]
-use libafl_bolts::simd::{SimdMaxReducer, SimdMinReducer, SimdOrReducer, vector::u8x32};
+use libafl_bolts::simd::{SimdMaxReducer, SimdMinReducer, SimdOrReducer};
 use libafl_bolts::{
     AsIter, HasRefCnt, Named,
     simd::{MaxReducer, NopReducer, Reducer},
@@ -38,24 +53,21 @@ use crate::{
 
 #[cfg(feature = "simd")]
 /// A [`SimdMapFeedback`] that implements the AFL algorithm using an [`SimdOrReducer`] combining the bits for the history map and the bit from (`HitcountsMapObserver`)[`crate::observers::HitcountsMapObserver`].
-pub type AflMapFeedback<C, O> = SimdMapFeedback<C, O, SimdOrReducer, u8x32>;
+pub type AflMapFeedback<C, O> = SimdMapFeedback<C, O, SimdOrReducer, SimdVec>;
 #[cfg(not(feature = "simd"))]
 /// A [`MapFeedback`] that implements the AFL algorithm using an [`OrReducer`] combining the bits for the history map and the bit from (`HitcountsMapObserver`)[`crate::observers::HitcountsMapObserver`].
 pub type AflMapFeedback<C, O> = MapFeedback<C, DifferentIsNovel, O, OrReducer>;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(feature = "simd")]
 /// A [`SimdMapFeedback`] that strives to maximize the map contents.
-pub type MaxMapFeedback<C, O> = SimdMapFeedback<C, O, SimdMaxReducer, u8x16>;
-#[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
-/// A [`SimdMapFeedback`] that strives to maximize the map contents.
-pub type MaxMapFeedback<C, O> = SimdMapFeedback<C, O, SimdMaxReducer, u8x32>;
+pub type MaxMapFeedback<C, O> = SimdMapFeedback<C, O, SimdMaxReducer, SimdVec>;
 #[cfg(not(feature = "simd"))]
 /// A [`MapFeedback`] that strives to maximize the map contents.
 pub type MaxMapFeedback<C, O> = MapFeedback<C, DifferentIsNovel, O, MaxReducer>;
 
 #[cfg(feature = "simd")]
 /// A [`SimdMapFeedback`] that strives to minimize the map contents.
-pub type MinMapFeedback<C, O> = SimdMapFeedback<C, O, SimdMinReducer, u8x32>;
+pub type MinMapFeedback<C, O> = SimdMapFeedback<C, O, SimdMinReducer, SimdVec>;
 #[cfg(not(feature = "simd"))]
 /// A [`MapFeedback`] that strives to minimize the map contents.
 pub type MinMapFeedback<C, O> = MapFeedback<C, DifferentIsNovel, O, MinReducer>;
@@ -301,7 +313,7 @@ pub struct MapFeedback<C, N, O, R> {
     /// Name identifier of the observer
     map_ref: Handle<C>,
     /// Name of the feedback as shown in the `UserStats`
-    stats_name: Cow<'static, str>,
+    pub(super) stats_name: Cow<'static, str>,
     // The previous run's result of [`Self::is_interesting`]
     #[cfg(feature = "track_hit_feedbacks")]
     pub(crate) last_result: Option<bool>,
@@ -380,79 +392,98 @@ where
         }
 
         let history_map = &mut map_state.history_map;
-        if C::INDICES {
-            let mut indices = Vec::new();
-
-            for (i, value) in observer
-                .as_iter()
-                .map(|x| *x)
-                .enumerate()
-                .filter(|(_, value)| *value != initial)
-            {
-                let val = R::reduce(history_map[i], value);
-                if history_map[i] == initial && val != initial {
-                    map_state.num_covered_map_indexes += 1;
-                }
-                history_map[i] = val;
+        let mut indices = C::INDICES.then(Vec::new);
+        for (i, value) in observer
+            .as_iter()
+            .map(|x| *x)
+            .enumerate()
+            .filter(|(_, value)| *value != initial)
+        {
+            let hist_entry = &mut history_map[i];
+            let old = *hist_entry;
+            let val = R::reduce(old, value);
+            if old == initial && val != initial {
+                map_state.num_covered_map_indexes += 1;
+            }
+            *hist_entry = val;
+            if let Some(indices) = indices.as_mut() {
                 indices.push(i);
             }
-            let meta = MapIndexesMetadata::new(indices);
-            if testcase.try_add_metadata(meta).is_err() {
+        }
+
+        debug_assert_covered_count(history_map, &initial, map_state.num_covered_map_indexes);
+
+        let (covered, map_len) = (map_state.num_covered_map_indexes, history_map.len());
+        finalize_append_metadata(
+            self.stats_name.clone(),
+            indices,
+            covered,
+            map_len,
+            state,
+            manager,
+            testcase,
+        )
+    }
+}
+
+#[inline]
+pub(super) fn debug_assert_covered_count<T: PartialEq>(
+    history_map: &[T],
+    initial: &T,
+    num_covered: usize,
+) {
+    debug_assert_eq!(
+        history_map.iter().filter(|x| *x != initial).count(),
+        num_covered,
+        "history_map filled count diverged from num_covered_map_indexes"
+    );
+}
+
+pub(super) fn finalize_append_metadata<EM, I, S>(
+    stats_name: Cow<'static, str>,
+    indices: Option<Vec<usize>>,
+    covered: usize,
+    len: usize,
+    state: &mut S,
+    manager: &mut EM,
+    testcase: &mut Testcase<I>,
+) -> Result<(), Error>
+where
+    EM: EventFirer<I, S>,
+    S: HasExecutions,
+{
+    if let Some(indices) = indices {
+        match testcase.try_add_metadata(MapIndexesMetadata::new(indices)) {
+            Ok(()) => {}
+            Err(Error::KeyExists(_, _)) => {
                 return Err(Error::key_exists(
                     "MapIndexesMetadata is already attached to this testcase. You should not have more than one observer with tracking.",
                 ));
             }
-        } else {
-            for (i, value) in observer
-                .as_iter()
-                .map(|x| *x)
-                .enumerate()
-                .filter(|(_, value)| *value != initial)
-            {
-                let val = R::reduce(history_map[i], value);
-                if history_map[i] == initial && val != initial {
-                    map_state.num_covered_map_indexes += 1;
-                }
-                history_map[i] = val;
-            }
+            Err(err) => return Err(err),
         }
-
-        debug_assert!(
-            history_map
-                .iter()
-                .fold(0, |acc, x| acc + usize::from(*x != initial))
-                == map_state.num_covered_map_indexes,
-            "history_map had {} filled, but map_state.num_covered_map_indexes was {}",
-            history_map
-                .iter()
-                .fold(0, |acc, x| acc + usize::from(*x != initial)),
-            map_state.num_covered_map_indexes,
-        );
-
-        // at this point you are executing this code, the testcase is always interesting
-        let covered = map_state.num_covered_map_indexes;
-        let len = history_map.len();
-        // opt: if not tracking optimisations, we technically don't show the *current* history
-        // map but the *last* history map; this is better than walking over and allocating
-        // unnecessarily
-        manager.fire(
-            state,
-            EventWithStats::with_current_time(
-                Event::UpdateUserStats {
-                    name: self.stats_name.clone(),
-                    value: UserStats::with_tag(
-                        UserStatsValue::Ratio(covered as u64, len as u64),
-                        AggregatorOps::Avg,
-                        TAG_MAP,
-                    ),
-                    phantom: PhantomData,
-                },
-                *state.executions(),
-            ),
-        )?;
-
-        Ok(())
     }
+
+    // opt: if not tracking optimisations, we technically don't show the *current* history
+    // map but the *last* history map; this is better than walking over and allocating
+    // unnecessarily
+    manager.fire(
+        state,
+        EventWithStats::with_current_time(
+            Event::UpdateUserStats {
+                name: stats_name,
+                value: UserStats::with_tag(
+                    UserStatsValue::Ratio(covered as u64, len as u64),
+                    AggregatorOps::Avg,
+                    TAG_MAP,
+                ),
+                phantom: PhantomData,
+            },
+            *state.executions(),
+        ),
+    )?;
+
+    Ok(())
 }
 
 impl<C, N, O, R> Named for MapFeedback<C, N, O, R> {

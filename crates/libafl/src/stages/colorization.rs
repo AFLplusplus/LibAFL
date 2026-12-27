@@ -42,22 +42,6 @@ impl Ord for Bigger {
     }
 }
 
-// Earlier range is better
-#[derive(Debug, PartialEq, Eq)]
-struct Earlier(Range<usize>);
-
-impl PartialOrd for Earlier {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Earlier {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.0.start.cmp(&self.0.start)
-    }
-}
-
 /// Default name for `ColorizationStage`; derived from ALF++
 pub const COLORIZATION_STAGE_NAME: &str = "colorization";
 /// The mutational stage using power schedules
@@ -173,6 +157,15 @@ where
         observer_handle: &Handle<C>,
     ) -> Result<I, Error> {
         let mut input = state.current_input_cloned()?;
+        if input.mutator_bytes().is_empty() {
+            if let Some(meta) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
+                meta.input_vec.clear();
+                meta.ranges.clear();
+            } else {
+                state.add_metadata::<TaintMetadata>(TaintMetadata::new(Vec::new(), Vec::new()));
+            }
+            return Ok(input);
+        }
         // The backup of the input
         let backup = input.clone();
         // This is the buffer we'll randomly mutate during type_replace
@@ -192,9 +185,8 @@ where
         let mut ranges = BinaryHeap::new();
         ranges.push(Bigger(0..input_len));
 
-        // This heap contains the smaller ranges. Changes inside them does not affect the coverage.
-        // Keep it sorted, we want the earliest ones to come first so that it's easier to sort them
-        let mut ok_ranges = BinaryHeap::new();
+        // Collect safe ranges in a Vec and sort/coalesce once at the end.
+        let mut ok_ranges: Vec<Range<usize>> = Vec::new();
 
         // println!("Replaced bytes: {:#?}", changed_bytes);
         // Now replace with random values (This is type_replace)
@@ -233,7 +225,7 @@ where
                     // The change in this range is safe!
                     // println!("this range safe to change: {:#?}", range_start..range_end);
 
-                    ok_ranges.push(Earlier(range_start..range_end));
+                    ok_ranges.push(range_start..range_end);
                 } else {
                     // Seems like this range is too big that we can't keep the original hash anymore
 
@@ -263,29 +255,25 @@ where
         // Now ok_ranges is a list of smaller range
         // Each of them should be stored into a metadata and we'll use them later in afl++ redqueen
 
-        // let's merge ranges in ok_ranges
-        let mut res: Vec<Range<usize>> = Vec::new();
-        for item in ok_ranges.into_sorted_vec().into_iter().rev() {
-            match res.last_mut() {
-                // Try merge
-                Some(last) if last.end == item.0.start => {
-                    // The last one in `res` is the start of the new one
-                    // so merge
-                    last.end = item.0.end;
-                }
-
-                _ => {
-                    res.push(item.0);
-                }
+        // Sort and coalesce adjacent ranges in-place.
+        ok_ranges.sort_unstable_by_key(|r| r.start);
+        ok_ranges.dedup_by(|next, prev| {
+            if prev.end == next.start {
+                prev.end = next.end;
+                true
+            } else {
+                false
             }
-        }
+        });
 
         if let Some(meta) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
-            meta.update(input.mutator_bytes().to_vec(), res);
+            meta.input_vec.clear();
+            meta.input_vec.extend_from_slice(input.mutator_bytes());
+            meta.ranges = ok_ranges;
 
             // println!("meta: {:#?}", meta);
         } else {
-            let meta = TaintMetadata::new(input.mutator_bytes().to_vec(), res);
+            let meta = TaintMetadata::new(input.mutator_bytes().to_vec(), ok_ranges);
             state.add_metadata::<TaintMetadata>(meta);
         }
 

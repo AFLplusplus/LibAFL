@@ -136,13 +136,22 @@ where
     }
 
     fn to_vec(&self) -> Vec<Self::Entry> {
+        let mut out = Vec::with_capacity(self.usable_count());
+        self.copy_into_vec(&mut out);
+        out
+    }
+
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        out.clear();
+        out.reserve(self.usable_count());
         let initial = self.inner.initial();
         let default = *self.value_observer.default_value();
         let value = *self.value_observer.value();
-        self.inner
-            .as_iter()
-            .map(|e| if *e == initial { default } else { value })
-            .collect()
+        out.extend(
+            self.inner
+                .as_iter()
+                .map(|e| if *e == initial { default } else { value }),
+        );
     }
 
     fn how_many_set(&self, indexes: &[usize]) -> usize {

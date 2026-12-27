@@ -6,7 +6,9 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use libafl_bolts::{AsIter, AsIterMut, HasLen, Named, ToSlice, ToSliceMut, Truncate};
+use libafl_bolts::{
+    AsIter, AsIterMut, HasLen, Named, ToSlice, ToSliceMut, Truncate, simd::COUNT_CLASS_LOOKUP,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -17,55 +19,10 @@ use crate::{
     },
 };
 
-/// Hitcounts class lookup
-static COUNT_CLASS_LOOKUP: [u8; 256] = [
-    0, 1, 2, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    32, 32, 32, 32, 32, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-    64, 64, 64, 64, 64, 64, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-];
-
-/// Hitcounts class lookup for 16-byte values
-static COUNT_CLASS_LOOKUP_16: [u16; 256 * 256] = {
-    let mut seq = [0u16; 256 * 256];
-    let mut lo_bits = 0;
-    let mut hi_bits = 0;
-    while lo_bits < 256 {
-        while hi_bits < 256 {
-            seq[hi_bits << 8 | lo_bits] =
-                (COUNT_CLASS_LOOKUP[hi_bits] as u16) << 8 | COUNT_CLASS_LOOKUP[lo_bits] as u16;
-            hi_bits += 1;
-        }
-        hi_bits = 0;
-        lo_bits += 1;
-    }
-    seq
-};
-
 /// AFL-style classify counts
 #[inline]
 pub(crate) fn classify_counts(map: &mut [u8]) {
-    // # Safety
-    // `u16` has no padding or invalid bit patterns, so reinterpreting the aligned middle sub-slice
-    // of `map` as `&mut [u16]` and writing back classified `u16` values is sound for `&mut [u8]`.
-    let (prefix, aligned, suffix) = unsafe { map.align_to_mut::<u16>() };
-    for item in prefix {
-        *item = COUNT_CLASS_LOOKUP[*item as usize];
-    }
-    for item in aligned {
-        *item = COUNT_CLASS_LOOKUP_16[*item as usize];
-    }
-    for item in suffix {
-        *item = COUNT_CLASS_LOOKUP[*item as usize];
-    }
+    libafl_bolts::simd::std_classify_counts(map);
 }
 
 /// Map observer with AFL-like hitcounts postprocessing
@@ -194,6 +151,16 @@ where
 
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         self.base.how_many_set(indexes)
+    }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        self.base.as_slice_if_contiguous()
+    }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
     }
 }
 
@@ -326,7 +293,7 @@ where
     #[inline]
     fn post_exec(&mut self, state: &mut S, input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
         for mut item in self.as_iter_mut() {
-            *item = unsafe { *COUNT_CLASS_LOOKUP.get_unchecked((*item) as usize) };
+            *item = COUNT_CLASS_LOOKUP[*item as usize];
         }
 
         self.base.post_exec(state, input, exit_kind)
@@ -416,6 +383,16 @@ where
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         self.base.how_many_set(indexes)
     }
+
+    #[inline]
+    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+        self.base.as_slice_if_contiguous()
+    }
+
+    #[inline]
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        self.base.copy_into_vec(out);
+    }
 }
 
 impl<M> Truncate for HitcountsIterableMapObserver<M>
@@ -477,7 +454,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNT_CLASS_LOOKUP, classify_counts};
+    use alloc::{vec, vec::Vec};
+
+    use super::{
+        COUNT_CLASS_LOOKUP, HitcountsIterableMapObserver, HitcountsMapObserver, classify_counts,
+    };
+    use crate::{
+        executors::ExitKind,
+        observers::{MapObserver, MultiMapObserver, Observer, StdMapObserver},
+    };
 
     #[test]
     fn test_classify_counts_unaligned_and_odd_lengths() {
@@ -503,5 +488,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_hitcounts_forwarding_and_iterable_post_exec() {
+        let hc = HitcountsMapObserver::new(StdMapObserver::owned("s", vec![0u8, 1, 2, 3, 255]));
+        assert_eq!(hc.as_slice_if_contiguous(), Some(&[0u8, 1, 2, 3, 255][..]));
+        let mut buf = Vec::with_capacity(16);
+        let ptr = buf.as_ptr();
+        hc.copy_into_vec(&mut buf);
+        assert_eq!((&buf[..], buf.as_ptr()), (&[0u8, 1, 2, 3, 255][..], ptr));
+
+        let maps = vec![vec![0u8, 1, 2], vec![3, 4, 127, 255]];
+        let mut hc_iter = HitcountsIterableMapObserver::new(MultiMapObserver::owned("m", maps));
+        assert_eq!(hc_iter.as_slice_if_contiguous(), None);
+        hc_iter.post_exec(&mut (), &(), &ExitKind::Ok).unwrap();
+        hc_iter.copy_into_vec(&mut buf);
+        assert_eq!(buf, [0, 1, 2, 4, 8, 64, 128]);
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }
