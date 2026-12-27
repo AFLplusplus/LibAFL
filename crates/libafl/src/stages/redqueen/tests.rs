@@ -7,8 +7,9 @@ use libafl_bolts::{
 };
 
 use super::{
-    AflppRedQueenStage, CandidateAction, FirstByteIndex, MAX_RETAINED_SCRATCH_BYTES, PassContext,
-    RedQueenConfig, RedQueenPass, RedQueenSink, ScanState, SeenCmps,
+    AflppRedQueenStage, CandidateAction, CmpValuesRedQueenStage, FirstByteIndex,
+    MAX_RETAINED_SCRATCH_BYTES, PassContext, RedQueenConfig, RedQueenPass, RedQueenSink, ScanState,
+    SeenCmps,
     index::U16_DELTA_INDEX_MIN_WINDOWS,
     int::{
         ArithDir, ArithStep, ByteOrder, CmpAttr, IntSide, RedQueenInt, check_transform_window,
@@ -23,7 +24,9 @@ use crate::{
     fuzzer::{Evaluator, ExecuteInputResult},
     inputs::{BytesInput, HasMutatorBytes, Input, ResizableMutator},
     mutators::{AflppRedQueen, MultiMutator, token_mutations::Tokens},
-    observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpValues, CmplogBytes},
+    observers::cmp::{
+        AflppCmpLogHeader, AflppCmpValuesMetadata, CmpValues, CmpValuesMetadata, CmplogBytes,
+    },
     stages::{Restartable, Stage, TaintMetadata},
     state::{HasCorpus, HasMaxSize, StdState},
 };
@@ -857,4 +860,92 @@ fn streaming_stage_dedups_symmetric_sites_and_latches_budget() {
         assert!(budget.is_exhausted());
         assert!(!budget.take());
     }
+}
+
+#[test]
+fn cmp_values_redqueen_solves_dedups_preserves_const_autotoken_and_exact_capacity() {
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    unsafe {
+        CmpValuesMetadata::register();
+        Tokens::register();
+    }
+
+    let mut seed = 0x1122_3344u32.to_le_bytes().to_vec();
+    seed.extend_from_slice(b" 1234 hello abcd");
+    let mut state = mk_state(vec![BIn::new(seed)], &[], 0..0, &[]);
+
+    let const_tok = u32::from_le_bytes(*b"MAGC");
+    let mut meta = CmpValuesMetadata::new();
+    meta.push_u32(0xdead_beef, 0x1122_3344, true);
+    meta.push_u32(0xdead_beef, 0x1122_3344, false);
+    meta.push_u32(0x1122_3344, 0xdead_beef, false);
+    // Regression: `(v0, v1, false)` preceding `(v0, v1, true)` must not drop `v0`'s const autotoken.
+    meta.push_u32(const_tok, 0x9988_7766, false);
+    meta.push_u32(const_tok, 0x9988_7766, true);
+    meta.push_u32(9876, 1234, true);
+    meta.push_bytes(b"HELLO", b"WORLD");
+    meta.push_bytes(b"WORLD", b"HELLO");
+    meta.push_bytes(b"abcd", b"LONGKEYWORD");
+    meta.push_bytes(b"zzz", b"AUTOTOKEN");
+    state.add_metadata(meta);
+
+    let mut seen = Vec::new();
+    let mut saw_overwrite = false;
+    let mut saw_splice = false;
+    let orig_len = 4 + b" 1234 hello abcd".len();
+    let mut ev = Eval(|_: &mut TS<BIn>, inp: &BIn| {
+        let inner: &Vec<u8> = inp.as_ref();
+        assert_eq!(inner.capacity(), inner.len());
+        if inner.len() == orig_len {
+            saw_overwrite = true;
+        } else {
+            saw_splice = true;
+        }
+        seen.push(inner.clone());
+        Ok(ExecuteInputResult::None)
+    });
+    CmpValuesRedQueenStage::with_options(true, true)
+        .with_early_exit_on_find(false)
+        .perform(&mut ev, &mut (), &mut state, &mut ())
+        .unwrap();
+
+    assert!(saw_overwrite && saw_splice);
+    assert_eq!(
+        seen.iter()
+            .filter(|b| b.starts_with(&0xdead_beefu32.to_le_bytes()))
+            .count(),
+        1
+    );
+    assert!(
+        seen.iter()
+            .any(|b| b.starts_with(&0xdead_bef0u32.to_le_bytes()))
+    );
+    assert!(seen.iter().any(|b| b.windows(4).any(|w| w == b"9876")));
+    assert_eq!(
+        seen.iter()
+            .filter(|b| b.windows(5).any(|w| w == b"world"))
+            .count(),
+        1
+    );
+    assert!(
+        seen.iter()
+            .any(|b| b.windows(11).any(|w| w == b"LONGKEYWORD"))
+    );
+    let toks = state.metadata::<Tokens>().unwrap().tokens();
+    assert!(toks.contains(&b"AUTOTOKEN".to_vec()));
+    assert!(toks.contains(&b"MAGC".to_vec()));
+
+    // `u8`-only metadata skips setup and runs zero evaluations.
+    let mut u8_only = CmpValuesMetadata::new();
+    u8_only.push_u8(b'a', b'b', true);
+    *state.metadata_mut::<CmpValuesMetadata>().unwrap() = u8_only;
+    let mut u8_evals = 0usize;
+    let mut u8_ev = Eval(|_: &mut TS<BIn>, _: &BIn| {
+        u8_evals += 1;
+        Ok(ExecuteInputResult::None)
+    });
+    CmpValuesRedQueenStage::with_options(true, true)
+        .perform(&mut u8_ev, &mut (), &mut state, &mut ())
+        .unwrap();
+    assert_eq!(u8_evals, 0);
 }

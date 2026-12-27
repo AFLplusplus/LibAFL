@@ -73,6 +73,7 @@ fn emit_rtn_at<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: RtnSide<'_>,
     max_len: usize,
+    min_match_len: usize,
     off: usize,
     state: &mut ScanState,
     sink: &mut S,
@@ -85,7 +86,7 @@ fn emit_rtn_at<S: RedQueenSink>(
                 && o_pat.get(i).is_none_or(|&b| b == ctx.new[off + i])
         })
         .count();
-    if matched_len == 0 {
+    if matched_len < min_match_len {
         return Ok(());
     }
 
@@ -119,6 +120,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     sides: [RtnSide<'_>; 2],
     hshape: usize,
+    min_match_len: usize,
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<(), Error> {
@@ -126,8 +128,14 @@ fn scan_rtn_forward<S: RedQueenSink>(
         if ctx.cfg.should_stop(sink, state.solved) || side.repl.is_empty() {
             continue;
         }
+        let eff_pat_len = if side.pat.ends_with(b"\0") && side.pat.len() > 1 {
+            side.pat.len() - 1
+        } else {
+            side.pat.len()
+        };
+        let min_req = min_match_len.min(eff_pat_len.max(1));
         if !side.pat.is_empty() {
-            let min_len = side.min_emitting_len();
+            let min_len = side.min_emitting_len().max(min_req);
             if hshape < min_len {
                 continue;
             }
@@ -144,7 +152,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
                 state,
                 sink,
                 |off, taint_len, state, sink| {
-                    emit_rtn_at(ctx, side, taint_len.min(hshape), off, state, sink)?;
+                    emit_rtn_at(ctx, side, taint_len.min(hshape), min_req, off, state, sink)?;
                     Ok(true)
                 },
             )?;
@@ -156,7 +164,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
                 }
                 let max_len =
                     taint_len_at(ctx.taint, &mut taint_idx, off, ctx.input_len).min(hshape);
-                emit_rtn_at(ctx, side, max_len, off, state, sink)?;
+                emit_rtn_at(ctx, side, max_len, min_req, off, state, sink)?;
             }
         }
     }
@@ -413,11 +421,12 @@ fn scan_rtn_hex<S: RedQueenSink>(
 
 /// Scans routine (`Bytes`) comparison `orig` vs `new` using
 /// [`FirstByteIndex`](super::FirstByteIndex): forward, match-before, and case/hex transforms.
-fn scan_rtn_cmp_indexed<S: RedQueenSink>(
+pub(super) fn scan_rtn_cmp_indexed<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     orig: [&[u8]; 2],
     new: [&[u8]; 2],
     hshape: usize,
+    min_match_len: usize,
     sink: &mut S,
 ) -> Result<bool, Error> {
     if orig[0] == orig[1] || ctx.input_len == 0 {
@@ -425,7 +434,7 @@ fn scan_rtn_cmp_indexed<S: RedQueenSink>(
     }
     let sides = RtnSide::pair(orig, new);
     let mut state = ScanState::default();
-    scan_rtn_forward(ctx, sides, hshape, &mut state, sink)?;
+    scan_rtn_forward(ctx, sides, hshape, min_match_len, &mut state, sink)?;
 
     if !ctx.cfg.should_stop(sink, state.solved) {
         scan_rtn_match_before(ctx, sides, hshape, &mut state, sink)?;
@@ -472,6 +481,32 @@ pub(super) fn try_add_autotokens(add: &mut impl FnMut(&[u8]), b: &[u8], shape: u
     }
 }
 
+/// Extracts autotokens from a routine operand, trimming at the first NUL for text inputs.
+///
+/// When `require_text` is `true`, non-printable tokens are dropped; uncolorized `CmpValues::Bytes`
+/// passes set `require_text = true` because without taint we cannot distinguish constant keywords
+/// from arbitrary binary input slices.
+pub(super) fn try_add_rtn_autotoken(
+    sink: &mut impl RedQueenSink,
+    tok: &[u8],
+    is_ascii_or_utf8: bool,
+    require_text: bool,
+) {
+    if tok.is_empty() {
+        return;
+    }
+    let mut v_len = tok.len();
+    if is_ascii_or_utf8 || check_if_text(tok, v_len).size() == v_len {
+        let v = cstr_prefix_len(tok);
+        if v > 0 {
+            v_len = v;
+        }
+    }
+    if !require_text || check_if_text(tok, v_len).size() == v_len {
+        try_add_autotokens(&mut |t| sink.add_autotoken(t), tok, v_len);
+    }
+}
+
 /// One paired routine comparison row for [`process_rtn_row`].
 #[derive(Copy, Clone)]
 pub(super) struct RtnRow<'a> {
@@ -510,21 +545,11 @@ pub(super) fn process_rtn_row<S: RedQueenSink>(
         if !dedup.insert_bytes(cmp_meta, map_idx, i, hshape, [o0, o1], [n0, n1]) {
             continue;
         }
-        let rtn_found = scan_rtn_cmp_indexed(ctx, [o0, o1], [n0, n1], hshape, sink)?;
+        let rtn_found = scan_rtn_cmp_indexed(ctx, [o0, o1], [n0, n1], hshape, 1, sink)?;
 
         for (o, n) in [(o0, n0), (o1, n1)] {
-            if o.is_empty() || o != n {
-                continue;
-            }
-            let mut v_len = o.len();
-            if is_ascii_or_utf8 || check_if_text(o, v_len).size() == v_len {
-                let v = cstr_prefix_len(o);
-                if v > 0 {
-                    v_len = v;
-                }
-            }
-            if !rtn_found || check_if_text(o, v_len).size() == v_len {
-                try_add_autotokens(&mut |t| sink.add_autotoken(t), o, v_len);
+            if o == n {
+                try_add_rtn_autotoken(sink, o, is_ascii_or_utf8, rtn_found);
             }
         }
     }

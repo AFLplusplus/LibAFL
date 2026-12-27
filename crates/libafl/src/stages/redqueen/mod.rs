@@ -9,6 +9,7 @@ mod dedup;
 mod index;
 mod int;
 mod rtn;
+mod std_cmp;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,7 @@ use index::cap_retained_vec;
 use int::{CmpAttr, process_int_row};
 use libafl_bolts::Named;
 use rtn::{RtnRow, process_rtn_row};
+pub use std_cmp::{CMP_VALUES_REDQUEEN_STAGE_NAME, CmpValuesRedQueenMode, CmpValuesRedQueenStage};
 
 use crate::{
     Error, HasMetadata, HasNamedMetadata,
@@ -435,27 +437,35 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
     Ok(())
 }
 
-/// Streaming AFL++ `RedQueen` [`Stage`].
+/// Marker type selecting colorized [`AflppCmpValuesMetadata`] solving in [`RedQueenStage`].
+#[derive(Debug, Default, Copy, Clone)]
+pub struct AflppRedQueenMode;
+
+/// Streaming `RedQueen` [`Stage`] parameterized by comparison source mode `M`.
 ///
 /// Unlike `MultiMutationalStage<AflppRedQueen>`, this stage never allocates a `Vec<I>` of cloned
 /// inputs: it patches and restores an exact-size testcase clone in place for overwrites, evaluates
 /// each candidate immediately via [`Evaluator::evaluate_filtered`], and short-circuits redundant
 /// fallback passes when a candidate yields new coverage or a solution.
-pub struct AflppRedQueenStage<E, EM, I, S, Z> {
+pub struct RedQueenStage<M, E, EM, I, S, Z> {
+    debug_label: &'static str,
     name: Cow<'static, str>,
-    config: RedQueenConfig,
+    pub(super) config: RedQueenConfig,
     max_count: Option<usize>,
     #[cfg(feature = "std")]
     max_duration: Option<Duration>,
-    dedup: SeenCmps,
-    orig_buf: Vec<u8>,
-    index: FirstByteIndex,
-    phantom: PhantomData<(E, EM, I, S, Z)>,
+    pub(super) dedup: SeenCmps,
+    pub(super) orig_buf: Vec<u8>,
+    pub(super) index: FirstByteIndex,
+    phantom: PhantomData<(M, E, EM, I, S, Z)>,
 }
 
-impl<E, EM, I, S, Z> Debug for AflppRedQueenStage<E, EM, I, S, Z> {
+/// Streaming AFL++ `RedQueen` [`Stage`] backed by [`AflppCmpValuesMetadata`] and [`TaintMetadata`].
+pub type AflppRedQueenStage<E, EM, I, S, Z> = RedQueenStage<AflppRedQueenMode, E, EM, I, S, Z>;
+
+impl<M, E, EM, I, S, Z> Debug for RedQueenStage<M, E, EM, I, S, Z> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("AflppRedQueenStage");
+        let mut s = f.debug_struct(self.debug_label);
         s.field("name", &self.name)
             .field("config", &self.config)
             .field("max_count", &self.max_count);
@@ -471,25 +481,24 @@ impl<E, EM, I, S, Z> Default for AflppRedQueenStage<E, EM, I, S, Z> {
     }
 }
 
-impl<E, EM, I, S, Z> Named for AflppRedQueenStage<E, EM, I, S, Z> {
+impl<M, E, EM, I, S, Z> Named for RedQueenStage<M, E, EM, I, S, Z> {
     fn name(&self) -> &Cow<'static, str> {
         &self.name
     }
 }
 
-impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
-    /// Creates a new [`AflppRedQueenStage`] with transform and arithmetic passes disabled.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_cmplog_options(false, false)
-    }
-
-    /// Creates a new [`AflppRedQueenStage`] with the given transform and arithmetic options.
-    #[must_use]
-    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
-        let stage_id = REDQUEEN_STAGE_ID.next();
+impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
+    pub(super) fn init(
+        debug_label: &'static str,
+        prefix: &'static str,
+        counter: &StageIdCounter,
+        transform: bool,
+        arith: bool,
+    ) -> Self {
+        let stage_id = counter.next();
         Self {
-            name: Cow::Owned(format!("{REDQUEEN_STAGE_NAME}:{stage_id}")),
+            debug_label,
+            name: Cow::Owned(format!("{prefix}:{stage_id}")),
             config: RedQueenConfig {
                 enable_transform: transform,
                 enable_arith: arith,
@@ -534,17 +543,72 @@ impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
         self.name = name;
         self
     }
+
+    /// Runs a streaming pass after checking budgets, work availability, and loading an exact-size
+    /// testcase clone (`capacity == len` so `ASan` still catches small over-reads).
+    pub(super) fn perform_pass(
+        &mut self,
+        state: &mut S,
+        has_work: impl FnOnce(&S) -> bool,
+        run: impl FnOnce(&mut Self, &mut S, I, Budget) -> Result<(), Error>,
+    ) -> Result<(), Error>
+    where
+        I: HasMutatorBytes + Clone,
+        S: HasCorpus<I> + HasCurrentTestcase<I>,
+    {
+        let budget = Budget::new(self.max_count);
+        #[cfg(feature = "std")]
+        let budget = budget.with_max_duration(self.max_duration);
+        if budget.is_exhausted_now() || !has_work(state) {
+            return Ok(());
+        }
+        let scratch = {
+            let mut tc = state.current_testcase_mut()?;
+            let input = tc.load_input(state.corpus())?;
+            let bytes = input.mutator_bytes();
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.orig_buf.clear();
+            cap_retained_vec(&mut self.orig_buf, bytes.len(), MAX_RETAINED_SCRATCH_BYTES);
+            self.orig_buf.extend_from_slice(bytes);
+            input.clone()
+        };
+        let res = run(self, state, scratch, budget);
+        self.dedup.reset();
+        res
+    }
 }
 
-struct EvalSink<'a, E, EM, I, S, Z> {
-    fuzzer: &'a mut Z,
-    executor: &'a mut E,
-    state: &'a mut S,
-    manager: &'a mut EM,
-    orig: &'a [u8],
+impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
+    /// Creates a new [`AflppRedQueenStage`] with transform and arithmetic passes disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_cmplog_options(false, false)
+    }
+
+    /// Creates a new [`AflppRedQueenStage`] with the given transform and arithmetic options.
+    #[must_use]
+    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
+        Self::init(
+            "AflppRedQueenStage",
+            REDQUEEN_STAGE_NAME,
+            &REDQUEEN_STAGE_ID,
+            transform,
+            arith,
+        )
+    }
+}
+
+pub(super) struct EvalSink<'a, E, EM, I, S, Z> {
+    pub(super) fuzzer: &'a mut Z,
+    pub(super) executor: &'a mut E,
+    pub(super) state: &'a mut S,
+    pub(super) manager: &'a mut EM,
+    pub(super) orig: &'a [u8],
     /// Exact-size clone of the active testcase (`capacity == len`) so `ASan` still sees over-reads.
-    scratch: I,
-    budget: Budget,
+    pub(super) scratch: I,
+    pub(super) budget: Budget,
 }
 
 impl<E, EM, I, S, Z> RedQueenSink for EvalSink<'_, E, EM, I, S, Z>
@@ -618,83 +682,62 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let budget = Budget::new(self.max_count);
-        #[cfg(feature = "std")]
-        let budget = budget.with_max_duration(self.max_duration);
-        if budget.is_exhausted_now()
-            || state
-                .metadata_map()
-                .get::<TaintMetadata>()
-                .is_none_or(|m| m.input_vec().is_empty())
-            || state
-                .metadata_map()
-                .get::<AflppCmpValuesMetadata>()
-                .is_none_or(|m| m.headers().is_empty())
-        {
-            return Ok(());
-        }
-
-        let scratch = {
-            let mut tc = state.current_testcase_mut()?;
-            let input = tc.load_input(state.corpus())?;
-            let bytes = input.mutator_bytes();
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            self.orig_buf.clear();
-            cap_retained_vec(&mut self.orig_buf, bytes.len(), MAX_RETAINED_SCRATCH_BYTES);
-            self.orig_buf.extend_from_slice(bytes);
-            input.clone()
-        };
-
-        // Move metadata out in O(1) so `evaluate_filtered(state, ...)` can borrow `state` mutably.
-        let cmp_meta = core::mem::take(
-            state
-                .metadata_map_mut()
-                .get_mut::<AflppCmpValuesMetadata>()
-                .unwrap(),
-        );
-        let taint_meta =
-            core::mem::take(state.metadata_map_mut().get_mut::<TaintMetadata>().unwrap());
-        let max_size = state.max_size();
-
-        let pass_res = {
-            let mut sink = EvalSink {
-                fuzzer,
-                executor,
-                state,
-                manager,
-                orig: &self.orig_buf,
-                scratch,
-                budget,
-            };
-            run_redqueen_pass(
-                &RedQueenPass {
-                    cfg: self.config,
-                    cmp_meta: &cmp_meta,
-                    taint_meta: &taint_meta,
-                    orig_bytes: &self.orig_buf,
-                    max_size,
-                },
-                &mut self.index,
-                &mut self.dedup,
-                &mut sink,
-            )
-        };
-
-        // Always restore metadata before propagating any error.
-        if let Some(slot) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
-            *slot = cmp_meta;
-        }
-        if let Some(slot) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
-            *slot = taint_meta;
-        }
-        self.dedup.reset();
-        pass_res
+        self.perform_pass(
+            state,
+            |s| {
+                s.metadata_map()
+                    .get::<TaintMetadata>()
+                    .is_some_and(|m| !m.input_vec().is_empty())
+                    && s.metadata_map()
+                        .get::<AflppCmpValuesMetadata>()
+                        .is_some_and(|m| !m.headers().is_empty())
+            },
+            |stage, state, scratch, budget| {
+                // Move metadata out in O(1) so `evaluate_filtered(state, ...)` can borrow `state`
+                // mutably.
+                let cmp_meta = core::mem::take(
+                    state
+                        .metadata_map_mut()
+                        .get_mut::<AflppCmpValuesMetadata>()
+                        .unwrap(),
+                );
+                let taint_meta =
+                    core::mem::take(state.metadata_map_mut().get_mut::<TaintMetadata>().unwrap());
+                let max_size = state.max_size();
+                let mut sink = EvalSink {
+                    fuzzer,
+                    executor,
+                    state,
+                    manager,
+                    orig: &stage.orig_buf,
+                    scratch,
+                    budget,
+                };
+                let pass_res = run_redqueen_pass(
+                    &RedQueenPass {
+                        cfg: stage.config,
+                        cmp_meta: &cmp_meta,
+                        taint_meta: &taint_meta,
+                        orig_bytes: &stage.orig_buf,
+                        max_size,
+                    },
+                    &mut stage.index,
+                    &mut stage.dedup,
+                    &mut sink,
+                );
+                if let Some(slot) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
+                    *slot = cmp_meta;
+                }
+                if let Some(slot) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
+                    *slot = taint_meta;
+                }
+                pass_res
+            },
+        )
     }
 }
 
-impl<E, EM, I, S, Z> Restartable<S> for AflppRedQueenStage<E, EM, I, S, Z>
+impl<M, E, EM, I, S, Z> Restartable<S> for RedQueenStage<M, E, EM, I, S, Z>
 where
     S: HasMetadata + HasNamedMetadata + HasCurrentCorpusId,
 {

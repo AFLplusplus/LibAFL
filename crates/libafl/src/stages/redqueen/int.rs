@@ -423,6 +423,19 @@ impl<T: RedQueenInt> IntSide<T> {
     }
 
     #[inline]
+    pub(super) const fn untainted(pat: T, rep: T) -> Self {
+        Self {
+            pat,
+            o_pat: pat,
+            rep,
+            rep_is_stable: true,
+            attr: CmpAttr::from_raw(0),
+            check_case: false,
+            has_direct_match: false,
+        }
+    }
+
+    #[inline]
     fn with_case_flag(mut self, w: usize) -> Self {
         self.check_case = self.pat.all_ascii_alpha_width(w) && self.o_pat.all_ascii_alpha_width(w);
         self
@@ -475,7 +488,7 @@ fn invert_int_transforms<T: RedQueenInt>(
 /// Parameters controlling direct BE/LE scanning for one integer side.
 #[derive(Copy, Clone)]
 struct DirectScanOpts<T> {
-    arith_repl: Option<T>,
+    arith_repls: [Option<T>; 2],
     w: usize,
     order: ByteOrder,
     /// Skip palindromic replacements on the LE pass when the pattern itself is palindromic,
@@ -516,10 +529,12 @@ fn scan_int_direct<T: RedQueenInt, S: RedQueenSink>(
             }
 
             let mut outcome = OffsetOutcome::default();
-            for repl in [Some(side.rep).filter(|&r| r != b_val), opts.arith_repl]
+            for repl in [Some(side.rep), opts.arith_repls[0], opts.arith_repls[1]]
                 .into_iter()
                 .flatten()
-                .filter(|&r| !opts.skip_pal_repls || r.swap_width_bytes(opts.w) != r)
+                .filter(|&r| {
+                    r != b_val && (!opts.skip_pal_repls || r.swap_width_bytes(opts.w) != r)
+                })
             {
                 if outcome.should_stop(ctx.cfg, *state) {
                     break;
@@ -713,15 +728,15 @@ fn emit_ascii_value<T: RedQueenInt, S: RedQueenSink>(
 }
 
 /// Matches pre-scanned decimal/signed/hex tokens against one integer side in `O(num_ascii_ints)`.
-fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
+pub(super) fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: IntSide<T>,
+    arith_repls: [Option<T>; 2],
     w: usize,
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<(), Error> {
     let mask = T::width_mask(w);
-    let arith_repl = side.arith_repl(ctx.cfg.enable_arith, w);
     let mut taint_idx = 0usize;
     for &span in &ctx.index.ascii_ints {
         if ctx.cfg.should_stop(sink, state.solved) {
@@ -739,15 +754,57 @@ fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
             continue;
         }
         let mut outcome = OffsetOutcome::default();
-        emit_ascii_value(ctx, span, side.rep, w, &mut outcome, state, sink)?;
-        if let Some(repl_new) = arith_repl {
-            emit_ascii_value(ctx, span, repl_new, w, &mut outcome, state, sink)?;
+        for repl in [Some(side.rep), arith_repls[0], arith_repls[1]]
+            .into_iter()
+            .flatten()
+        {
+            emit_ascii_value(ctx, span, repl, w, &mut outcome, state, sink)?;
         }
         if outcome.finish(1, ctx.cfg, state) {
             break;
         }
     }
     Ok(())
+}
+
+/// Direct BE/LE scan for one side, skipping redundant byte order and duplicate palindromic
+/// replacements when the pattern is palindromic.
+pub(super) fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    side: IntSide<T>,
+    arith_repls: [Option<T>; 2],
+    w: usize,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<bool, Error> {
+    let pat_pal =
+        side.pat.swap_width_bytes(w) == side.pat && side.o_pat.swap_width_bytes(w) == side.o_pat;
+    let rep_pal = side.rep.swap_width_bytes(w) == side.rep
+        && arith_repls
+            .iter()
+            .flatten()
+            .all(|&r| r.swap_width_bytes(w) == r);
+    let orders: &[ByteOrder] = if pat_pal && rep_pal {
+        &[ByteOrder::Big]
+    } else {
+        &[ByteOrder::Big, ByteOrder::Little]
+    };
+    let mut matched = false;
+    for &order in orders {
+        if ctx.cfg.should_stop(sink, state.solved) {
+            break;
+        }
+        let opts = DirectScanOpts {
+            arith_repls,
+            w,
+            order,
+            skip_pal_repls: order == ByteOrder::Little && pat_pal,
+            has_distinct_le: order == ByteOrder::Big && pat_pal && !rep_pal,
+        };
+        matched |= scan_int_direct(ctx, side, opts, state, sink)?;
+    }
+    state.found |= matched;
+    Ok(matched)
 }
 
 /// Unified integer comparison scanner for `u16`, `u32`, `u64`, and `u128`.
@@ -774,32 +831,10 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
             if !side.is_tainted() {
                 continue;
             }
-            let pat_pal = side.pat.swap_width_bytes(w) == side.pat
-                && side.o_pat.swap_width_bytes(w) == side.o_pat;
             let arith_repl = side
                 .arith_repl(ctx.cfg.enable_arith, w)
                 .filter(|&r| r != side.pat);
-            let rep_pal = side.rep.swap_width_bytes(w) == side.rep
-                && arith_repl.is_none_or(|r| r.swap_width_bytes(w) == r);
-            let orders: &[ByteOrder] = if pat_pal && rep_pal {
-                &[ByteOrder::Big]
-            } else {
-                &[ByteOrder::Big, ByteOrder::Little]
-            };
-            for &order in orders {
-                if ctx.cfg.should_stop(sink, state.solved) {
-                    break;
-                }
-                let opts = DirectScanOpts {
-                    arith_repl,
-                    w,
-                    order,
-                    skip_pal_repls: order == ByteOrder::Little && pat_pal,
-                    has_distinct_le: order == ByteOrder::Big && pat_pal && !rep_pal,
-                };
-                *direct |= scan_int_direct(ctx, *side, opts, &mut state, sink)?;
-            }
-            state.found |= *direct;
+            *direct = scan_int_side_direct(ctx, *side, [arith_repl, None], w, &mut state, sink)?;
         }
     }
 
@@ -822,7 +857,8 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
                     && !side.attr.is_fp()
                     && !ctx.cfg.should_stop(sink, state.solved)
                 {
-                    scan_int_ascii_side(ctx, side, w, &mut state, sink)?;
+                    let arith = side.arith_repl(ctx.cfg.enable_arith, w);
+                    scan_int_ascii_side(ctx, side, [arith, None], w, &mut state, sink)?;
                 }
             }
         }
