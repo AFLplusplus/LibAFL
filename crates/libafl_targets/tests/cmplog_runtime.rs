@@ -144,6 +144,9 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         __libafl_targets_cmplog_routines(11, near_end, other.as_ptr());
         __libafl_targets_cmplog_routines(12, pages.unmapped_ptr(), other.as_ptr());
         __libafl_targets_cmplog_routines(13, ptr::null(), other.as_ptr());
+        // Self-compare (`ptr1 == ptr2`) exits early without logging or faulting.
+        __libafl_targets_cmplog_routines_len(14, other.as_ptr(), other.as_ptr(), 16);
+        __libafl_targets_cmplog_routines(15, pages.unmapped_ptr(), pages.unmapped_ptr());
         #[cfg(target_os = "linux")]
         assert_eq!(*libc::__errno_location(), libc::ENOENT);
 
@@ -151,6 +154,8 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         assert_eq!(map.executions_for(11), 1);
         assert_eq!(map.executions_for(12), 0);
         assert_eq!(map.executions_for(13), 0);
+        assert_eq!(map.executions_for(14), 0);
+        assert_eq!(map.executions_for(15), 0);
         let Some(CmpValues::Bytes((v0, v1))) = map.values_of(11, 0) else {
             panic!("expected Bytes entry at slot 11");
         };
