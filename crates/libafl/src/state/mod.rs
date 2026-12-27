@@ -1361,7 +1361,7 @@ mod test {
         StdState::nop().expect("couldn't instantiate the test state");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(feature = "std", unix))]
     #[test]
     fn test_next_file_handles_symlink_cycle_and_broken_symlink() {
         use alloc::vec::Vec;
