@@ -72,6 +72,7 @@ pub mod generation;
 pub mod logics;
 pub mod nop;
 pub mod power;
+pub(crate) mod redqueen;
 #[cfg(feature = "std")]
 pub mod sync;
 #[cfg(feature = "std")]
