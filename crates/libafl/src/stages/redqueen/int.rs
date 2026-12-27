@@ -8,6 +8,7 @@ use core::{
 
 use super::{
     OffsetOutcome, PassContext, RedQueenSink, ScanState,
+    dedup::SeenCmps,
     index::{AsciiIntSpan, U16_DELTA_INDEX_MIN_WINDOWS},
     rtn::try_add_autotokens,
     scan_anchored_positions, taint_len_at,
@@ -55,7 +56,6 @@ impl CmpAttr {
     pub(super) const fn from_raw(raw: u8) -> Self {
         Self(raw)
     }
-    #[cfg(test)]
     #[inline]
     pub(super) const fn raw(self) -> u8 {
         self.0
@@ -136,6 +136,13 @@ pub(super) trait RedQueenInt:
     fn float_arith(self, dir: ArithDir) -> Option<Self>;
     fn as_u64(self) -> Option<u64>;
     fn from_u64_masked(v: u64) -> Self;
+    fn insert_seen(
+        dedup: &mut SeenCmps,
+        width: u8,
+        attr: CmpAttr,
+        orig: [Self; 2],
+        new: [Self; 2],
+    ) -> bool;
 
     #[inline]
     fn read_be(buf: &[u8], off: usize) -> Self {
@@ -206,7 +213,7 @@ pub(super) trait RedQueenInt:
 }
 
 macro_rules! impl_rq_int {
-    ($ty:ty, $fk:expr, $flt:expr, $u64:expr, $from:expr) => {
+    ($ty:ty, $fk:expr, $flt:expr, $u64:expr, $from:expr, $seen:expr) => {
         impl RedQueenInt for $ty {
             const ZERO: Self = 0;
             const ONE: Self = 1;
@@ -263,8 +270,30 @@ macro_rules! impl_rq_int {
             fn from_u64_masked(v: u64) -> Self {
                 ($from as fn(u64) -> $ty)(v)
             }
+            #[inline]
+            fn insert_seen(
+                dedup: &mut SeenCmps,
+                width: u8,
+                attr: CmpAttr,
+                orig: [Self; 2],
+                new: [Self; 2],
+            ) -> bool {
+                ($seen as fn(&mut SeenCmps, u8, CmpAttr, [$ty; 2], [$ty; 2]) -> bool)(
+                    dedup, width, attr, orig, new,
+                )
+            }
         }
     };
+}
+
+fn seen_u64<T: Into<u64>>(
+    dedup: &mut SeenCmps,
+    width: u8,
+    attr: CmpAttr,
+    orig: [T; 2],
+    new: [T; 2],
+) -> bool {
+    dedup.insert_int64(width, attr, orig.map(Into::into), new.map(Into::into))
 }
 
 fn step_f32(b: u32, d: ArithDir) -> u32 {
@@ -277,17 +306,38 @@ fn mix_u128(v: u128) -> u64 {
     (v as u64) ^ ((v >> 64) as u64).rotate_left(17)
 }
 
-impl_rq_int!(u16, u64::from, |_, _| None, |v| Some(u64::from(v)), |v| v
-    as u16);
+impl_rq_int!(
+    u16,
+    u64::from,
+    |_, _| None,
+    |v| Some(u64::from(v)),
+    |v| v as u16,
+    seen_u64
+);
 impl_rq_int!(
     u32,
     u64::from,
     |b, d| Some(step_f32(b, d)),
     |v| Some(u64::from(v)),
-    |v| v as u32
+    |v| v as u32,
+    seen_u64
 );
-impl_rq_int!(u64, |v| v, |b, d| Some(step_f64(b, d)), Some, |v| v);
-impl_rq_int!(u128, mix_u128, |_, _| None, |_| None, u128::from);
+impl_rq_int!(
+    u64,
+    |v| v,
+    |b, d| Some(step_f64(b, d)),
+    Some,
+    |v| v,
+    seen_u64
+);
+impl_rq_int!(
+    u128,
+    mix_u128,
+    |_, _| None,
+    |_| None,
+    u128::from,
+    SeenCmps::insert_int128
+);
 
 /// Stack-allocated formatter for `ascii2num` replacements (zero heap allocations).
 #[derive(Default)]
@@ -806,9 +856,11 @@ pub(super) fn process_int_row<T: RedQueenInt, S: RedQueenSink>(
     new_s: &[(T, T)],
     hshape: usize,
     attribute: CmpAttr,
+    dedup: &mut SeenCmps,
     sink: &mut S,
 ) -> Result<(), Error> {
     let w = hshape.clamp(1, T::WIDTH);
+    let mask = T::width_mask(w);
     for i in 0..orig_s.len().min(new_s.len()) {
         if sink.is_stopped() {
             break;
@@ -817,16 +869,39 @@ pub(super) fn process_int_row<T: RedQueenInt, S: RedQueenSink>(
             continue;
         }
         let (orig, new) = (orig_s[i], new_s[i]);
-        let found = scan_int_indexed(ctx, [orig.0, orig.1], [new.0, new.1], w, attribute, sink)?;
+        let (o0, o1) = (orig.0 & mask, orig.1 & mask);
+        let (n0, n1) = (new.0 & mask, new.1 & mask);
+        if o0 == o1 {
+            if T::ADD_AUTOTOKENS {
+                let (ob0, ob1) = (orig.0.to_le_bytes(), orig.1.to_le_bytes());
+                let (nb0, nb1) = (new.0.to_le_bytes(), new.1.to_le_bytes());
+                try_add_int_autotokens(
+                    sink,
+                    &ob0.as_ref()[..w],
+                    &ob1.as_ref()[..w],
+                    &nb0.as_ref()[..w],
+                    &nb1.as_ref()[..w],
+                    w,
+                );
+            }
+            continue;
+        }
+        if !T::ADD_AUTOTOKENS && o0 == n0 && o1 == n1 {
+            continue;
+        }
+        if !T::insert_seen(dedup, w as u8, attribute, [o0, o1], [n0, n1]) {
+            continue;
+        }
+        let found = scan_int_indexed(ctx, [o0, o1], [n0, n1], w, attribute, sink)?;
         if T::ADD_AUTOTOKENS && !found {
-            let (o0, o1) = (orig.0.to_le_bytes(), orig.1.to_le_bytes());
-            let (n0, n1) = (new.0.to_le_bytes(), new.1.to_le_bytes());
+            let (ob0, ob1) = (orig.0.to_le_bytes(), orig.1.to_le_bytes());
+            let (nb0, nb1) = (new.0.to_le_bytes(), new.1.to_le_bytes());
             try_add_int_autotokens(
                 sink,
-                &o0.as_ref()[..w],
-                &o1.as_ref()[..w],
-                &n0.as_ref()[..w],
-                &n1.as_ref()[..w],
+                &ob0.as_ref()[..w],
+                &ob1.as_ref()[..w],
+                &nb0.as_ref()[..w],
+                &nb1.as_ref()[..w],
                 w,
             );
         }

@@ -8,7 +8,7 @@ use libafl_bolts::{
 
 use super::{
     AflppRedQueenStage, CandidateAction, FirstByteIndex, MAX_RETAINED_SCRATCH_BYTES, PassContext,
-    RedQueenConfig, RedQueenPass, RedQueenSink, ScanState,
+    RedQueenConfig, RedQueenPass, RedQueenSink, ScanState, SeenCmps,
     index::U16_DELTA_INDEX_MIN_WINDOWS,
     int::{
         ArithDir, ArithStep, ByteOrder, CmpAttr, IntSide, RedQueenInt, check_transform_window,
@@ -426,6 +426,7 @@ fn test_cmp_attr_and_int_passes() {
             max_size: 64,
         },
         &mut FirstByteIndex::default(),
+        &mut SeenCmps::default(),
         &mut sink,
     )
     .unwrap();
@@ -789,4 +790,71 @@ fn test_transform_filters_and_retained_index() {
     assert!(index.offsets.capacity() >= big.len());
     index.build(b"foo 12", b"bar 34", true);
     assert!(index.offsets.capacity() < big.len());
+}
+
+#[test]
+fn streaming_stage_dedups_symmetric_sites_and_latches_budget() {
+    let orig = b"AAAA_hello___".to_vec();
+    let new = b"BBBB_world___".to_vec();
+    let int_gt = || c32(CmpAttr::GT, 4, be("AAAA"), be("BBBB"), be("MAGC"));
+    let int_lt_swapped = || crhs(CmpAttr::LT, be("MAGC"), be("AAAA"), be("BBBB"));
+    let rtn_fwd = || crtn(b"hello", b"world", b"MAGIC");
+    let rtn_swapped = || {
+        let mk = |a, b| CmpValues::Bytes((CmplogBytes::from_slice(a), CmplogBytes::from_slice(b)));
+        Cmp(
+            CmpAttr::NONE,
+            5,
+            mk(b"MAGIC", b"hello"),
+            mk(b"MAGIC", b"world"),
+        )
+    };
+
+    let count_evals = |cmps: &[_]| {
+        let mut st = mk_state(vec![BIn::new(orig.clone())], &new, 0..orig.len(), cmps);
+        let mut count = 0usize;
+        let mut ev = Eval(|_: &mut TS<BIn>, _: &BIn| {
+            count += 1;
+            Ok(ExecuteInputResult::None)
+        });
+        AflppRedQueenStage::with_cmplog_options(false, true)
+            .perform(&mut ev, &mut (), &mut st, &mut ())
+            .unwrap();
+        count
+    };
+    let once = count_evals(&[int_gt(), rtn_fwd()]);
+    assert!(once > 0);
+    // Identical and operand-swapped comparisons across sites must cost the same evaluations.
+    assert_eq!(
+        count_evals(&[
+            int_gt(),
+            int_gt(),
+            int_lt_swapped(),
+            rtn_fwd(),
+            rtn_fwd(),
+            rtn_swapped()
+        ]),
+        once
+    );
+
+    #[cfg(feature = "std")]
+    {
+        let mut st = mk_state(vec![BIn::new(orig)], &new, 0..13, &[int_gt(), rtn_fwd()]);
+        let mut count = 0usize;
+        let mut ev = Eval(|_: &mut TS<BIn>, _: &BIn| {
+            count += 1;
+            Ok(ExecuteInputResult::None)
+        });
+        AflppRedQueenStage::new()
+            .with_max_duration(Some(core::time::Duration::ZERO))
+            .perform(&mut ev, &mut (), &mut st, &mut ())
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Once expired, Budget latches timed_out for both inner polls and take().
+        let mut budget =
+            super::Budget::new(Some(10)).with_max_duration(Some(core::time::Duration::ZERO));
+        assert!(budget.is_exhausted());
+        assert!(budget.is_exhausted());
+        assert!(!budget.take());
+    }
 }

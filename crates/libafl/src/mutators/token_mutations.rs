@@ -40,7 +40,7 @@ use crate::{
         TaintMetadata,
         redqueen::{
             Budget, CandidateAction, FirstByteIndex, RedQueenConfig, RedQueenPass, RedQueenSink,
-            run_redqueen_pass,
+            SeenCmps, run_redqueen_pass,
         },
     },
     state::{HasCorpus, HasMaxSize, HasRand},
@@ -1044,6 +1044,7 @@ pub struct AflppRedQueen {
     enable_transform: bool,
     enable_arith: bool,
     index: FirstByteIndex,
+    dedup: SeenCmps,
 }
 
 impl AflppRedQueen {
@@ -1060,6 +1061,7 @@ impl AflppRedQueen {
             enable_transform: transform,
             enable_arith: arith,
             index: FirstByteIndex::default(),
+            dedup: SeenCmps::default(),
         }
     }
 }
@@ -1110,13 +1112,15 @@ where
                 max_size: state.max_size(),
             },
             &mut self.index,
+            &mut self.dedup,
             &mut VecSink {
                 orig: orig_bytes,
                 out: &mut ret,
-                budget: Budget(max_count),
+                budget: Budget::new(max_count),
                 tokens: &mut gathered_tokens,
             },
         )?;
+        self.dedup.reset();
 
         *state.metadata_or_insert_with(Tokens::new) += gathered_tokens;
         Ok(ret.into_iter().map(I::from).collect())

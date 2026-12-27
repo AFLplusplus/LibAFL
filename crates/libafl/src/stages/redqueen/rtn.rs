@@ -1,13 +1,13 @@
 //! Routine (`Bytes`) comparison scanning and autotoken extraction.
 
 use super::{
-    OffsetOutcome, PassContext, RedQueenSink, ScanState, index::hex_nibble,
+    OffsetOutcome, PassContext, RedQueenSink, ScanState, dedup::SeenCmps, index::hex_nibble,
     scan_anchored_positions, taint_len_at,
 };
 use crate::{
     Error,
     mutators::token_mutations::{check_if_text, cstr_prefix_len, strip_unmatched_cstr_nul},
-    observers::cmp::{CmpBytesRow, CmplogBytes},
+    observers::cmp::{AflppCmpValuesMetadata, CmpBytesRow, CmplogBytes},
 };
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -472,14 +472,31 @@ pub(super) fn try_add_autotokens(add: &mut impl FnMut(&[u8]), b: &[u8], shape: u
     }
 }
 
+/// One paired routine comparison row for [`process_rtn_row`].
+#[derive(Copy, Clone)]
+pub(super) struct RtnRow<'a> {
+    pub(super) cmp_meta: &'a AflppCmpValuesMetadata,
+    pub(super) map_idx: usize,
+    pub(super) orig: CmpBytesRow<'a>,
+    pub(super) new: CmpBytesRow<'a>,
+    pub(super) hshape: usize,
+    pub(super) is_ascii_or_utf8: bool,
+}
+
 pub(super) fn process_rtn_row<S: RedQueenSink>(
     ctx: &PassContext<'_>,
-    orig_b: CmpBytesRow<'_>,
-    new_b: CmpBytesRow<'_>,
-    hshape: usize,
-    is_ascii_or_utf8: bool,
+    row: RtnRow<'_>,
+    dedup: &mut SeenCmps,
     sink: &mut S,
 ) -> Result<(), Error> {
+    let RtnRow {
+        cmp_meta,
+        map_idx,
+        orig: orig_b,
+        new: new_b,
+        hshape,
+        is_ascii_or_utf8,
+    } = row;
     let logged = orig_b.len().min(new_b.len());
     for i in 0..logged {
         if sink.is_stopped() {
@@ -490,6 +507,9 @@ pub(super) fn process_rtn_row<S: RedQueenSink>(
             continue;
         }
         let (o0, o1) = orig_b.get(i).unwrap();
+        if !dedup.insert_bytes(cmp_meta, map_idx, i, hshape, [o0, o1], [n0, n1]) {
+            continue;
+        }
         let rtn_found = scan_rtn_cmp_indexed(ctx, [o0, o1], [n0, n1], hshape, sink)?;
 
         for (o, n) in [(o0, n0), (o1, n1)] {
