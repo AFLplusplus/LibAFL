@@ -6,7 +6,7 @@ use libafl::{
     corpus::HasCurrentCorpusId,
     executors::{Executor, HasObservers},
     inputs::BytesInput,
-    observers::ObserversTuple,
+    observers::{ObserversTuple, cmp::AflppCmpValuesMetadata},
     stages::{Restartable, RetryCountRestartHelper, Stage, colorization::TaintMetadata},
     state::{HasCorpus, HasCurrentTestcase},
 };
@@ -52,6 +52,21 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
+        // Check taint before running the tracer: if ColorizationStage skipped an empty, oversized,
+        // or failing (non-Ok) testcase, clear stale CmpLog metadata and skip both tracing runs.
+        let mutated_input = match state.metadata_map().get::<TaintMetadata>() {
+            Some(meta) if meta.input_vec().is_empty() => {
+                if let Some(cmp_meta) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>()
+                {
+                    cmp_meta.clear_orig();
+                    cmp_meta.clear_new();
+                }
+                return Ok(());
+            }
+            Some(meta) => BytesInput::from(meta.input_vec().as_ref()),
+            None => return Err(Error::unknown("No metadata found")),
+        };
+
         // First run with the un-mutated input
         let unmutated_input = state.current_input_cloned()?;
 
@@ -60,12 +75,8 @@ where
             .observers_mut()
             .get_mut(&self.cmplog_observer_handle)
         {
-            // This is not the original input,
-            // Set it to false
             ob.set_original(true);
         }
-        // I can't think of any use of this stage if you don't use AflppCmpLogObserver
-        // but do nothing ofcourse
 
         self.tracer_executor
             .observers_mut()
@@ -79,23 +90,14 @@ where
             .observers_mut()
             .post_exec_all(state, &unmutated_input, &exit_kind)?;
 
-        // Second run with the mutated input
-        let mutated_input = match state.metadata_map().get::<TaintMetadata>() {
-            Some(meta) => BytesInput::from(meta.input_vec().as_ref()),
-            None => return Err(Error::unknown("No metadata found")),
-        };
-
+        // Second run with the colorized input
         if let Some(ob) = self
             .tracer_executor
             .observers_mut()
             .get_mut(&self.cmplog_observer_handle)
         {
-            // This is not the original input,
-            // Set it to false
             ob.set_original(false);
         }
-        // I can't think of any use of this stage if you don't use AflppCmpLogObserver
-        // but do nothing ofcourse
 
         self.tracer_executor
             .observers_mut()

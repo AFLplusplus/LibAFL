@@ -3,7 +3,7 @@
 use core::{mem::size_of, ptr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use libafl::observers::{CmpMap, CmpValues};
+use libafl::observers::{CmpMap, CmpObserver, CmpValues};
 use libafl_core::ToSlice;
 #[cfg(feature = "cmplog_extended_instrumentation")]
 use libafl_targets::cmps::{
@@ -11,7 +11,7 @@ use libafl_targets::cmps::{
     CMPLOG_MAP_EXTENDED, CMPLOG_MAP_RTN_EXTENDED_H,
 };
 use libafl_targets::{
-    CMPLOG_MAP_W,
+    CMPLOG_MAP_W, CmpLogObserver,
     cmps::{
         __libafl_targets_cmplog_instructions, __libafl_targets_cmplog_routines,
         __libafl_targets_cmplog_routines_len, CMPLOG_ENABLED, CMPLOG_MAP_PTR,
@@ -144,6 +144,9 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         __libafl_targets_cmplog_routines(11, near_end, other.as_ptr());
         __libafl_targets_cmplog_routines(12, pages.unmapped_ptr(), other.as_ptr());
         __libafl_targets_cmplog_routines(13, ptr::null(), other.as_ptr());
+        // Self-compare (`ptr1 == ptr2`) exits early without logging or faulting.
+        __libafl_targets_cmplog_routines_len(14, other.as_ptr(), other.as_ptr(), 16);
+        __libafl_targets_cmplog_routines(15, pages.unmapped_ptr(), pages.unmapped_ptr());
         #[cfg(target_os = "linux")]
         assert_eq!(*libc::__errno_location(), libc::ENOENT);
 
@@ -151,11 +154,23 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         assert_eq!(map.executions_for(11), 1);
         assert_eq!(map.executions_for(12), 0);
         assert_eq!(map.executions_for(13), 0);
+        assert_eq!(map.executions_for(14), 0);
+        assert_eq!(map.executions_for(15), 0);
         let Some(CmpValues::Bytes((v0, v1))) = map.values_of(11, 0) else {
             panic!("expected Bytes entry at slot 11");
         };
         assert_eq!(v0.to_slice(), b"HELLO");
         assert_eq!(v1.to_slice(), b"WORLD");
+
+        let mut dynamic_size = Box::new(16_usize);
+        let size_ptr: *mut usize = &raw mut *dynamic_size;
+        let obs = CmpLogObserver::with_size("cmplog_sized", CMPLOG_MAP_PTR, true, size_ptr);
+        assert_eq!(obs.usable_count(), 16);
+        ptr::write(size_ptr, 64);
+        assert_eq!(obs.usable_count(), 64);
+        ptr::write(size_ptr, CMPLOG_MAP_W + 10);
+        assert_eq!(obs.usable_count(), CMPLOG_MAP_W);
+        drop(obs);
     }
 }
 
