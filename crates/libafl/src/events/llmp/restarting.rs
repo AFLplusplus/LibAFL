@@ -140,6 +140,7 @@ impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
         mut broker: LlmpBroker<HT, SP::ShMem, SP>,
         remote_broker_addr: Option<SocketAddr>,
         exit_cleanly_after: Option<NonZeroUsize>,
+        should_stop: impl FnMut(usize) -> bool,
     ) -> Result<(), Error>
     where
         SP: ShMemProvider,
@@ -152,7 +153,7 @@ impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
         if let Some(count) = exit_cleanly_after {
             broker.set_exit_after(count);
         }
-        broker.loop_with_timeouts(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP));
+        broker.loop_with_timeouts_until(BROKER_LOOP_TIMEOUT, Some(BROKER_IDLE_SLEEP), should_stop);
         #[cfg(feature = "llmp_debug")]
         log::info!("The last client quit. Exiting.");
         Err(Error::shutting_down())
@@ -201,7 +202,11 @@ where
         Ok((None, self.build_on_port()?))
     }
 
-    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
+    fn run_broker(
+        self,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
         let monitor = self.monitor.ok_or_else(|| {
             Error::illegal_argument("Monitor must be provided when spawning an LLMP broker")
         })?;
@@ -212,10 +217,16 @@ where
             self.broker.broker_port,
             self.broker.page_retention,
         )?;
+        let exit_after = self.broker.exit_cleanly_after.unwrap_or(expected_clients);
         Self::run_broker_loop(
             broker,
             self.broker.remote_broker_addr,
-            self.broker.exit_cleanly_after.or(Some(expected_clients)),
+            Some(exit_after),
+            |attached| {
+                exit_after <= expected_clients
+                    && attached <= expected_clients.get()
+                    && all_clients_exited()
+            },
         )
     }
 }
@@ -260,6 +271,7 @@ where
                     broker.add_hooks(tuple_list!(llmp_hook)),
                     self.broker.remote_broker_addr,
                     self.broker.exit_cleanly_after,
+                    |_| false,
                 )?;
                 Ok(None)
             }

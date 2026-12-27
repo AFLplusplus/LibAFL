@@ -14,6 +14,8 @@ use std::{
 use hashbrown::HashSet;
 #[cfg(feature = "tcp_compression")]
 use libafl_bolts::compress::GzipCompressor;
+#[cfg(unix)]
+use libafl_bolts::os::{SignalGuard, unix_signals::Signal};
 use libafl_bolts::{
     ClientId,
     shmem::{ShMemProvider, StdShMemProvider},
@@ -105,36 +107,6 @@ extern "C" fn tcp_broker_shutdown_handler(_sig: libc::c_int) {
     TCP_BROKER_SHUTDOWN.store(true, Ordering::Release);
 }
 
-#[cfg(unix)]
-fn install_tcp_broker_shutdown_handlers() -> Result<(), Error> {
-    TCP_BROKER_SHUTDOWN.store(false, Ordering::Release);
-    // SAFETY: Installs an async-signal-safe handler that only sets an AtomicBool.
-    unsafe {
-        let mut sa: libc::sigaction = core::mem::zeroed();
-        sa.sa_sigaction = tcp_broker_shutdown_handler as *const () as usize;
-        if libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
-            return Err(Error::os_error(
-                io::Error::last_os_error(),
-                "sigemptyset failed in TCP broker",
-            ));
-        }
-        sa.sa_flags = libc::SA_RESTART;
-        if libc::sigaction(libc::SIGINT, &raw const sa, core::ptr::null_mut()) != 0 {
-            return Err(Error::os_error(
-                io::Error::last_os_error(),
-                "sigaction(SIGINT) failed in TCP broker",
-            ));
-        }
-        if libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut()) != 0 {
-            return Err(Error::os_error(
-                io::Error::last_os_error(),
-                "sigaction(SIGTERM) failed in TCP broker",
-            ));
-        }
-    }
-    Ok(())
-}
-
 impl<I, MT> TcpEventBroker<I, MT>
 where
     I: Input,
@@ -165,12 +137,30 @@ where
     }
 
     /// Run in the broker until all clients exit
-    // TODO: remove expect(clippy::needless_return) when clippy is fixed
+    pub fn broker_loop(&mut self) -> Result<(), Error> {
+        self.broker_loop_until(|| false)
+    }
+
+    /// Like [`Self::broker_loop`], but also stops after handling all messages that were sent before
+    /// `all_clients_exited` returned `true`.
     #[tokio::main(flavor = "current_thread")]
     #[expect(clippy::too_many_lines)]
-    pub async fn broker_loop(&mut self) -> Result<(), Error> {
+    async fn broker_loop_until(
+        &mut self,
+        mut all_clients_exited: impl FnMut() -> bool,
+    ) -> Result<(), Error> {
         #[cfg(unix)]
-        install_tcp_broker_shutdown_handlers()?;
+        let _signal_guards = {
+            TCP_BROKER_SHUTDOWN.store(false, Ordering::Release);
+            let handler = tcp_broker_shutdown_handler as *const () as libc::sighandler_t;
+            // SAFETY: The handler only sets an `AtomicBool`.
+            unsafe {
+                [
+                    SignalGuard::new(Signal::SigInterrupt, handler)?,
+                    SignalGuard::new(Signal::SigTerm, handler)?,
+                ]
+            }
+        };
 
         let (tx_bc, rx) = broadcast::channel(65536);
         let (tx, mut rx_mpsc) = mpsc::channel(65536);
@@ -185,7 +175,6 @@ where
 
         let tokio_broker = spawn(async move {
             struct BrokerClient {
-                recv: JoinHandle<()>,
                 rx: Arc<tokio::sync::Mutex<broadcast::Receiver<Vec<u8>>>>,
                 send: JoinHandle<()>,
             }
@@ -325,17 +314,11 @@ where
 
                 let client_idx = this_client_id.0 as usize;
 
-                // Abort and drain stale tasks before spawning replacements on reconnect so a
-                // pre-crash task cannot consume broadcasts intended for the restarted client.
+                // Stop the old sender on reconnect, so it cannot consume broadcasts intended for the
+                // restarted client. The old receiver ends once it read all events of the old client.
                 let rx_inner = if is_old {
                     let client = &mut clients[client_idx];
-                    client.recv.abort();
                     client.send.abort();
-                    if let Err(err) = (&mut client.recv).await
-                        && !err.is_cancelled()
-                    {
-                        log::warn!("TCP client {this_client_id:?} recv task failed: {err}");
-                    }
                     if let Err(err) = (&mut client.send).await
                         && !err.is_cancelled()
                     {
@@ -346,7 +329,7 @@ where
                     Arc::new(tokio::sync::Mutex::new(rx.resubscribe()))
                 };
 
-                let recv_handle = spawn(handle);
+                spawn(handle);
                 let send_handle = spawn({
                     let rx_inner = Arc::clone(&rx_inner);
                     async move {
@@ -404,11 +387,9 @@ where
                     }
                 });
                 if is_old {
-                    clients[client_idx].recv = recv_handle;
                     clients[client_idx].send = send_handle;
                 } else {
                     clients.push(BrokerClient {
-                        recv: recv_handle,
                         rx: rx_inner,
                         send: send_handle,
                     });
@@ -417,6 +398,7 @@ where
         });
 
         let mut exited_clients = HashSet::new();
+        let mut stopping = false;
         loop {
             #[cfg(unix)]
             if TCP_BROKER_SHUTDOWN.load(Ordering::Acquire) {
@@ -427,12 +409,18 @@ where
             let buf = match tokio::time::timeout(Duration::from_millis(50), rx_mpsc.recv()).await {
                 Ok(Some(buf)) => buf,
                 Ok(None) => break,
+                Err(_elapsed) if stopping => continue,
                 Err(_elapsed) => {
                     if tokio_broker.is_finished() {
                         tokio_broker.await.map_err(|err| {
                             Error::unknown(format!("TCP broker task failed: {err}"))
                         })?;
                         break;
+                    }
+                    if all_clients_exited() {
+                        // `rx_mpsc` closes once the connections are drained.
+                        stopping = true;
+                        tokio_broker.abort();
                     }
                     continue;
                 }
@@ -476,7 +464,7 @@ where
                 BrokerEventResult::Handled => (),
             }
 
-            if tokio_broker.is_finished() {
+            if !stopping && tokio_broker.is_finished() {
                 tokio_broker
                     .await
                     .map_err(|err| Error::unknown(format!("TCP broker task failed: {err}")))?;
@@ -1158,13 +1146,18 @@ where
         Ok((None, self.build_on_port(UNDEFINED_CLIENT_ID)?))
     }
 
-    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
+    fn run_broker(
+        self,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
         let monitor = self.monitor.ok_or_else(|| {
             Error::illegal_argument("Monitor must be provided when spawning a TCP broker")
         })?;
         let mut broker = TcpEventBroker::<I, MT>::new((IP_LOCALHOST, self.broker_port), monitor)?;
-        broker.set_exit_cleanly_after(self.exit_cleanly_after.unwrap_or(expected_clients));
-        broker.broker_loop()?;
+        let exit_after = self.exit_cleanly_after.unwrap_or(expected_clients);
+        broker.set_exit_cleanly_after(exit_after);
+        broker.broker_loop_until(|| exit_after <= expected_clients && all_clients_exited())?;
         Err(Error::shutting_down())
     }
 }
@@ -1215,6 +1208,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use core::{marker::PhantomData, time::Duration};
     use std::{
         io::{Read, Write},
@@ -1227,13 +1221,17 @@ mod tests {
     use libafl_bolts::compress::GzipCompressor;
     use libafl_bolts::{ClientId, rands::StdRand};
 
-    use super::{TCP_MAX_MSG_LEN, TcpEventManager};
+    use super::{
+        TCP_MAX_MSG_LEN, TcpEventBroker, TcpEventManager, UNDEFINED_CLIENT_ID,
+        create_nonblocking_listener,
+    };
     use crate::{
         Error,
         corpus::InMemoryCorpus,
         events::{Event, EventConfig, EventReceiver, EventWithStats, ExecStats},
         feedbacks::ConstFeedback,
         inputs::BytesInput,
+        monitors::SimpleMonitor,
         state::StdState,
     };
 
@@ -1310,12 +1308,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn try_receive_restores_blocking_rejects_oversized_and_handles_disconnect() {
-        let (client, mut server) = loopback_pair();
-        let mut mgr = test_manager(client);
-        let mut state = test_state();
-
+    /// An event from client 0, as sent over TCP.
+    fn objective_frame() -> Vec<u8> {
         let event = EventWithStats::new(
             Event::Objective {
                 input: Some(BytesInput::new(vec![1, 2, 3])),
@@ -1326,12 +1320,44 @@ mod tests {
         let payload = postcard::to_allocvec(&event).unwrap();
         #[cfg(feature = "tcp_compression")]
         let payload = GzipCompressor::new().compress(&payload);
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        [&len[..], &ClientId(0).0.to_le_bytes(), &payload].concat()
+    }
 
-        server
-            .write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
-            .unwrap();
-        server.write_all(&ClientId(0).0.to_le_bytes()).unwrap();
-        server.write_all(&payload).unwrap();
+    /// The broker handles all events of a client that is gone, whether it reconnected or not.
+    #[test]
+    #[serial_test::serial]
+    fn broker_drains_closed_connections() {
+        const COUNT: usize = 500;
+
+        let mut displayed = 0;
+        let monitor = SimpleMonitor::new(|msg| displayed += usize::from(msg.contains("Objective")));
+        let listener = create_nonblocking_listener("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut broker = TcpEventBroker::<BytesInput, _>::with_listener(listener, monitor);
+
+        let client = thread::spawn(move || {
+            let mut id = UNDEFINED_CLIENT_ID.0.to_le_bytes();
+            for _ in 0..2 {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.write_all(&id).unwrap();
+                stream.read_exact(&mut id).unwrap();
+                stream.write_all(&objective_frame().repeat(COUNT)).unwrap();
+            }
+        });
+        let res = broker.broker_loop_until(|| client.is_finished());
+        assert!(matches!(res, Err(Error::ShuttingDown)));
+        drop(broker);
+        assert_eq!(displayed, 2 * COUNT);
+    }
+
+    #[test]
+    fn try_receive_restores_blocking_rejects_oversized_and_handles_disconnect() {
+        let (client, mut server) = loopback_pair();
+        let mut mgr = test_manager(client);
+        let mut state = test_state();
+
+        server.write_all(&objective_frame()).unwrap();
 
         let (received, execute) = poll_until_ready(|| mgr.try_receive(&mut state)).unwrap();
         assert!(!execute);

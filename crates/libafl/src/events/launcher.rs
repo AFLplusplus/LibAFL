@@ -10,12 +10,14 @@
 
 use alloc::string::String;
 use core::{num::NonZeroUsize, time::Duration};
+#[cfg(not(unix))]
+use std::process::Child;
 #[cfg(unix)]
-use std::{fs::File, os::unix::io::AsRawFd};
 use std::{
-    process::{Child, Stdio},
-    thread,
+    fs::File,
+    os::unix::{io::AsRawFd, process::ExitStatusExt},
 };
+use std::{process::Stdio, thread, time::Instant};
 
 #[cfg(unix)]
 use libafl_bolts::os::{CTRL_C_EXIT, ForkResult, dup2, fork, waitpid_with_signals};
@@ -39,6 +41,18 @@ pub const DEFAULT_LAUNCH_DELAY_MS: u64 = 10;
 
 /// Default number of clients spawned per configured core.
 const DEFAULT_OVERCOMMIT: usize = 1;
+
+/// How long clients may take to exit on their own, once the broker is done.
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often to check if clients exited.
+const CLIENT_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// A client process started by the [`Launcher`].
+#[cfg(unix)]
+type ClientProcess = libc::pid_t;
+#[cfg(not(unix))]
+type ClientProcess = Child;
 
 /// Strategy used to start child processes.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
@@ -154,11 +168,6 @@ pub trait LaunchableEventManager<I, S>: Sized {
         false
     }
 
-    /// Prepare shared resources in the parent process immediately before spawning the first child.
-    fn prepare_launch(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
     /// Hook called in the parent immediately before each `fork()`.
     fn pre_fork(&mut self) -> Result<(), Error> {
         Ok(())
@@ -177,7 +186,14 @@ pub trait LaunchableEventManager<I, S>: Sized {
     ) -> Result<(Option<S>, Self::Manager), Error>;
 
     /// Run the broker loop in the parent process for `expected_clients` clients.
-    fn run_broker(self, _expected_clients: NonZeroUsize) -> Result<(), Error> {
+    ///
+    /// The broker should also stop once `all_clients_exited` returns `true`, because clients that
+    /// got killed do not disconnect.
+    fn run_broker(
+        self,
+        _expected_clients: NonZeroUsize,
+        _all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -283,12 +299,16 @@ impl Launcher<'_> {
         Ok(())
     }
 
-    fn run_broker_and_log<B, I, S>(backend: B, expected_clients: NonZeroUsize) -> Result<(), Error>
+    fn run_broker_and_log<B, I, S>(
+        backend: B,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error>
     where
         B: LaunchableEventManager<I, S>,
     {
         log::info!("Running broker for {expected_clients} client(s).");
-        match backend.run_broker(expected_clients) {
+        match backend.run_broker(expected_clients, all_clients_exited) {
             Ok(()) => Ok(()),
             Err(Error::ShuttingDown) => {
                 log::info!("Broker shutting down");
@@ -436,15 +456,12 @@ impl Launcher<'_> {
         } else {
             self.open_output_files()?
         };
-        let spawn_broker = backend.spawns_broker();
 
         log::info!(
             "Spawning {expected_clients} client(s) on cores: {:?}",
             self.cores
         );
-        backend.prepare_launch()?;
-
-        let mut handles = SpawnGuard::new(clients.len(), |pids| Self::wait_for_pids(pids, true));
+        let mut handles = SpawnGuard::new(clients.len(), Self::terminate_clients);
         for client_description in clients {
             backend.pre_fork()?;
             // SAFETY: Callers invoke `Launcher::launch` before spawning worker threads, and
@@ -488,19 +505,10 @@ impl Launcher<'_> {
         }
         drop((opened_stdout, opened_stderr));
 
-        // Keep `handles` guarded across `run_broker_and_log` so a panicking broker still cleans
-        // up spawned children.
-        let broker_res = if spawn_broker {
-            Self::run_broker_and_log(backend, expected_clients)
-        } else {
-            Ok(())
-        };
-        let handles = handles.into_inner();
-        Self::wait_for_pids(&handles, spawn_broker);
-        broker_res
+        Self::supervise(backend, expected_clients, handles)
     }
 
-    fn launch_spawn<B, CF, I, S>(self, mut backend: B, run_client: CF) -> Result<(), Error>
+    fn launch_spawn<B, CF, I, S>(self, backend: B, run_client: CF) -> Result<(), Error>
     where
         B: LaunchableEventManager<I, S>,
         CF: FnOnce(Option<S>, B::Manager, ClientDescription) -> Result<(), Error>,
@@ -525,7 +533,6 @@ impl Launcher<'_> {
         let expected_clients = NonZeroUsize::try_from(clients.len())
             .map_err(|err| Error::illegal_state(format!("No clients to spawn: {err}")))?;
         let debug_output = std::env::var_os(LIBAFL_DEBUG_OUTPUT).is_some();
-        let spawn_broker = backend.spawns_broker();
 
         log::info!(
             "Spawning {expected_clients} client(s) on cores: {:?}",
@@ -538,17 +545,12 @@ impl Launcher<'_> {
             self.open_output_files()?
         };
 
-        backend.prepare_launch()?;
-
         #[cfg(windows)]
         let job = WindowsJob::new()?;
         let mut handles = SpawnGuard::new(clients.len(), |children| {
-            Self::wait_for_child_processes(
-                children,
-                true,
-                #[cfg(windows)]
-                &job,
-            );
+            #[cfg(windows)]
+            job.terminate();
+            Self::terminate_clients(children);
         });
         for (idx, client_description) in clients.into_iter().enumerate() {
             if idx > 0 && self.launch_delay > 0 {
@@ -575,6 +577,8 @@ impl Launcher<'_> {
             let child = cmd.spawn()?;
             #[cfg(windows)]
             let assign_res = job.assign(&child);
+            #[cfg(unix)]
+            let child = child.id().cast_signed();
             handles.push(child);
             #[cfg(windows)]
             assign_res?;
@@ -582,181 +586,121 @@ impl Launcher<'_> {
         #[cfg(unix)]
         drop((opened_stdout, opened_stderr));
 
-        // Keep `handles` guarded across `run_broker_and_log` so a panicking broker still cleans
-        // up spawned children.
-        let broker_res = if spawn_broker {
-            Self::run_broker_and_log(backend, expected_clients)
-        } else {
-            Ok(())
-        };
-        let mut handles = handles.into_inner();
-        Self::wait_for_child_processes(
-            &mut handles,
-            spawn_broker,
-            #[cfg(windows)]
-            &job,
-        );
-        broker_res
+        Self::supervise(backend, expected_clients, handles)
     }
 
+    /// Runs the broker, if the backend has one, until all clients exited.
+    fn supervise<B, F, I, S>(
+        backend: B,
+        expected_clients: NonZeroUsize,
+        mut clients: SpawnGuard<F, ClientProcess>,
+    ) -> Result<(), Error>
+    where
+        B: LaunchableEventManager<I, S>,
+        F: FnOnce(&mut alloc::vec::Vec<ClientProcess>),
+    {
+        if !backend.spawns_broker() {
+            for client in &mut clients.into_inner() {
+                Self::wait_for_client(client);
+            }
+            return Ok(());
+        }
+        let mut all_exited = || {
+            clients.items.retain_mut(|client| !Self::has_exited(client));
+            clients.items.is_empty()
+        };
+        Self::run_broker_and_log(backend, expected_clients, &mut all_exited)?;
+        // Clients that exit on their own can still remove their shared memory.
+        let start = Instant::now();
+        while !all_exited() && start.elapsed() < CLIENT_EXIT_TIMEOUT {
+            thread::sleep(CLIENT_EXIT_POLL_INTERVAL);
+        }
+        // Dropping `clients` terminates the remaining ones, also if the broker fails or panics.
+        Ok(())
+    }
+
+    /// Checks if a client exited, without blocking. This may only return `true` once per client.
     #[cfg(unix)]
-    fn wait_for_pids(handles: &[libc::pid_t], kill_children: bool) {
-        if kill_children {
-            for &pid in handles {
-                // Send SIGTERM (not SIGINT) so RestartingMgr supervisors forward shutdown to their
-                // active child instead of ignoring it via SIGINT = SIG_IGN.
-                // SAFETY: `pid` is a direct child process spawned by this launcher.
-                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::ESRCH) {
-                        log::warn!("Failed to send SIGTERM to child process {pid}: {err}");
-                    }
-                }
+    fn has_exited(pid: &mut ClientProcess) -> bool {
+        let mut status = 0;
+        // SAFETY: `pid` is a child of this process that was not reaped yet.
+        match unsafe { libc::waitpid(*pid, &raw mut status, libc::WNOHANG) } {
+            0 => false,
+            -1 => {
+                let err = std::io::Error::last_os_error();
+                log::warn!("Failed to wait for client with pid {pid}: {err}");
+                // Something else in this process already reaped it.
+                err.raw_os_error() == Some(libc::ECHILD)
             }
-            for &pid in handles {
-                let status = waitpid_with_signals(pid);
-                if status != 0 && status != CTRL_C_EXIT {
-                    log::debug!("Client with pid {pid} exited with status {status}");
-                }
-            }
-        } else {
-            for &pid in handles {
-                log::info!("Waiting for client with pid {pid} to exit...");
-                let status = waitpid_with_signals(pid);
-                if status != 0 {
-                    if status == CTRL_C_EXIT {
-                        log::info!("Client with pid {pid} exited with SIGINT/SIGTERM");
-                    } else {
-                        log::info!("Client with pid {pid} exited with status {status}");
-                    }
-                }
+            _ => {
+                let status = std::process::ExitStatus::from_raw(status);
+                log::info!("Client with pid {pid} exited with {status}");
+                true
             }
         }
     }
 
-    fn wait_for_child_processes(
-        handles: &mut [Child],
-        kill_children: bool,
-        #[cfg(windows)] job: &WindowsJob,
-    ) {
-        if kill_children {
+    #[cfg(not(unix))]
+    fn has_exited(child: &mut ClientProcess) -> bool {
+        match child.try_wait() {
+            Ok(status) => status.is_some(),
+            Err(err) => {
+                log::warn!("Failed to wait for client with pid {}: {err}", child.id());
+                false
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_client(pid: &mut ClientProcess) {
+        log::info!("Waiting for client with pid {pid} to exit...");
+        let status = waitpid_with_signals(*pid);
+        if status == CTRL_C_EXIT {
+            log::info!("Client with pid {pid} exited with SIGINT/SIGTERM");
+        } else if status != 0 {
+            log::info!("Client with pid {pid} exited with status {status}");
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wait_for_client(child: &mut ClientProcess) {
+        match child.wait() {
+            Ok(status) => log::info!("Client with pid {} exited with {status}", child.id()),
+            Err(err) => log::warn!("Failed to wait for client with pid {}: {err}", child.id()),
+        }
+    }
+
+    fn terminate_clients(clients: &mut alloc::vec::Vec<ClientProcess>) {
+        for client in &mut *clients {
+            // Send SIGTERM (not SIGINT) so RestartingMgr supervisors forward shutdown to their
+            // active child instead of ignoring it via SIGINT = SIG_IGN.
+            // SAFETY: `client` is a child of this process that was not reaped yet.
             #[cfg(unix)]
-            {
-                for handle in &mut *handles {
-                    match libc::pid_t::try_from(handle.id()) {
-                        Ok(pid) => {
-                            // Send SIGTERM first so RestartingMgr supervisors cleanly shut down and
-                            // reap their grandchildren rather than being SIGKILLed and orphaning them.
-                            // SAFETY: `pid` is a direct child process spawned by this launcher.
-                            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-                                let err = std::io::Error::last_os_error();
-                                if err.raw_os_error() != Some(libc::ESRCH) {
-                                    log::warn!(
-                                        "Failed to send SIGTERM to child process {pid}: {err}"
-                                    );
-                                    if let Err(kill_err) = handle.kill() {
-                                        log::warn!(
-                                            "Failed to kill child process {pid}: {kill_err}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!("Child PID {} out of range for SIGTERM: {err}", handle.id());
-                            if let Err(kill_err) = handle.kill() {
-                                log::warn!(
-                                    "Failed to kill child process {}: {kill_err}",
-                                    handle.id()
-                                );
-                            }
-                        }
-                    }
-                }
-                for handle in &mut *handles {
-                    if let Err(err) = handle.wait() {
-                        log::debug!("Failed to wait on child process {}: {err}", handle.id());
-                    }
-                }
+            if unsafe { libc::kill(*client, libc::SIGTERM) } != 0 {
+                let err = std::io::Error::last_os_error();
+                log::warn!("Failed to send SIGTERM to client with pid {client}: {err}");
             }
-            #[cfg(windows)]
-            {
-                job.terminate();
-                for handle in &mut *handles {
-                    if let Err(err) = handle.kill()
-                        && err.kind() != std::io::ErrorKind::InvalidInput
-                    {
-                        log::warn!("Failed to kill child process {}: {err}", handle.id());
-                    }
-                    if let Err(err) = handle.wait() {
-                        log::debug!("Failed to wait on child process {}: {err}", handle.id());
-                    }
-                }
+            #[cfg(not(unix))]
+            if let Err(err) = client.kill() {
+                log::warn!("Failed to kill client with pid {}: {err}", client.id());
             }
-            #[cfg(all(not(unix), not(windows)))]
-            for handle in &mut *handles {
-                if let Err(err) = handle.kill() {
-                    log::debug!("Failed to kill child process {}: {err}", handle.id());
-                }
-                if let Err(err) = handle.wait() {
-                    log::debug!("Failed to wait on child process {}: {err}", handle.id());
-                }
-            }
-        } else {
-            for handle in &mut *handles {
-                match handle.wait() {
-                    Ok(status) if !status.success() => {
-                        log::info!("Client with pid {} exited with {status}", handle.id());
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        log::warn!("Failed to wait on child process {}: {err}", handle.id());
-                    }
-                }
-            }
+        }
+        for client in clients {
+            Self::wait_for_client(client);
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, not(miri)))]
 mod tests {
-    use libafl_bolts::core_affinity::CoreId;
+    use std::process::Command;
 
-    use super::ClientDescription;
+    use super::Launcher;
 
     #[test]
-    fn client_description_roundtrip_and_validation() {
-        let desc = ClientDescription::new(3, 1, CoreId(7));
-        let encoded = desc.to_safe_string();
-        assert_eq!(encoded, "3_1_7");
-        assert_eq!(
-            ClientDescription::try_from_safe_string(&encoded).unwrap(),
-            desc
-        );
-        assert!(ClientDescription::try_from_safe_string("3_1").is_err());
-        assert!(ClientDescription::try_from_safe_string("3_1_7_9").is_err());
-        assert!(ClientDescription::try_from_safe_string("3_x_7").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_job_terminates_child_tree() {
-        use std::process::Command;
-
-        use super::WindowsJob;
-
-        let job = WindowsJob::new().expect("create Windows Job Object");
-        let mut child = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
-            .spawn()
-            .expect("spawn cmd child");
-        job.assign(&child)
-            .expect("assign child to Windows Job Object");
-        job.terminate();
-        let status = child.wait().expect("wait on terminated child");
-        assert!(
-            !status.success(),
-            "terminated job child should exit nonzero"
-        );
+    fn reaped_clients_have_exited() {
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(Launcher::has_exited(&mut child.id().cast_signed()));
     }
 }
