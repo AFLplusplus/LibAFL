@@ -194,6 +194,9 @@ where
 
     /// Unparse the tree to a writer
     fn unparse<W: Write>(&self, id: NodeId, ctx: &Context, w: &mut W) {
+        if self.size() == 0 {
+            return;
+        }
         Unparser::new(id, w, self, ctx).unparse();
     }
 

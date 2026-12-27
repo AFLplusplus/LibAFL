@@ -31,6 +31,9 @@ fn mutate_tree(
         &mut dyn FnMut(&TreeMutation, &Context) -> Result<(), Error>,
     ) -> Result<(), Error>,
 ) -> Result<MutationResult, Error> {
+    if tree.size() == 0 {
+        return Ok(MutationResult::Skipped);
+    }
     let mut mutation: Option<(Range<usize>, Vec<_>)> = None;
     mutate(tree, &mut |t, _| {
         let replaced = t.prefix.len()..tree.size() - t.postfix.len();
@@ -262,5 +265,9 @@ mod tests {
             assert_eq!(input.tree.paren, rebuilt.paren);
         }
         assert!(skipped_recursion);
+
+        let mut empty = NautilusInput::empty();
+        let result = random.mutate(&mut state, &mut empty).unwrap();
+        assert_eq!(result, MutationResult::Skipped);
     }
 }
