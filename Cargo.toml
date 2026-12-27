@@ -172,7 +172,7 @@ typeid = "1.0.3" # Safe type_eq that doesn't rely on std specialization
 unicorn-engine = "2.1.5" # Used in libafl_unicorn
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 which = "8.0.7"
-wide = "1.8.0"
+wide = { version = "1.8.0", default-features = false }
 windows = "0.101.0"
 windows-core = "0.101.0"
 windows-result = { version = "0.101.0", default-features = false }

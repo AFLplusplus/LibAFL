@@ -127,6 +127,47 @@ where
     Ok((exit_kind, duration, has_errors))
 }
 
+#[inline]
+fn record_unstable_entries_chunked<T: Bounded + Clone + PartialEq>(
+    first: &[T],
+    cur: &[T],
+    initial: &T,
+    history_map: &mut Vec<T>,
+    num_covered: &mut usize,
+    unstable_entries: &mut Vec<usize>,
+) {
+    const CHUNK: usize = 32;
+    if history_map.len() < first.len() {
+        history_map.resize(first.len(), initial.clone());
+    }
+    let mut record = |f_slice: &[T], c_slice: &[T], h_slice: &mut [T], base: usize| {
+        for (j, ((f, c), h)) in f_slice.iter().zip(c_slice).zip(h_slice).enumerate() {
+            if *f != *c && *h != T::max_value() {
+                *num_covered += usize::from(h == initial);
+                *h = T::max_value();
+                unstable_entries.push(base + j);
+            }
+        }
+    };
+    let check_len = first.len().min(cur.len());
+    let (first_chunks, first_rem) = first[..check_len].as_chunks::<CHUNK>();
+    let (cur_chunks, cur_rem) = cur[..check_len].as_chunks::<CHUNK>();
+    let (hist_chunks, hist_rem) = history_map[..check_len].as_chunks_mut::<CHUNK>();
+    for (idx, ((fc, cc), hc)) in first_chunks
+        .iter()
+        .zip(cur_chunks)
+        .zip(hist_chunks)
+        .enumerate()
+    {
+        if fc != cc {
+            record(fc, cc, hc, idx * CHUNK);
+        }
+    }
+    if first_rem != cur_rem {
+        record(first_rem, cur_rem, hist_rem, first_chunks.len() * CHUNK);
+    }
+}
+
 /// The calibration stage will measure the average exec time and the target's stability for this input.
 #[derive(Debug, Clone)]
 pub struct CalibrationStage<C, I, O, OT, S> {
@@ -202,8 +243,12 @@ where
                 )
             })?,
         };
-        let map_first_entries = map_first.to_vec();
-        let map_first_len = map_first.to_vec().len();
+        let map_first_entries = if self.track_stability {
+            map_first.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cur_owned: Vec<O::Entry> = Vec::new();
         let mut unstable_entries: Vec<usize> = vec![];
         // Run CAL_STAGE_START - 1 times, increase by 2 for every time a new
         // run is found to be unstable or to crash with CAL_STAGE_MAX total runs.
@@ -218,34 +263,28 @@ where
             total_time += duration;
 
             if self.track_stability && exit_kind != ExitKind::Timeout {
-                let map = &executor.observers()[&self.map_observer_handle]
-                    .as_ref()
-                    .to_vec();
+                let observers = executor.observers();
+                let map = observers[&self.map_observer_handle].as_ref();
 
                 let map_state = state
                     .named_metadata_map_mut()
                     .get_mut::<MapFeedbackMetadata<O::Entry>>(&self.map_name)
                     .unwrap();
-                let history_map = &mut map_state.history_map;
-
-                if history_map.len() < map_first_len {
-                    history_map.resize(map_first_len, O::Entry::default());
-                }
-
-                for (idx, (first, (cur, history))) in map_first_entries
-                    .iter()
-                    .zip(map.iter().zip(history_map.iter_mut()))
-                    .enumerate()
-                {
-                    if *first != *cur && *history != O::Entry::max_value() {
-                        // If we just hit a history map entry that was not covered before, but is now flagged as flaky,
-                        // we need to make sure the `num_covered_map_indexes` is kept in sync.
-                        map_state.num_covered_map_indexes +=
-                            usize::from(*history == O::Entry::default());
-                        *history = O::Entry::max_value();
-                        unstable_entries.push(idx);
-                    }
-                }
+                let cur_slice = if let Some(slice) = map.as_slice_if_contiguous() {
+                    slice
+                } else {
+                    map.copy_into_vec(&mut cur_owned);
+                    &cur_owned
+                };
+                let initial = map.initial();
+                record_unstable_entries_chunked(
+                    &map_first_entries,
+                    cur_slice,
+                    &initial,
+                    &mut map_state.history_map,
+                    &mut map_state.num_covered_map_indexes,
+                    &mut unstable_entries,
+                );
 
                 if !unstable_entries.is_empty() && iter < CAL_STAGE_MAX {
                     iter += 2;
@@ -301,27 +340,27 @@ where
             // log::trace!("time: {:#?}", testcase.exec_time());
 
             // If the testcase doesn't have its own `SchedulerTestcaseMetadata`, create it.
-            let data = if let Ok(metadata) = testcase.metadata_mut::<SchedulerTestcaseMetadata>() {
-                metadata
-            } else {
-                let depth = match testcase.parent_id() {
-                    Some(parent_id) => {
-                        match (*state.corpus().get(parent_id)?)
-                            .borrow()
-                            .metadata_map()
-                            .get::<SchedulerTestcaseMetadata>()
-                        {
-                            Some(parent_metadata) => parent_metadata.depth() + 1,
-                            _ => 0,
+            match testcase.metadata::<SchedulerTestcaseMetadata>() {
+                Ok(_) => {}
+                Err(Error::KeyNotFound(_, _)) => {
+                    let depth = match testcase.parent_id() {
+                        Some(parent_id) => {
+                            match (*state.corpus().get(parent_id)?)
+                                .borrow()
+                                .metadata_map()
+                                .get::<SchedulerTestcaseMetadata>()
+                            {
+                                Some(parent_metadata) => parent_metadata.depth() + 1,
+                                _ => 0,
+                            }
                         }
-                    }
-                    _ => 0,
-                };
-                testcase.add_metadata(SchedulerTestcaseMetadata::new(depth));
-                testcase
-                    .metadata_mut::<SchedulerTestcaseMetadata>()
-                    .unwrap()
-            };
+                        _ => 0,
+                    };
+                    testcase.try_add_metadata(SchedulerTestcaseMetadata::new(depth))?;
+                }
+                Err(err) => return Err(err),
+            }
+            let data = testcase.metadata_mut::<SchedulerTestcaseMetadata>()?;
 
             data.set_cycle_and_time((total_time, iter));
             data.set_bitmap_size(bitmap_size);
@@ -463,31 +502,170 @@ impl<C, I, O, OT, S> Named for CalibrationStage<C, I, O, OT, S> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "serdeany_autoreg"))]
-    use libafl_bolts::serdeany::RegistryBuilder;
-    use libafl_bolts::{Error, rands::StdRand};
+    use alloc::{vec, vec::Vec};
 
-    #[cfg(not(feature = "serdeany_autoreg"))]
-    use super::DisabledInCalibrationStageMetadata;
+    use libafl_bolts::{
+        AsIter, Error,
+        rands::StdRand,
+        simd::MaxReducer,
+        tuples::{RefIndexable, tuple_list},
+    };
+
+    use super::{UnstableEntriesMetadata, record_unstable_entries_chunked};
     use crate::{
+        HasMetadata, HasNamedMetadata,
         corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
-        feedbacks::{MaxMapFeedback, StateInitializer},
+        events::NopEventManager,
+        executors::{Executor, ExitKind, HasObservers},
+        feedbacks::{
+            DifferentIsNovel, MapFeedback, MapFeedbackMetadata, MaxMapFeedback, StateInitializer,
+        },
+        fuzzer::StdFuzzer,
         inputs::NopInput,
-        observers::StdMapObserver,
-        stages::{CalibrationStage, Restartable},
+        observers::{MapObserver, MultiMapObserver, Observer, StdMapObserver},
+        schedulers::QueueScheduler,
+        stages::{CalibrationStage, Restartable, Stage},
         state::{HasCorpus, StdState},
     };
 
+    type CalState = StdState<InMemoryCorpus<NopInput>, NopInput, StdRand, InMemoryCorpus<NopInput>>;
+
+    fn register_metadata() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            #[cfg(not(feature = "std"))]
+            extern crate std;
+            use libafl_bolts::serdeany::RegistryBuilder as Reg;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| unsafe {
+                Reg::register::<super::DisabledInCalibrationStageMetadata>();
+                Reg::register::<MapFeedbackMetadata<u8>>();
+                Reg::register::<crate::stages::RetryCountRestartHelper>();
+                Reg::register::<UnstableEntriesMetadata>();
+            });
+        }
+    }
+
+    const FLAKY: &[usize] = &[0, 1, 20, 31, 32];
+
+    struct FlakyExec<O>((O, ()), usize);
+
+    impl<O> HasObservers for FlakyExec<O> {
+        type Observers = (O, ());
+        fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
+            RefIndexable::from(&self.0)
+        }
+        fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
+            RefIndexable::from(&mut self.0)
+        }
+    }
+
+    impl<EM, I, O: MapObserver<Entry = u8>, S, Z> Executor<EM, I, S, Z> for FlakyExec<O> {
+        fn run_target(
+            &mut self,
+            _: &mut Z,
+            _: &mut S,
+            _: &mut EM,
+            _: &I,
+        ) -> Result<ExitKind, Error> {
+            self.0.0.set(1, 1);
+            if self.1 > 0 {
+                for &idx in FLAKY {
+                    self.0.0.set(idx, 2);
+                }
+            }
+            self.1 += 1;
+            Ok(ExitKind::Ok)
+        }
+    }
+
+    fn assert_cal<
+        O: MapObserver<Entry = u8> + for<'it> AsIter<'it, Item = u8> + Observer<NopInput, CalState>,
+    >(
+        obs: O,
+        track: bool,
+    ) {
+        register_metadata();
+        let (name, len) = (obs.name().clone(), obs.len());
+        let mut fb: MapFeedback<_, DifferentIsNovel, _, MaxReducer> = MapFeedback::new(&obs);
+        let mut stage = if track {
+            CalibrationStage::new(&fb)
+        } else {
+            CalibrationStage::ignore_stability(&fb)
+        };
+        let (c1, c2) = (InMemoryCorpus::new(), InMemoryCorpus::new());
+        let mut state = StdState::new(StdRand::with_seed(0), c1, c2, &mut fb, &mut ()).unwrap();
+        let mut hist = vec![0u8; len];
+        hist[1] = 1;
+        let meta = MapFeedbackMetadata::with_history_map(hist, 0);
+        *state.named_metadata_map_mut().get_mut(&name).unwrap() = meta;
+        let id = state.corpus_mut().add(Testcase::new(NopInput {})).unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        let (mut exec, mut mgr) = (FlakyExec(tuple_list!(obs), 0), NopEventManager::new());
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb, ());
+        stage
+            .perform(&mut fuzzer, &mut exec, &mut state, &mut mgr)
+            .unwrap();
+
+        let mut unstable: Vec<usize> = state
+            .metadata::<UnstableEntriesMetadata>()
+            .map(|m| m.unstable_entries().iter().copied().collect())
+            .unwrap_or_default();
+        unstable.sort_unstable();
+        let exp = if track { FLAKY } else { &[] };
+        let meta = state
+            .named_metadata_map()
+            .get::<MapFeedbackMetadata<u8>>(&name)
+            .unwrap();
+        assert_eq!(
+            (unstable.as_slice(), meta.num_covered_map_indexes),
+            (exp, if track { 5 } else { 1 })
+        );
+        assert!(exp.iter().all(|&i| meta.history_map[i] == u8::MAX));
+    }
+
+    #[test]
+    fn test_calibration_stability_and_chunked_diff() {
+        assert_cal(StdMapObserver::owned("m33", vec![0u8; 33]), true);
+        assert_cal(
+            MultiMapObserver::owned("m", vec![vec![0u8; 20], vec![0u8; 13]]),
+            true,
+        );
+        assert_cal(StdMapObserver::owned("no", vec![0u8; 33]), false);
+
+        // Mismatched lengths clamp to `min(first.len(), cur.len())` and resize undersized `hist`.
+        let (mut first, mut cur, mut hist) = (vec![0u8; 35], vec![0u8; 10], vec![0u8; 2]);
+        (first[1], first[34], cur[0], cur[1], hist[1]) = (1, 7, 2, 1, 1);
+        let (mut cov, mut unstable) = (1, Vec::new());
+        record_unstable_entries_chunked(&first, &cur, &0, &mut hist, &mut cov, &mut unstable);
+        assert_eq!(
+            (hist.len(), &unstable[..], hist[0], cov),
+            (35, &[0][..], u8::MAX, 2)
+        );
+
+        // Non-zero observer initial value is respected when resizing and tallying `num_covered`.
+        let nz_initial = 0x5Au8;
+        let nz_first = vec![nz_initial; 4];
+        let nz_cur = vec![0x01, nz_initial, 0x02, nz_initial];
+        let mut nz_hist = vec![nz_initial, 0x01];
+        let (mut nz_covered, mut nz_unstable) = (1, Vec::new());
+        record_unstable_entries_chunked(
+            &nz_first,
+            &nz_cur,
+            &nz_initial,
+            &mut nz_hist,
+            &mut nz_covered,
+            &mut nz_unstable,
+        );
+        assert_eq!(nz_unstable, [0, 2]);
+        assert_eq!(nz_hist, [u8::MAX, 0x01, u8::MAX, nz_initial]);
+        assert_eq!(nz_covered, 3);
+    }
+
     #[test]
     fn test_calibration_restart() -> Result<(), Error> {
-        #[cfg(not(feature = "serdeany_autoreg"))]
-        // # Safety
-        // This is called once at the start of the test
-        unsafe {
-            RegistryBuilder::register::<DisabledInCalibrationStageMetadata>();
-            RegistryBuilder::register::<crate::feedbacks::map::MapFeedbackMetadata<u8>>();
-            RegistryBuilder::register::<crate::stages::RetryCountRestartHelper>();
-        }
+        register_metadata();
 
         // Setup
         let mut state = StdState::new(

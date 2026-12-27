@@ -115,17 +115,22 @@ where
             .get(&self.o_ref)
             .expect("A NewHashFeedback needs a BacktraceObserver");
 
-        let backtrace_state = state
-            .named_metadata_map_mut()
-            .get_mut::<NewHashFeedbackMetadata>(&self.name)
-            .unwrap();
-
-        let res = match observer.hash() {
-            Some(hash) => backtrace_state.update_hash_set(hash)?,
-            None => {
-                // We get here if the hash was not updated, i.e the first run or if no crash happens
-                false
-            }
+        let res = if let Some(hash) = observer.hash() {
+            let backtrace_state = state
+                .named_metadata_map_mut()
+                .get_mut::<NewHashFeedbackMetadata>(&self.name)
+                .unwrap();
+            backtrace_state.update_hash_set(hash)?
+        } else {
+            debug_assert!(
+                state
+                    .named_metadata_map()
+                    .contains::<NewHashFeedbackMetadata>(&self.name),
+                "NewHashFeedback::init_state was not called for {}",
+                self.name
+            );
+            // We get here if the hash was not updated, i.e the first run or if no crash happens
+            false
         };
         #[cfg(feature = "track_hit_feedbacks")]
         {
