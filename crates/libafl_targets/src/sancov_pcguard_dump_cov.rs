@@ -5,7 +5,13 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use std::{collections::HashMap, fs::File, io::Write as IoWrite, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Write as IoWrite,
+    path::PathBuf,
+    sync::{Mutex, PoisonError},
+};
 
 use libafl::{
     Error,
@@ -39,9 +45,8 @@ pub struct SrcLoc {
 /// * `Vec<SrcLoc>` - The covered lines, location and symbol
 pub fn dump_covered_lines(clear: bool) -> Vec<SrcLoc> {
     let mut res = Vec::new();
-    if let Ok(mut guard) = COVERED_PCS.lock()
-        && let Some(map) = guard.as_mut()
-    {
+    let mut guard = COVERED_PCS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
         for (&pc, &hits) in map.iter() {
             let mut loc = SrcLoc {
                 pc,
@@ -73,9 +78,8 @@ pub fn dump_covered_lines(clear: bool) -> Vec<SrcLoc> {
 
 /// Clears the covered pcguard lines.
 pub fn clear_covered_lines() {
-    if let Ok(mut guard) = COVERED_PCS.lock()
-        && let Some(map) = guard.as_mut()
-    {
+    let mut guard = COVERED_PCS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
         map.clear();
     }
 }
@@ -170,14 +174,9 @@ where
 }
 
 unsafe extern "C" fn __libafl_targets_trace_pc_guard_impl(_guard: *mut u32, pc: usize) {
-    if let Ok(mut guard) = COVERED_PCS.lock() {
-        if guard.is_none() {
-            *guard = Some(HashMap::new());
-        }
-        if let Some(map) = guard.as_mut() {
-            *map.entry(pc).or_insert(0) += 1;
-        }
-    }
+    let mut guard = COVERED_PCS.lock().unwrap_or_else(PoisonError::into_inner);
+    let map = guard.get_or_insert_with(HashMap::new);
+    *map.entry(pc).or_insert(0) += 1;
 }
 
 #[cfg(test)]

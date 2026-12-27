@@ -566,13 +566,20 @@ impl SnapshotModule {
             .query_mut(page as u64..(page as u64 + SNAPSHOT_PAGE_SIZE as u64))
         {
             if !entry.value.perms.unwrap_or(MmapPerms::None).writable() {
-                drop(qemu.mprotect(
+                if let Err(err) = qemu.mprotect(
                     entry.interval.start as GuestAddr,
                     (entry.interval.end - entry.interval.start) as usize,
                     MmapPerms::ReadWrite,
-                ));
-                entry.value.changed = true;
-                entry.value.perms = Some(MmapPerms::ReadWrite);
+                ) {
+                    log::warn!(
+                        "Failed to mark snapshot page {:#x}..{:#x} writable: {err}",
+                        entry.interval.start,
+                        entry.interval.end
+                    );
+                } else {
+                    entry.value.changed = true;
+                    entry.value.perms = Some(MmapPerms::ReadWrite);
+                }
             }
             found = true;
         }

@@ -151,23 +151,35 @@ pub fn find_new_files_rec<P: AsRef<Path>>(
     for entry in fs::read_dir(dir_path)? {
         let entry = entry?;
         let path = entry.path();
-        let attributes = fs::metadata(&path);
-
-        if attributes.is_err() {
-            continue;
-        }
-
-        let attr = attributes?;
+        let attr = match fs::metadata(&path) {
+            Ok(attr) => attr,
+            Err(err) => {
+                log::warn!("Skipping unreadable path {}: {err}", path.display());
+                continue;
+            }
+        };
 
         if attr.is_file() && attr.len() > 0 {
-            if let Ok(time) = attr.modified() {
-                if let Some(last_check) = last_check
-                    && time.duration_since(SystemTime::UNIX_EPOCH).unwrap() < *last_check
-                {
-                    continue;
+            if let Some(last_check) = last_check {
+                match attr.modified() {
+                    Ok(time) => {
+                        let mtime = time
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .unwrap_or(Duration::ZERO);
+                        if mtime < *last_check {
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Skipping {} because modification time could not be read: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
                 }
-                new_files.push(path.clone());
             }
+            new_files.push(path);
         } else if attr.is_dir() {
             let dir_left_to_sync = find_new_files_rec(entry.path(), last_check)?;
             new_files.extend(dir_left_to_sync);
@@ -179,9 +191,14 @@ pub fn find_new_files_rec<P: AsRef<Path>>(
 
 impl Drop for InputFile {
     fn drop(&mut self) {
-        if Arc::into_inner(core::mem::take(&mut self.rc)).is_some() {
-            // try to remove the file, but ignore errors
-            drop(remove_file(&self.path));
+        if Arc::into_inner(core::mem::take(&mut self.rc)).is_some()
+            && let Err(err) = remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "Failed to remove temporary input file {}: {err}",
+                self.path.display()
+            );
         }
     }
 }
@@ -208,5 +225,35 @@ mod test {
         one.write_buf("Welp".as_bytes()).unwrap();
         drop(one);
         assert_eq!("Welp", fs::read_to_string(two.path.as_path()).unwrap());
+    }
+
+    #[test]
+    fn test_find_new_files_rec_pre_epoch_mtime() {
+        use alloc::vec::Vec;
+        use core::time::Duration;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(format!(
+            "libafl_pre_epoch_mtime_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("old_seed");
+        {
+            let file = fs::File::create(&file_path).unwrap();
+            std::io::Write::write_all(&mut &file, b"seed").unwrap();
+            if let Some(pre_epoch) = SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(60)) {
+                let _ = file.set_modified(pre_epoch);
+            }
+        }
+
+        let found_all = crate::fs::find_new_files_rec(&dir, &None).unwrap();
+        assert_eq!(found_all, vec![file_path.clone()]);
+        let found_recent =
+            crate::fs::find_new_files_rec(&dir, &Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(found_recent, Vec::<std::path::PathBuf>::new());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

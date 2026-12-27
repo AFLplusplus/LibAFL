@@ -301,7 +301,7 @@ where
             self.maybe_update_is_favored_size(&testcase);
         }
         self.maybe_update_slowest_exec(&testcase);
-        self.maybe_update_max_depth(&testcase);
+        self.maybe_update_max_depth(&testcase)?;
 
         // See if we actually need to run the stage, if not, avoid dynamic value computation.
         if !self.check_interval() {
@@ -577,11 +577,16 @@ where
         self.has_fuzzed_size += 1;
     }
 
-    fn maybe_update_max_depth(&mut self, testcase: &Testcase<I>) {
-        if let Ok(metadata) = testcase.metadata::<SchedulerTestcaseMetadata>()
-            && metadata.depth() > self.max_depth
-        {
-            self.max_depth = metadata.depth();
+    fn maybe_update_max_depth(&mut self, testcase: &Testcase<I>) -> Result<(), Error> {
+        match testcase.metadata::<SchedulerTestcaseMetadata>() {
+            Ok(metadata) => {
+                if metadata.depth() > self.max_depth {
+                    self.max_depth = metadata.depth();
+                }
+                Ok(())
+            }
+            Err(Error::KeyNotFound(_, _)) => Ok(()),
+            Err(err) => Err(err),
         }
     }
 

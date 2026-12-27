@@ -1,6 +1,9 @@
 //! Hooks for the executors.
 //! These will be executed right before and after the executor's harness run.
 
+#[cfg(all(feature = "std", any(unix, windows)))]
+use alloc::string::String;
+
 /// windows crash/timeout handler and asan death callback
 #[cfg(all(windows, feature = "std"))]
 pub mod windows;
@@ -27,6 +30,27 @@ pub mod timer;
     target_arch = "x86_64"
 ))]
 pub mod intel_pt;
+
+/// Blocks until the user types `QUIT`, or stdin is closed or fails.
+#[cfg(all(feature = "std", any(unix, windows)))]
+pub(crate) fn wait_for_quit() {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => {
+                log::error!("Stdin was closed while waiting for QUIT, continuing");
+                return;
+            }
+            Ok(_) if line.trim() == "QUIT" => return,
+            Ok(_) => {}
+            Err(err) => {
+                log::error!("Could not read stdin while waiting for QUIT, continuing: {err}");
+                return;
+            }
+        }
+    }
+}
 
 /// The hook that runs before and after the executor runs the target
 pub trait ExecutorHook<I, S> {

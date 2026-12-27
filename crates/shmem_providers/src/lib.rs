@@ -1721,25 +1721,30 @@ pub mod unix_shmem {
             /// Create a new shared memory mapping, using shmget/shmat
             pub fn new(map_size: usize) -> Result<Self, Error> {
                 unsafe {
-                    let device_path = CString::new(
-                        if let Ok(boot_id) =
-                            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                        {
-                            let path_str = format!("/dev/ashmem{boot_id}").trim().to_string();
-                            if std::path::Path::new(&path_str).exists() {
-                                path_str
+                    let path_str = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    {
+                        Ok(boot_id) => {
+                            let candidate = format!("/dev/ashmem{}", boot_id.trim());
+                            if std::path::Path::new(&candidate).exists() {
+                                candidate
                             } else {
                                 "/dev/ashmem".to_string()
                             }
-                        } else {
+                        }
+                        Err(err) => {
+                            log::debug!("No boot id, using the unversioned ashmem device: {err}");
                             "/dev/ashmem".to_string()
-                        },
-                    )
-                    .unwrap();
+                        }
+                    };
+                    let device_path = CString::new(path_str).map_err(|err| {
+                        Error::illegal_argument(format!(
+                            "Invalid ashmem device path (contains NUL): {err}"
+                        ))
+                    })?;
 
                     let fd = open(device_path.as_ptr(), O_RDWR);
                     if fd == -1 {
-                        return Err(Error::unknown(format!(
+                        return Err(Error::last_os_error(format!(
                             "Failed to open the ashmem device at {device_path:?}"
                         )));
                     }
@@ -1751,10 +1756,11 @@ pub mod unix_shmem {
 
                     #[allow(trivial_numeric_casts)]
                     if ioctl(fd, ASHMEM_SET_SIZE as _, map_size) != 0 {
-                        close(fd);
-                        return Err(Error::unknown(
+                        let err = Error::last_os_error(
                             "Failed to set the ashmem mapping's size".to_string(),
-                        ));
+                        );
+                        close(fd);
+                        return Err(err);
                     }
 
                     let map = mmap(

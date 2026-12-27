@@ -449,8 +449,12 @@ where
                 // The input is a solution, add it to the respective corpus
                 let mut testcase = Testcase::from(input.clone());
                 testcase.set_parent_id_optional(*state.corpus().current());
-                if let Ok(mut tc) = state.current_testcase_mut() {
-                    tc.found_objective();
+                if let Some(current_id) = *state.corpus().current() {
+                    match state.corpus().get(current_id) {
+                        Ok(tc) => tc.borrow_mut().found_objective(),
+                        Err(Error::KeyNotFound(_, _)) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
                 #[cfg(feature = "track_hit_feedbacks")]
                 self.objective_mut()
@@ -1049,10 +1053,14 @@ where
         state.introspection_stats_mut().mark_manager_time();
 
         {
-            if let Ok(mut testcase) = state.testcase_mut(id) {
-                let scheduled_count = testcase.scheduled_count();
-                // increase scheduled count, this was fuzz_level in afl
-                testcase.set_scheduled_count(scheduled_count + 1);
+            match state.testcase_mut(id) {
+                Ok(mut testcase) => {
+                    let scheduled_count = testcase.scheduled_count();
+                    // increase scheduled count, this was fuzz_level in afl
+                    testcase.set_scheduled_count(scheduled_count + 1);
+                }
+                Err(Error::KeyNotFound(_, _)) => {}
+                Err(err) => return Err(err),
             }
         }
 

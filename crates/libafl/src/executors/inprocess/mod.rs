@@ -737,8 +737,12 @@ pub fn run_observers_and_save_state<E, EM, I, OF, S, Z>(
         new_testcase.add_metadata(exitkind);
         new_testcase.set_parent_id_optional(*state.corpus().current());
 
-        if let Ok(mut tc) = state.current_testcase_mut() {
-            tc.found_objective();
+        if let Some(current_id) = *state.corpus().current() {
+            match state.corpus().get(current_id) {
+                Ok(tc) => tc.borrow_mut().found_objective(),
+                Err(Error::KeyNotFound(_, _)) => {}
+                Err(err) => log::warn!("Failed to mark objective on current testcase: {err}"),
+            }
         }
 
         fuzzer

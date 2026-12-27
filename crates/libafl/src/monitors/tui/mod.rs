@@ -353,14 +353,14 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
         loop {
             // to avoid initial ui glitches
             if cnt < 8 {
-                drop(terminal.clear());
+                terminal.clear()?;
                 cnt += 1;
             } else {
                 let clients_count = context.read().unwrap().clients.len();
                 // Only redraw the UI every 10 seconds if there are not more clients registered.
                 // If there are more clients registered, they won't print stdout or stderr as they are other processes.
                 if clients_count <= 1 && last_repaint.elapsed() > Duration::from_secs(10) {
-                    drop(terminal.clear());
+                    terminal.clear()?;
                     last_repaint = Instant::now();
                 }
             }
@@ -387,7 +387,7 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
                 ui.should_refresh = false;
                 cnt = 0;
                 last_repaint = Instant::now();
-                drop(terminal.clear());
+                terminal.clear()?;
             }
             if ui.should_quit {
                 // restore terminal

@@ -297,8 +297,12 @@ where
         _id: CorpusId,
         _prev: &Option<Testcase<I>>,
     ) -> Result<(), Error> {
-        if let Ok(wsmeta) = state.metadata_mut::<WeightedScheduleMetadata>() {
-            wsmeta.set_runs_current_cycle(wsmeta.runs_in_current_cycle().saturating_sub(1));
+        match state.metadata_mut::<WeightedScheduleMetadata>() {
+            Ok(wsmeta) => {
+                wsmeta.set_runs_current_cycle(wsmeta.runs_in_current_cycle().saturating_sub(1));
+            }
+            Err(Error::KeyNotFound(_, _)) => {}
+            Err(err) => return Err(err),
         }
         self.table_invalidated = true;
         Ok(())
