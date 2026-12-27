@@ -17,6 +17,15 @@ fn rc_served_shmem_cloned_pre_post_fork() -> Result<(), shmem_providers::Error> 
     let mut sp2 = sp1.clone();
     let _map = sp1.new_shmem(4096)?;
 
+    // A failed `fork()` has no child to synchronize with. Completing it must neither block nor raise
+    // `SIGPIPE`, and must leave the provider usable for the forks below.
+    // # Safety
+    // This binary runs only this single test. Rust ignores `SIGPIPE`, but C hosts may not.
+    let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    assert_ne!(prev, libc::SIG_ERR);
+    sp1.pre_fork()?;
+    assert!(sp1.post_fork(false).is_err());
+
     for _ in 0..2 {
         sp1.pre_fork()?;
         sp2.pre_fork()?;

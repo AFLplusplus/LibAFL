@@ -136,9 +136,6 @@ pub extern "C" fn libafl_main() {
             .unwrap()
     });
 
-    // to disconnect the event coverter from the broker later
-    // call detach_from_broker( port)
-
     let mut run_client = |state: Option<_>, mut mgr, _client_description| {
         let mut bytes = vec![];
 

@@ -2,7 +2,6 @@
 //! Uses a [`ShMem`] up to a threshold, then write to disk.
 use alloc::string::{String, ToString};
 use core::{
-    hash::{BuildHasher, Hasher},
     marker::PhantomData,
     mem::size_of,
     ptr,
@@ -15,7 +14,6 @@ use std::{
     path::PathBuf,
 };
 
-use ahash::RandomState;
 use libafl_core::Error;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -164,17 +162,19 @@ where
                 let len = bytes.len();
                 self.publish_header(false, len)
             }
-            Err(postcard::Error::SerializeBufferFull) => {
+            // Postcard reports a full buffer inside `Serializer::collect_str` as `CollectStrError`.
+            Err(postcard::Error::SerializeBufferFull | postcard::Error::CollectStrError) => {
                 // Buffer full, fall back to allocating vector and file (unsafe in signal handler usually, but best effort)
                 let serialized = postcard::to_allocvec(state)?;
-                // generate a filename
-                let mut hasher = RandomState::with_seeds(0, 0, 0, 0).build_hasher();
-                // Using the last few k as randomness for a filename, hoping it's unique.
-                hasher.write(&serialized[serialized.len().saturating_sub(4096)..]);
-
-                let filename = format!("{:016x}.libafl_state", hasher.finish());
+                let filename = format!("{:016x}.libafl_state", fast_rands::random_seed());
                 let tmpfile = temp_dir().join(&filename);
-                File::create(tmpfile)?.write_all(&serialized)?;
+                let written = File::create_new(&tmpfile)?.write_all(&serialized);
+                if let Err(err) = written {
+                    if let Err(err) = fs::remove_file(&tmpfile) {
+                        log::warn!("Failed to remove {}: {err}", tmpfile.display());
+                    }
+                    return Err(err.into());
+                }
 
                 // write the filename to shmem
                 let filename_buf = postcard::to_allocvec(&filename)?;
@@ -349,6 +349,28 @@ mod tests {
         state_restorer.reset();
         assert!(!state_restorer.has_content());
         assert!(!tmpfile.exists());
+
+        // `fmt::Arguments` serializes via `collect_str`, which has to fall back to a file, too.
+        let width = TESTMAP_SIZE + 1;
+        state_restorer
+            .save(&format_args!("{:>width$}", "x"))
+            .unwrap();
+        assert!(state_restorer.is_disk());
+        let restored = state_restorer.restore::<String>().unwrap().unwrap();
+        assert_eq!(restored.len(), width);
+        state_restorer.reset();
+
+        // Equal states of two restorers do not share a file.
+        let shmem = shmem_provider.new_shmem(TESTMAP_SIZE).unwrap();
+        let mut other = StateRestorer::<StdShMem, StdShMemProvider>::new(shmem);
+        state_restorer.save(&too_large).unwrap();
+        other.save(&too_large).unwrap();
+        assert_eq!(other.restore::<Vec<u8>>().unwrap().unwrap(), too_large);
+        assert_eq!(
+            state_restorer.restore::<Vec<u8>>().unwrap().unwrap(),
+            too_large
+        );
+        state_restorer.reset();
 
         // Check if file removal works on reset without restore.
         state_restorer.save(&too_large).unwrap();

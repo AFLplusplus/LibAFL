@@ -14,7 +14,7 @@ use std::{thread, time};
 use libafl_core::{ClientId, Error};
 use ll_mp::LlmpMsgHookResult;
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
-use ll_mp::{self, Flags, LlmpHook, Tag};
+use ll_mp::{self, Flags, LlmpHook, LlmpHookContext, Tag};
 #[cfg(all(feature = "std", not(target_os = "haiku")))]
 use shmem_providers::{ShMemProvider, StdShMemProvider};
 use tuple_list::tuple_list;
@@ -107,11 +107,11 @@ impl Default for LlmpExampleHook {
 impl LlmpHook for LlmpExampleHook {
     fn on_new_message(
         &mut self,
+        _ctx: &mut LlmpHookContext<'_>,
         client_id: ClientId,
         msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
         msg: &[u8],
-        _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         match *msg_tag {
             TAG_SIMPLE_U32_V1 => {
@@ -222,14 +222,6 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             }
             log::info!("Exiting Client exits");
             client.sender_mut().send_exiting()?;
-
-            // there is another way to tell that this client wants to exit.
-            // one is to call client.sender_mut().send_exiting()?;
-            // you can disconnet the client in this way as long as this client in an unrecoverable state (like in a crash handler)
-            // another way to do this is through the detach_from_broker() call
-            // you can call detach_from_broker(port); to notify the broker that this broker wants to exit
-            // This one is usually for the event restarter to cut off the connection when the client has crashed.
-            // In that case we don't have access to the llmp client of the client anymore, but we can use detach_from_broker instead
         }
         _ => {
             println!("No valid mode supplied");

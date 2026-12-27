@@ -1,9 +1,8 @@
-use alloc::vec::Vec;
 use core::{fmt::Debug, marker::PhantomData};
 
 use libafl_bolts::{
     ClientId, Error,
-    llmp::{Flags, LlmpHook, LlmpMsgHookResult, Tag},
+    llmp::{Flags, LlmpHook, LlmpHookContext, LlmpMsgHookResult, Tag},
 };
 #[cfg(feature = "llmp_compression")]
 use libafl_bolts::{compress::GzipCompressor, llmp::LLMP_FLAG_COMPRESSED};
@@ -26,11 +25,11 @@ where
 {
     fn on_new_message(
         &mut self,
+        _ctx: &mut LlmpHookContext<'_>,
         client_id: ClientId,
         msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
         msg: &[u8],
-        _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         if *msg_tag == LLMP_TAG_TO_MAIN {
             #[cfg(feature = "llmp_compression")]

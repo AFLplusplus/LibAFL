@@ -18,7 +18,7 @@ use std::{
 use libafl_core::{ClientId, Error, format};
 use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
 
-use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo};
+use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo, reserve_client_id};
 use crate::{
     Backoff, BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_FLAG_FROM_B2B,
     LLMP_TAG_CLIENT_EXIT, LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream,
@@ -192,8 +192,7 @@ where
                 }
             }
             TcpRequest::LocalClientHello { shmem_description } => {
-                let assigned_id =
-                    LlmpBrokerInner::<SHM, SP>::reserve_client_id(&self.next_client_id);
+                let assigned_id = reserve_client_id(&self.next_client_id);
                 if let Err(e) = LlmpBrokerInner::announce_new_client(
                     &mut self.sender,
                     assigned_id,
@@ -215,8 +214,7 @@ where
             }
             TcpRequest::RemoteBrokerHello { hostname } => {
                 log::info!("B2B new client: {hostname}");
-                let assigned_id =
-                    LlmpBrokerInner::<SHM, SP>::reserve_client_id(&self.next_client_id);
+                let assigned_id = reserve_client_id(&self.next_client_id);
                 let broker_id = match local_b2b_broker_id(assigned_id) {
                     Ok(id) => id,
                     Err(err) => {
@@ -695,6 +693,16 @@ where
                         "Forwarding incoming message ({} bytes) from broker2broker connection",
                         msg.payload.len()
                     );
+
+                    // Let TCP flow control throttle bursts until the local broker attached to the
+                    // last page, so they do not exceed the limit for pending pages.
+                    let mut backoff = Backoff::new();
+                    while !new_sender.safe_to_unmap()
+                        && !tracker.is_shutting_down()
+                        && !peer_disconnected.load(Ordering::Acquire)
+                    {
+                        backoff.snooze_with_sleep(Duration::from_millis(1));
+                    }
 
                     if let Err(err) = new_sender.forward_buf_inner(
                         link.b2b_client_id,

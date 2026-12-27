@@ -130,7 +130,11 @@ where
                     grant.truncate(written_len);
                     return grant.commit(tag);
                 }
-                Err(postcard::Error::SerializeBufferFull) => drop(grant),
+                // Postcard reports a full buffer inside `Serializer::collect_str` as
+                // `CollectStrError`. The cold path measures the size and returns genuine errors.
+                Err(postcard::Error::SerializeBufferFull | postcard::Error::CollectStrError) => {
+                    drop(grant);
+                }
                 Err(e) => return Err(Error::from(e)),
             }
         }
@@ -527,6 +531,9 @@ where
     #[inline]
     fn await_restart_safe(&mut self) {
         self.llmp.await_safe_to_unmap_blocking();
+        if self.llmp.sender().is_handed_off() {
+            self.llmp.sender_mut().unlink_out_maps();
+        }
     }
 }
 

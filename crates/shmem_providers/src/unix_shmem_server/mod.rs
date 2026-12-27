@@ -775,10 +775,18 @@ pub enum ShMemService<SP> {
 #[derive(Debug)]
 pub struct ShMemServiceThread {
     join_handle: Option<JoinHandle<Result<(), Error>>>,
+    owner_pid: u32,
 }
 
 impl Drop for ShMemServiceThread {
     fn drop(&mut self) {
+        // In a forked child that did not call `post_fork(true)`, the service thread does not
+        // exist in this process and the socket belongs to the parent; never stop the parent's
+        // service or hang trying to join a nonexistent thread.
+        if std::process::id() != self.owner_pid {
+            self.join_handle = None;
+            return;
+        }
         let mut service = LOCAL_SERVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -875,6 +883,7 @@ where
                 log::info!("Started ShMem Service");
                 let bg_thread = Arc::new(Mutex::new(ShMemServiceThread {
                     join_handle: Some(join_handle),
+                    owner_pid: std::process::id(),
                 }));
                 service.running = true;
                 service.thread = Arc::downgrade(&bg_thread);
