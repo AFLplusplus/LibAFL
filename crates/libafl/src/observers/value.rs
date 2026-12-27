@@ -318,14 +318,7 @@ where
     /// Panics if the contained value is already mutably borrowed (calls
     /// [`RefCell::borrow`]).
     fn count_bytes(&self) -> u64 {
-        let default = Self::Entry::default();
-        let mut count = 0;
-        for entry in self.get_ref().iter() {
-            if entry != &default {
-                count += 1;
-            }
-        }
-        count
+        libafl_bolts::simd::count_non_initial(&self.get_ref(), self.initial())
     }
 
     /// Panics if the contained value is already borrowed (calls
@@ -341,6 +334,14 @@ where
     /// [`RefCell::borrow`]).
     fn to_vec(&self) -> Vec<Self::Entry> {
         self.get_ref().to_vec()
+    }
+
+    /// Panics if the contained value is already mutably borrowed (calls
+    /// [`RefCell::borrow`]).
+    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+        let arr = self.get_ref();
+        out.clear();
+        out.extend_from_slice(&arr);
     }
 
     /// Panics if the contained value is already mutably borrowed (calls

@@ -8,7 +8,8 @@ use alloc::{alloc::alloc_zeroed, boxed::Box};
 use core::{
     alloc::Layout,
     fmt::{self, Debug, Formatter},
-    mem::{size_of, zeroed},
+    mem::{align_of, size_of, zeroed},
+    ops::Range,
     ptr, slice,
 };
 
@@ -26,7 +27,7 @@ use crate::{CMPLOG_MAP_H, CMPLOG_MAP_W};
 pub const CMPLOG_MAP_SIZE: usize = CMPLOG_MAP_W * CMPLOG_MAP_H;
 
 /// The size of a logged routine argument in bytes
-pub const CMPLOG_RTN_LEN: usize = 32;
+pub const CMPLOG_RTN_LEN: usize = CmplogBytes::MAX_LEN;
 
 /// The hight of a cmplog routine map
 pub const CMPLOG_MAP_RTN_H: usize =
@@ -294,6 +295,19 @@ impl AflppCmpLogFnOperands {
         self.v1_len = v1.len().min(CMPLOG_RTN_LEN) as u8;
         self.v1[..self.v1_len as usize].copy_from_slice(&v1[..self.v1_len as usize]);
     }
+
+    /// Decode both routine operands into [`CmpValues::Bytes`], stripping the high string-flag bit
+    /// (`0x80`) and clamping each length to [`CMPLOG_RTN_LEN`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn decode(&self) -> CmpValues {
+        let v0_len = usize::from((self.v0_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        let v1_len = usize::from((self.v1_len & 0x7f).min(CMPLOG_RTN_LEN as u8));
+        CmpValues::Bytes((
+            CmplogBytes::from_slice(&self.v0[..v0_len]),
+            CmplogBytes::from_slice(&self.v1[..v1_len]),
+        ))
+    }
 }
 
 /// The operands logged during `CmpLog`.
@@ -374,77 +388,184 @@ pub struct CmpLogMap {
     vals: CmpLogVals,
 }
 
+impl CmpLogMap {
+    /// Decodes a logged routine (kept out of line so `values_of` stays small and inlinable).
+    #[inline(never)]
+    fn routine_values_of(&self, idx: usize, execution: usize) -> CmpValues {
+        // SAFETY: `idx`'s header kind is `CMPLOG_KIND_RTN`, so the row holds routine operands
+        // (any bit pattern is a valid `[u8; CMPLOG_RTN_LEN]`).
+        let rtn = unsafe { &self.vals.routines[idx][execution] };
+        CmpValues::Bytes((
+            CmplogBytes::from_buf_and_len(rtn.0, CMPLOG_RTN_LEN as u8),
+            CmplogBytes::from_buf_and_len(rtn.1, CMPLOG_RTN_LEN as u8),
+        ))
+    }
+}
+
 impl Default for CmpLogMap {
     fn default() -> Self {
         unsafe { zeroed() }
     }
 }
 
+#[inline]
+fn cmplog_header_is_usable(h: CmpLogHeader) -> bool {
+    let cap = if h.kind == CMPLOG_KIND_INS {
+        CMPLOG_MAP_H
+    } else {
+        CMPLOG_MAP_RTN_H
+    };
+    h.hits != 0 && cap > 0
+}
+
+#[inline]
+fn aflpp_header_is_usable(h: AflppCmpLogHeader) -> bool {
+    let cap = if h.type_().value() == CMPLOG_KIND_INS {
+        CMPLOG_MAP_H
+    } else {
+        CMPLOG_MAP_RTN_EXTENDED_H
+    };
+    h.hits().value() != 0 && cap > 0
+}
+
+#[cold]
+#[inline(never)]
+fn find_usable_header<H: Copy>(headers: &[H], is_usable: fn(H) -> bool) -> Option<usize> {
+    headers.iter().position(|&h| is_usable(h))
+}
+
+/// Scans `rest` in fixed-size chunks, skipping all-zero chunks in bulk and falling back to a cold
+/// linear scan only when a chunk has any non-zero bit.
+///
+/// # Safety
+/// Every element of `rest` must be initialized and `H` must contain no uninitialized padding bytes
+/// (so reading `rest` as `u64` words is sound whenever `size_of::<H>()` divides `size_of::<u64>()`).
+unsafe fn scan_nonzero_headers<H: Copy>(rest: &[H], is_usable: fn(H) -> bool) -> Option<usize> {
+    const WORDS_PER_CHUNK: usize = 8;
+    let headers_per_chunk = WORDS_PER_CHUNK * (size_of::<u64>() / size_of::<H>());
+    const {
+        assert!(size_of::<H>() > 0);
+        assert!(size_of::<u64>().is_multiple_of(size_of::<H>()));
+        assert!(align_of::<u64>() >= align_of::<H>());
+    };
+    let (prefix, words, _suffix) = unsafe { rest.align_to::<u64>() };
+    if let Some(off) = prefix.iter().position(|&h| is_usable(h)) {
+        return Some(off);
+    }
+    let mut pos = prefix.len();
+    let (chunks, _rem_words) = words.as_chunks::<WORDS_PER_CHUNK>();
+    for chunk in chunks {
+        if chunk.iter().fold(0u64, |acc, &w| acc | w) != 0
+            && let Some(off) = find_usable_header(&rest[pos..pos + headers_per_chunk], is_usable)
+        {
+            return Some(pos + off);
+        }
+        pos += headers_per_chunk;
+    }
+    if pos < rest.len() {
+        find_usable_header(&rest[pos..], is_usable).map(|off| pos + off)
+    } else {
+        None
+    }
+}
+
+fn scan_cmplog_headers(rest: &[CmpLogHeader]) -> Option<usize> {
+    const {
+        // Exhaustively construct and destructure `CmpLogHeader` with exact integer field types so
+        // adding, removing, or retyping a field forces revisiting this zero-padding proof.
+        let CmpLogHeader { hits, shape, kind } = CmpLogHeader {
+            hits: 0u16,
+            shape: 0u8,
+            kind: 0u8,
+        };
+        assert!(
+            size_of::<CmpLogHeader>()
+                == size_of_val(&hits) + size_of_val(&shape) + size_of_val(&kind)
+        );
+    };
+    // # Safety
+    // The `const` block above proves `CmpLogHeader` has no padding bytes and all fields are
+    // initialized primitive integers.
+    unsafe { scan_nonzero_headers(rest, cmplog_header_is_usable) }
+}
+
+fn scan_aflpp_headers(rest: &[AflppCmpLogHeader]) -> Option<usize> {
+    const {
+        assert!(size_of::<AflppCmpLogHeader>() == size_of::<u16>());
+    };
+    // # Safety
+    // `AflppCmpLogHeader` is a transparent `u16` bitfield wrapper with no padding bytes.
+    unsafe { scan_nonzero_headers(rest, aflpp_header_is_usable) }
+}
+
+#[inline]
+fn next_usable_in<H: Copy>(
+    headers: &[H],
+    range: Range<usize>,
+    is_usable: fn(H) -> bool,
+    scan: fn(&[H]) -> Option<usize>,
+) -> Option<usize> {
+    if range.is_empty() {
+        return None;
+    }
+    let start = range.start;
+    let slice = &headers[range];
+    if is_usable(slice[0]) {
+        Some(start)
+    } else {
+        scan(&slice[1..]).map(|off| start + 1 + off)
+    }
+}
+
 impl CmpMap for CmpLogMap {
+    #[inline]
     fn len(&self) -> usize {
         CMPLOG_MAP_W
     }
 
+    #[inline]
     fn executions_for(&self, idx: usize) -> usize {
         self.headers[idx].hits as usize
     }
 
+    #[inline]
     fn usable_executions_for(&self, idx: usize) -> usize {
-        if self.headers[idx].kind == CMPLOG_KIND_INS {
-            if self.executions_for(idx) < CMPLOG_MAP_H {
-                self.executions_for(idx)
-            } else {
-                CMPLOG_MAP_H
-            }
-        } else if self.executions_for(idx) < CMPLOG_MAP_RTN_H {
-            self.executions_for(idx)
+        let cap = if self.headers[idx].kind == CMPLOG_KIND_INS {
+            CMPLOG_MAP_H
         } else {
             CMPLOG_MAP_RTN_H
-        }
+        };
+        self.executions_for(idx).min(cap)
     }
 
+    #[inline]
+    fn next_usable_idx(&self, range: Range<usize>) -> Option<usize> {
+        next_usable_in(
+            &self.headers,
+            range,
+            cmplog_header_is_usable,
+            scan_cmplog_headers,
+        )
+    }
+
+    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
+    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
         if self.headers[idx].kind == CMPLOG_KIND_INS {
-            let shape = self.headers[idx].shape;
-            unsafe {
-                match shape {
-                    0 => Some(CmpValues::U8((
-                        self.vals.operands[idx][execution].0 as u8,
-                        self.vals.operands[idx][execution].1 as u8,
-                        self.vals.operands[idx][execution].2 == 1,
-                    ))),
-                    1 => Some(CmpValues::U16((
-                        self.vals.operands[idx][execution].0 as u16,
-                        self.vals.operands[idx][execution].1 as u16,
-                        self.vals.operands[idx][execution].2 == 1,
-                    ))),
-                    2..=3 => Some(CmpValues::U32((
-                        self.vals.operands[idx][execution].0 as u32,
-                        self.vals.operands[idx][execution].1 as u32,
-                        self.vals.operands[idx][execution].2 == 1,
-                    ))),
-                    4..=7 => Some(CmpValues::U64((
-                        self.vals.operands[idx][execution].0,
-                        self.vals.operands[idx][execution].1,
-                        self.vals.operands[idx][execution].2 == 1,
-                    ))),
-                    // Wider comparison shapes (e.g. 128/256/512-bit) are ignored.
-                    _ => None,
-                }
+            let CmpLogInstruction(v0, v1, is_const) = unsafe { self.vals.operands[idx][execution] };
+            let c = is_const == 1;
+            match self.headers[idx].shape {
+                0 => Some(CmpValues::U8((v0 as u8, v1 as u8, c))),
+                1 => Some(CmpValues::U16((v0 as u16, v1 as u16, c))),
+                2..=3 => Some(CmpValues::U32((v0 as u32, v1 as u32, c))),
+                4..=7 => Some(CmpValues::U64((v0, v1, c))),
+                // Wider comparison shapes (e.g. 128/256/512-bit) are ignored.
+                _ => None,
             }
         } else {
-            unsafe {
-                Some(CmpValues::Bytes((
-                    CmplogBytes::from_buf_and_len(
-                        self.vals.routines[idx][execution].0,
-                        CMPLOG_RTN_LEN as u8,
-                    ),
-                    CmplogBytes::from_buf_and_len(
-                        self.vals.routines[idx][execution].1,
-                        CMPLOG_RTN_LEN as u8,
-                    ),
-                )))
-            }
+            Some(self.routine_values_of(idx, execution))
         }
     }
 
@@ -489,6 +610,14 @@ impl HasLen for AflppCmpLogMap {
 }
 
 impl AflppCmpLogMap {
+    /// Decodes a logged routine (kept out of line so `values_of` stays small and inlinable).
+    #[inline(never)]
+    fn routine_values_of(&self, idx: usize, execution: usize) -> CmpValues {
+        // SAFETY: `idx`'s header type is routine, so the row holds routine operands (any bit
+        // pattern is valid for these integer fields).
+        unsafe { self.vals.fn_operands[idx][execution].decode() }
+    }
+
     /// Returns a new [`OwnedRefMut`] to an [`AflppCmpLogMap`], pointing to the given [`ShMem`].
     ///
     /// # Panics
@@ -632,70 +761,61 @@ impl<'de> Deserialize<'de> for AflppCmpLogMap {
 }
 
 impl CmpMap for AflppCmpLogMap {
+    #[inline]
     fn len(&self) -> usize {
         CMPLOG_MAP_W
     }
 
+    #[inline]
     fn executions_for(&self, idx: usize) -> usize {
         self.headers[idx].hits().value() as usize
     }
 
+    #[inline]
     fn usable_executions_for(&self, idx: usize) -> usize {
-        if self.headers[idx].type_().value() == CMPLOG_KIND_INS {
-            if self.executions_for(idx) < CMPLOG_MAP_H {
-                self.executions_for(idx)
-            } else {
-                CMPLOG_MAP_H
-            }
-        } else if self.executions_for(idx) < CMPLOG_MAP_RTN_EXTENDED_H {
-            self.executions_for(idx)
+        let cap = if self.headers[idx].type_().value() == CMPLOG_KIND_INS {
+            CMPLOG_MAP_H
         } else {
             CMPLOG_MAP_RTN_EXTENDED_H
-        }
+        };
+        self.executions_for(idx).min(cap)
     }
 
+    #[inline]
+    fn next_usable_idx(&self, range: Range<usize>) -> Option<usize> {
+        next_usable_in(
+            &self.headers,
+            range,
+            aflpp_header_is_usable,
+            scan_aflpp_headers,
+        )
+    }
+
+    // Hot per-value decode in generic consumers (e.g. `CmpValuesMetadata::add_from`); without
+    // forced inlining LLVM keeps it out of line there, costing ~15% on dense maps.
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues> {
         let header = self.headers[idx];
         if header.type_().value() == CMPLOG_KIND_INS {
-            let shape = self.headers[idx].shape().value();
-            unsafe {
-                match shape {
-                    0 => Some(CmpValues::U8((
-                        self.vals.operands[idx][execution].v0 as u8,
-                        self.vals.operands[idx][execution].v1 as u8,
-                        false,
-                    ))),
-                    1 => Some(CmpValues::U16((
-                        self.vals.operands[idx][execution].v0 as u16,
-                        self.vals.operands[idx][execution].v1 as u16,
-                        false,
-                    ))),
-                    2..=3 => Some(CmpValues::U32((
-                        self.vals.operands[idx][execution].v0 as u32,
-                        self.vals.operands[idx][execution].v1 as u32,
-                        false,
-                    ))),
-                    4..=7 => Some(CmpValues::U64((
-                        self.vals.operands[idx][execution].v0,
-                        self.vals.operands[idx][execution].v1,
-                        false,
-                    ))),
-                    // TODO handle 128 bits & 256 bits & 512 bits cmps
-                    8..=63 => None,
-                    _ => panic!("Invalid CmpLog shape {shape}"),
-                }
+            let shape = header.shape().value();
+            let (v0, v1) = unsafe {
+                (
+                    self.vals.operands[idx][execution].v0,
+                    self.vals.operands[idx][execution].v1,
+                )
+            };
+            match shape {
+                0 => Some(CmpValues::U8((v0 as u8, v1 as u8, false))),
+                1 => Some(CmpValues::U16((v0 as u16, v1 as u16, false))),
+                2..=3 => Some(CmpValues::U32((v0 as u32, v1 as u32, false))),
+                4..=7 => Some(CmpValues::U64((v0, v1, false))),
+                // TODO handle 128 bits & 256 bits & 512 bits cmps
+                8..=63 => None,
+                _ => panic!("Invalid CmpLog shape {shape}"),
             }
         } else {
-            unsafe {
-                let v0_len = (self.vals.fn_operands[idx][execution].v0_len & (0x80 - 1))
-                    .min(CMPLOG_RTN_LEN as u8);
-                let v1_len = (self.vals.fn_operands[idx][execution].v1_len & (0x80 - 1))
-                    .min(CMPLOG_RTN_LEN as u8);
-                Some(CmpValues::Bytes((
-                    CmplogBytes::from_buf_and_len(self.vals.fn_operands[idx][execution].v0, v0_len),
-                    CmplogBytes::from_buf_and_len(self.vals.fn_operands[idx][execution].v1, v1_len),
-                )))
-            }
+            Some(self.routine_values_of(idx, execution))
         }
     }
 
@@ -709,43 +829,142 @@ impl CmpMap for AflppCmpLogMap {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+    use core::{ops::Range, panic::RefUnwindSafe};
 
+    use libafl::observers::{CmpMap, cmp::AflppCmpLogHeader};
     use serde::Deserialize;
 
-    use super::{AflppCmpLogMap, AflppCmpLogOperands, ptr, size_of, slice};
+    use super::{
+        AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS, CMPLOG_KIND_RTN, CMPLOG_MAP_H,
+        CMPLOG_MAP_RTN_H, CMPLOG_MAP_W, CmpLogHeader, CmpLogMap, ptr, scan_cmplog_headers, size_of,
+        slice,
+    };
+
+    const fn hdr(hits: u16, shape: u8, kind: u8) -> CmpLogHeader {
+        CmpLogHeader { hits, shape, kind }
+    }
+
+    fn collect_usable<M: CmpMap>(map: &M, range: Range<usize>) -> Vec<usize> {
+        let (mut out, mut idx) = (Vec::new(), range.start);
+        while let Some(i) = map.next_usable_idx(idx..range.end) {
+            out.push(i);
+            idx = i + 1;
+        }
+        out
+    }
+
+    fn check_next_usable_idx<M: CmpMap + RefUnwindSafe>(
+        map: &mut M,
+        set_hit: fn(&mut M, usize),
+        set_zero: fn(&mut M, usize),
+    ) {
+        let len = map.len();
+        assert_eq!(len, CMPLOG_MAP_W);
+        #[expect(clippy::reversed_empty_ranges)]
+        let empty = [0..0, 0..len, 10..5, len..len, len + 10..len + 5];
+        for r in empty {
+            assert_eq!(map.next_usable_idx(r), None);
+        }
+        #[cfg(feature = "std")]
+        if len > 0 {
+            set_hit(map, 0);
+            let r: &M = map;
+            assert!(std::panic::catch_unwind(|| r.next_usable_idx(0..len + 1)).is_err());
+            map.reset().unwrap();
+        }
+        if CMPLOG_MAP_H == 0 || len < 40 {
+            return;
+        }
+
+        for pos in [0, 1, 15, 16, 17, len - 1] {
+            set_hit(map, pos);
+            assert_eq!(map.next_usable_idx(0..len), Some(pos));
+            assert_eq!(map.next_usable_idx(0..pos), None);
+            assert_eq!(map.next_usable_idx(pos..pos + 1), Some(pos));
+            if pos >= 1 {
+                assert_eq!(map.next_usable_idx(1..len), Some(pos));
+            }
+            if pos + 1 < len {
+                assert_eq!(map.next_usable_idx(pos + 1..len), None);
+            }
+            map.reset().unwrap();
+        }
+
+        for pos in [14, 15, 16, 17, 18, 22, 23] {
+            set_hit(map, pos);
+        }
+        assert_eq!(collect_usable(map, 15..23), [15, 16, 17, 18, 22]);
+        assert_eq!(map.next_usable_idx(19..22), None);
+        assert_eq!(map.next_usable_idx(23..24), Some(23));
+        map.reset().unwrap();
+
+        for pos in [0, 1, 15, 16, 22, len - 1] {
+            set_zero(map, pos);
+        }
+        assert_eq!(map.next_usable_idx(0..len), None);
+        set_hit(map, 10);
+        set_hit(map, 35);
+        assert_eq!(collect_usable(map, 0..len), [10, 35]);
+        map.reset().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cmplog_maps_next_usable_idx() {
+        #[repr(C, align(8))]
+        struct Misaligned(u16, [CmpLogHeader; 20]);
+
+        let mut cmplog: Box<CmpLogMap> = unsafe { Box::new_zeroed().assume_init() };
+        check_next_usable_idx(
+            &mut *cmplog,
+            |m, i| m.headers[i] = hdr(1, 3, CMPLOG_KIND_INS),
+            |m, i| m.headers[i] = hdr(0, 7, CMPLOG_KIND_RTN),
+        );
+        if CMPLOG_MAP_W > 5 {
+            cmplog.headers[5] = hdr(1, 3, CMPLOG_KIND_RTN);
+            let exp = (CMPLOG_MAP_RTN_H != 0).then_some(5);
+            assert_eq!(cmplog.next_usable_idx(0..CMPLOG_MAP_W), exp);
+            assert_eq!(cmplog.next_usable_idx(5..CMPLOG_MAP_W), exp);
+        }
+        if CMPLOG_MAP_H > 0 {
+            let mut mis = Misaligned(0, [CmpLogHeader::default(); 20]);
+            assert_eq!((mis.0, mis.1.as_ptr().addr() % 4), (0, 2));
+            mis.1[18] = hdr(1, 0, CMPLOG_KIND_INS);
+            assert_eq!(scan_cmplog_headers(&mis.1[..]), Some(18));
+        }
+
+        let mut aflpp = AflppCmpLogMap::boxed();
+        check_next_usable_idx(
+            &mut *aflpp,
+            |m, i| m.headers[i] = AflppCmpLogHeader::new_with_raw_value(1 | (3 << 6)),
+            |m, i| m.headers[i] = AflppCmpLogHeader::new_with_raw_value(0xFFC0),
+        );
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_aflpp_cmplog_map_boxed_and_deserialize_bounds() {
+        type BytesDe<'a> = serde::de::value::BytesDeserializer<'a, serde::de::value::Error>;
+
         let mut boxed = AflppCmpLogMap::boxed();
         boxed.values_mut().operands_mut()[0][0] = AflppCmpLogOperands::new(0x1122, 0x3344);
-        assert_eq!(boxed.values().operands()[0][0].v0(), 0x1122);
-        assert_eq!(boxed.values().operands()[0][0].v1(), 0x3344);
+        let op = &boxed.values().operands()[0][0];
+        assert_eq!((op.v0(), op.v1()), (0x1122, 0x3344));
 
-        let short_deser =
-            serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(&[0u8; 16]);
-        let err = AflppCmpLogMap::deserialize_in_place(short_deser, &mut *boxed).unwrap_err();
-        assert!(err.to_string().contains("invalid length 16"));
+        let err = AflppCmpLogMap::deserialize_in_place(BytesDe::new(&[0u8; 16]), &mut *boxed);
+        assert!(err.unwrap_err().to_string().contains("invalid length 16"));
 
-        let mut words = vec![0u64; size_of::<AflppCmpLogMap>().div_ceil(8) + 1];
-        let unaligned = unsafe {
-            slice::from_raw_parts_mut(
-                words.as_mut_ptr().cast::<u8>().add(1),
-                size_of::<AflppCmpLogMap>(),
-            )
-        };
+        let sz = size_of::<AflppCmpLogMap>();
+        let mut words = vec![0u64; sz.div_ceil(8) + 1];
+        let unaligned =
+            unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>().add(1), sz) };
         unsafe {
-            ptr::copy_nonoverlapping(
-                ptr::from_ref(&*boxed).cast::<u8>(),
-                unaligned.as_mut_ptr(),
-                size_of::<AflppCmpLogMap>(),
-            );
+            ptr::copy_nonoverlapping(ptr::from_ref(&*boxed).cast(), unaligned.as_mut_ptr(), sz);
         }
         boxed.values_mut().operands_mut()[0][0] = AflppCmpLogOperands::new(0, 0);
-        let deser = serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(unaligned);
-        AflppCmpLogMap::deserialize_in_place(deser, &mut *boxed).unwrap();
-        assert_eq!(boxed.values().operands()[0][0].v0(), 0x1122);
-        assert_eq!(boxed.values().operands()[0][0].v1(), 0x3344);
+        AflppCmpLogMap::deserialize_in_place(BytesDe::new(unaligned), &mut *boxed).unwrap();
+        let op = &boxed.values().operands()[0][0];
+        assert_eq!((op.v0(), op.v1()), (0x1122, 0x3344));
     }
 }

@@ -65,7 +65,7 @@ where
 
             let usable_count = self.usable_count();
 
-            meta.add_from(usable_count, self.cmp_map_mut());
+            meta.add_from(usable_count, self.cmp_map());
         }
 
         Ok(())

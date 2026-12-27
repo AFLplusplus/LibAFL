@@ -1,8 +1,6 @@
 //! SIMD accelerated map feedback with stable Rust.
 
-use alloc::borrow::Cow;
-#[cfg(feature = "track_hit_feedbacks")]
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{
     fmt::Debug,
     marker::PhantomData,
@@ -11,16 +9,20 @@ use core::{
 
 use libafl_bolts::{
     AsIter, Error, Named, ToSlice,
-    simd::{Reducer, SimdReducer, VectorType, covmap_is_interesting_simd},
+    simd::{
+        Reducer, SimdReducer, VectorType, covmap_is_interesting_simd_into,
+        covmap_update_history_simd,
+    },
     tuples::{Handle, MatchName, MatchNameRef},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{DifferentIsNovel, Feedback, HasObserverHandle, MapFeedback, StateInitializer};
-#[cfg(feature = "introspection")]
-use crate::state::HasClientPerfMonitor;
+use super::{
+    DifferentIsNovel, Feedback, HasObserverHandle, MapFeedback, StateInitializer,
+    map::{MapNoveltiesMetadata, debug_assert_covered_count, finalize_append_metadata},
+};
 use crate::{
-    HasNamedMetadata,
+    HasMetadata, HasNamedMetadata,
     corpus::Testcase,
     events::EventFirer,
     executors::ExitKind,
@@ -47,35 +49,57 @@ where
     R: SimdReducer<V>,
     V: VectorType + Copy + Eq,
 {
+    #[inline]
+    fn prepare_map_and_state<'o, 's, OT, S>(
+        &self,
+        state: &'s mut S,
+        observers: &'o OT,
+    ) -> (
+        &'s mut MapFeedbackMetadata<u8>,
+        <O as ToSlice<'o>>::SliceRef,
+        usize,
+        u8,
+    )
+    where
+        C: 'o,
+        O: 'o,
+        OT: MatchName,
+        S: HasNamedMetadata,
+    {
+        // TODO Replace with match_name_type when stable
+        let observer = observers
+            .get(self.map.observer_handle())
+            .expect("MapObserver not found. This is likely because you entered the crash handler with the wrong executor/observer")
+            .as_ref();
+        let map_state = state
+            .named_metadata_map_mut()
+            .get_mut::<MapFeedbackMetadata<u8>>(self.map.name())
+            .unwrap();
+        let (size, len, initial) = (observer.usable_count(), observer.len(), observer.initial());
+        let map = observer.to_slice();
+        assert!(
+            size <= len && map.len() >= size,
+            "MapObserver usable_count ({size}) exceeds len ({len}) or slice len ({})",
+            map.len()
+        );
+        if map_state.history_map.len() < len {
+            map_state.history_map.resize(len, initial);
+        }
+        (map_state, map, size, initial)
+    }
+
     fn is_interesting_u8_simd_optimized<S, OT>(&mut self, state: &mut S, observers: &OT) -> bool
     where
         S: HasNamedMetadata,
         OT: MatchName,
     {
-        // TODO Replace with match_name_type when stable
-        let observer = observers.get(self.map.observer_handle()).expect("MapObserver not found. This is likely because you entered the crash handler with the wrong executor/observer").as_ref();
-
-        let map_state = state
-            .named_metadata_map_mut()
-            .get_mut::<MapFeedbackMetadata<u8>>(self.map.name())
-            .unwrap();
-        let size = observer.usable_count();
-        let len = observer.len();
-        if map_state.history_map.len() < len {
-            map_state.history_map.resize(len, u8::default());
-        }
-
-        let map = observer.to_slice();
-        debug_assert!(map.len() >= size);
-
-        let history_map = &map_state.history_map;
-
-        let (interesting, novelties) = unsafe {
-            covmap_is_interesting_simd::<R, V>(history_map, &map, self.map.novelties.is_some())
-        };
-        if let Some(nov) = self.map.novelties.as_mut() {
-            *nov = novelties;
-        }
+        let (map_state, map, size, initial) = self.prepare_map_and_state(state, observers);
+        let interesting = covmap_is_interesting_simd_into::<R, V>(
+            &map_state.history_map,
+            &map[..size],
+            initial,
+            self.map.novelties.as_mut(),
+        );
         #[cfg(feature = "track_hit_feedbacks")]
         {
             self.last_result = Some(interesting);
@@ -186,7 +210,7 @@ where
     }
 }
 
-// Delegate implementations to inner mapping except is_interesting
+// Delegate implementations to inner mapping except is_interesting and append_metadata
 impl<C, O, EM, I, OT, S, R, V> Feedback<EM, I, OT, S> for SimdMapFeedback<C, O, R, V>
 where
     C: CanTrack + AsRef<O>,
@@ -208,22 +232,6 @@ where
     ) -> Result<bool, Error> {
         let res = self.is_interesting_u8_simd_optimized(state, observers);
         Ok(res)
-    }
-
-    #[cfg(feature = "introspection")]
-    fn is_interesting_introspection(
-        &mut self,
-        state: &mut S,
-        manager: &mut EM,
-        input: &I,
-        observers: &OT,
-        exit_kind: &ExitKind,
-    ) -> Result<bool, Error>
-    where
-        S: HasClientPerfMonitor,
-    {
-        self.map
-            .is_interesting_introspection(state, manager, input, observers, exit_kind)
     }
 
     #[cfg(feature = "track_hit_feedbacks")]
@@ -248,7 +256,6 @@ where
         >>::append_hit_feedbacks(&self.map, list)
     }
 
-    #[inline]
     fn append_metadata(
         &mut self,
         state: &mut S,
@@ -256,7 +263,150 @@ where
         observers: &OT,
         testcase: &mut Testcase<I>,
     ) -> Result<(), Error> {
-        self.map
-            .append_metadata(state, manager, observers, testcase)
+        if let Some(novelties) = self.map.novelties.as_mut().map(core::mem::take) {
+            let meta = MapNoveltiesMetadata::new(novelties);
+            testcase.add_metadata(meta);
+        }
+        let (map_state, map, size, initial) = self.prepare_map_and_state(state, observers);
+
+        let mut indices = C::INDICES.then(Vec::new);
+        let newly_covered = covmap_update_history_simd::<R, V>(
+            &mut map_state.history_map,
+            &map[..size],
+            initial,
+            indices.as_mut(),
+        );
+        map_state.num_covered_map_indexes += newly_covered;
+
+        debug_assert_covered_count(
+            &map_state.history_map,
+            &initial,
+            map_state.num_covered_map_indexes,
+        );
+
+        let (covered, map_len) = (
+            map_state.num_covered_map_indexes,
+            map_state.history_map.len(),
+        );
+        finalize_append_metadata(
+            self.map.stats_name.clone(),
+            indices,
+            covered,
+            map_len,
+            state,
+            manager,
+            testcase,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use libafl_bolts::{
+        rands::StdRand,
+        simd::{NopReducer, vector::u8x16},
+        tuples::tuple_list,
+    };
+
+    use super::SimdMapFeedback;
+    use crate::{
+        HasMetadata, HasNamedMetadata,
+        corpus::{InMemoryCorpus, Testcase},
+        events::NopEventManager,
+        executors::ExitKind,
+        feedbacks::{
+            Feedback, MapFeedbackMetadata, MapIndexesMetadata, MapNoveltiesMetadata,
+            MinMapFeedback, StateInitializer,
+        },
+        inputs::NopInput,
+        observers::{CanTrack, StdMapObserver},
+        state::StdState,
+    };
+
+    fn is_interesting<F: Feedback<NopEventManager, NopInput, OT, S>, OT, S>(
+        fb: &mut F,
+        state: &mut S,
+        obs: &OT,
+    ) -> bool {
+        let mut mgr = NopEventManager::new();
+        fb.is_interesting(state, &mut mgr, &NopInput {}, obs, &ExitKind::Ok)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_simd_map_feedback_initial_masking_and_metadata() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            #[cfg(not(feature = "std"))]
+            extern crate std;
+            use libafl_bolts::serdeany::RegistryBuilder as Reg;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| unsafe {
+                Reg::register::<MapFeedbackMetadata<u8>>();
+                Reg::register::<MapIndexesMetadata>();
+                Reg::register::<MapNoveltiesMetadata>();
+            });
+        }
+
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<NopInput>::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let mut mgr = NopEventManager::new();
+
+        // `MinMapFeedback` with `initial = 0xFF`: history resizes with `0xFF`, collects indices & novelties.
+        let mut obs = StdMapObserver::owned("min_ff", vec![0xffu8; 130]);
+        *obs.initial_mut() = 0xff;
+        let tracked = obs.track_indices().track_novelties();
+        let mut fb = MinMapFeedback::new(&tracked);
+        fb.init_state(&mut state).unwrap();
+        let mut observers = tuple_list!(tracked);
+
+        assert!(!is_interesting(&mut fb, &mut state, &observers));
+        let hist = &state
+            .named_metadata_map()
+            .get::<MapFeedbackMetadata<u8>>("min_ff")
+            .unwrap()
+            .history_map;
+        assert!(hist.iter().all(|&b| b == 0xff));
+        observers.0.as_mut()[3] = 0x80;
+        observers.0.as_mut()[129] = 0x10;
+        assert!(is_interesting(&mut fb, &mut state, &observers));
+        let mut tc = Testcase::new(NopInput {});
+        fb.append_metadata(&mut state, &mut mgr, &observers, &mut tc)
+            .unwrap();
+        assert_eq!(
+            tc.metadata::<MapNoveltiesMetadata>().unwrap().list,
+            [3, 129]
+        );
+        assert_eq!(tc.metadata::<MapIndexesMetadata>().unwrap().list, [3, 129]);
+        observers.0.as_mut()[3] = 0x90;
+        assert!(!is_interesting(&mut fb, &mut state, &observers));
+
+        // `NopReducer` masks `initial = 0` lanes and clears novelties when non-interesting.
+        let tracked_nop = StdMapObserver::owned("nop", vec![0u8; 67]).track_novelties();
+        let mut fb_nop: SimdMapFeedback<_, _, NopReducer, u8x16> =
+            SimdMapFeedback::new(&tracked_nop);
+        fb_nop.init_state(&mut state).unwrap();
+        let mut obs_nop = tuple_list!(tracked_nop);
+        (obs_nop.0.as_mut()[0], obs_nop.0.as_mut()[66]) = (5, 9);
+        assert!(is_interesting(&mut fb_nop, &mut state, &obs_nop));
+        let mut tc = Testcase::new(NopInput {});
+        fb_nop
+            .append_metadata(&mut state, &mut mgr, &obs_nop, &mut tc)
+            .unwrap();
+        assert_eq!(tc.metadata::<MapNoveltiesMetadata>().unwrap().list, [0, 66]);
+        (obs_nop.0.as_mut()[0], obs_nop.0.as_mut()[66]) = (0, 0);
+        assert!(!is_interesting(&mut fb_nop, &mut state, &obs_nop));
+        assert_eq!(
+            fb_nop.map.novelties.as_ref().unwrap().as_slice(),
+            &[] as &[usize]
+        );
     }
 }
