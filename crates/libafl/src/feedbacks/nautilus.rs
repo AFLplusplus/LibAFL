@@ -72,12 +72,12 @@ impl<'a> NautilusFeedback<'a> {
         S: HasCorpus<NautilusInput> + HasMetadata,
     {
         state.corpus().load_input_into(testcase)?;
-        let input = testcase.input().as_ref().unwrap().clone();
+        let input = testcase.input().as_ref().unwrap();
         let meta = state
             .metadata_map_mut()
             .get_mut::<NautilusChunksMetadata>()
             .expect("NautilusChunksMetadata not in the state");
-        meta.cks.add_tree(input.tree, self.ctx);
+        meta.cks.add_tree_ref(&input.tree, self.ctx);
 
         Ok(())
     }
@@ -144,7 +144,7 @@ impl<EM, OT, S> Feedback<EM, NautilusInput, OT, S> for NautilusUnparseToMetadata
         _observers: &OT,
         testcase: &mut Testcase<NautilusInput>,
     ) -> Result<(), Error> {
-        let input = testcase.input().as_ref().unwrap().clone();
+        let input = testcase.input().as_ref().unwrap();
         let mut unparse_target = vec![];
         input.unparse(self.context, &mut unparse_target);
         let unparsed = String::from_utf8_lossy(&unparse_target).to_string();

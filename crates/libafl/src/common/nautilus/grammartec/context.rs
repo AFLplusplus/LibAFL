@@ -1,4 +1,5 @@
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use core::num::NonZero;
 
 use hashbrown::HashMap;
 use libafl_bolts::{
@@ -14,45 +15,28 @@ use super::{
     tree::Tree,
 };
 
+/// The `p_include_short_rules` percentage that includes all short rules
+const ALL_SHORT_RULES: NonZero<usize> = nonzero!(100);
+
 /// The context for the grammar, containing rules and other metadata
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Context {
     rules: Vec<Rule>,
-    nts_to_rules: HashMap<NTermId, Vec<RuleId>>,
-    nt_ids_to_name: HashMap<NTermId, String>,
+    nts_to_rules: Vec<Vec<RuleId>>,
+    nt_ids_to_name: Vec<String>,
     names_to_nt_id: HashMap<String, NTermId>,
-    rules_to_min_size: HashMap<RuleId, usize>,
-
-    nts_to_min_size: HashMap<NTermId, usize>,
-
-    rules_to_num_options: HashMap<RuleId, usize>,
-    nts_to_num_options: HashMap<NTermId, usize>,
+    rules_to_min_size: Vec<usize>,
+    nts_to_min_size: Vec<Option<usize>>,
+    rules_to_num_options: Vec<usize>,
+    nts_to_num_options: Vec<usize>,
     max_len: usize,
-}
-
-impl Default for Context {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Context {
     /// Create a new [`Context`]
     #[must_use]
     pub fn new() -> Self {
-        Context {
-            rules: vec![],
-            nts_to_rules: HashMap::new(),
-            nt_ids_to_name: HashMap::new(),
-            names_to_nt_id: HashMap::new(),
-
-            rules_to_min_size: HashMap::new(),
-            nts_to_min_size: HashMap::new(),
-
-            rules_to_num_options: HashMap::new(),
-            nts_to_num_options: HashMap::new(),
-            max_len: 0,
-        }
+        Self::default()
     }
 
     /// Initialize the context with a maximum length
@@ -83,50 +67,53 @@ impl Context {
 
     /// Add a rule to the context
     pub fn add_rule(&mut self, nt: &str, format: &[u8]) -> RuleId {
-        let rid = self.rules.len().into();
         let rule = Rule::from_format(self, nt, format);
-        let ntid = self.aquire_nt_id(nt);
-        self.rules.push(rule);
-        self.nts_to_rules.entry(ntid).or_default().push(rid);
-        rid
+        self.push_rule(rule)
     }
 
     /// Add a script rule to the context
     #[cfg(feature = "nautilus_py")]
     pub fn add_script(&mut self, nt: &str, nts: &[String], script: Py<PyAny>) -> RuleId {
-        let rid = self.rules.len().into();
         let rule = Rule::from_script(self, nt, nts, script);
-        let ntid = self.aquire_nt_id(nt);
-        self.rules.push(rule);
-        self.nts_to_rules.entry(ntid).or_default().push(rid);
-        rid
+        self.push_rule(rule)
     }
 
     /// Add a regex rule to the context
     pub fn add_regex(&mut self, nt: &str, regex: &str) -> RuleId {
-        let rid = self.rules.len().into();
         let rule = Rule::from_regex(self, nt, regex);
-        let ntid = self.aquire_nt_id(nt);
-        self.rules.push(rule);
-        self.nts_to_rules.entry(ntid).or_default().push(rid);
-        rid
+        self.push_rule(rule)
     }
 
     /// Add a terminal rule to the context
     pub fn add_term_rule(&mut self, nt: &str, term: &[u8]) -> RuleId {
-        let rid = self.rules.len().into();
         let ntid = self.aquire_nt_id(nt);
-        self.rules.push(Rule::from_term(ntid, term));
-        self.nts_to_rules.entry(ntid).or_default().push(rid);
+        self.push_rule(Rule::from_term(ntid, term))
+    }
+
+    fn push_rule(&mut self, rule: Rule) -> RuleId {
+        let rid = self.rules.len().into();
+        self.nts_to_rules[rule.nonterm().to_i()].push(rid);
+        self.rules.push(rule);
         rid
     }
 
     /// Acquire a nonterminal ID, creating it if it doesn't exist
     pub fn aquire_nt_id(&mut self, nt: &str) -> NTermId {
-        let next_id = self.nt_ids_to_name.len().into();
-        let id = self.names_to_nt_id.entry(nt.into()).or_insert(next_id);
-        self.nt_ids_to_name.entry(*id).or_insert(nt.into());
-        *id
+        if let Some(id) = self.names_to_nt_id.get(nt) {
+            return *id;
+        }
+        let id = self.num_nts().into();
+        self.names_to_nt_id.insert(nt.into(), id);
+        self.nt_ids_to_name.push(nt.into());
+        self.nts_to_rules.push(vec![]);
+        self.nts_to_min_size.push(None);
+        self.nts_to_num_options.push(1);
+        id
+    }
+
+    /// Get the number of nonterminals
+    pub(crate) fn num_nts(&self) -> usize {
+        self.nt_ids_to_name.len()
     }
 
     /// Get the ID of a nonterminal
@@ -141,15 +128,15 @@ impl Context {
     /// Get the name of a nonterminal from its ID
     #[must_use]
     pub fn nt_id_to_s(&self, nt: NTermId) -> String {
-        self.nt_ids_to_name[&nt].clone()
+        self.nt_ids_to_name[nt.to_i()].clone()
     }
 
     fn calc_min_len_for_rule(&self, r: RuleId) -> Option<usize> {
         let mut res = 1;
         for nt_id in self.get_rule(r).nonterms() {
-            let min = self.nts_to_min_size.get(nt_id)?;
+            let min = self.nts_to_min_size[nt_id.to_i()]?;
             //println!("Calculating length for Rule(calc_min_len_for_rule): {}, current: {}, adding: {}, because of rule: {}", self.nt_id_to_s(self.get_rule(r).nonterm().clone()), res, min, self.nt_id_to_s(nt_id.clone()));
-            res += *min;
+            res += min;
         }
         //println!("Calculated length for Rule(calc_min_len_for_rule): {}, Length: {}", self.nt_id_to_s(self.get_rule(r).nonterm().clone()), res);
         Some(res)
@@ -168,13 +155,12 @@ impl Context {
                     if let Some(min) = self.calc_min_len_for_rule(*rule) {
                         let nt = self.get_rule(*rule).nonterm();
                         //let name = self.nt_id_to_s(nt.clone()); //DEBUGGING
-                        let e = self.nts_to_min_size.entry(nt).or_insert(min);
+                        let e = self.nts_to_min_size[nt.to_i()].get_or_insert(min);
                         if *e > min {
                             *e = min;
                             something_changed = true;
                         }
                         //println!("Calculated length for Rule: {}, Length: {}, Min_length_of_nt: {}", name, min, *e);
-                        self.rules_to_min_size.insert(*rule, min);
                         false
                     } else {
                         true
@@ -189,21 +175,27 @@ impl Context {
                 }
             }
         }
+        self.rules_to_min_size = (0..self.rules.len())
+            .map(|r| {
+                self.calc_min_len_for_rule(r.into())
+                    .expect("all nonterminals have a minimum length")
+            })
+            .collect();
         self.calc_rule_order();
     }
 
     fn calc_num_options_for_rule(&self, r: RuleId) -> usize {
         let mut res = 1_usize;
         for nt_id in self.get_rule(r).nonterms() {
-            res = res.saturating_mul(*self.nts_to_num_options.get(nt_id).unwrap_or(&1));
+            res = res.saturating_mul(self.nts_to_num_options[nt_id.to_i()]);
         }
         res
     }
 
     /// Calculate the number of options for all nonterminals
     pub fn calc_num_options(&mut self) {
-        for (nt, rules) in &self.nts_to_rules {
-            self.nts_to_num_options.entry(*nt).or_insert(rules.len());
+        for (num, rules) in self.nts_to_num_options.iter_mut().zip(&self.nts_to_rules) {
+            *num = rules.len().max(*num);
         }
 
         let mut something_changed = true;
@@ -213,21 +205,23 @@ impl Context {
             for rid in (0..self.rules.len()).map(RuleId::from) {
                 let num = self.calc_num_options_for_rule(rid);
                 let nt = self.get_rule(rid).nonterm();
-                let e = self.nts_to_num_options.entry(nt).or_insert(num);
+                let e = &mut self.nts_to_num_options[nt.to_i()];
                 if *e < num {
                     *e = num;
                     something_changed = true;
                 }
                 //println!("Calculated length for Rule: {}, Length: {}, Min_length_of_nt: {}", name, min, *e);
-                self.rules_to_num_options.insert(rid, num);
             }
         }
+        self.rules_to_num_options = (0..self.rules.len())
+            .map(|r| self.calc_num_options_for_rule(r.into()))
+            .collect();
     }
 
     fn calc_rule_order(&mut self) {
         let rules_to_min_size = &self.rules_to_min_size;
-        for rules in self.nts_to_rules.values_mut() {
-            (*rules).sort_by(|r1, r2| rules_to_min_size[r1].cmp(&rules_to_min_size[r2]));
+        for rules in &mut self.nts_to_rules {
+            rules.sort_by_key(|r| rules_to_min_size[r.to_i()]);
         }
     }
 
@@ -265,7 +259,7 @@ impl Context {
     /// Get the minimum length for a nonterminal
     #[must_use]
     pub fn get_min_len_for_nt(&self, nt: NTermId) -> usize {
-        self.nts_to_min_size[&nt]
+        self.nts_to_min_size[nt.to_i()].expect("the context must be initialized")
     }
 
     /// Get a random rule for a nonterminal
@@ -281,12 +275,12 @@ impl Context {
         nt: NTermId,
         p_include_short_rules: usize,
     ) -> impl Iterator<Item = &'a RuleId> + 'a {
-        self.nts_to_rules[&nt]
+        self.nts_to_rules[nt.to_i()]
             .iter()
-            .take_while(move |r| self.rules_to_min_size[*r] <= max_len)
+            .take_while(move |r| self.rules_to_min_size[r.to_i()] <= max_len)
             .filter(move |r| {
-                self.rules_to_num_options[*r] > 1
-                    || rand.below(nonzero!(100)) <= p_include_short_rules
+                self.rules_to_num_options[r.to_i()] > 1
+                    || rand.below(ALL_SHORT_RULES) <= p_include_short_rules
             })
     }
 
@@ -298,6 +292,18 @@ impl Context {
         nt: NTermId,
         p_include_short_rules: usize,
     ) -> Option<RuleId> {
+        if p_include_short_rules >= ALL_SHORT_RULES.get() {
+            // The rules are sorted by their minimum size
+            let rules = &self.nts_to_rules[nt.to_i()];
+            let fits = |r: &RuleId| self.rules_to_min_size[r.to_i()] <= max_len;
+            // Usually all rules fit, which saves the search
+            let applicable = if rules.last().is_some_and(fits) {
+                rules.len()
+            } else {
+                rules.partition_point(fits)
+            };
+            return rand.choose(&rules[..applicable]).copied();
+        }
         // Create a tmp rand to get around borrowing. We hardcode the fatest rand here, because why not.
         let mut rand_cpy = RomuDuoJrRand::with_seed(rand.next());
         let rules = self.get_applicable_rules(rand, max_len, nt, p_include_short_rules);
@@ -310,27 +316,13 @@ impl Context {
         nt: NTermId,
         max_len: usize,
     ) -> RuleId {
-        let p_include_short_rules = 100;
-        /*if self.nts_to_num_options[&nt] < 10 {
-            100 * 0
-        } else if max_len > 100 {
-            2 * 0
-        } else if max_len > 20 {
-            50 * 0
-        } else {
-            100 * 0;
-        }; */
-
-        if let Some(opt) = self.choose_applicable_rule(rand, max_len, nt, p_include_short_rules) {
-            opt
-        } else if let Some(opt) = self.choose_applicable_rule(rand, max_len, nt, 100) {
-            opt
-        } else {
-            panic!(
-                "there is no way to derive {} within {} steps",
-                self.nt_ids_to_name[&nt], max_len
-            )
-        }
+        self.choose_applicable_rule(rand, max_len, nt, ALL_SHORT_RULES.get())
+            .unwrap_or_else(|| {
+                panic!(
+                    "there is no way to derive {} within {max_len} steps",
+                    self.nt_ids_to_name[nt.to_i()]
+                )
+            })
     }
 
     /// Get a random length for a rule ID
@@ -348,7 +340,7 @@ impl Context {
     /// Get the rules for a nonterminal
     #[must_use]
     pub fn get_rules_for_nt(&self, nt: NTermId) -> &Vec<RuleId> {
-        &self.nts_to_rules[&nt]
+        &self.nts_to_rules[nt.to_i()]
     }
 
     /// Generate a tree from a nonterminal

@@ -32,6 +32,9 @@ impl ChunkStoreWrapper {
     }
 }
 
+/// Random probes for an alternative chunk before all chunks are scanned
+const ALTERNATIVE_PROBES: usize = 8;
+
 /// A store for chunks of trees
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChunkStore {
@@ -57,6 +60,20 @@ impl ChunkStore {
 
     /// Add a tree to the store
     pub fn add_tree(&mut self, tree: Tree, ctx: &Context) {
+        if self.add_chunks(&tree, ctx) {
+            self.trees.push(tree);
+        }
+    }
+
+    /// Add a tree to the store, cloning it only if it contains new chunks
+    pub(crate) fn add_tree_ref(&mut self, tree: &Tree, ctx: &Context) {
+        if self.add_chunks(tree, ctx) {
+            self.trees.push(tree.clone());
+        }
+    }
+
+    /// Store the new chunks of the tree that is pushed next, returns if there were any
+    fn add_chunks(&mut self, tree: &Tree, ctx: &Context) -> bool {
         let mut buffer = vec![];
         let id = self.trees.len();
         let mut contains_new_chunk = false;
@@ -83,9 +100,7 @@ impl ChunkStore {
                 contains_new_chunk = true;
             }
         }
-        if contains_new_chunk {
-            self.trees.push(tree);
-        }
+        contains_new_chunk
     }
 
     /// Get an alternative tree for a given rule
@@ -95,15 +110,17 @@ impl ChunkStore {
         r: RuleId,
         ctx: &Context,
     ) -> Option<(&Tree, NodeId)> {
-        let chunks = self
-            .nts_to_chunks
-            .get(&ctx.get_nt(&RuleIdOrCustom::Rule(r)));
-        let relevant = chunks.map(|vec| {
-            vec.iter()
-                .filter(move |&&(tid, nid)| self.trees[tid].get_rule_id(nid) != r)
-        });
-        //The unwrap_or is just a quick and dirty fix to catch Errors from the sampler
-        let selected = relevant.and_then(|iter| rand.choose(iter));
+        let nt = ctx.get_nt(&RuleIdOrCustom::Rule(r));
+        if !ctx.check_if_nterm_has_multiple_possiblities(&nt) {
+            return None;
+        }
+        let chunks = self.nts_to_chunks.get(&nt)?;
+        let is_alternative =
+            |&&(tid, nid): &&(usize, NodeId)| self.trees[tid].get_rule_id(nid) != r;
+        // Probing keeps the choice uniform and usually avoids the scan
+        let selected = (0..ALTERNATIVE_PROBES)
+            .find_map(|_| rand.choose(chunks).filter(is_alternative))
+            .or_else(|| rand.choose(chunks.iter().filter(is_alternative)));
         selected.map(|&(tid, nid)| (&self.trees[tid], nid))
     }
 
@@ -156,5 +173,31 @@ mod tests {
             cks.trees[tree_id].unparse_node_to_vec(node_id, &ctx),
             "b c".as_bytes()
         );
+    }
+
+    #[test]
+    fn rare_alternative_is_always_found() {
+        let mut rand = StdRand::with_seed(1);
+        let mut ctx = Context::new();
+        let common = ctx.add_rule("A", b"a{B}{B}");
+        let rare = ctx.add_rule("A", b"x");
+        ctx.add_rule("B", b"0{B}");
+        ctx.add_rule("B", b"1{B}");
+        ctx.add_rule("B", b"2");
+        ctx.initialize(20);
+        fs::create_dir_all("/tmp/outputs/chunks").unwrap();
+        let mut cks = ChunkStore::new("/tmp/".to_string());
+        while cks.trees() < 50 {
+            cks.add_tree_ref(&ctx.generate_tree_from_rule(&mut rand, common, 20), &ctx);
+        }
+        assert!(cks.get_alternative_to(&mut rand, common, &ctx).is_none());
+        let rare_tree = ctx.generate_tree_from_rule(&mut rand, rare, 20);
+        cks.add_tree_ref(&rare_tree, &ctx);
+        cks.add_tree_ref(&rare_tree, &ctx);
+        assert_eq!(cks.trees(), 51);
+        for _ in 0..100 {
+            let (tree, node) = cks.get_alternative_to(&mut rand, common, &ctx).unwrap();
+            assert_eq!(tree.get_rule_id(node), rare);
+        }
     }
 }

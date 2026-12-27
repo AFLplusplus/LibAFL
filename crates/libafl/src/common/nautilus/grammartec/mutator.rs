@@ -124,10 +124,8 @@ impl Mutator {
             }
             let n = NodeId::from(i);
             let old_rule_id = tree.get_rule_id(n);
-            let rule_ids = ctx
-                .get_rules_for_nt(ctx.get_nt(&RuleIdOrCustom::Rule(old_rule_id)))
-                .clone(); //TODO: Maybe find a better solution
-            for new_rule_id in rule_ids {
+            let rule_ids = ctx.get_rules_for_nt(ctx.get_nt(&RuleIdOrCustom::Rule(old_rule_id)));
+            for &new_rule_id in rule_ids {
                 if old_rule_id != new_rule_id {
                     let random_size = ctx.get_random_len_for_ruleid(&new_rule_id);
                     self.scratchpad
@@ -225,65 +223,30 @@ impl Mutator {
     {
         let max_len_of_recursions = 2 << rand.between(1, 10);
         if let Some(recursion_info) = rand.choose(recursions) {
-            let recursion = recursion_info.get_random_recursion_pair(rand);
-            let recursion_len_pre = recursion.1.to_i() - recursion.0.to_i();
-            let recursion_len_total =
-                tree.subtree_size(recursion.0) - tree.subtree_size(recursion.1);
-            let recursion_len_post = recursion_len_total - recursion_len_pre;
-            let num_of_recursions = max_len_of_recursions / recursion_len_total;
-            //Insert pre recursion
-            let postfix = tree.subtree_size(recursion.1);
-            let mut rules_new = Vec::with_capacity(
-                recursion_len_pre * num_of_recursions
-                    + postfix
-                    + recursion_len_post * num_of_recursions,
-            );
-            let mut sizes_new = Vec::with_capacity(
-                recursion_len_pre * num_of_recursions
-                    + postfix
-                    + recursion_len_post * num_of_recursions,
-            );
-            for i in 0..num_of_recursions * recursion_len_pre {
-                rules_new.push(
-                    tree.get_rule_or_custom(recursion.0 + (i % recursion_len_pre))
-                        .clone(),
-                );
-                sizes_new.push(tree.sizes[recursion.0.to_i() + (i % recursion_len_pre)]);
+            let (outer, inner) = recursion_info.get_random_recursion_pair(rand);
+            let inner_end = inner + tree.subtree_size(inner);
+            let outer_end = outer + tree.subtree_size(outer);
+            let pre = tree.slice(outer, inner);
+            let post = tree.slice(inner_end, outer_end);
+            let recursion_len = pre.len() + post.len();
+            let num_of_recursions = max_len_of_recursions / recursion_len;
+            if num_of_recursions == 0 {
+                return Ok(());
             }
-
-            //Append ending of original tree
-            for i in 0..postfix {
-                rules_new.push(tree.get_rule_or_custom(recursion.1 + i).clone());
-                sizes_new.push(tree.sizes[recursion.1.to_i() + i]);
+            let mut rules =
+                Vec::with_capacity(recursion_len * num_of_recursions + tree.subtree_size(inner));
+            for _ in 0..num_of_recursions {
+                rules.extend_from_slice(pre);
             }
-
-            //Adjust the sizes
-            for (i, item) in sizes_new
-                .iter_mut()
-                .enumerate()
-                .take(num_of_recursions * recursion_len_pre)
-            {
-                if *item >= recursion_len_pre {
-                    *item += (num_of_recursions - i / recursion_len_pre - 1) * recursion_len_total;
-                }
+            rules.extend_from_slice(tree.slice(inner, inner_end));
+            for _ in 0..num_of_recursions {
+                rules.extend_from_slice(post);
             }
-
-            //Append post recursion
-            for i in 0..num_of_recursions * recursion_len_post {
-                rules_new.push(
-                    tree.get_rule_or_custom(recursion.1 + postfix + (i % recursion_len_post))
-                        .clone(),
-                );
-                sizes_new.push(tree.sizes[recursion.1.to_i() + postfix + (i % recursion_len_post)]);
-            }
-
-            let recursion_tree = Tree {
-                rules: rules_new,
-                sizes: sizes_new,
-                paren: Vec::new(), /*paren_new*/
+            let repl = TreeMutation {
+                prefix: tree.slice(0.into(), inner),
+                repl: &rules,
+                postfix: tree.slice(inner_end, tree.size().into()),
             };
-            let repl = tree.mutate_replace_from_tree(recursion.1, &recursion_tree, NodeId::from(0));
-
             tester(&repl, ctx)?;
         }
         Ok(())

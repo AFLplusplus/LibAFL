@@ -96,6 +96,11 @@
 - `CmpLogMap::values_of` returns `None` for wider/unknown comparison shapes instead of panicking, and `sanitizer_cov_pc_table` now iterates over a cloned snapshot of registered tables.
 - Under `pointer_maps`, `__sanitizer_cov_trace_pc_guard_init` caps `MAX_EDGES_FOUND` at `EDGES_MAP_ALLOCATED_SIZE` instead of wrapping it back down.
 
+### libafl (nautilus)
+
+- `Mutator::mut_random_recursion` no longer calls its `tester`, and `NautilusRecursionMutator` returns `MutationResult::Skipped`, when the chosen recursion is too long to be repeated and the tree would stay unchanged.
+- `Context::get_rules_for_nt` returns an empty list instead of panicking for a nonterminal without rules.
+
 ## 0.15.0 -> 0.16.0
 
 ### LibAFL

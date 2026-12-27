@@ -299,5 +299,14 @@ mod tests {
         // Test invalid
         let bytes = b"aac";
         assert!(converter.convert_from_target_bytes(&mut (), bytes).is_err());
+
+        // The empty input that replaces invalid bytes unparses to nothing
+        let mut converter = converter.on_error_return_empty(true);
+        let empty = converter.convert_from_target_bytes(&mut (), bytes).unwrap();
+        assert!(
+            converter
+                .convert_to_target_bytes(&mut (), &empty)
+                .is_empty()
+        );
     }
 }

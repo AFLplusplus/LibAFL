@@ -1,7 +1,7 @@
 //! Mutators for the `Nautilus` grammmar fuzzer
 //! See <https://www.ndss-symposium.org/ndss-paper/nautilus-fishing-for-deep-bugs-with-grammars/>
-use alloc::borrow::Cow;
-use core::fmt::Debug;
+use alloc::{borrow::Cow, vec::Vec};
+use core::{fmt::Debug, ops::Range};
 
 use libafl_bolts::{
     Named,
@@ -13,7 +13,7 @@ use crate::{
     common::nautilus::grammartec::{
         context::Context,
         mutator::Mutator as BackingMutator,
-        tree::{Tree, TreeMutation},
+        tree::{Tree, TreeLike, TreeMutation},
     },
     feedbacks::NautilusChunksMetadata,
     generators::nautilus::NautilusContext,
@@ -21,6 +21,31 @@ use crate::{
     mutators::{MutationResult, Mutator},
     state::HasRand,
 };
+
+/// Run `mutate` on the tree and apply the [`TreeMutation`] it passes to its callback, if any.
+fn mutate_tree(
+    tree: &mut Tree,
+    ctx: &Context,
+    mutate: impl FnOnce(
+        &Tree,
+        &mut dyn FnMut(&TreeMutation, &Context) -> Result<(), Error>,
+    ) -> Result<(), Error>,
+) -> Result<MutationResult, Error> {
+    if tree.size() == 0 {
+        return Ok(MutationResult::Skipped);
+    }
+    let mut mutation: Option<(Range<usize>, Vec<_>)> = None;
+    mutate(tree, &mut |t, _| {
+        let replaced = t.prefix.len()..tree.size() - t.postfix.len();
+        mutation = Some((replaced, t.repl.to_vec()));
+        Ok(())
+    })?;
+    let Some((replaced, repl)) = mutation else {
+        return Ok(MutationResult::Skipped);
+    };
+    tree.splice(replaced, repl, ctx);
+    Ok(MutationResult::Mutated)
+}
 
 /// The randomic mutator for `Nautilus` grammar.
 pub struct NautilusRandomMutator<'a> {
@@ -40,27 +65,10 @@ impl<S: HasRand> Mutator<NautilusInput, S> for NautilusRandomMutator<'_> {
         state: &mut S,
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
-        // TODO get rid of tmp
-        let mut tmp = vec![];
-        self.mutator
-            .mut_random::<_, _>(
-                state.rand_mut(),
-                &input.tree,
-                self.ctx,
-                &mut |t: &TreeMutation, _ctx: &Context| {
-                    tmp.extend_from_slice(t.prefix);
-                    tmp.extend_from_slice(t.repl);
-                    tmp.extend_from_slice(t.postfix);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        if tmp.is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            input.tree = Tree::from_rule_vec(tmp, self.ctx);
-            Ok(MutationResult::Mutated)
-        }
+        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
+            self.mutator
+                .mut_random(state.rand_mut(), tree, self.ctx, &mut tester)
+        })
     }
     #[inline]
     fn post_exec(
@@ -111,29 +119,18 @@ impl<S: HasRand> Mutator<NautilusInput, S> for NautilusRecursionMutator<'_> {
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
         // TODO don't calc recursions here
-        if let Some(ref mut recursions) = input.tree.calc_recursions(self.ctx) {
-            // TODO get rid of tmp
-            let mut tmp = vec![];
-            self.mutator
-                .mut_random_recursion::<_, _>(
-                    state.rand_mut(),
-                    &input.tree,
-                    recursions,
-                    self.ctx,
-                    &mut |t: &TreeMutation, _ctx: &Context| {
-                        tmp.extend_from_slice(t.prefix);
-                        tmp.extend_from_slice(t.repl);
-                        tmp.extend_from_slice(t.postfix);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            if !tmp.is_empty() {
-                input.tree = Tree::from_rule_vec(tmp, self.ctx);
-                return Ok(MutationResult::Mutated);
-            }
-        }
-        Ok(MutationResult::Skipped)
+        let Some(mut recursions) = input.tree.calc_recursions(self.ctx) else {
+            return Ok(MutationResult::Skipped);
+        };
+        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
+            self.mutator.mut_random_recursion(
+                state.rand_mut(),
+                tree,
+                &mut recursions,
+                self.ctx,
+                &mut tester,
+            )
+        })
     }
     #[inline]
     fn post_exec(
@@ -185,34 +182,16 @@ where
         state: &mut S,
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
-        // TODO get rid of tmp
-        let mut tmp = vec![];
         // Create a fast temp mutator to get around borrowing..
         let mut rand_cpy = { RomuDuoJrRand::with_seed(state.rand_mut().next()) };
         let meta = state
             .metadata_map()
             .get::<NautilusChunksMetadata>()
             .expect("NautilusChunksMetadata not in the state");
-        self.mutator
-            .mut_splice::<_, _>(
-                &mut rand_cpy,
-                &input.tree,
-                self.ctx,
-                &meta.cks,
-                &mut |t: &TreeMutation, _ctx: &Context| {
-                    tmp.extend_from_slice(t.prefix);
-                    tmp.extend_from_slice(t.repl);
-                    tmp.extend_from_slice(t.postfix);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        if tmp.is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            input.tree = Tree::from_rule_vec(tmp, self.ctx);
-            Ok(MutationResult::Mutated)
-        }
+        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
+            self.mutator
+                .mut_splice(&mut rand_cpy, tree, self.ctx, &meta.cks, &mut tester)
+        })
     }
     #[inline]
     fn post_exec(
@@ -240,5 +219,55 @@ impl<'a> NautilusSpliceMutator<'a> {
             ctx: &context.ctx,
             mutator,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libafl_bolts::rands::Rand;
+
+    use super::{NautilusRandomMutator, NautilusRecursionMutator};
+    use crate::{
+        common::nautilus::grammartec::tree::Tree,
+        generators::{Generator, NautilusContext, NautilusGenerator},
+        inputs::NautilusInput,
+        mutators::{MutationResult, Mutator},
+        state::{HasRand, NopState},
+    };
+
+    #[test]
+    fn mutation_result_matches_tree_changes() {
+        let rules: [(&str, &[u8]); 4] = [
+            ("S", b"({S}{A})"),
+            ("S", b"s"),
+            ("A", b"[{A}]"),
+            ("A", b"a"),
+        ];
+        let ctx = NautilusContext::with_rules(50, &rules).unwrap();
+        let mut state = NopState::<NautilusInput>::new();
+        state.rand_mut().set_seed(1);
+        let mut random = NautilusRandomMutator::new(&ctx);
+        let mut recursion = NautilusRecursionMutator::new(&ctx);
+        let mut skipped_recursion = false;
+        for _ in 0..200 {
+            let mut input = NautilusGenerator::new(&ctx).generate(&mut state).unwrap();
+            random.mutate(&mut state, &mut input).unwrap();
+            let before = input.tree.clone();
+            let result = recursion.mutate(&mut state, &mut input).unwrap();
+            assert_eq!(
+                result == MutationResult::Skipped,
+                before.rules == input.tree.rules
+            );
+            skipped_recursion |=
+                result == MutationResult::Skipped && before.calc_recursions(&ctx.ctx).is_some();
+            let rebuilt = Tree::from_rule_vec(input.tree.rules.clone(), &ctx.ctx);
+            assert_eq!(input.tree.sizes, rebuilt.sizes);
+            assert_eq!(input.tree.paren, rebuilt.paren);
+        }
+        assert!(skipped_recursion);
+
+        let mut empty = NautilusInput::empty();
+        let result = random.mutate(&mut state, &mut empty).unwrap();
+        assert_eq!(result, MutationResult::Skipped);
     }
 }

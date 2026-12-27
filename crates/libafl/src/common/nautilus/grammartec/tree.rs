@@ -2,10 +2,9 @@
 #![allow(clippy::std_instead_of_core)]
 
 use alloc::vec::Vec;
-use core::{cmp, marker::Sized};
+use core::{cmp, marker::Sized, ops::Range};
 use std::io::{Cursor, Write, stdout};
 
-use hashbrown::HashSet;
 use libafl_bolts::rands::Rand;
 #[cfg(feature = "nautilus_py")]
 use pyo3::{
@@ -24,6 +23,9 @@ use super::{
     recursion_info::RecursionInfo,
     rule::{PlainRule, RegExpRule, Rule, RuleChild, RuleIdOrCustom},
 };
+
+/// Initial capacity of the unparsing stack, enough for most trees
+const UNPARSE_STACK_CAPACITY: usize = 32;
 
 /// A step in the unparsing process
 enum UnparseStep<'dat> {
@@ -49,7 +51,8 @@ impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 't
         let i = nid.to_i();
         let nt = tree.get_rule(NodeId::from(i), ctx).nonterm();
         let op = UnparseStep::<'data>::Nonterm(nt);
-        let stack = vec![op];
+        let mut stack = Vec::with_capacity(UNPARSE_STACK_CAPACITY);
+        stack.push(op);
         Self {
             stack,
             buffers: vec![],
@@ -191,6 +194,9 @@ where
 
     /// Unparse the tree to a writer
     fn unparse<W: Write>(&self, id: NodeId, ctx: &Context, w: &mut W) {
+        if self.size() == 0 {
+            return;
+        }
         Unparser::new(id, w, self, ctx).unparse();
     }
 
@@ -305,6 +311,19 @@ impl Tree {
         }
     }
 
+    /// Replace the rules in `range` with `repl`
+    pub(crate) fn splice(
+        &mut self,
+        range: Range<usize>,
+        repl: impl IntoIterator<Item = RuleIdOrCustom>,
+        ctx: &Context,
+    ) {
+        self.rules.splice(range, repl);
+        self.sizes.resize(self.rules.len(), 0);
+        self.paren.resize(self.rules.len(), 0.into());
+        self.calc_subtree_sizes_and_parents(ctx);
+    }
+
     fn calc_subtree_sizes_and_parents(&mut self, ctx: &Context) {
         self.calc_parents(ctx);
         self.calc_sizes();
@@ -319,21 +338,13 @@ impl Tree {
             self.get_rule(NodeId::from(0), ctx).nonterm(),
             NodeId::from(0),
         ));
-        for i in 0..self.size() {
-            let node_id = NodeId::from(i);
-            let nonterm = self.get_rule(node_id, ctx).nonterm();
-
+        for (i, rule) in self.rules.iter().enumerate() {
+            let rule = ctx.get_rule(rule.id());
             // This should never panic!
             let (nterm_id, node) = stack.pop().expect("Not a valid tree for unparsing!");
-            if nterm_id == nonterm {
-                self.paren[i] = node;
-            } else {
-                panic!("Not a valid tree for unparsing!");
-            }
-            let rule = self.get_rule(node_id, ctx);
-            for nonterm in rule.nonterms().iter().rev() {
-                stack.push((*nonterm, node_id));
-            }
+            assert_eq!(nterm_id, rule.nonterm(), "Not a valid tree for unparsing!");
+            self.paren[i] = node;
+            stack.extend(rule.nonterms().iter().rev().map(|nt| (*nt, i.into())));
         }
     }
 
@@ -345,7 +356,7 @@ impl Tree {
         }
     }
 
-    fn slice(&self, from: NodeId, to: NodeId) -> &[RuleIdOrCustom] {
+    pub(crate) fn slice(&self, from: NodeId, to: NodeId) -> &[RuleIdOrCustom] {
         &self.rules[from.into()..to.into()]
     }
 
@@ -412,18 +423,8 @@ impl Tree {
     /// Calculate recursions in the tree
     #[must_use]
     pub fn calc_recursions(&self, ctx: &Context) -> Option<Vec<RecursionInfo>> {
-        let mut ret = Vec::new();
-        let mut done_nterms = HashSet::new();
-        for rule in &self.rules {
-            let nterm = ctx.get_nt(rule);
-            if !done_nterms.contains(&nterm) {
-                if let Some(rec_info) = RecursionInfo::new(self, nterm, ctx) {
-                    ret.push(rec_info);
-                }
-                done_nterms.insert(nterm);
-            }
-        }
-        if ret.is_empty() { None } else { Some(ret) }
+        let recursions = RecursionInfo::find_all(self, ctx);
+        (!recursions.is_empty()).then_some(recursions)
     }
 
     #[expect(dead_code)]

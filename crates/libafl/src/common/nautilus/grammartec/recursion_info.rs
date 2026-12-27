@@ -1,10 +1,7 @@
-use alloc::{fmt, vec::Vec};
+use alloc::vec::Vec;
+use core::num::NonZero;
 
-use hashbrown::HashMap;
-use libafl_bolts::{
-    Error,
-    rands::{Rand, loaded_dice::LoadedDiceSampler},
-};
+use libafl_bolts::rands::Rand;
 
 use crate::common::nautilus::grammartec::{
     context::Context,
@@ -12,112 +9,164 @@ use crate::common::nautilus::grammartec::{
     tree::Tree,
 };
 
-/// Information about recursions in a tree
-pub struct RecursionInfo {
-    recursive_parents: HashMap<NodeId, NodeId>,
-    sampler: LoadedDiceSampler,
-    depth_by_offset: Vec<usize>,
-    node_by_offset: Vec<NodeId>,
+/// A node and its closest ancestor with the same nonterminal
+#[derive(Debug, PartialEq)]
+struct Recursion {
+    ancestor: NodeId,
+    node: NodeId,
+    /// Depth of `node` in the tree, used as its sampling weight
+    depth: usize,
 }
 
-impl fmt::Debug for RecursionInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecursionInfo")
-            .field("recursive_parents", &self.recursive_parents)
-            .field("depth_by_offset", &self.depth_by_offset)
-            .field("node_by_offset", &self.node_by_offset)
-            .finish_non_exhaustive()
-    }
+/// Information about the recursions of one nonterminal in a tree
+#[derive(Debug)]
+pub struct RecursionInfo {
+    recursions: Vec<Recursion>,
+    total_depth: usize,
+}
+
+/// What [`RecursionInfo::find_all`] knows about a nonterminal at the current node
+#[derive(Clone, Default)]
+struct NTermState {
+    closest: Option<NodeId>,
+    info_idx: Option<usize>,
+}
+
+/// A node on the path from the root to the current node
+struct PathNode {
+    node: NodeId,
+    nt: NTermId,
+    /// The closest ancestor of `node` with the same nonterminal
+    ancestor: Option<NodeId>,
 }
 
 impl RecursionInfo {
     /// Create a new [`RecursionInfo`]
     #[must_use]
     pub fn new(t: &Tree, n: NTermId, ctx: &Context) -> Option<Self> {
-        let (recursive_parents, node_by_offset, depth_by_offset) =
-            RecursionInfo::find_parents(t, n, ctx)?;
-        let sampler = RecursionInfo::build_sampler(&depth_by_offset)
-            .expect("Sampler depth_by_offset invalid");
-        Some(Self {
-            recursive_parents,
-            sampler,
-            depth_by_offset,
-            node_by_offset,
-        })
+        Self::find_all(t, ctx)
+            .into_iter()
+            .find(|info| ctx.get_nt(&t.rules[info.recursions[0].node.to_i()]) == n)
     }
 
-    // Constructs a tree where each node points to the first ancestor with the same nonterminal (e.g. each node points the next node above it, were the pair forms a recursive occurrence of a nonterminal).
-    // This structure is an ''inverted tree''. We use it later to sample efficiently from the set
-    // of all possible recursive pairs without occurring `n^2` overhead. Additionally, we return a
-    // ordered vec of all nodes with nonterminal n and the depth of this node in the freshly
-    // constructed 'recursion tree' (weight). Each node is the end point of exactly `weight` many
-    // different recursions. Therefore we use the weight of the node to sample the endpoint of a path trough the
-    // recursion tree. Then we just sample the length of this path uniformly as `(1.. weight)`. This
-    // yields a uniform sample from the whole set of recursions inside the tree. If you read this, Good luck you are on your own.
-    #[expect(clippy::type_complexity)]
-    fn find_parents(
-        t: &Tree,
-        nt: NTermId,
-        ctx: &Context,
-    ) -> Option<(HashMap<NodeId, NodeId>, Vec<NodeId>, Vec<usize>)> {
-        let mut stack = vec![(None, 0)];
-        let mut res = None;
-        for (i, rule) in t.rules.iter().enumerate() {
+    /// Find the recursions of all nonterminals in one pass over the tree
+    pub(crate) fn find_all(t: &Tree, ctx: &Context) -> Vec<Self> {
+        let mut infos: Vec<Self> = vec![];
+        let mut nts = vec![NTermState::default(); ctx.num_nts()];
+        let mut path: Vec<PathNode> = vec![];
+        for (i, (rule, parent)) in t.rules.iter().zip(&t.paren).enumerate() {
+            while let Some(left) = path.pop_if(|last| last.node != *parent) {
+                nts[left.nt.to_i()].closest = left.ancestor;
+            }
             let node = NodeId::from(i);
-            let (mut maybe_parent, depth) = stack.pop().expect("RAND_3404900492");
-            if ctx.get_nt(rule) == nt {
-                if let Some(parent) = maybe_parent {
-                    let (mut parents, mut ids, mut weights) =
-                        res.unwrap_or_else(|| (HashMap::new(), vec![], vec![]));
-                    parents.insert(node, parent);
-                    ids.push(node);
-                    weights.push(depth);
-                    res = Some((parents, ids, weights));
-                }
-                maybe_parent = Some(node);
+            let nt = ctx.get_nt(rule);
+            let state = &mut nts[nt.to_i()];
+            let ancestor = state.closest.replace(node);
+            if let Some(ancestor) = ancestor {
+                let info_idx = *state.info_idx.get_or_insert_with(|| {
+                    infos.push(Self {
+                        recursions: vec![],
+                        total_depth: 0,
+                    });
+                    infos.len() - 1
+                });
+                let depth = path.len();
+                infos[info_idx].total_depth += depth;
+                infos[info_idx].recursions.push(Recursion {
+                    ancestor,
+                    node,
+                    depth,
+                });
             }
-            for _ in 0..ctx.get_num_children(rule) {
-                stack.push((maybe_parent, depth + 1));
-            }
+            path.push(PathNode { node, nt, ancestor });
         }
-        res
+        infos
     }
 
-    #[expect(clippy::cast_precision_loss)]
-    fn build_sampler(depths: &[usize]) -> Result<LoadedDiceSampler, Error> {
-        let mut weights = depths.iter().map(|x| *x as f64).collect::<Vec<_>>();
-        let norm: f64 = weights.iter().sum();
-        assert!(norm > 0.0);
-        for v in &mut weights {
-            *v /= norm;
-        }
-        LoadedDiceSampler::new(&weights).map_err(|err| {
-            Error::illegal_argument(format!(
-                "Could not crate LoadedDiceSampler for depths {depths:?}: {err:?}"
-            ))
-        })
-    }
-
-    /// Get a random recursion pair
+    /// Get a random recursion pair, weighted by the depth of the inner node
     pub fn get_random_recursion_pair<R: Rand>(&mut self, rand: &mut R) -> (NodeId, NodeId) {
-        let offset = self.sampler.sample(rand);
+        let total_depth = NonZero::new(self.total_depth).expect("there is at least one recursion");
+        let mut remaining = rand.below(total_depth);
+        let mut offset = 0;
+        while remaining >= self.recursions[offset].depth {
+            remaining -= self.recursions[offset].depth;
+            offset += 1;
+        }
         self.get_recursion_pair_by_offset(offset)
     }
 
     /// Get a recursion pair by offset
     #[must_use]
     pub fn get_recursion_pair_by_offset(&self, offset: usize) -> (NodeId, NodeId) {
-        let node1 = self.node_by_offset[offset];
-        let mut node2 = node1;
-        for _ in 0..(self.depth_by_offset[offset]) {
-            node2 = self.recursive_parents[&node1];
-        }
-        (node2, node1)
+        let recursion = &self.recursions[offset];
+        (recursion.ancestor, recursion.node)
     }
 
     /// Get the number of recursions
     #[must_use]
     pub fn get_number_of_recursions(&self) -> usize {
-        self.node_by_offset.len()
+        self.recursions.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::{Recursion, RecursionInfo};
+    use crate::common::nautilus::grammartec::{
+        context::Context, newtypes::NodeId, rule::RuleIdOrCustom, tree::Tree,
+    };
+
+    #[test]
+    fn recursions_match_ancestor_walk() {
+        let mut rand = StdRand::with_seed(1);
+        let mut ctx = Context::new();
+        ctx.add_rule("S", b"{A}{S}");
+        ctx.add_rule("S", b"s");
+        ctx.add_rule("A", b"({S}{A})");
+        ctx.add_rule("A", b"a");
+        ctx.initialize(60);
+        for _ in 0..100 {
+            let tree = ctx.generate_tree_from_nt(&mut rand, ctx.nt_id("S"), 60);
+            let nt = |n: NodeId| ctx.get_nt(&tree.rules[n.to_i()]);
+            let ancestors = |n| core::iter::successors(tree.get_parent(n), |p| tree.get_parent(*p));
+            for expected_nt in ["S", "A"].map(|name| ctx.nt_id(name)) {
+                let nodes = (0..tree.rules.len()).map(NodeId::from);
+                let expected: Vec<_> = nodes
+                    .filter(|node| nt(*node) == expected_nt)
+                    .filter_map(|node| {
+                        Some(Recursion {
+                            ancestor: ancestors(node).find(|a| nt(*a) == expected_nt)?,
+                            node,
+                            depth: ancestors(node).count(),
+                        })
+                    })
+                    .collect();
+                let info = RecursionInfo::new(&tree, expected_nt, &ctx);
+                assert_eq!(info.map_or(vec![], |info| info.recursions), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn recursion_pairs_are_weighted_by_tree_depth() {
+        const DRAWS: usize = 8000;
+        let mut ctx = Context::new();
+        ctx.add_rule("S", b"{A}");
+        ctx.add_rule("A", b"{B}");
+        ctx.add_rule("B", b"{A}");
+        ctx.add_rule("A", b"a");
+        let rules = [0, 1, 2, 1, 2, 3].map(|r| RuleIdOrCustom::Rule(r.into()));
+        let tree = Tree::from_rule_vec(rules.to_vec(), &ctx);
+        let mut info = RecursionInfo::new(&tree, ctx.nt_id("A"), &ctx).unwrap();
+        let mut rand = StdRand::with_seed(1);
+        // The inner nodes are at the depths 3 and 5
+        let deeper = (0..DRAWS)
+            .filter(|_| info.get_random_recursion_pair(&mut rand) == (3.into(), 5.into()))
+            .count();
+        assert!(deeper.abs_diff(DRAWS * 5 / 8) < DRAWS / 50, "{deeper}");
     }
 }
