@@ -452,14 +452,16 @@ where
     EM: EventFirer<I, S>,
     S: HasExecutions,
 {
-    if let Some(indices) = indices
-        && testcase
-            .try_add_metadata(MapIndexesMetadata::new(indices))
-            .is_err()
-    {
-        return Err(Error::key_exists(
-            "MapIndexesMetadata is already attached to this testcase. You should not have more than one observer with tracking.",
-        ));
+    if let Some(indices) = indices {
+        match testcase.try_add_metadata(MapIndexesMetadata::new(indices)) {
+            Ok(()) => {}
+            Err(Error::KeyExists(_, _)) => {
+                return Err(Error::key_exists(
+                    "MapIndexesMetadata is already attached to this testcase. You should not have more than one observer with tracking.",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     // opt: if not tracking optimisations, we technically don't show the *current* history
