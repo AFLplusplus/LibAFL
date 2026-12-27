@@ -16,11 +16,34 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestcaseStorageItem<I> {
     /// The stored testcase
+    #[cfg_attr(
+        feature = "std",
+        serde(
+            serialize_with = "Testcase::serialize_snapshot",
+            bound(serialize = "I: Serialize")
+        )
+    )]
     pub testcase: RefCell<Testcase<I>>,
     /// Previously inserted id
     pub prev: Option<CorpusId>,
     /// Following inserted id
     pub next: Option<CorpusId>,
+}
+
+#[cfg(all(feature = "std", feature = "corpus_btreemap"))]
+fn serialize_snapshots<I: Serialize, S: serde::Serializer>(
+    map: &alloc::collections::btree_map::BTreeMap<CorpusId, RefCell<Testcase<I>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    struct Snapshot<'a, I>(&'a RefCell<Testcase<I>>);
+
+    impl<I: Serialize> Serialize for Snapshot<'_, I> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            Testcase::serialize_snapshot(self.0, serializer)
+        }
+    }
+
+    serializer.collect_map(map.iter().map(|(id, testcase)| (id, Snapshot(testcase))))
 }
 
 /// The map type in which testcases are stored (disable the feature `corpus_btreemap` to use a `HashMap` instead of `BTreeMap`)
@@ -31,6 +54,13 @@ pub struct TestcaseStorageMap<I> {
     pub map: hashbrown::HashMap<CorpusId, TestcaseStorageItem<I>>,
     #[cfg(feature = "corpus_btreemap")]
     /// A map of `CorpusId` to `Testcase`.
+    #[cfg_attr(
+        feature = "std",
+        serde(
+            serialize_with = "serialize_snapshots",
+            bound(serialize = "I: Serialize")
+        )
+    )]
     pub map: alloc::collections::btree_map::BTreeMap<CorpusId, RefCell<Testcase<I>>>,
     /// The keys in order (use `Vec::binary_search`)
     pub keys: Vec<CorpusId>,
@@ -60,6 +90,7 @@ impl<I> TestcaseStorageMap<I> {
     /// Replace a testcase given a `CorpusId`
     #[cfg(not(feature = "corpus_btreemap"))]
     pub fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Option<Testcase<I>> {
+        testcase.detach_from_disk();
         match self.map.get_mut(&id) {
             Some(entry) => Some(entry.testcase.replace(testcase)),
             _ => None,
@@ -69,6 +100,7 @@ impl<I> TestcaseStorageMap<I> {
     /// Replace a testcase given a `CorpusId`
     #[cfg(feature = "corpus_btreemap")]
     pub fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Option<Testcase<I>> {
+        testcase.detach_from_disk();
         self.map.get_mut(&id).map(|entry| entry.replace(testcase))
     }
 
@@ -257,6 +289,7 @@ impl<I> TestcaseStorage<I> {
     #[cfg(not(feature = "corpus_btreemap"))]
     fn insert_inner(&mut self, testcase: RefCell<Testcase<I>>, is_disabled: bool) -> CorpusId {
         let id = CorpusId::from(self.progressive_id);
+        testcase.borrow().detach_from_disk();
         testcase.borrow_mut().set_corpus_id(Some(id));
         self.progressive_id += 1;
         let corpus = if is_disabled {
@@ -354,6 +387,7 @@ impl<I> TestcaseStorage<I> {
     #[cfg(feature = "corpus_btreemap")]
     fn insert_inner(&mut self, testcase: RefCell<Testcase<I>>, is_disabled: bool) -> CorpusId {
         let id = CorpusId::from(self.progressive_id);
+        testcase.borrow().detach_from_disk();
         testcase.borrow_mut().set_corpus_id(Some(id));
         self.progressive_id += 1;
         let corpus = if is_disabled {

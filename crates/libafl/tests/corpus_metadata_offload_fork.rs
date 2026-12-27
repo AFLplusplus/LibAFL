@@ -127,6 +127,7 @@ mod unix_restart {
             "rel_solutions",
             OnDiskMetadataFormat::Postcard,
         )
+        .and_then(|c| c.with_metadata_cache_max_len(Some(NonZeroUsize::MIN)))
         .expect("create rel_solutions");
 
         let mut feedback = ();
@@ -346,7 +347,7 @@ mod unix_restart {
         let mut restorer = StateRestorer::<StdShMem, StdShMemProvider>::new(shmem);
 
         // Child 1: trigger a real in-process crash (SIGABRT) with offloaded + dirty corpus entries
-        // and default-offloaded OnDiskCorpus solutions.
+        // and offloaded OnDiskCorpus solutions.
         shmem_provider.pre_fork().expect("pre_fork crash");
         // SAFETY: `harness = false` process with `pre_fork`/`post_fork`; child exits via SIGKILL or `_exit`.
         match unsafe { fork() }.expect("fork crash") {
@@ -386,6 +387,7 @@ mod unix_restart {
                     &solutions_dir,
                     OnDiskMetadataFormat::Postcard,
                 )
+                .and_then(|c| c.with_metadata_cache_max_len(Some(NonZeroUsize::MIN)))
                 .unwrap();
                 let mut state = StdState::new(
                     StdRand::with_seed(TEST_SEED),

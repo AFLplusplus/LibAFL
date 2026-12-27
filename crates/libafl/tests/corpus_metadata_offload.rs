@@ -16,8 +16,9 @@ use libafl::state::{HasCorpus, StdState};
 use libafl::{
     HasMetadata,
     corpus::{
-        CachedOnDiskCorpus, Corpus, CorpusId, HasTestcase, InMemoryOnDiskCorpus, OnDiskCorpus,
-        SchedulerTestcaseMetadata, Testcase, ondisk::OnDiskMetadataFormat,
+        CachedOnDiskCorpus, Corpus, CorpusId, EnableDisableCorpus, HasTestcase, InMemoryCorpus,
+        InMemoryOnDiskCorpus, OnDiskCorpus, SchedulerTestcaseMetadata, Testcase,
+        ondisk::OnDiskMetadataFormat,
     },
     feedbacks::MapIndexesMetadata,
     inputs::BytesInput,
@@ -210,9 +211,12 @@ fn snapshot_evicts_clean_preserves_dirty_and_fits_small_staterestorer() {
     let mut restorer = StateRestorer::<StdShMem, StdShMemProvider>::new(shmem);
     restorer.save(&state).unwrap();
 
-    // Clean resident entries were evicted with zero disk I/O; dirty entry stayed resident and
-    // untouched on disk.
-    assert!(ids[0..5].iter().all(|&id| is_offloaded(state.corpus(), id)));
+    // The snapshot leaves out clean metadata, but the live corpus keeps it in memory.
+    assert!(
+        ids[2..6]
+            .iter()
+            .all(|&id| !is_offloaded(state.corpus(), id))
+    );
     assert!(!is_offloaded(state.corpus(), dirty_id));
     #[cfg(unix)]
     assert_eq!(file_inode(&dirty_meta_path), dirty_ino_before);
@@ -299,21 +303,25 @@ fn serde_json_roundtrip_and_serialize_while_borrowed() {
         .unwrap()
         .set_depth(777);
 
-    // Holding an immutable borrow on clean `id2` keeps it resident during `Serialize` while `id3`
-    // is evicted, and `evict_all_metadata` likewise skips `id2`.
+    // Serializing works while `id2` is borrowed and does not change `corpus`, but
+    // `evict_all_metadata` has to skip `id2`.
     let json = {
         let _held = corpus.testcase(id2).unwrap();
         let encoded = serde_json::to_string(&corpus).unwrap();
         assert!(!is_offloaded(&corpus, id1));
         assert!(!is_offloaded(&corpus, id2));
-        assert!(is_offloaded(&corpus, id3));
+        assert!(!is_offloaded(&corpus, id3));
         corpus.evict_all_metadata().unwrap();
         assert!(is_offloaded(&corpus, id1));
         assert!(!is_offloaded(&corpus, id2));
+        assert!(is_offloaded(&corpus, id3));
         encoded
     };
 
     let from_json: CachedOnDiskCorpus<BytesInput> = serde_json::from_str(&json).unwrap();
+    assert!(!is_offloaded(&from_json, id1));
+    assert!(is_offloaded(&from_json, id2));
+    assert!(is_offloaded(&from_json, id3));
     assert_eq!(
         from_json
             .testcase(id1)
@@ -341,6 +349,11 @@ fn serde_json_roundtrip_and_serialize_while_borrowed() {
             .depth(),
         30
     );
+    // The dirty `id1` is still tracked by the cache of the restored corpus.
+    from_json.evict_all_metadata().unwrap();
+    assert!(is_offloaded(&from_json, id1));
+    assert!(is_offloaded(&from_json, id2));
+    assert!(is_offloaded(&from_json, id3));
 }
 
 #[test]
@@ -433,18 +446,27 @@ fn error_paths_preserve_invariants_and_clean_temp_files() {
     .unwrap();
     assert_eq!(od_unlocked.count(), 0);
 
-    // `OnDiskCorpus::with_metadata_cache_max_len(None)` opts out of offloading.
-    let mut od_opt_out = OnDiskCorpus::<BytesInput>::with_meta_format(
-        root.path().join("od_opt_out"),
+    // `OnDiskCorpus` keeps all metadata in memory by default.
+    let mut od_default = OnDiskCorpus::<BytesInput>::with_meta_format(
+        root.path().join("od_default"),
         OnDiskMetadataFormat::Postcard,
     )
-    .unwrap()
-    .with_metadata_cache_max_len(None)
     .unwrap();
-    let _s = od_opt_out
+    assert_eq!(od_default.metadata_cache_max_len(), None);
+    let od1 = od_default
         .add(make_testcase(1, 1, make_indexes(0, 2048)))
         .unwrap();
-    assert!(postcard::to_allocvec(&od_opt_out).unwrap().len() > 4096);
+    let od2 = od_default.add(make_testcase(2, 2, vec![1])).unwrap();
+    // Holding on to one testcase while accessing another one must not evict its metadata.
+    let first = od_default.get(od1).unwrap();
+    drop(od_default.get(od2).unwrap().borrow());
+    assert!(
+        first
+            .borrow()
+            .metadata::<SchedulerTestcaseMetadata>()
+            .is_ok()
+    );
+    assert!(postcard::to_allocvec(&od_default).unwrap().len() > 4096);
 
     // `flush_metadata` with `metadata_cache_max_len = None` flushes dirty entries.
     let mut unbounded = CachedOnDiskCorpus::<BytesInput>::with_meta_format(
@@ -478,6 +500,22 @@ fn error_paths_preserve_invariants_and_clean_temp_files() {
     assert!(is_offloaded(&corpus, id1));
     let offloaded_clone = corpus.inner().get(id1).unwrap().borrow().clone();
     assert!(offloaded_clone.is_metadata_offloaded());
+    // Fallible accessors report offloaded metadata instead of panicking.
+    let mut offloaded_mut = offloaded_clone.clone();
+    for res in [
+        offloaded_clone
+            .metadata::<SchedulerTestcaseMetadata>()
+            .map(|_| ()),
+        offloaded_mut
+            .metadata_mut::<SchedulerTestcaseMetadata>()
+            .map(|_| ()),
+        offloaded_mut.try_add_metadata(SchedulerTestcaseMetadata::new(1)),
+    ] {
+        assert!(
+            matches!(res, Err(libafl::Error::IllegalState(..))),
+            "{res:?}"
+        );
+    }
     assert!(corpus.add(offloaded_clone.clone()).is_err());
     assert!(corpus.add_disabled(offloaded_clone.clone()).is_err());
     assert!(corpus.replace(id2, offloaded_clone).is_err());
@@ -726,6 +764,8 @@ fn ondisk_corpus_exposes_metadata_cache_parity_methods() {
     let root = TempDirGuard::new("meta_ondisk_parity");
     let mut corpus =
         OnDiskCorpus::<BytesInput>::with_meta_format(root.path(), OnDiskMetadataFormat::Postcard)
+            .unwrap()
+            .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
             .unwrap();
     assert_eq!(corpus.metadata_cache_max_len(), Some(NonZeroUsize::MIN));
     let id = corpus.add(make_testcase(5, 11, vec![7])).unwrap();
@@ -860,15 +900,45 @@ fn serialize_drops_cached_inputs_and_ondisk_and_inmemory_helpers() {
     let encoded = postcard::to_allocvec(&cached).unwrap();
     assert!(
         encoded.len() < 4096,
-        "serialized corpus should drop cached 64 KiB input, got {} bytes",
+        "serialized corpus should omit cached 64 KiB input, got {} bytes",
         encoded.len()
     );
-    assert!(cached.testcase(id).unwrap().input().is_none());
+    // The live corpus keeps the input.
+    assert!(cached.testcase(id).unwrap().input().is_some());
     let decoded: CachedOnDiskCorpus<BytesInput> = postcard::from_bytes(&encoded).unwrap();
+    assert!(decoded.testcase(id).unwrap().input().is_none());
     assert_eq!(
         decoded.cloned_input_for_id(id).unwrap().as_ref(),
         large_bytes.as_slice()
     );
+
+    // Inputs that were edited, or moved to another corpus, only exist in memory.
+    let mut in_memory = InMemoryCorpus::new();
+    let moved_id = in_memory.add(cached.testcase(id).unwrap().clone()).unwrap();
+    let restored: InMemoryCorpus<BytesInput> =
+        postcard::from_bytes(&postcard::to_allocvec(&in_memory).unwrap()).unwrap();
+    let restored = restored.testcase(moved_id).unwrap();
+    assert_eq!(restored.input(), &Some(BytesInput::new(large_bytes)));
+    assert!(!restored.is_metadata_offloaded());
+
+    let edited = BytesInput::new(vec![1, 2, 3]);
+    cached.testcase_mut(id).unwrap().set_input(edited.clone());
+    let decoded: CachedOnDiskCorpus<BytesInput> =
+        postcard::from_bytes(&postcard::to_allocvec(&cached).unwrap()).unwrap();
+    assert_eq!(decoded.cloned_input_for_id(id).unwrap(), edited);
+
+    // Once it is stored, the edited input is not part of snapshots anymore.
+    cached
+        .store_input_from(&cached.testcase(id).unwrap())
+        .unwrap();
+    let decoded: CachedOnDiskCorpus<BytesInput> =
+        postcard::from_bytes(&postcard::to_allocvec(&cached).unwrap()).unwrap();
+    assert!(decoded.testcase(id).unwrap().input().is_none());
+    assert_eq!(decoded.cloned_input_for_id(id).unwrap(), edited);
+
+    // Disabling a testcase drops its cached input.
+    cached.disable(id).unwrap();
+    assert!(cached.get_from_all(id).unwrap().borrow().input().is_none());
 
     // 2. InMemoryOnDiskCorpus::flush_metadata persists dirty metadata to disk.
     let mut inmem = InMemoryOnDiskCorpus::<BytesInput>::with_meta_format(

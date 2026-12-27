@@ -121,8 +121,8 @@ where
                 corpus.load_input_into(&mut testcase)?;
             }
             mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-            let mut entry = state.corpus().get(corpus_id)?.borrow_mut();
-            let input = entry.input_mut().as_mut().unwrap();
+            let entry = state.corpus().get(corpus_id)?.borrow();
+            let input = entry.input().as_ref().unwrap();
 
             let bytes = input.mutator_bytes();
             if bytes.len() > MAX_GENERALIZED_LEN {

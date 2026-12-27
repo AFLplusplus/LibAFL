@@ -279,10 +279,8 @@ impl<I> OnDiskCorpus<I> {
     /// Metadata will be written to a file named `.<testcase>.metadata`
     /// The metadata may include objective reason, specific information for a fuzz job, and more.
     ///
-    /// By default, only a single [`Testcase`] metadata map is kept resident in memory (using
-    /// [`OnDiskMetadataFormat::JsonPretty`] offloading). Call
-    /// [`OnDiskCorpus::with_metadata_cache_max_len`]`(None)` to opt out and keep all metadata
-    /// resident in memory.
+    /// The metadata also stays in memory. Use [`OnDiskCorpus::with_metadata_cache_max_len`] to
+    /// bound it, for example for solutions with large metadata.
     ///
     /// To pick a different metadata format, use [`OnDiskCorpus::with_meta_format`].
     ///
@@ -350,24 +348,22 @@ impl<I> OnDiskCorpus<I> {
     where
         P: AsRef<Path>,
     {
-        let mut inner = CachedOnDiskCorpus::with_meta_format_and_prefix(
+        let inner = CachedOnDiskCorpus::with_meta_format_and_prefix(
             dir_path,
             1,
             meta_format,
             prefix,
             locking,
         )?;
-        if meta_format.is_some() && locking {
-            inner = inner.with_metadata_cache_max_len(Some(NonZeroUsize::MIN))?;
-        }
         Ok(OnDiskCorpus { inner })
     }
 
     /// Configure the maximum number of [`Testcase`] metadata maps kept resident in memory.
     ///
-    /// Defaults to `Some(1)` when both `meta_format` is `Some` and `locking` is `true`. Pass `None`
-    /// to keep all metadata maps resident in memory (for example when using [`OnDiskCorpus`] as a
-    /// frequently scanned main corpus or storing metadata that does not round-trip through JSON).
+    /// Defaults to `None`, which keeps all metadata maps in memory. With a limit, other maps are
+    /// read back from disk on access, so avoid it for corpora that are scanned often, and make sure
+    /// that all metadata round-trips through the chosen [`OnDiskMetadataFormat`]. See
+    /// [`CachedOnDiskCorpus::with_metadata_cache_max_len`] for the requirements.
     pub fn with_metadata_cache_max_len(
         mut self,
         max_len: Option<NonZeroUsize>,
