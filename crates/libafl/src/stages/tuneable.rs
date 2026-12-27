@@ -14,7 +14,7 @@ use crate::{
     nonzero,
     stages::{
         ExecutionCountRestartHelper, MutationalStage, Restartable, Stage,
-        mutational::{DEFAULT_MUTATIONAL_MAX_ITERATIONS, MutatedTransform},
+        mutational::{DEFAULT_MUTATIONAL_MAX_ITERATIONS, MutatedTransform, perform_mutation},
     },
     start_timer,
     state::{HasCurrentTestcase, HasExecutions, HasRand, MaybeHasClientPerfMonitor},
@@ -258,35 +258,22 @@ where
         drop(testcase);
         mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
 
-        let max_iters = match (fuzz_time, iters) {
-            (_, Some(iters)) => Some(iters),
-            (Some(_), None) => None,
-            (None, None) => {
-                let rem = self
-                    .iterations(state)?
-                    .saturating_sub(self.execs_since_progress_start(state)? as usize);
-                Some(u64::try_from(rem).unwrap_or(u64::MAX))
-            }
+        // perform n iterations or fuzz for provided time, whichever comes first
+        let iters = match (fuzz_time, iters) {
+            (_, Some(iters)) => iters,
+            (Some(_), None) => u64::MAX,
+            // fall back to random
+            (None, None) => (self.iterations(state)? as u64)
+                .saturating_sub(self.execs_since_progress_start(state)?),
         };
-        let start_time = fuzz_time.map(|_| current_time());
-        let mut scratch = None;
-        let mut done = 0u64;
-        while max_iters.is_none_or(|max| done < max) {
-            if let (Some(fuzz_time), Some(start_time)) = (fuzz_time, start_time)
-                && current_time().checked_sub(start_time).unwrap_or(fuzz_time) >= fuzz_time
-            {
+        let start_time = current_time();
+        for _ in 0..iters {
+            if fuzz_time.is_some_and(|fuzz_time| {
+                current_time().checked_sub(start_time).unwrap_or(fuzz_time) >= fuzz_time
+            }) {
                 break;
             }
-            super::mutational::perform_mutational_step(
-                self.mutator_mut(),
-                fuzzer,
-                executor,
-                state,
-                manager,
-                &input,
-                &mut scratch,
-            )?;
-            done = done.wrapping_add(1);
+            perform_mutation(self.mutator_mut(), fuzzer, executor, state, manager, &input)?;
         }
         Ok(())
     }

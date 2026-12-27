@@ -16,9 +16,9 @@ use crate::{
     mutators::Mutator,
     schedulers::{TestcaseScore, testcase_score::CorpusPowerTestcaseScore},
     stages::{
-        MutationalStage, Restartable, RetryCountRestartHelper, Stage, mutational::MutatedTransform,
+        MutationalStage, Restartable, RetryCountRestartHelper, Stage,
+        mutational::{MutatedTransform, perform_mutational},
     },
-    start_timer,
     state::{HasCurrentTestcase, HasExecutions, HasRand, MaybeHasClientPerfMonitor},
 };
 
@@ -93,16 +93,7 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        start_timer!(state);
-        let num = self.iterations(state)?;
-        super::mutational::perform_mutational_iterations(
-            self.mutator_mut(),
-            fuzzer,
-            executor,
-            state,
-            manager,
-            num,
-        )
+        perform_mutational::<_, _, I, _, _, _, _>(self, fuzzer, executor, state, manager)
     }
 }
 
