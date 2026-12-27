@@ -1,11 +1,14 @@
 //! Typed comparison attributes and integer comparison scanning (`u16`/`u32`/`u64`/`u128`,
 //! including non-power-of-two byte widths from `header.shape()`).
 
-use core::ops::{BitAnd, BitXor, Not, Shl, Shr, Sub};
+use core::{
+    fmt::{self, Write as _},
+    ops::{BitAnd, BitXor, Not, Shl, Shr, Sub},
+};
 
 use super::{
-    OffsetOutcome, PassContext, RedQueenSink, ScanState, rtn::try_add_autotokens,
-    scan_anchored_positions, taint_len_at,
+    OffsetOutcome, PassContext, RedQueenSink, ScanState, index::AsciiIntSpan,
+    rtn::try_add_autotokens, scan_anchored_positions, taint_len_at,
 };
 use crate::{Error, mutators::token_mutations::check_if_text};
 
@@ -126,6 +129,8 @@ pub(super) trait RedQueenInt:
     fn wrapping_sub(self, rhs: Self) -> Self;
     fn map_bytes(self, f: fn(u8) -> u8) -> Self;
     fn float_arith(self, dir: ArithDir) -> Option<Self>;
+    fn as_u64(self) -> Option<u64>;
+    fn from_u64_masked(v: u64) -> Self;
 
     #[inline]
     fn width_mask(w: usize) -> Self {
@@ -178,10 +183,16 @@ pub(super) trait RedQueenInt:
             ArithStep::Float(_) => None,
         }
     }
+    #[inline]
+    fn as_ascii_vals(self, w: usize) -> Option<(u64, i64)> {
+        let u = self.as_u64()?;
+        let shift = 64 - w.min(8) * 8;
+        Some((u, (u << shift).cast_signed() >> shift))
+    }
 }
 
 macro_rules! impl_rq_int {
-    ($ty:ty, $flt:expr) => {
+    ($ty:ty, $flt:expr, $u64:expr, $from:expr) => {
         impl RedQueenInt for $ty {
             const ZERO: Self = 0;
             const ONE: Self = 1;
@@ -222,6 +233,14 @@ macro_rules! impl_rq_int {
             fn float_arith(self, d: ArithDir) -> Option<Self> {
                 ($flt as fn($ty, ArithDir) -> Option<$ty>)(self, d)
             }
+            #[inline]
+            fn as_u64(self) -> Option<u64> {
+                ($u64 as fn($ty) -> Option<u64>)(self)
+            }
+            #[inline]
+            fn from_u64_masked(v: u64) -> Self {
+                ($from as fn(u64) -> $ty)(v)
+            }
         }
     };
 }
@@ -233,10 +252,34 @@ fn step_f64(b: u64, d: ArithDir) -> u64 {
     (f64::from_bits(b) + if d == ArithDir::Greater { 1.0 } else { -1.0 }).to_bits()
 }
 
-impl_rq_int!(u16, |_, _| None);
-impl_rq_int!(u32, |b, d| Some(step_f32(b, d)));
-impl_rq_int!(u64, |b, d| Some(step_f64(b, d)));
-impl_rq_int!(u128, |_, _| None);
+impl_rq_int!(u16, |_, _| None, |v| Some(u64::from(v)), |v| v as u16);
+impl_rq_int!(
+    u32,
+    |b, d| Some(step_f32(b, d)),
+    |v| Some(u64::from(v)),
+    |v| v as u32
+);
+impl_rq_int!(u64, |b, d| Some(step_f64(b, d)), Some, |v| v);
+impl_rq_int!(u128, |_, _| None, |_| None, u128::from);
+
+/// Stack-allocated formatter for `ascii2num` replacements (zero heap allocations).
+#[derive(Default)]
+struct StackBuf {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum ByteOrder {
@@ -499,6 +542,91 @@ pub(super) fn scan_int_transforms<T: RedQueenInt, S: RedQueenSink>(
     Ok(())
 }
 
+/// Formats and emits `ascii2num` candidate(s) for a matched decimal/signed/hex span, using
+/// zero-allocation in-place overwrite when the formatted replacement preserves span length.
+fn emit_ascii_value<T: RedQueenInt, S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    span: AsciiIntSpan,
+    val: T,
+    w: usize,
+    outcome: &mut OffsetOutcome,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    let Some((val_u64, val_i64)) = val.as_ascii_vals(w) else {
+        return Ok(());
+    };
+    let (start, slen) = (span.start as usize, usize::from(span.len));
+    let mut emit = |args: fmt::Arguments<'_>| -> Result<(), Error> {
+        if outcome.should_stop(ctx.cfg, *state) {
+            return Ok(());
+        }
+        let mut buf = StackBuf::default();
+        buf.write_fmt(args)
+            .expect("u64/i64 fits in 24-byte StackBuf");
+        let b = &buf.buf[..buf.len];
+        if b.len() == slen {
+            outcome.emit_overwrite_if_changed(ctx, sink, start, b, state)
+        } else {
+            outcome.emit_splice_if_fits(ctx, sink, start..start + slen, b, state)
+        }
+    };
+
+    if span.is_hex {
+        if span.upper_hex {
+            emit(format_args!("{val_u64:X}"))?;
+        } else {
+            emit(format_args!("{val_u64:x}"))?;
+        }
+    } else if span.is_neg {
+        emit(format_args!("{val_i64}"))?;
+    } else {
+        emit(format_args!("{val_u64}"))?;
+        if val_i64 < 0 {
+            emit(format_args!("{val_i64}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Matches pre-scanned decimal/signed/hex tokens against one integer side in `O(num_ascii_ints)`.
+fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    side: IntSide<T>,
+    w: usize,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    let mask = T::width_mask(w);
+    let arith_repl = side.arith_repl(ctx.cfg.enable_arith, w);
+    let mut taint_idx = 0usize;
+    for &span in &ctx.index.ascii_ints {
+        if ctx.cfg.should_stop(sink, state.solved) {
+            break;
+        }
+        if (T::from_u64_masked(span.orig_val) & mask) != side.pat
+            || (T::from_u64_masked(span.new_val) & mask) != side.o_pat
+        {
+            continue;
+        }
+        let (start, slen) = (span.start as usize, usize::from(span.len));
+        if start + slen > ctx.input_len
+            || taint_len_at(ctx.taint, &mut taint_idx, start, ctx.input_len) < slen
+        {
+            continue;
+        }
+        let mut outcome = OffsetOutcome::default();
+        emit_ascii_value(ctx, span, side.rep, w, &mut outcome, state, sink)?;
+        if let Some(repl_new) = arith_repl {
+            emit_ascii_value(ctx, span, repl_new, w, &mut outcome, state, sink)?;
+        }
+        if outcome.finish(1, ctx.cfg, state) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Unified integer comparison scanner for `u16`, `u32`, `u64`, and `u128`.
 fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
     ctx: &mut PassContext<'_>,
@@ -511,54 +639,70 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
     let mask = T::width_mask(w);
     let (orig, new) = (orig.map(|v| v & mask), new.map(|v| v & mask));
     let sides = IntSide::pair(orig, new, attribute);
-    if orig[0] == orig[1] || !sides.iter().any(IntSide::is_tainted) || ctx.input_len < w {
+    if orig[0] == orig[1] || !sides.iter().any(IntSide::is_tainted) || ctx.input_len == 0 {
         return Ok(false);
     }
 
     // Pass 1: direct matches (both BE and LE) in O(hits).
     let mut state = ScanState::default();
     let mut direct = [false; 2];
-    for (side, direct) in sides.iter().zip(&mut direct) {
-        if !side.is_tainted() {
-            continue;
-        }
-        let pat_pal = side.pat.swap_width_bytes(w) == side.pat
-            && side.o_pat.swap_width_bytes(w) == side.o_pat;
-        let arith_repl = side
-            .arith_repl(ctx.cfg.enable_arith, w)
-            .filter(|&r| r != side.pat);
-        let rep_pal = side.rep.swap_width_bytes(w) == side.rep
-            && arith_repl.is_none_or(|r| r.swap_width_bytes(w) == r);
-        let orders: &[ByteOrder] = if pat_pal && rep_pal {
-            &[ByteOrder::Big]
-        } else {
-            &[ByteOrder::Big, ByteOrder::Little]
-        };
-        for &order in orders {
-            if ctx.cfg.should_stop(sink, state.solved) {
-                break;
+    if ctx.input_len >= w {
+        for (side, direct) in sides.iter().zip(&mut direct) {
+            if !side.is_tainted() {
+                continue;
             }
-            let opts = DirectScanOpts {
-                arith_repl,
-                w,
-                order,
-                skip_pal_repls: order == ByteOrder::Little && pat_pal,
-                has_distinct_le: order == ByteOrder::Big && pat_pal && !rep_pal,
+            let pat_pal = side.pat.swap_width_bytes(w) == side.pat
+                && side.o_pat.swap_width_bytes(w) == side.o_pat;
+            let arith_repl = side
+                .arith_repl(ctx.cfg.enable_arith, w)
+                .filter(|&r| r != side.pat);
+            let rep_pal = side.rep.swap_width_bytes(w) == side.rep
+                && arith_repl.is_none_or(|r| r.swap_width_bytes(w) == r);
+            let orders: &[ByteOrder] = if pat_pal && rep_pal {
+                &[ByteOrder::Big]
+            } else {
+                &[ByteOrder::Big, ByteOrder::Little]
             };
-            *direct |= scan_int_direct(ctx, *side, opts, &mut state, sink)?;
+            for &order in orders {
+                if ctx.cfg.should_stop(sink, state.solved) {
+                    break;
+                }
+                let opts = DirectScanOpts {
+                    arith_repl,
+                    w,
+                    order,
+                    skip_pal_repls: order == ByteOrder::Little && pat_pal,
+                    has_distinct_le: order == ByteOrder::Big && pat_pal && !rep_pal,
+                };
+                *direct |= scan_int_direct(ctx, *side, opts, &mut state, sink)?;
+            }
+            state.found |= *direct;
         }
-        state.found |= *direct;
     }
 
-    // Pass 2: transforms (add/sub, XOR, ASCII case) when enabled.
+    // Pass 2: transforms (add/sub, XOR, ASCII case) + `ascii2num` when enabled.
     if ctx.cfg.enable_transform && !ctx.cfg.should_stop(sink, state.solved) {
-        let mut side_idx = 0;
-        let x_sides = sides.map(|mut s| {
-            s.has_direct_match = direct[side_idx];
-            side_idx += 1;
-            (s.is_tainted() && s.rep_is_stable && s.attr.allows_transforms()).then_some(s)
-        });
-        scan_int_transforms(ctx, x_sides, w, &mut state, sink)?;
+        if ctx.input_len >= w {
+            let mut side_idx = 0;
+            let x_sides = sides.map(|mut s| {
+                s.has_direct_match = direct[side_idx];
+                side_idx += 1;
+                (s.is_tainted() && s.rep_is_stable && s.attr.allows_transforms()).then_some(s)
+            });
+            scan_int_transforms(ctx, x_sides, w, &mut state, sink)?;
+        }
+
+        if !ctx.index.ascii_ints.is_empty() && T::ZERO.as_u64().is_some() {
+            for side in sides {
+                if side.is_tainted()
+                    && side.rep_is_stable
+                    && !side.attr.is_fp()
+                    && !ctx.cfg.should_stop(sink, state.solved)
+                {
+                    scan_int_ascii_side(ctx, side, w, &mut state, sink)?;
+                }
+            }
+        }
     }
 
     Ok(state.found)

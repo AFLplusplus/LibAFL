@@ -4,10 +4,11 @@ use core::ops::Range;
 use libafl_bolts::{HasLen, rands::StdRand};
 
 use super::{
-    AflppRedQueenStage, CandidateAction, RedQueenSink,
+    AflppRedQueenStage, CandidateAction, FirstByteIndex, RedQueenConfig, RedQueenPass,
+    RedQueenSink,
     int::{ArithDir, ArithStep, CmpAttr, try_add_int_autotokens},
     rtn::try_add_autotokens,
-    taint_len_at,
+    run_redqueen_pass, taint_len_at,
 };
 use crate::{
     Error, HasMetadata,
@@ -174,14 +175,18 @@ fn chk_s(o: &str, n: &str, c: Cmp, exp: &[&str]) {
 
 #[derive(Default)]
 struct MockSink {
+    writes: Vec<(usize, Vec<u8>)>,
+    splices: usize,
     tokens: Tokens,
 }
 impl RedQueenSink for MockSink {
-    fn emit_overwrite(&mut self, _: usize, _: &[u8]) -> Res<CandidateAction> {
-        unreachable!()
+    fn emit_overwrite(&mut self, off: usize, p: &[u8]) -> Res<CandidateAction> {
+        self.writes.push((off, p.to_vec()));
+        Ok(CandidateAction::Continue)
     }
     fn emit_splice(&mut self, _: Range<usize>, _: &[u8]) -> Res<CandidateAction> {
-        unreachable!()
+        self.splices += 1;
+        Ok(CandidateAction::Continue)
     }
     fn is_stopped(&self) -> bool {
         false
@@ -353,6 +358,71 @@ fn test_cmp_attr_and_int_passes() {
         Cmp(gt.with_fp(), 16, u128v(o128), u128v(n128)),
         &[&tb],
     );
+
+    // `ascii2num`: dec, equal-len overwrite, FP skip, dual-sign, negative, hex+arith, recolored
+    // `0x` prefix, short input, and u64.
+    let neg = i32::cast_unsigned;
+    let asc = |o, n, a, (p, q, r), e: &[&str]| chk_s(o, n, c32(a, 4, p, q, r), e);
+    asc("n=12;", "n=56;", eq, (12, 56, 9876), &["n=9876;"]);
+    asc("n=12;", "n=56;", eq, (12, 56, 78), &["n=78;"]);
+    asc("n=12;", "n=56;", eq.with_fp(), (12, 56, 9876), &[]);
+    asc(
+        "n=12;",
+        "n=56;",
+        CmpAttr::LT,
+        (12, 56, 0),
+        &["n=0;", "n=4294967295;", "n=-1;"],
+    );
+    asc(
+        "n=-42;",
+        "n=-99;",
+        eq,
+        (neg(-42), neg(-99), neg(-1000)),
+        &["n=-1000;"],
+    );
+    asc(
+        "n=0x1a;",
+        "n=0x3c;",
+        gt,
+        (0x1a, 0x3c, 0xface),
+        &["n=0xface;", "n=0xfacf;"],
+    );
+    // Equal-length hex overwrite and recolored `0x` prefix (colorization turned `0x` into `1k`).
+    asc("n=0x1A;", "n=0x3C;", eq, (0x1a, 0x3c, 0xfe), &["n=0xFE;"]);
+    asc("n=0x1a;", "n=1k3c;", eq, (0x1a, 1, 0xface), &["n=0xface;"]);
+    asc("42", "99", eq, (42, 99, 1337), &["1337"]);
+    let u64a = |x| CmpValues::U64((x, 9876, false));
+    chk_s(
+        "n=12;",
+        "n=56;",
+        Cmp(eq, 8, u64a(12), u64a(56)),
+        &["n=9876;"],
+    );
+    // Equal-length `ascii2num` uses in-place overwrite instead of splicing.
+    let st = mk_state(
+        vec![BIn::new(b"n=12;".to_vec())],
+        b"n=56;",
+        0..5,
+        &[c32(eq, 4, 12, 56, 78)],
+    );
+    let mut sink = MockSink::default();
+    run_redqueen_pass(
+        &RedQueenPass {
+            cfg: RedQueenConfig {
+                enable_transform: true,
+                enable_arith: false,
+                early_exit_on_find: false,
+            },
+            cmp_meta: st.metadata::<AflppCmpValuesMetadata>().unwrap(),
+            taint_meta: st.metadata::<TaintMetadata>().unwrap(),
+            orig_bytes: b"n=12;",
+            max_size: 64,
+        },
+        &mut FirstByteIndex::default(),
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!((sink.writes, sink.splices), (vec![(2, b"78".to_vec())], 0));
 }
 
 #[test]
@@ -371,6 +441,24 @@ fn test_routine_stage_lifecycle_tokens_and_custom_input() {
     rtn("H/1.0", "Q/9.9", "H/1.0", "Q/9.9", "H/1.1", &["H/1.1"]);
     rtn("abc", "xyz", "abc", "qqq", "KLM", &[]);
     rtn("G foo", "G xyz", "foo\0", "xyz\0", "foob\0", &["G foob"]);
+    // NUL-padded fields also get an overwrite that keeps later fields in place.
+    let (field, new_field) = (b"abc\0\0\0\0\0TAIL", b"xyz\0\0\0\0\0TAIL");
+    let grown = crtn(b"abc\0", b"xyz\0", b"LONGER\0");
+    let out = run_tok(field, new_field, 0..field.len(), &[grown], None).0;
+    assert_eq!(out[0], b"LONGER\0\0\0\0\0TAIL");
+    assert_eq!(out[1], b"LONGER\0\0TAIL");
+    // Match-before, case-insensitive, and hex-encoded routine heuristics.
+    rtn(
+        "MaGiC",
+        "ZyXwV",
+        "magic",
+        "zyxwv",
+        "token",
+        &["token", "TOKEN"],
+    );
+    rtn("Xello", "Xzyxw", "hello", "hzyxw", "WORLD", &["WORLD"]);
+    rtn("hello", "Xzyxw", "hello", "hzyxw", "WORLD", &["WORLD"]);
+    rtn("414243", "616263", "ABC", "abc", "WXY", &["575859"]);
     // Shared-prefix forward match (anchored on rarest byte) + unequal-length resize.
     rtn(
         "\0\0\0A",
@@ -380,11 +468,15 @@ fn test_routine_stage_lifecycle_tokens_and_custom_input() {
         "\0\0\0B",
         &["\0\0\0B"],
     );
-    let rsz = crtn(b"foo", b"BAR9tail", b"/admin");
-    assert_eq!(
-        run_tok(b"p=foo;tail", b"p=BAR9tail", 0..10, &[rsz], None).0[0],
-        b"p=/admin;tail"
-    );
+    for c in [
+        crtn(b"foo", b"BAR9tail", b"/admin"),
+        crtn(b"FOO", b"bar9TAIL", b"/admin"),
+    ] {
+        assert_eq!(
+            run_tok(b"p=foo;tail", b"p=BAR9tail", 0..10, &[c], None).0[0],
+            b"p=/admin;tail"
+        );
+    }
 
     // Bounds, taint clipping, `early_exit_on_find` (full `KLM` first), budget, error, max_size.
     let c_ab = [c32(CmpAttr::EQ, 4, be("ABCD"), be("WXYZ"), be("MAGC"))];
@@ -465,31 +557,53 @@ fn test_routine_stage_lifecycle_tokens_and_custom_input() {
     st.set_corpus_id(ids[1]).unwrap();
     assert!(rst.should_restart(&mut st).unwrap());
 
-    // Autotoken truncation, empty-taint early exit, >32B tokens, and `hshape` clamp.
-    let (pal, ne) = (0x0101_0101u32, |b: &[u8; 4]| u32::from_ne_bytes(*b));
-    let cx = c32(
-        CmpAttr::EQ,
-        4,
-        be("AAAA") ^ pal,
-        be("BBBB") ^ pal,
-        ne(b"KEEP"),
+    // Autotoken suppression/truncation, empty-taint early exit, >32B tokens, and `hshape` clamp.
+    let (o1, t1) = run_tok(
+        b"MaGiC",
+        b"ZyXwV",
+        0..5,
+        &[crtn(b"magic", b"zyxwv", b"\x81")],
+        None,
     );
-    let (a, ta) = run_tok(b"AAAA", b"BBBB", 0..4, &[cx], Some(1));
-    let (b, tb) = run_tok(
-        b"AAAA",
-        b"BBBB",
-        0..4,
-        &[c32(
+    assert!(!o1.is_empty() && t1.contains(&b"\x81".to_vec()));
+    let (pal, ne) = (0x0101_0101u32, |b: &[u8; 4]| u32::from_ne_bytes(*b));
+    let tr = |o: &str, n: &str, tok: &[u8], cmp: Cmp| {
+        let (ob, nb, cs) = (o.as_bytes(), n.as_bytes(), core::slice::from_ref(&cmp));
+        let (a, ta) = run_tok(ob, nb, 0..ob.len(), cs, Some(1));
+        let (b, tb) = run_tok(ob, nb, 0..ob.len(), cs, Some(2));
+        assert!(a.len() == 1 && ta.contains(&tok.to_vec()));
+        assert!(b.len() == 2 && !tb.contains(&tok.to_vec()));
+    };
+    tr(
+        "AAAA",
+        "BBBB",
+        b"KEEP",
+        c32(
             CmpAttr::EQ,
             4,
             be("AAAA") ^ pal,
             be("BBBB") ^ pal,
             ne(b"KEEP"),
-        )],
-        Some(2),
+        ),
     );
-    assert!(a.len() == 1 && ta.contains(&b"KEEP".to_vec()));
-    assert!(b.len() == 2 && !tb.contains(&b"KEEP".to_vec()));
+    tr(
+        "n=12;",
+        "n=56;",
+        b"TOKN",
+        c32(CmpAttr::GT, 4, 12, 56, ne(b"TOKN")),
+    );
+    tr(
+        "MaGiC",
+        "ZyXwV",
+        b"tok\x81\x82",
+        crtn(b"magic", b"zyxwv", b"tok\x81\x82"),
+    );
+    tr(
+        "4142",
+        "6162",
+        b"\x81\x82\x83",
+        crtn(b"AB", b"ab", b"\x81\x82\x83"),
+    );
     let empty_cmps = [
         c32(CmpAttr::EQ, 4, 1, 2, ne(b"NOPE")),
         crtn(b"a", b"b", b"RTNK"),
