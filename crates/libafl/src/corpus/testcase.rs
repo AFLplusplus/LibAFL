@@ -5,7 +5,7 @@
 use alloc::{borrow::Cow, vec::Vec};
 use alloc::{boxed::Box, string::String};
 #[cfg(feature = "std")]
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::{
     any::type_name,
     cell::{Ref, RefMut},
@@ -19,6 +19,8 @@ use libafl_bolts::{
     serdeany::{SerdeAny, SerdeAnyMap},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
+use serde::{Serializer, ser::Error as _};
 
 use super::Corpus;
 use crate::{Error, HasMetadata, corpus::CorpusId};
@@ -69,6 +71,10 @@ pub struct Testcase<I> {
     /// Complete path to the input on disk, if this [`Testcase`] is backed by a file in the filesystem
     #[cfg(feature = "std")]
     file_path: Option<PathBuf>,
+    /// If `file_path` holds exactly the current `input`
+    #[cfg(feature = "std")]
+    #[serde(skip)]
+    input_on_disk: Cell<bool>,
     /// Map of metadata associated with this [`Testcase`]
     metadata: SerdeAnyMap,
     /// Complete path to the metadata [`SerdeAnyMap`] on disk, if this [`Testcase`] is backed by a file in the filesystem
@@ -104,6 +110,97 @@ pub struct Testcase<I> {
     hit_objectives: Vec<Cow<'static, str>>,
 }
 
+/// The fields of a [`Testcase`] in a snapshot, in the same order, so that it can be deserialized.
+#[cfg(feature = "std")]
+#[derive(Serialize)]
+#[serde(rename = "Testcase")]
+struct TestcaseSnapshot<'a, I> {
+    input: Option<&'a I>,
+    filename: &'a Option<String>,
+    file_path: &'a Option<PathBuf>,
+    metadata: &'a SerdeAnyMap,
+    metadata_path: &'a Option<PathBuf>,
+    metadata_state: MetadataState,
+    metadata_cache_flag: MetadataCacheFlag,
+    exec_time: &'a Option<Duration>,
+    cached_len: &'a Option<usize>,
+    scheduled_count: &'a usize,
+    executions: &'a u64,
+    corpus_id: &'a Option<CorpusId>,
+    parent_id: &'a Option<CorpusId>,
+    disabled: &'a bool,
+    objectives_found: &'a usize,
+    #[cfg(feature = "track_hit_feedbacks")]
+    hit_feedbacks: &'a Vec<Cow<'static, str>>,
+    #[cfg(feature = "track_hit_feedbacks")]
+    hit_objectives: &'a Vec<Cow<'static, str>>,
+}
+
+#[cfg(feature = "std")]
+impl<I: Serialize> Testcase<I> {
+    /// Serializes a testcase in a corpus, without what the corpus can load from disk again: an
+    /// input that is unchanged on disk, and clean metadata that is tracked by a metadata cache.
+    pub(crate) fn serialize_snapshot<S: Serializer>(
+        cell: &RefCell<Self>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let testcase = cell.try_borrow().map_err(S::Error::custom)?;
+        // Names every field, so that adding one to `Testcase` does not compile until it is here.
+        let Self {
+            input,
+            input_on_disk,
+            filename,
+            file_path,
+            metadata,
+            metadata_path,
+            metadata_state,
+            metadata_cache_flag,
+            exec_time,
+            cached_len,
+            scheduled_count,
+            executions,
+            corpus_id,
+            parent_id,
+            disabled,
+            objectives_found,
+            #[cfg(feature = "track_hit_feedbacks")]
+            hit_feedbacks,
+            #[cfg(feature = "track_hit_feedbacks")]
+            hit_objectives,
+        } = &*testcase;
+        let mut snapshot = TestcaseSnapshot {
+            input: input.as_ref().filter(|_| !input_on_disk.get()),
+            filename,
+            file_path,
+            metadata,
+            metadata_path,
+            metadata_state: *metadata_state,
+            metadata_cache_flag: metadata_cache_flag.get(),
+            exec_time,
+            cached_len,
+            scheduled_count,
+            executions,
+            corpus_id,
+            parent_id,
+            disabled,
+            objectives_found,
+            #[cfg(feature = "track_hit_feedbacks")]
+            hit_feedbacks,
+            #[cfg(feature = "track_hit_feedbacks")]
+            hit_objectives,
+        };
+        let no_metadata = SerdeAnyMap::new();
+        if testcase.is_metadata_reloadable() {
+            if !metadata.is_empty() {
+                snapshot.metadata_state = MetadataState::Offloaded;
+            }
+            snapshot.metadata = &no_metadata;
+            snapshot.metadata_cache_flag = MetadataCacheFlag::Untracked;
+        }
+        snapshot.serialize(serializer)
+    }
+}
+
 impl<I> Testcase<I> {
     #[inline]
     #[cfg_attr(not(feature = "std"), expect(clippy::unused_self))]
@@ -116,6 +213,22 @@ impl<I> Testcase<I> {
         );
         #[cfg(not(feature = "std"))]
         let _ = action;
+    }
+
+    /// Like [`Self::assert_metadata_resident`], for accessors that can return an error.
+    #[inline]
+    #[cfg_attr(
+        not(feature = "std"),
+        expect(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn check_metadata_resident(&self) -> Result<(), Error> {
+        #[cfg(feature = "std")]
+        if self.metadata_state == MetadataState::Offloaded {
+            return Err(Error::illegal_state(
+                "Testcase metadata is offloaded; load it through the owning Corpus first",
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -150,7 +263,7 @@ impl<I> HasMetadata for Testcase<I> {
     where
         M: SerdeAny,
     {
-        self.assert_metadata_resident("mutated");
+        self.check_metadata_resident()?;
         self.metadata.try_insert(meta)?;
         self.mark_metadata_dirty();
         Ok(())
@@ -170,13 +283,25 @@ impl<I> HasMetadata for Testcase<I> {
         removed
     }
 
+    /// Get metadata, or an error if it is not found or offloaded.
+    #[inline]
+    fn metadata<M>(&self) -> Result<&M, Error>
+    where
+        M: SerdeAny,
+    {
+        self.check_metadata_resident()?;
+        self.metadata
+            .get::<M>()
+            .ok_or_else(|| Error::key_not_found(format!("{} not found", type_name::<M>())))
+    }
+
     /// Get mutable metadata without marking clean metadata dirty when the key is not found.
     #[inline]
     fn metadata_mut<M>(&mut self) -> Result<&mut M, Error>
     where
         M: SerdeAny,
     {
-        self.assert_metadata_resident("mutated");
+        self.check_metadata_resident()?;
         let meta = self
             .metadata
             .get_mut::<M>()
@@ -207,13 +332,51 @@ impl<I> Testcase<I> {
     #[inline]
     pub fn input_mut(&mut self) -> &mut Option<I> {
         // self.cached_len = None;
+        #[cfg(feature = "std")]
+        self.set_input_on_disk(false);
         &mut self.input
     }
 
     /// Set the input
     #[inline]
     pub fn set_input(&mut self, input: I) {
+        #[cfg(feature = "std")]
+        self.set_input_on_disk(false);
         self.input = Some(input);
+    }
+
+    /// Forgets what an on-disk corpus knows about this testcase, so serializing it is complete.
+    #[inline]
+    #[cfg_attr(not(feature = "std"), expect(clippy::unused_self))]
+    pub(crate) fn detach_from_disk(&self) {
+        #[cfg(feature = "std")]
+        {
+            self.set_input_on_disk(false);
+            self.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
+        }
+    }
+
+    /// Sets if `file_path` holds exactly the current input. Every mutable access resets this.
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn set_input_on_disk(&self, on_disk: bool) {
+        self.input_on_disk.set(on_disk);
+    }
+
+    /// If `file_path` holds exactly the current input.
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn is_input_on_disk(&self) -> bool {
+        self.input_on_disk.get()
+    }
+
+    /// If a metadata cache tracks this testcase, and can load the current metadata from disk.
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn is_metadata_reloadable(&self) -> bool {
+        self.metadata_cache_flag.get() != MetadataCacheFlag::Untracked
+            && self.metadata_state != MetadataState::Dirty
+            && self.metadata_path.is_some()
     }
 
     /// Get the filename, if any
@@ -239,6 +402,7 @@ impl<I> Testcase<I> {
     #[inline]
     #[cfg(feature = "std")]
     pub fn file_path_mut(&mut self) -> &mut Option<PathBuf> {
+        self.set_input_on_disk(false);
         &mut self.file_path
     }
 
@@ -421,6 +585,8 @@ impl<I> Testcase<I> {
             filename: None,
             #[cfg(feature = "std")]
             file_path: None,
+            #[cfg(feature = "std")]
+            input_on_disk: Cell::new(false),
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
@@ -451,6 +617,8 @@ impl<I> Testcase<I> {
             filename: None,
             #[cfg(feature = "std")]
             file_path: None,
+            #[cfg(feature = "std")]
+            input_on_disk: Cell::new(false),
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
@@ -483,6 +651,8 @@ impl<I> Testcase<I> {
             filename: Some(filename),
             #[cfg(feature = "std")]
             file_path: None,
+            #[cfg(feature = "std")]
+            input_on_disk: Cell::new(false),
             metadata: SerdeAnyMap::default(),
             #[cfg(feature = "std")]
             metadata_path: None,
@@ -547,6 +717,8 @@ impl<I> Default for Testcase<I> {
             parent_id: None,
             #[cfg(feature = "std")]
             file_path: None,
+            #[cfg(feature = "std")]
+            input_on_disk: Cell::new(false),
             #[cfg(feature = "std")]
             metadata_path: None,
             #[cfg(feature = "std")]
@@ -732,5 +904,22 @@ impl<I> Drop for Testcase<I> {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use core::cell::RefCell;
+
+    use super::Testcase;
+    use crate::inputs::BytesInput;
+
+    #[test]
+    fn snapshot_has_the_fields_of_the_testcase_in_order() {
+        let testcase = RefCell::new(Testcase::new(BytesInput::new(vec![1, 2, 3])));
+        let mut snapshot = vec![];
+        Testcase::serialize_snapshot(&testcase, &mut serde_json::Serializer::new(&mut snapshot))
+            .unwrap();
+        assert_eq!(snapshot, serde_json::to_vec(&testcase).unwrap());
     }
 }

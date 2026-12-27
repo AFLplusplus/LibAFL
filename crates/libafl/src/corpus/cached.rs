@@ -7,7 +7,10 @@ use core::{
 };
 use std::path::Path;
 
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    ser::{Error as _, SerializeSeq},
+};
 
 use crate::{
     Error,
@@ -19,18 +22,14 @@ use crate::{
     inputs::Input,
 };
 
-/// Number of serialized fields in [`CachedOnDiskCorpus`], matching its derived `Deserialize`.
-const CACHED_ON_DISK_CORPUS_FIELDS: usize = 5;
-
 /// A corpus that keeps a maximum number of [`Testcase`] inputs (and optionally metadata maps) in
 /// memory and loads them from disk when used.
 ///
 /// Inputs are evicted in FIFO order. When metadata caching is enabled via
 /// [`Self::with_metadata_cache_max_len`], metadata maps are evicted with a second-chance (CLOCK)
 /// policy and dirty maps are flushed atomically before eviction. Serializing the corpus (for
-/// example during state snapshotting or restarts) drops unborrowed cached inputs and clean,
-/// unborrowed resident metadata maps without disk I/O so snapshots stay small while dirty maps
-/// remain preserved in the snapshot.
+/// example during state snapshotting or restarts) leaves out inputs and metadata maps that can be
+/// loaded from disk again, but includes edited ones. The corpus itself does not change.
 #[derive(Default, Deserialize, Clone, Debug)]
 pub struct CachedOnDiskCorpus<I> {
     inner: InMemoryOnDiskCorpus<I>,
@@ -40,10 +39,45 @@ pub struct CachedOnDiskCorpus<I> {
     metadata_cache_max_len: Option<NonZeroUsize>,
 }
 
+/// Serializes the `ids` whose cached data stays in memory in a snapshot, without allocating.
+struct SnapshotIds<'a, I> {
+    corpus: &'a InMemoryOnDiskCorpus<I>,
+    ids: &'a RefCell<VecDeque<CorpusId>>,
+    is_reloadable: fn(&Testcase<I>) -> bool,
+}
+
+impl<I> Serialize for SnapshotIds<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ids = self.ids.try_borrow().map_err(S::Error::custom)?;
+        let resident = || {
+            ids.iter().filter(|id| {
+                self.corpus.get_from_all_raw(**id).is_ok_and(|cell| {
+                    cell.try_borrow()
+                        .is_ok_and(|testcase| !(self.is_reloadable)(&testcase))
+                })
+            })
+        };
+        let mut seq = serializer.serialize_seq(Some(resident().count()))?;
+        for id in resident() {
+            seq.serialize_element(id)?;
+        }
+        seq.end()
+    }
+}
+
+/// The fields of a [`CachedOnDiskCorpus`] in a snapshot, in the same order.
+#[derive(Serialize)]
+#[serde(rename = "CachedOnDiskCorpus", bound = "I: Serialize")]
+struct CachedOnDiskCorpusSnapshot<'a, I> {
+    inner: &'a InMemoryOnDiskCorpus<I>,
+    cached_indexes: SnapshotIds<'a, I>,
+    cache_max_len: &'a usize,
+    cached_metadata: SnapshotIds<'a, I>,
+    metadata_cache_max_len: &'a Option<NonZeroUsize>,
+}
+
 impl<I: Serialize> Serialize for CachedOnDiskCorpus<I> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.evict_cached_inputs();
-        self.evict_clean_metadata();
         let Self {
             inner,
             cached_indexes,
@@ -51,14 +85,22 @@ impl<I: Serialize> Serialize for CachedOnDiskCorpus<I> {
             cached_metadata,
             metadata_cache_max_len,
         } = self;
-        let mut state =
-            serializer.serialize_struct("CachedOnDiskCorpus", CACHED_ON_DISK_CORPUS_FIELDS)?;
-        state.serialize_field("inner", inner)?;
-        state.serialize_field("cached_indexes", cached_indexes)?;
-        state.serialize_field("cache_max_len", cache_max_len)?;
-        state.serialize_field("cached_metadata", cached_metadata)?;
-        state.serialize_field("metadata_cache_max_len", metadata_cache_max_len)?;
-        state.end()
+        CachedOnDiskCorpusSnapshot {
+            inner,
+            cached_indexes: SnapshotIds {
+                corpus: inner,
+                ids: cached_indexes,
+                is_reloadable: Testcase::is_input_on_disk,
+            },
+            cache_max_len,
+            cached_metadata: SnapshotIds {
+                corpus: inner,
+                ids: cached_metadata,
+                is_reloadable: Testcase::is_metadata_reloadable,
+            },
+            metadata_cache_max_len,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -143,6 +185,16 @@ where
         cell.borrow()
             .set_metadata_cache_flag(MetadataCacheFlag::Resident);
         self.cached_metadata.borrow_mut().push_back(id);
+        Ok(())
+    }
+
+    /// Stops tracking the input of `id`, and drops it from memory unless it was edited.
+    fn evict_input(&self, id: CorpusId) -> Result<(), Error> {
+        self.cached_indexes.borrow_mut().retain(|e| *e != id);
+        let mut testcase = self.inner.get_from_all_raw(id)?.borrow_mut();
+        if testcase.is_input_on_disk() {
+            *testcase.input_mut() = None;
+        }
         Ok(())
     }
 
@@ -350,7 +402,7 @@ where
     #[inline]
     fn disable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.disable(id)?;
-        self.cached_indexes.borrow_mut().retain(|e| *e != id);
+        self.evict_input(id)?;
         if self.metadata_cache_max_len.is_some() {
             let was_tracked = {
                 let mut tc = self.inner.get_from_all(id)?.borrow_mut();
@@ -369,8 +421,7 @@ where
     #[inline]
     fn enable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.enable(id)?;
-        self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        Ok(())
+        self.evict_input(id)
     }
 }
 
@@ -473,7 +524,7 @@ impl<I> CachedOnDiskCorpus<I> {
     /// metadata types must be registered for `SerdeAny` deserialization.
     ///
     /// Callers must borrow the `&RefCell<Testcase<I>>` returned by [`Corpus::get`] /
-    /// [`Corpus::get_from_all`] before issuing another `get`, `get_from_all`, or `Serialize` call;
+    /// [`Corpus::get_from_all`] before issuing another `get` or `get_from_all` call;
     /// accessing metadata on an offloaded [`Testcase`] (including via [`Self::inner`]) panics.
     ///
     /// Returns an error if `max_len` is `Some` while metadata persistence is disabled (`no_meta`),
@@ -609,63 +660,6 @@ impl<I> CachedOnDiskCorpus<I> {
             Some(err) => Err(err),
             None => Ok(()),
         }
-    }
-
-    /// Drops unborrowed cached testcase inputs backed by a file on disk without I/O so serialized
-    /// snapshots do not carry large inputs that already live on disk.
-    fn evict_cached_inputs(&self) {
-        let Ok(mut queue) = self.cached_indexes.try_borrow_mut() else {
-            return;
-        };
-        queue.retain(|&id| {
-            let cell = match self.inner.get_from_all_raw(id) {
-                Ok(cell) => cell,
-                Err(err) => {
-                    log::warn!("Dropping stale input cache entry {id:?}: {err}");
-                    return false;
-                }
-            };
-            let Ok(mut tc) = cell.try_borrow_mut() else {
-                return true;
-            };
-            if tc.file_path().is_none() {
-                return true;
-            }
-            *tc.input_mut() = None;
-            false
-        });
-    }
-
-    /// Drops clean, unborrowed resident metadata maps without performing disk I/O or allocating
-    /// (dropping the buffers still deallocates them).
-    ///
-    /// Dirty and currently borrowed entries stay resident and tracked so snapshots preserve
-    /// unflushed mutations without touching the filesystem (e.g. from a crash handler).
-    fn evict_clean_metadata(&self) {
-        if self.metadata_cache_max_len.is_none() {
-            return;
-        }
-        let Ok(mut queue) = self.cached_metadata.try_borrow_mut() else {
-            return;
-        };
-        queue.retain(|&id| {
-            let cell = match self.inner.get_from_all_raw(id) {
-                Ok(cell) => cell,
-                Err(err) => {
-                    log::warn!("Dropping stale metadata cache entry {id:?}: {err}");
-                    return false;
-                }
-            };
-            let Ok(mut tc) = cell.try_borrow_mut() else {
-                return true;
-            };
-            if tc.is_metadata_dirty() || tc.metadata_path().is_none() {
-                return true;
-            }
-            tc.offload_metadata();
-            tc.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
-            false
-        });
     }
 
     /// Fetch the inner corpus.
@@ -1080,9 +1074,12 @@ mod tests {
         let od_no_meta = OnDiskCorpus::<BytesInput>::no_meta(&no_meta_dir).unwrap();
         assert_eq!(od_no_meta.count(), 0);
 
-        // `OnDiskCorpus` offloads metadata by default (cache size 1) and allows opting out.
+        // `OnDiskCorpus` can offload metadata, too.
         let od_dir = fresh_temp_dir("meta_ondisk");
-        let mut od = OnDiskCorpus::<BytesInput>::new(&od_dir).unwrap();
+        let mut od = OnDiskCorpus::<BytesInput>::new(&od_dir)
+            .unwrap()
+            .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
+            .unwrap();
         let s1 = od.add(make_tc(1, 11, vec![100_000; 2048])).unwrap();
         let s2 = od.add(make_tc(2, 22, vec![200_000; 2048])).unwrap();
         let od_bytes = postcard::to_allocvec(&od).unwrap();

@@ -192,7 +192,7 @@ where
     }
 
     fn load_input_into(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
-        if testcase.input_mut().is_none() {
+        if testcase.input().is_none() {
             let Some(file_path) = testcase.file_path().as_ref() else {
                 return Err(Error::illegal_argument(
                     "No file path set for testcase. Could not load inputs.",
@@ -200,6 +200,7 @@ where
             };
             let input = I::from_file(file_path)?;
             testcase.set_input(input);
+            testcase.set_input_on_disk(true);
         }
         Ok(())
     }
@@ -216,7 +217,9 @@ where
                 "No input available for testcase. Could not store anything.",
             ));
         };
-        input.to_file(file_path)
+        input.to_file(file_path)?;
+        testcase.set_input_on_disk(true);
+        Ok(())
     }
 }
 
@@ -476,7 +479,6 @@ impl<I> InMemoryOnDiskCorpus<I> {
             (same, had_input, was_offloaded)
         };
 
-        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         let entry = if same_filename {
             let mut old = match self.inner.replace(id, testcase) {
                 Ok(old) => old,
@@ -514,7 +516,8 @@ impl<I> InMemoryOnDiskCorpus<I> {
                         );
                     }
                 }
-                let restored = match self.inner.replace(id, old) {
+                // Unlike `replace` on the inner corpus, this keeps `old` tracked by its caches.
+                let restored = match self.inner.get(id).map(|cell| cell.replace(old)) {
                     Ok(_) => true,
                     Err(replace_err) => {
                         log::warn!("Failed to restore testcase {id:?} in memory: {replace_err}");
@@ -568,7 +571,6 @@ impl<I> InMemoryOnDiskCorpus<I> {
         I: Input,
     {
         Self::ensure_metadata_resident(&testcase)?;
-        testcase.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         let id = if disabled {
             self.inner.add_disabled(testcase)?
         } else {
@@ -775,6 +777,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             if wrote_input && let Some(file_path) = testcase.file_path() {
                 remove_file_if_exists(file_path, "input file");
             }
+            testcase.set_input_on_disk(false);
             if !had_file_path {
                 *testcase.file_path_mut() = None;
             }
@@ -942,6 +945,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
     }
 
     fn remove_testcase(&self, testcase: &Testcase<I>) -> Result<(), Error> {
+        testcase.set_input_on_disk(false);
         if let Some(filename) = testcase.filename() {
             self.remove_testcase_files(filename, testcase.metadata_path().as_deref())?;
         }
