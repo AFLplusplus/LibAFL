@@ -17,10 +17,10 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     monitors::SimpleMonitor,
-    mutators::{havoc_mutations, token_mutations::AflppRedQueen, HavocScheduledMutator},
+    mutators::{havoc_mutations, HavocScheduledMutator},
     observers::{CanTrack, HitcountsMapObserver},
     schedulers::QueueScheduler,
-    stages::{mutational::MultiMutationalStage, ColorizationStage, IfStage, StdMutationalStage},
+    stages::{AflppRedQueenStage, ColorizationStage, IfStage, StdMutationalStage},
     state::{HasCorpus, HasCurrentTestcase, StdState},
     Error,
 };
@@ -212,9 +212,8 @@ fn run_fuzzer(
 
     let tracing = AflppCmplogTracingStage::new(cmplog_executor, cmplog_ref);
 
-    // Setup a randomic Input2State stage
-    let rq: MultiMutationalStage<_, _, BytesInput, _, _, _> =
-        MultiMutationalStage::new(AflppRedQueen::with_cmplog_options(true, true));
+    // Setup a streaming RedQueen stage
+    let rq = AflppRedQueenStage::<_, _, BytesInput, _, _>::with_cmplog_options(true, true);
 
     // We'll only run the cmplog stuff (run colorization, enable comparison tracing, then do mutations based on those) when a test case is on its second schedule
     let cb = |_fuzzer: &mut _,

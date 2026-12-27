@@ -1,33 +1,90 @@
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
-use libafl_bolts::rands::StdRand;
+use libafl_bolts::{HasLen, rands::StdRand};
 
 use super::{
-    int::{ArithDir, ArithStep, CmpAttr},
+    AflppRedQueenStage, CandidateAction, RedQueenSink,
+    int::{ArithDir, ArithStep, CmpAttr, try_add_int_autotokens},
     rtn::try_add_autotokens,
     taint_len_at,
 };
 use crate::{
-    HasMetadata,
-    corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
-    inputs::BytesInput,
+    Error, HasMetadata,
+    corpus::{Corpus, CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+    fuzzer::{Evaluator, ExecuteInputResult},
+    inputs::{BytesInput, HasMutatorBytes, Input, ResizableMutator},
     mutators::{AflppRedQueen, MultiMutator, token_mutations::Tokens},
     observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpValues, CmplogBytes},
-    stages::TaintMetadata,
-    state::StdState,
+    stages::{Restartable, Stage, TaintMetadata},
+    state::{HasCorpus, HasMaxSize, StdState},
 };
 
-type TS = StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
+type TS<I> = StdState<InMemoryCorpus<I>, I, StdRand, InMemoryCorpus<I>>;
+type BIn = BytesInput;
+type Res<T> = Result<T, Error>;
+type EvRes = Res<(ExecuteInputResult, Option<CorpusId>)>;
+
+struct Eval<F>(F);
+impl<E, EM, F: FnMut(&mut S, &I) -> Res<ExecuteInputResult>, I, S> Evaluator<E, EM, I, S>
+    for Eval<F>
+{
+    fn evaluate_filtered(&mut self, s: &mut S, _: &mut E, _: &mut EM, i: &I) -> EvRes {
+        Ok((self.0(s, i)?, None))
+    }
+    fn evaluate_input(&mut self, _: &mut S, _: &mut E, _: &mut EM, _: &I) -> EvRes {
+        unreachable!()
+    }
+    fn add_input(&mut self, _: &mut S, _: &mut E, _: &mut EM, _: I) -> Res<CorpusId> {
+        unreachable!()
+    }
+    fn add_disabled_input(&mut self, _: &mut S, _: I) -> Res<CorpusId> {
+        unreachable!()
+    }
+}
+
+#[derive(Clone, Debug, Hash, serde::Serialize, serde::Deserialize)]
+struct Tagged(u8, Vec<u8>);
+impl Input for Tagged {}
+impl HasLen for Tagged {
+    fn len(&self) -> usize {
+        self.1.len()
+    }
+}
+impl HasMutatorBytes for Tagged {
+    fn mutator_bytes(&self) -> &[u8] {
+        &self.1
+    }
+    fn mutator_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.1
+    }
+}
+impl ResizableMutator<u8> for Tagged {
+    fn resize(&mut self, n: usize, v: u8) {
+        self.1.resize(n, v);
+    }
+    fn extend<'a, I: IntoIterator<Item = &'a u8>>(&mut self, it: I) {
+        ResizableMutator::extend(&mut self.1, it);
+    }
+    fn splice<R: core::ops::RangeBounds<usize>, I: IntoIterator<Item = u8>>(
+        &mut self,
+        r: R,
+        w: I,
+    ) -> vec::Splice<'_, I::IntoIter> {
+        self.1.splice(r, w)
+    }
+    fn drain<R: core::ops::RangeBounds<usize>>(&mut self, r: R) -> vec::Drain<'_, u8> {
+        self.1.drain(r)
+    }
+}
 
 struct Cmp(CmpAttr, u16, CmpValues, CmpValues);
-fn c32(a: CmpAttr, w: u16, orig: u32, nv: u32, t: u32) -> Cmp {
-    Cmp(
-        a,
-        w,
-        CmpValues::U32((orig, t, false)),
-        CmpValues::U32((nv, t, false)),
-    )
+fn c32(attr: CmpAttr, width: u16, orig: u32, new_v: u32, target: u32) -> Cmp {
+    let (ov, nv) = (
+        CmpValues::U32((orig, target, false)),
+        CmpValues::U32((new_v, target, false)),
+    );
+    Cmp(attr, width, ov, nv)
 }
 fn crhs(a: CmpAttr, t: u32, o: u32, n: u32) -> Cmp {
     let (ov, nv) = (CmpValues::U32((t, o, false)), CmpValues::U32((t, n, false)));
@@ -41,6 +98,38 @@ fn be(s: &str) -> u32 {
     u32::from_be_bytes(s.as_bytes().try_into().unwrap())
 }
 
+fn mk_state<I: Input>(inps: Vec<I>, new: &[u8], taint: Range<usize>, cmps: &[Cmp]) -> TS<I> {
+    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+    unsafe {
+        crate::stages::RetryCountRestartHelper::register();
+        AflppCmpValuesMetadata::register();
+        TaintMetadata::register();
+        Tokens::register();
+    }
+    let mut corpus = InMemoryCorpus::new();
+    for inp in inps {
+        corpus.add(Testcase::new(inp)).unwrap();
+    }
+    let first = corpus.first().unwrap();
+    let (rng, sol) = (StdRand::with_seed(0), InMemoryCorpus::new());
+    let mut st = StdState::new(rng, corpus, sol, &mut (), &mut ()).unwrap();
+    st.set_corpus_id(first).unwrap();
+    let mut meta = AflppCmpValuesMetadata::new();
+    for (idx, Cmp(attr, len, orig, nv)) in cmps.iter().enumerate() {
+        let kind = u16::from(matches!(orig, CmpValues::Bytes(_)));
+        let raw = 1 | ((*len - 1) << 6) | (kind << 11) | (u16::from(attr.raw()) << 12);
+        meta.push_pair(idx, AflppCmpLogHeader::new_with_raw_value(raw), orig, nv);
+    }
+    st.add_metadata(meta);
+    let tm = if new.is_empty() && taint.is_empty() {
+        TaintMetadata::default()
+    } else {
+        TaintMetadata::new(new.to_vec(), core::iter::once(taint).collect())
+    };
+    st.add_metadata(tm);
+    st
+}
+
 fn run_tok(
     o: &[u8],
     n: &[u8],
@@ -48,37 +137,28 @@ fn run_tok(
     cs: &[Cmp],
     cap: Option<usize>,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
-    unsafe {
-        AflppCmpValuesMetadata::register();
-        TaintMetadata::register();
-        Tokens::register();
-    }
-    let inp = BytesInput::new(o.to_vec());
-    let mut corpus = InMemoryCorpus::new();
-    corpus.add(Testcase::new(inp.clone())).unwrap();
-    let first = corpus.first().unwrap();
-    let (rng, sol) = (StdRand::with_seed(0), InMemoryCorpus::new());
-    let mut st: TS = StdState::new(rng, corpus, sol, &mut (), &mut ()).unwrap();
-    st.set_corpus_id(first).unwrap();
-    let mut meta = AflppCmpValuesMetadata::new();
-    for (idx, Cmp(attr, len, orig, nv)) in cs.iter().enumerate() {
-        let kind = u16::from(matches!(orig, CmpValues::Bytes(_)));
-        let raw = 1 | ((*len - 1) << 6) | (kind << 11) | (u16::from(attr.raw()) << 12);
-        meta.push_pair(idx, AflppCmpLogHeader::new_with_raw_value(raw), orig, nv);
-    }
-    st.add_metadata(meta);
-    st.add_metadata(TaintMetadata::new(
-        n.to_vec(),
-        (!t.is_empty()).then_some(t).into_iter().collect(),
-    ));
-    let mut rq = AflppRedQueen::with_cmplog_options(true, true);
-    let out = rq.multi_mutate(&mut st, &inp, cap).unwrap();
-    let seen = out.into_iter().map(Vec::from).collect();
+    let inp = BIn::new(o.to_vec());
+    let mut st = mk_state(vec![inp.clone()], n, t, cs);
+    let mut seen = vec![];
+    let mut ev = Eval(|_: &mut TS<BIn>, i: &BIn| {
+        // Spare capacity behind the input would hide target over-reads from `ASan`.
+        assert_eq!(i.as_ref().capacity(), i.as_ref().len());
+        seen.push(i.as_ref().clone());
+        Ok(ExecuteInputResult::None)
+    });
+    let mut stg = AflppRedQueenStage::with_cmplog_options(true, true)
+        .with_early_exit_on_find(false)
+        .with_max_count(cap);
+    stg.perform(&mut ev, &mut (), &mut st, &mut ()).unwrap();
     let toks = st
         .metadata_map()
         .get::<Tokens>()
         .map_or_else(Vec::new, |t| t.tokens().to_vec());
+    if cap.is_none() {
+        let mut rq = AflppRedQueen::with_cmplog_options(true, true);
+        let m: Vec<BIn> = rq.multi_mutate(&mut st, &inp, None).unwrap();
+        assert!(m.iter().map(AsRef::as_ref).eq(&seen));
+    }
     (seen, toks)
 }
 
@@ -92,38 +172,70 @@ fn chk_s(o: &str, n: &str, c: Cmp, exp: &[&str]) {
     chk(o.as_bytes(), n.as_bytes(), c, &e);
 }
 
+#[derive(Default)]
+struct MockSink {
+    tokens: Tokens,
+}
+impl RedQueenSink for MockSink {
+    fn emit_overwrite(&mut self, _: usize, _: &[u8]) -> Res<CandidateAction> {
+        unreachable!()
+    }
+    fn emit_splice(&mut self, _: Range<usize>, _: &[u8]) -> Res<CandidateAction> {
+        unreachable!()
+    }
+    fn is_stopped(&self) -> bool {
+        false
+    }
+    fn add_autotoken(&mut self, t: &[u8]) {
+        self.tokens.add_token(t);
+    }
+}
+
 #[test]
-fn test_indexed_solver_core() {
+fn test_cmp_attr_and_int_passes() {
     use ArithDir::{Greater as G, Lesser as L};
     use ArithStep::{Float, Int};
     let sw_lo = [0, 1, 4, 5, 2, 3, 6, 7];
     for raw in 0..=u8::MAX {
         let (a, lo, fp) = (CmpAttr::from_raw(raw), (raw & 7) as usize, (raw & 8) != 0);
+        let sw = a.swapped();
         let dir = match lo {
             0 | 1 => None,
             2 | 5 | 6 => Some(G),
             _ => Some(L),
         };
-        let sw = a.swapped();
         assert_eq!(sw.raw(), (raw & 0xf8) | sw_lo[lo]);
         assert_eq!((sw.swapped(), sw.is_fp()), (a, fp));
         assert_eq!(a.allows_transforms(), raw <= 1);
         assert_eq!(a.arith_step(), dir.map(if fp { Float } else { Int }));
     }
 
-    // Direct BE/LE, palindrome dedup, XOR, ASCII case, u16, RHS, 24-bit, float/u128 arith.
+    // Direct BE/LE, mismatch, palindrome dedup (including with arith), XOR, ASCII case, u16 & RHS.
     let (key, eq, gt) = (0x5a5a_a5a5u32, CmpAttr::EQ, CmpAttr::GT);
-    let b4 = |ov, nv, pv, qv, rv, kv, exp: &[&str]| {
-        let c = c32(eq, 4, be(pv) ^ kv, be(qv) ^ kv, be(rv) ^ kv);
-        chk_s(ov, nv, c, exp);
-    };
+    let b4 =
+        |o, n, p, q, r, k, e: &[&str]| chk_s(o, n, c32(eq, 4, be(p) ^ k, be(q) ^ k, be(r) ^ k), e);
     b4("ABCD", "WXYZ", "ABCD", "WXYZ", "MAGC", 0, &["MAGC"]);
     b4("DCBA", "ZYXW", "ABCD", "WXYZ", "MAGC", 0, &["CGAM"]);
     b4("ABCD", "WXYZ", "ABCD", "QQQQ", "MAGC", 0, &[]);
     b4("AAAA", "ZZZZ", "AAAA", "ZZZZ", "BBBB", 0, &["BBBB"]);
     b4("AAAA", "ZZZZ", "AAAA", "ZZZZ", "MAGC", 0, &["MAGC", "CGAM"]);
+    // Palindromic pattern + palindromic rep or arith must not emit duplicates on the LE pass.
+    chk_s(
+        "AAAA",
+        "ZZZZ",
+        c32(gt, 4, be("AAAA"), be("ZZZZ"), be("BBBB")),
+        &["BBBB", "BBBC", "CBBB"],
+    );
+    chk_s(
+        "AAAA",
+        "ZZZZ",
+        c32(CmpAttr::LT, 4, be("AAAA"), be("ZZZZ"), be("BBBC")),
+        &["BBBC", "BBBB", "CBBB"],
+    );
     b4("ABCD", "WXYZ", "ABCD", "WXYZ", "MAGC", key, &["MAGC"]);
     b4("AbCd", "wXYz", "abcd", "wxyz", "foo1", 0, &["FOO1"]);
+    b4("AbCd", "wXYz", "ABCD", "WXYZ", "FOO_", 0, &["foo_"]);
+    // All-uppercase input explains `tolower` as add too; `x ^ 1` also explains `x + 1`.
     b4(
         "ABCD",
         "WXYZ",
@@ -134,74 +246,292 @@ fn test_indexed_solver_core() {
         &["FOO1", "FOO\x11", "\x0eNPI"],
     );
     b4("1110", "5552", "1111", "5553", "ABCD", 0, &["ABCC", "ABCE"]);
-    let pal_gt = c32(gt, 4, be("AAAA"), be("ZZZZ"), be("BBBB"));
-    chk_s("AAAA", "ZZZZ", pal_gt, &["BBBB", "BBBC", "CBBB"]);
+    // A direct match at one offset must not hide a case-transformed match at another.
+    b4(
+        "ABCD-AbCd",
+        "WXZK-wXzK",
+        "ABCD",
+        "WXZK",
+        "FOO1",
+        0,
+        &["FOO1-AbCd", "ABCD-foo1"],
+    );
+
     let w16 = |b: [u8; 2]| u16::from_be_bytes(b).wrapping_add(0x1337);
     let u16v = |a, b| CmpValues::U16((w16(a), w16(b), false));
-    let c16 = Cmp(eq, 2, u16v(*b"AB", *b"OK"), u16v(*b"YQ", *b"OK"));
-    chk(b"AB", b"YQ", c16, &[b"OK"]);
-    let add = |s| be(s).wrapping_add(0x1337);
-    let cr = crhs(eq, add("MAGC"), add("ABCD"), add("W9Y!"));
-    chk_s("ABCD", "W9Y!", cr, &["MAGC"]);
+    chk(
+        b"AB",
+        b"YQ",
+        Cmp(eq, 2, u16v(*b"AB", *b"OK"), u16v(*b"YQ", *b"OK")),
+        &[b"OK"],
+    );
+    let (add, xor) = (|s| be(s).wrapping_add(0x1337), |s| be(s) ^ key);
+    chk_s(
+        "ABCD",
+        "W9Y!",
+        crhs(eq, add("MAGC"), add("ABCD"), add("W9Y!")),
+        &["MAGC"],
+    );
+    chk_s(
+        "ABCD",
+        "WXYZ",
+        crhs(eq, xor("MAGC"), xor("ABCD"), xor("WXYZ")),
+        &["MAGC"],
+    );
+    chk_s(
+        "AbCd",
+        "wXYz",
+        crhs(eq, be("test"), be("abcd"), be("wxyz")),
+        &["TEST"],
+    );
 
-    let w24 = |v: u32| {
-        let b = v.to_be_bytes();
-        [0xff, b[1], b[2], b[3], 0xff]
+    // 24-bit (`shape = 2`) LE/BE with 0xFF neighbors: direct, wrap arith, wrap add, 3-byte case.
+    let u24 = |a, (o, n): (u32, u32), (p, q, r), exp: &[u32]| {
+        let w = |v: u32| {
+            let b = v.to_be_bytes();
+            [0xff, b[1], b[2], b[3], 0xff]
+        };
+        let e: Vec<_> = exp.iter().map(|&v| w(v).to_vec()).collect();
+        assert_eq!(
+            run_tok(&w(o), &w(n), 0..5, &[c32(a, 3, p, q, r)], None).0,
+            e
+        );
     };
-    let (p24, q24, r24) = (0x12_3456u32, 0x78_9abc, 0xab_cdef);
-    let c24 = c32(eq, 3, p24, q24, r24);
-    chk(&w24(p24), &w24(q24), c24, &[&w24(r24)]);
+    let (p24, q24, r24) = (0x12_3456, 0x78_9abc, 0xab_cdef);
+    u24(eq, (p24, q24), (p24, q24, r24), &[r24]);
+    u24(eq, (0x56_3412, 0xbc_9a78), (p24, q24, r24), &[0xef_cdab]);
+    u24(gt, (p24, q24), (p24, q24, 0xff_ffff), &[0xff_ffff, 0]);
+    u24(eq, (0xff_fffe, 0x10), (3, 0x15, 0x25), &[0x20]);
+    u24(
+        eq,
+        (0x41_6243, 0x78_597a),
+        (0x61_6263, 0x78_797a, 0x66_6f6f),
+        &[0x46_4f4f],
+    );
+
+    // Integer & IEEE-754 arithmetic (u32 LHS/RHS, f32, f64, u128 + FP skip on u128).
     let (o32, n32, b32) = (100u32.to_be_bytes(), 200u32.to_be_bytes(), u32::to_be_bytes);
-    let (e_gt, e_lt): (&[&[u8]], &[&[u8]]) = (&[&b32(500), &b32(501)], &[&b32(500), &b32(499)]);
-    chk(&o32, &n32, c32(gt, 4, 100, 200, 500), e_gt);
-    chk(&o32, &n32, c32(CmpAttr::GE, 4, 100, 200, 500), e_lt);
-    chk(&o32, &n32, c32(CmpAttr::LT, 4, 100, 200, 500), e_lt);
-    chk(&o32, &n32, crhs(CmpAttr::LE, 500, 100, 200), e_lt);
+    let (e500, e501, e499) = (b32(500), b32(501), b32(499));
+    chk(&o32, &n32, c32(gt, 4, 100, 200, 500), &[&e500, &e501]);
+    chk(
+        &o32,
+        &n32,
+        crhs(CmpAttr::LE, 500, 100, 200),
+        &[&e500, &e499],
+    );
+    chk(
+        &o32,
+        &n32,
+        c32(CmpAttr::GE, 4, 100, 200, 500),
+        &[&e500, &e499],
+    );
     let (b1, b2, bt) = (1.5f32.to_bits(), 2.5f32.to_bits(), 10.25f32.to_bits());
-    let ef: &[&[u8]] = &[&b32(bt), &11.25f32.to_be_bytes()];
-    chk(&b32(b1), &b32(b2), c32(gt.with_fp(), 4, b1, b2, bt), ef);
+    let (f1, f2, ft) = (b32(b1), b32(b2), b32(bt));
+    let (fp, fm) = (11.25f32.to_be_bytes(), 9.25f32.to_be_bytes());
+    chk(&f1, &f2, c32(gt.with_fp(), 4, b1, b2, bt), &[&ft, &fp]);
+    chk(&f1, &f2, crhs(gt.with_fp(), bt, b1, b2), &[&ft, &fm]);
+    let (d1, d2, dt) = (1.5f64.to_bits(), 2.5f64.to_bits(), 10.25f64.to_bits());
+    let u64v = |x| CmpValues::U64((x, dt, false));
+    chk(
+        &d1.to_be_bytes(),
+        &d2.to_be_bytes(),
+        Cmp(gt.with_fp(), 8, u64v(d1), u64v(d2)),
+        &[&dt.to_be_bytes(), &11.25f64.to_be_bytes()],
+    );
     let (o128, n128, t128) = ((1u128 << 120) | 7, (2u128 << 120) | 9, (3u128 << 120) | 0xb);
-    let u128v = |x| CmpValues::U128((x, t128, false));
     let (ob, nb, tb, tp) = (
         o128.to_be_bytes(),
         n128.to_be_bytes(),
         t128.to_be_bytes(),
         (t128 + 1).to_be_bytes(),
     );
+    let u128v = |x| CmpValues::U128((x, t128, false));
     chk(&ob, &nb, Cmp(gt, 16, u128v(o128), u128v(n128)), &[&tb, &tp]);
+    chk(
+        &ob,
+        &nb,
+        Cmp(gt.with_fp(), 16, u128v(o128), u128v(n128)),
+        &[&tb],
+    );
+}
 
-    // Routines, taint, budget truncation autotokens, empty taint, and >32B tokens.
-    let rtn = |ov, nv, pv: &str, qv: &str, rv: &str, exp: &[&str]| {
-        let c = crtn(pv.as_bytes(), qv.as_bytes(), rv.as_bytes());
-        chk_s(ov, nv, c, exp);
+#[test]
+fn test_routine_stage_lifecycle_tokens_and_custom_input() {
+    let rtn = |o, n, p: &str, op: &str, r: &str, e: &[&str]| {
+        chk_s(o, n, crtn(p.as_bytes(), op.as_bytes(), r.as_bytes()), e);
     };
-    let e_rtn: &[&str] = &["-KLM-", "-KLc-", "-Kbc-"];
-    rtn("-abc-", "-xyz-", "abc", "xyz", "KLM", e_rtn);
+    rtn(
+        "-abc-",
+        "-xyz-",
+        "abc",
+        "xyz",
+        "KLM",
+        &["-KLM-", "-KLc-", "-Kbc-"],
+    );
+    rtn("H/1.0", "Q/9.9", "H/1.0", "Q/9.9", "H/1.1", &["H/1.1"]);
+    rtn("abc", "xyz", "abc", "qqq", "KLM", &[]);
     rtn("G foo", "G xyz", "foo\0", "xyz\0", "foob\0", &["G foob"]);
-    rtn("\0\0A", "\0\0Z", "\0\0A", "\0\0Z", "\0\0B", &["\0\0B"]);
+    // Shared-prefix forward match (anchored on rarest byte) + unequal-length resize.
+    rtn(
+        "\0\0\0A",
+        "\0\0\0Z",
+        "\0\0\0A",
+        "\0\0\0Z",
+        "\0\0\0B",
+        &["\0\0\0B"],
+    );
     let rsz = crtn(b"foo", b"BAR9tail", b"/admin");
     assert_eq!(
         run_tok(b"p=foo;tail", b"p=BAR9tail", 0..10, &[rsz], None).0[0],
         b"p=/admin;tail"
     );
+
+    // Bounds, taint clipping, `early_exit_on_find` (full `KLM` first), budget, error, max_size.
+    let c_ab = [c32(CmpAttr::EQ, 4, be("ABCD"), be("WXYZ"), be("MAGC"))];
+    assert_eq!(
+        run_tok(b"-ABCD-ABCD", b"-WXYZ-WX", 0..999, &c_ab, None).0,
+        [b"-MAGC-ABCD"]
+    );
+    let empty_v: [Vec<u8>; 0] = [];
+    assert_eq!(run_tok(b"ABCD", b"WXYZ", 0..3, &c_ab, None).0, empty_v);
     assert_eq!(taint_len_at(&[0..6, 6..10], &mut 0, 6, 20), 4);
     assert_eq!(taint_len_at(&[0..6, 8..20], &mut 0, 6, 20), 14);
+
+    let cmps = [
+        crtn(b"abc", b"xyz", b"KLM"),
+        crtn(b"foo\0", b"bar\0", b"foobar\0"),
+    ];
+    let mut st = mk_state(vec![BIn::new(b"abc foo".to_vec())], b"xyz bar", 0..7, &cmps);
+    let run = |st: &mut TS<BIn>, early, cap, fail| {
+        let mut seen = vec![];
+        let mut ev = Eval(|_: &mut TS<BIn>, i: &BIn| {
+            if fail {
+                return Err(Error::unknown("fail"));
+            }
+            seen.push(i.as_ref().clone());
+            Ok(if i.as_ref().starts_with(b"K") {
+                ExecuteInputResult::Corpus
+            } else {
+                ExecuteInputResult::None
+            })
+        });
+        let mut stg = AflppRedQueenStage::new()
+            .with_early_exit_on_find(early)
+            .with_max_count(cap);
+        stg.perform(&mut ev, &mut (), st, &mut ()).map(|()| seen)
+    };
+    let all: [&[u8]; 4] = [b"KLM foo", b"KLc foo", b"Kbc foo", b"abc foobar"];
+    assert!(run(&mut st, true, None, true).is_err());
+    assert_eq!(run(&mut st, false, None, false).unwrap(), all);
+    assert_eq!(run(&mut st, true, None, false).unwrap(), [all[0], all[3]]);
+    assert_eq!(run(&mut st, false, Some(2), false).unwrap(), all[..2]);
+    assert_eq!(run(&mut st, false, Some(0), false).unwrap(), empty_v);
+    st.set_max_size(9);
+    assert_eq!(run(&mut st, false, None, false).unwrap(), all[..3]);
+
+    // Live autotokens + Restartable retry cap + corpus switch.
+    let live = [
+        crtn(b"magic\0", b"magic\0", b"\x01"),
+        crtn(b"abc", b"xyz", b"KLM"),
+    ];
+    let inps = vec![BIn::new(b"abc".to_vec()), BIn::new(b"def".to_vec())];
+    let mut st = mk_state(inps, b"xyz", 0..3, &live);
+    st.add_metadata(Tokens::from([b"user"]));
+    let mut runs = 0;
+    {
+        let mut ev = Eval(|s: &mut TS<BIn>, _: &BIn| {
+            runs += 1;
+            let t = s.metadata::<Tokens>()?.tokens();
+            assert!(
+                [&b"user"[..], b"magic", b"cigam"]
+                    .iter()
+                    .all(|k| t.iter().any(|x| x == k))
+            );
+            assert!(!t.contains(&b"magic\0".to_vec()));
+            Ok(ExecuteInputResult::None)
+        });
+        AflppRedQueenStage::new()
+            .perform(&mut ev, &mut (), &mut st, &mut ())
+            .unwrap();
+    }
+    assert_eq!(runs, 3);
+    let mut rst: AflppRedQueenStage<(), (), BIn, TS<BIn>, ()> = AflppRedQueenStage::new();
+    let ids: Vec<_> = st.corpus().ids().collect();
+    assert!(rst.should_restart(&mut st).unwrap());
+    rst.clear_progress(&mut st).unwrap();
+    assert!((0..3).all(|_| rst.should_restart(&mut st).unwrap()));
+    assert!(!rst.should_restart(&mut st).unwrap());
+    rst.clear_progress(&mut st).unwrap();
+    st.set_corpus_id(ids[1]).unwrap();
+    assert!(rst.should_restart(&mut st).unwrap());
+
+    // Autotoken truncation, empty-taint early exit, >32B tokens, and `hshape` clamp.
     let (pal, ne) = (0x0101_0101u32, |b: &[u8; 4]| u32::from_ne_bytes(*b));
-    let cx = || c32(eq, 4, be("AAAA") ^ pal, be("BBBB") ^ pal, ne(b"KEEP"));
-    let (a, ta) = run_tok(b"AAAA", b"BBBB", 0..4, &[cx()], Some(1));
-    let (b, tb) = run_tok(b"AAAA", b"BBBB", 0..4, &[cx()], Some(2));
+    let cx = c32(
+        CmpAttr::EQ,
+        4,
+        be("AAAA") ^ pal,
+        be("BBBB") ^ pal,
+        ne(b"KEEP"),
+    );
+    let (a, ta) = run_tok(b"AAAA", b"BBBB", 0..4, &[cx], Some(1));
+    let (b, tb) = run_tok(
+        b"AAAA",
+        b"BBBB",
+        0..4,
+        &[c32(
+            CmpAttr::EQ,
+            4,
+            be("AAAA") ^ pal,
+            be("BBBB") ^ pal,
+            ne(b"KEEP"),
+        )],
+        Some(2),
+    );
     assert!(a.len() == 1 && ta.contains(&b"KEEP".to_vec()));
     assert!(b.len() == 2 && !tb.contains(&b"KEEP".to_vec()));
-    let empty_cmps = [c32(eq, 4, 1, 2, ne(b"NOPE")), crtn(b"a", b"b", b"RTNK")];
+    let empty_cmps = [
+        c32(CmpAttr::EQ, 4, 1, 2, ne(b"NOPE")),
+        crtn(b"a", b"b", b"RTNK"),
+    ];
     let (eo, et) = run_tok(b"ABCD", b"", 0..0, &empty_cmps, None);
     assert!(eo.is_empty() && et.is_empty());
+
     let long_tok = b"0123456789abcdefghijklmnopqrstuvwxyzABCD";
-    let mut toks = Tokens::new();
-    let mut push = |t: &[u8]| {
-        toks.add_token(t);
-    };
-    try_add_autotokens(&mut push, long_tok, long_tok.len());
+    let mut tsink = MockSink::default();
+    try_add_autotokens(&mut |t| tsink.add_autotoken(t), long_tok, long_tok.len());
     let mut rev = long_tok.to_vec();
     rev.reverse();
-    assert!(toks.tokens().contains(&long_tok.to_vec()) && toks.tokens().contains(&rev));
+    let ts = tsink.tokens.tokens();
+    assert!(ts.contains(&long_tok.to_vec()) && ts.contains(&rev));
+    tsink.tokens = Tokens::new();
+    try_add_int_autotokens(&mut tsink, b"ABCD", b"WXYZ", b"ABCD", b"WXYZ", 0);
+    assert!(tsink.tokens.is_empty());
+    try_add_int_autotokens(&mut tsink, b"ABCD", b"WXYZ", b"ABCD", b"WXYZ", 8);
+    let ts = tsink.tokens.tokens();
+    assert!(ts.contains(&b"ABCD".to_vec()) && ts.contains(&b"WXYZ".to_vec()));
+
+    // Custom input preserves non-byte fields across overwrite, splice, and corpus switches.
+    let cs = [crtn(b"a", b"b", b"c"), crtn(b"foo", b"bar", b"foobar")];
+    let inps = vec![Tagged(1, b"a foo".to_vec()), Tagged(2, b"a foo".to_vec())];
+    let mut st = mk_state(inps, b"b bar", 0..5, &cs);
+    let mut seen = vec![];
+    let mut ev = Eval(|_: &mut TS<Tagged>, i: &Tagged| {
+        seen.push((i.0, i.1.clone()));
+        Ok(ExecuteInputResult::None)
+    });
+    let mut stage = AflppRedQueenStage::new();
+    for id in st.corpus().ids().collect::<Vec<_>>() {
+        st.set_corpus_id(id).unwrap();
+        stage.perform(&mut ev, &mut (), &mut st, &mut ()).unwrap();
+    }
+    assert_eq!(
+        seen,
+        [
+            (1, b"c foo".to_vec()),
+            (1, b"a foobar".to_vec()),
+            (2, b"c foo".to_vec()),
+            (2, b"a foobar".to_vec()),
+        ]
+    );
 }

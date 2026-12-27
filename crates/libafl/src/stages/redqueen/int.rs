@@ -386,7 +386,7 @@ fn scan_int_direct<T: RedQueenInt, S: RedQueenSink>(
         opts.w,
         state,
         sink,
-        |off, _taint_len, _state, sink| {
+        |off, _taint_len, state, sink| {
             let (b_val, o_b_val): (T, T) = (
                 opts.order.read_width(ctx.orig, off, opts.w),
                 opts.order.read_width(ctx.new, off, opts.w),
@@ -401,19 +401,24 @@ fn scan_int_direct<T: RedQueenInt, S: RedQueenSink>(
                 .flatten()
                 .filter(|&r| !opts.skip_pal_repls || r.swap_width_bytes(opts.w) != r)
             {
-                if outcome.truncated {
+                if outcome.should_stop(ctx.cfg, *state) {
                     break;
                 }
                 let patch = opts.order.encode(repl);
-                outcome.emit_overwrite(sink, off, opts.order.slice(patch.as_ref(), opts.w))?;
+                outcome.emit_overwrite(
+                    sink,
+                    off,
+                    opts.order.slice(patch.as_ref(), opts.w),
+                    state,
+                )?;
             }
-            if opts.has_distinct_le && !outcome.truncated && sink.is_stopped() {
+            if opts.has_distinct_le && !outcome.should_stop(ctx.cfg, *state) && sink.is_stopped() {
                 outcome.truncated = true;
             }
             if outcome.completed(1) {
                 matched_any = true;
             }
-            Ok(!outcome.truncated)
+            Ok(!outcome.should_stop(ctx.cfg, *state))
         },
     )?;
     Ok(matched_any)
@@ -430,7 +435,7 @@ fn check_transform_window<T: RedQueenInt, S: RedQueenSink>(
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<bool, Error> {
-    if sink.is_stopped() {
+    if ctx.cfg.should_stop(sink, state.solved) {
         return Ok(false);
     }
     if off + w > ctx.input_len || taint_len_at(ctx.taint, taint_idx, off, ctx.input_len) < w {
@@ -462,13 +467,13 @@ fn check_transform_window<T: RedQueenInt, S: RedQueenSink>(
                 continue;
             };
             let patch = ByteOrder::Big.encode(repl);
-            outcome.emit_overwrite(sink, off, ByteOrder::Big.slice(patch.as_ref(), w))?;
-            if outcome.truncated {
+            outcome.emit_overwrite(sink, off, ByteOrder::Big.slice(patch.as_ref(), w), state)?;
+            if outcome.should_stop(ctx.cfg, *state) {
                 break 'sides;
             }
         }
     }
-    Ok(!outcome.finish(1, state) && !sink.is_stopped())
+    Ok(!outcome.finish(1, ctx.cfg, state) && !sink.is_stopped())
 }
 
 /// Transform scan (add/sub, XOR, ASCII case) over changed input windows.
@@ -530,7 +535,7 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
             &[ByteOrder::Big, ByteOrder::Little]
         };
         for &order in orders {
-            if sink.is_stopped() {
+            if ctx.cfg.should_stop(sink, state.solved) {
                 break;
             }
             let opts = DirectScanOpts {
@@ -546,7 +551,7 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
     }
 
     // Pass 2: transforms (add/sub, XOR, ASCII case) when enabled.
-    if ctx.cfg.enable_transform && !sink.is_stopped() {
+    if ctx.cfg.enable_transform && !ctx.cfg.should_stop(sink, state.solved) {
         let mut side_idx = 0;
         let x_sides = sides.map(|mut s| {
             s.has_direct_match = direct[side_idx];

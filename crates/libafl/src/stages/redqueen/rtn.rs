@@ -63,7 +63,8 @@ impl<'a> RtnSide<'a> {
 }
 
 /// Matches `side` at `off` and emits the full replacement first (including any unequal-length
-/// resize), followed by progressively shorter changing prefixes.
+/// resize), followed by progressively shorter changing prefixes so `early_exit_on_find` never
+/// stops on a 1-byte prefix before trying the full keyword.
 fn emit_rtn_at<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: RtnSide<'_>,
@@ -86,16 +87,16 @@ fn emit_rtn_at<S: RedQueenSink>(
 
     let mut outcome = OffsetOutcome::default();
     if let Some((removed, resize_repl)) = side.resize(matched_len) {
-        outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl)?;
+        outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl, state)?;
     }
     for len in (1..=matched_len.min(repl.len())).rev() {
-        if outcome.truncated {
+        if outcome.should_stop(ctx.cfg, *state) {
             break;
         }
-        outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..len])?;
+        outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..len], state)?;
     }
     // A single byte is too weak a match to suppress autotokens.
-    outcome.finish(2, state);
+    outcome.finish(2, ctx.cfg, state);
     Ok(())
 }
 
@@ -109,7 +110,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
     sink: &mut S,
 ) -> Result<(), Error> {
     for side in sides {
-        if sink.is_stopped() || side.repl.is_empty() {
+        if ctx.cfg.should_stop(sink, state.solved) || side.repl.is_empty() {
             continue;
         }
         if !side.pat.is_empty() {
@@ -137,7 +138,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
         } else if !side.o_pat.is_empty() {
             let mut taint_idx = 0usize;
             for off in 0..ctx.input_len {
-                if sink.is_stopped() {
+                if ctx.cfg.should_stop(sink, state.solved) {
                     break;
                 }
                 let max_len =

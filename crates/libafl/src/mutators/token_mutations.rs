@@ -1036,6 +1036,9 @@ impl RedQueenSink for VecSink<'_> {
 }
 
 /// AFL++ redqueen mutation.
+///
+/// For streaming, zero-clone execution with feedback-driven early stopping, prefer
+/// [`crate::stages::AflppRedQueenStage`].
 #[derive(Debug, Default)]
 pub struct AflppRedQueen {
     enable_transform: bool,
@@ -1099,6 +1102,7 @@ where
                 cfg: RedQueenConfig {
                     enable_transform: self.enable_transform,
                     enable_arith: self.enable_arith,
+                    early_exit_on_find: false,
                 },
                 cmp_meta,
                 taint_meta,
