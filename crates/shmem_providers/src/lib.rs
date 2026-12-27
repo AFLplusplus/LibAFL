@@ -460,6 +460,22 @@ pub unsafe trait ShMem: Sized + Debug + DerefMut<Target = [u8]> {
         false
     }
 
+    /// Makes this process responsible for removing the shared memory from the OS, for example after
+    /// a restart. Does nothing for providers that do not track an owner.
+    #[inline]
+    fn take_ownership(&mut self) {}
+
+    /// Leaves removing the shared memory from the OS to another process, so dropping this only
+    /// detaches from it. Does nothing for providers that do not track an owner.
+    #[inline]
+    fn release_ownership(&mut self) {}
+
+    /// Removes the shared memory from the OS if this process owns it, but keeps it mapped. The
+    /// memory is freed once all processes detached. Does nothing for providers that do not support
+    /// this.
+    #[inline]
+    fn unlink_backing(&mut self) {}
+
     /// Convert to a ptr of a given type, checking the size and alignment.
     /// If the map is too small or unaligned for `T`, returns `None`
     fn as_ptr_of<T: Sized>(&self) -> Option<*const T> {
@@ -723,6 +739,21 @@ where
     fn is_sole_mapping(&self) -> bool {
         SP::ShMem::is_sole_mapping(&self.internal)
     }
+
+    #[inline]
+    fn take_ownership(&mut self) {
+        SP::ShMem::take_ownership(&mut self.internal);
+    }
+
+    #[inline]
+    fn release_ownership(&mut self) {
+        SP::ShMem::release_ownership(&mut self.internal);
+    }
+
+    #[inline]
+    fn unlink_backing(&mut self) {
+        SP::ShMem::unlink_backing(&mut self.internal);
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -862,13 +893,10 @@ where
                 pipe.close_read_end();
             }
             Self::pipe_await(&mut parent_child_pipe)?;
-        } else {
-            if let Some(pipe) = parent_child_pipe.as_mut() {
-                pipe.close_read_end();
-            }
-            if let Some(pipe) = child_parent_pipe.as_mut() {
-                pipe.close_write_end();
-            }
+        } else if let Some(pipe) = child_parent_pipe.as_mut() {
+            // Keep the read end of `parent_child_pipe` open: if `fork()` failed, there is no other
+            // reader, and `pipe_set` would raise `SIGPIPE`. `pipe_await` then returns an error.
+            pipe.close_write_end();
         }
         self.internal.borrow_mut().post_fork(is_child)?;
         if is_child {
@@ -1186,7 +1214,7 @@ pub mod unix_shmem {
                         id
                     };
                     Ok(Self {
-                        filename_path: None,
+                        filename_path: (!use_fd_as_id).then(|| *id.as_array()),
                         owner_pid: 0,
                         unlink_on_drop: false,
                         map: map.cast::<u8>(),
@@ -1214,8 +1242,8 @@ pub mod unix_shmem {
             }
 
             fn unlink_if_owner(&mut self) {
-                if let Some(filename_path) = self.filename_path.take()
-                    && process::id() == self.owner_pid
+                if process::id() == self.owner_pid
+                    && let Some(filename_path) = self.filename_path.take()
                 {
                     // # Safety
                     // `filename_path` is always NUL-terminated by `MmapShMem::new`.
@@ -1291,6 +1319,22 @@ pub mod unix_shmem {
 
             fn as_raw_mut_ptr(&mut self) -> *mut u8 {
                 self.map
+            }
+
+            #[inline]
+            fn take_ownership(&mut self) {
+                // With file descriptors as id, only the creator knows the name to unlink.
+                self.owner_pid = process::id();
+            }
+
+            #[inline]
+            fn release_ownership(&mut self) {
+                self.owner_pid = 0;
+            }
+
+            #[inline]
+            fn unlink_backing(&mut self) {
+                self.unlink_if_owner();
             }
         }
 
@@ -1596,6 +1640,28 @@ pub mod unix_shmem {
                     false
                 }
             }
+
+            #[inline]
+            fn take_ownership(&mut self) {
+                self.owner_pid = Some(process::id());
+            }
+
+            #[inline]
+            fn release_ownership(&mut self) {
+                self.owner_pid = None;
+            }
+
+            #[inline]
+            fn unlink_backing(&mut self) {
+                // # Safety
+                // `self.shmid` is owned by this process; `shmctl(IPC_RMID)` is a raw syscall with
+                // no heap allocations and marks the segment for removal once all peers detach.
+                if self.is_owner()
+                    && unsafe { shmctl(self.shmid, libc::IPC_RMID, ptr::null_mut()) } == 0
+                {
+                    self.owner_pid = None;
+                }
+            }
         }
 
         impl Deref for CommonUnixShMem {
@@ -1855,6 +1921,16 @@ pub mod unix_shmem {
 
             fn as_raw_mut_ptr(&mut self) -> *mut u8 {
                 self.map
+            }
+
+            #[inline]
+            fn take_ownership(&mut self) {
+                self.owner_pid = std::process::id();
+            }
+
+            #[inline]
+            fn release_ownership(&mut self) {
+                self.owner_pid = 0;
             }
         }
 

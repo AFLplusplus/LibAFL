@@ -137,7 +137,7 @@ pub use broker::Brokers;
 pub use broker::LlmpShutdownSignalHandler;
 pub use broker::{Broker, LlmpBroker, LlmpBrokerInner};
 pub use client::{LlmpClient, LlmpClientDescription, LlmpConnection};
-pub use hooks::{LlmpHook, LlmpHookTuple, LlmpMsgHookResult};
+pub use hooks::{LlmpHook, LlmpHookContext, LlmpHookTuple, LlmpMsgHookResult};
 #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
 use libafl_core::ClientId;
 #[cfg(feature = "std")]

@@ -251,6 +251,20 @@ mod unix_lifecycle {
         // `restart_path` is NUL-terminated and created solely by this test.
         assert_eq!(unsafe { libc::shm_unlink(restart_path.as_ptr().cast()) }, 0);
 
+        // A peer only unlinks the name after it took over the ownership.
+        let mut owner = provider.new_shmem(os_page_size()).unwrap();
+        let path = owner.filename_path().unwrap();
+        let mut peer = provider
+            .shmem_from_id_and_size(owner.id(), os_page_size())
+            .unwrap();
+        owner.release_ownership();
+        owner.unlink_backing();
+        peer.unlink_backing();
+        assert!(shm_exists(&path));
+        peer.take_ownership();
+        peer.unlink_backing();
+        assert!(!shm_exists(&path));
+
         // Explicit `release_shmem` unlinks the name while an attached peer stays readable.
         let mut owner = provider.new_shmem(os_page_size()).unwrap();
         owner[..4].copy_from_slice(b"LIVE");

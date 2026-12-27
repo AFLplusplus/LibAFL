@@ -8,7 +8,7 @@ use core::{
 use libafl_bolts::llmp::LLMP_FLAG_COMPRESSED;
 use libafl_bolts::{
     ClientId, Error,
-    llmp::{Flags, LLMP_FLAG_FROM_MM, LlmpHook, LlmpMsgHookResult, Tag},
+    llmp::{Flags, LLMP_FLAG_FROM_MM, LlmpHook, LlmpHookContext, LlmpMsgHookResult, Tag},
     ownedref::OwnedRef,
 };
 use serde::Serialize;
@@ -118,11 +118,11 @@ where
     /// check for received messages, and forward them alongside the incoming message to inner.
     fn on_new_message(
         &mut self,
+        _ctx: &mut LlmpHookContext<'_>,
         _client_id: ClientId,
         _msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
         msg: &[u8],
-        _new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         let shared_state = self.shared_state.clone();
         let msg_bytes: Vec<u8> = msg.to_vec();
@@ -155,11 +155,11 @@ where
     /// check for received messages, and forward them alongside the incoming message to inner.
     fn on_new_message(
         &mut self,
+        ctx: &mut LlmpHookContext<'_>,
         _client_id: ClientId,
         _msg_tag: &mut Tag,
         _msg_flags: &mut Flags,
         _msg: &[u8],
-        new_msgs: &mut Vec<(Tag, Flags, Vec<u8>)>,
     ) -> Result<LlmpMsgHookResult, Error> {
         let shared_state = self.shared_state.clone();
 
@@ -200,7 +200,9 @@ where
                 })
                 .collect();
 
-            new_msgs.extend(msgs_to_forward?);
+            for (tag, flags, msg) in msgs_to_forward? {
+                ctx.emit(tag, flags, msg);
+            }
 
             Ok(())
         });

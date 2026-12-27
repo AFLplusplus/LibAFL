@@ -21,7 +21,7 @@ use std::env;
 use libafl_core::{ClientId, Error, format};
 #[cfg(feature = "alloc")]
 use serde::Serialize;
-use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
+use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
 use crate::{
     Backoff, BrokerId, EOP_MSG_SIZE, ExpectedPage, FIRST_PAGE_SEQ, Flags, LLMP_CFG_ALIGNNMENT,
@@ -61,6 +61,82 @@ struct PageCursor {
     size_used: usize,
     current_msg_id: MsgIdInt,
     max_alloc_size: usize,
+}
+
+/// Where the previous sender of a page stopped.
+struct PageEnd {
+    cursor: PageCursor,
+    next_page_seq: u64,
+    /// The page that messages continue on, if this one is full.
+    next_page: Option<LlmpPageLink>,
+}
+
+/// Finds the end of the published messages.
+///
+/// This walks the messages because the sender may have been killed after it stored `size_used`, but
+/// before it published the message.
+///
+/// # Safety
+/// `map` has to contain a valid page that no sender writes to.
+unsafe fn read_page_end<SHM: ShMem>(map: &mut LlmpSharedMap<SHM>) -> Result<PageEnd, Error> {
+    let size_total = map.map_size - LLMP_PAGE_HEADER_LEN;
+    // # Safety
+    // The offset of each message is checked before it is read.
+    unsafe {
+        let page = map.page_mut();
+        let current_msg_id = (*page).current_msg_id.load(Ordering::Acquire);
+        let size_used = (*page).size_used;
+        let next_page_seq = (*page)
+            .page_seq
+            .load_relaxed()
+            .checked_add(1)
+            .ok_or_else(|| Error::illegal_state("LLMP sender page_seq overflow"))?;
+        let corrupted = || {
+            Error::illegal_state(format!(
+                "Corrupted LLMP sender page ({size_used} / {size_total} bytes, {current_msg_id} messages)"
+            ))
+        };
+        if size_used > size_total {
+            return Err(corrupted());
+        }
+
+        let mut offset = 0_usize;
+        let mut next_page = None;
+        for id in 1..=current_msg_id {
+            let payload = offset + size_of::<LlmpMsg>();
+            if payload > size_used {
+                return Err(corrupted());
+            }
+            let msg = llmp_page_messages_mut_ptr(page).byte_add(offset);
+            let end = usize::try_from((*msg).buf_len_padded)
+                .ok()
+                .and_then(|len| payload.checked_add(len))
+                .filter(|end| *end <= size_used && end.is_multiple_of(align_of::<LlmpMsg>()));
+            let (Some(end), true) = (end, (*msg).message_id == MessageId(id)) else {
+                return Err(corrupted());
+            };
+            if (*msg).tag == LLMP_TAG_END_OF_PAGE {
+                if end - payload != size_of::<LlmpPageLink>() || id != current_msg_id {
+                    return Err(corrupted());
+                }
+                next_page = Some(
+                    llmp_msg_buf_mut_ptr(msg)
+                        .cast::<LlmpPageLink>()
+                        .read_unaligned(),
+                );
+            }
+            offset = end;
+        }
+        Ok(PageEnd {
+            cursor: PageCursor {
+                size_used: offset,
+                current_msg_id,
+                max_alloc_size: (*page).max_alloc_size,
+            },
+            next_page_seq,
+            next_page,
+        })
+    }
 }
 
 #[cold]
@@ -142,6 +218,8 @@ pub struct LlmpSender<SHM, SP> {
     pub(crate) handed_off: Cell<bool>,
     /// Type-erased `SP::release_shmem` hook so [`Drop`] needs no trait bounds on `LlmpSender`.
     pub(crate) release_fn: fn(&mut SP, &mut SHM),
+    /// Type-erased `SHM::release_ownership` hook so [`Drop`] can disown handed-off mappings.
+    pub(crate) release_ownership_fn: fn(&mut SHM),
     /// The sharedmem provider used to allocate new pages on rollover.
     pub(crate) shmem_provider: SP,
 }
@@ -151,10 +229,19 @@ impl<SHM, SP> Drop for LlmpSender<SHM, SP> {
         // Persist cursor fields and publish any pending deferred messages before releasing/dropping.
         self.flush();
         // Release active/sealed data pages before retention metadata so an anchor outlives them.
-        if !self.handed_off.get() {
-            for mut map in self.out_shmems.drain(..) {
-                (self.release_fn)(&mut self.shmem_provider, &mut map.shmem);
+        let released = match (self.handed_off.get(), &self.retention) {
+            (false, _) => self.out_shmems.len(),
+            // The next process only takes over the active page.
+            (true, RetentionState::PruneWhenDrained { .. }) => {
+                self.out_shmems.len().saturating_sub(1)
             }
+            (true, _) => 0,
+        };
+        for mut map in self.out_shmems.drain(..released) {
+            (self.release_fn)(&mut self.shmem_provider, &mut map.shmem);
+        }
+        for map in &mut self.out_shmems {
+            (self.release_ownership_fn)(&mut map.shmem);
         }
         match &mut self.retention {
             RetentionState::KeepForever => {}
@@ -526,6 +613,7 @@ where
             initial_map_size,
             handed_off: Cell::new(false),
             release_fn: SP::release_shmem,
+            release_ownership_fn: SHM::release_ownership,
             shmem_provider,
         }
     }
@@ -674,10 +762,13 @@ where
     /// Reattach to a vacant `out_shmem`.
     /// It is essential that the receiver (or someone else) keeps a reference to this map;
     /// otherwise reattach may fail or return a fresh zeroed page.
+    ///
+    /// If the sender moved on to other pages after the map was described, for example in an OOM
+    /// recovery checkpoint, this continues on the last page.
     pub fn on_existing_shmem(
         mut shmem_provider: SP,
         current_out_shmem: SHM,
-        last_msg_sent_offset: Option<u64>,
+        mut last_msg_sent_offset: Option<u64>,
     ) -> Result<Self, Error> {
         #[cfg(feature = "std")]
         let current_out_shmem = match LlmpAnchorMap::try_open(current_out_shmem) {
@@ -693,41 +784,40 @@ where
         let mut out_shmem =
             LlmpSharedMap::try_existing_matching(current_out_shmem, ExpectedPage::Unanchored)
                 .map_err(|rejected| rejected.release_into(&mut shmem_provider))?;
-        let expected_size_total = out_shmem.map_size - LLMP_PAGE_HEADER_LEN;
-        // # Safety
-        // `out_shmem` passed `try_existing_matching`. Load `current_msg_id` with `Acquire` before
-        // single-fetching `size_used` and `max_alloc_size` so we synchronize with the prior
-        // sender's `Release` publish and avoid any double-fetch TOCTOU in `from_parts`.
-        let (cursor, client_id, page_seq) = unsafe {
-            let page = out_shmem.page();
-            let current_msg_id = (*page).current_msg_id.load(Ordering::Acquire);
-            (
-                PageCursor {
-                    size_used: (*page).size_used,
-                    current_msg_id,
-                    max_alloc_size: (*page).max_alloc_size,
-                },
-                (*page).sender_id,
-                (*page).page_seq.load_relaxed(),
-            )
-        };
-        let Some(next_page_seq) = page_seq.checked_add(1) else {
-            shmem_provider.release_shmem(&mut out_shmem.shmem);
-            return Err(Error::illegal_state("LLMP sender page_seq overflow"));
-        };
-        if cursor.size_used > expected_size_total
-            || !cursor.size_used.is_multiple_of(align_of::<LlmpMsg>())
-        {
-            shmem_provider.release_shmem(&mut out_shmem.shmem);
-            return Err(Error::illegal_state(format!(
-                "Corrupted LLMP sender page size_used ({} / {expected_size_total})",
-                cursor.size_used
-            )));
-        }
         let initial_map_size = out_shmem
             .map_size
             .clamp(MIN_PAGE_SIZE, LLMP_CFG_INITIAL_MAP_SIZE)
             .next_power_of_two();
+        let end = loop {
+            // # Safety
+            // `out_shmem` passed `try_existing_matching`, and its previous sender is gone.
+            let end = match unsafe { read_page_end(&mut out_shmem) } {
+                Ok(end) => end,
+                Err(err) => {
+                    shmem_provider.release_shmem(&mut out_shmem.shmem);
+                    return Err(err);
+                }
+            };
+            let Some(link) = end.next_page else {
+                break end;
+            };
+            let next = shmem_provider
+                .shmem_from_id_and_size(ShMemId::from_array(&link.map.shm_str), link.map.map_size)
+                .and_then(|shmem| {
+                    let expected = ExpectedPage::UnanchoredSeq(end.next_page_seq);
+                    LlmpSharedMap::try_existing_matching(shmem, expected)
+                        .map_err(|rejected| rejected.release_into(&mut shmem_provider))
+                });
+            // Nobody else removes a page of a dead sender. Its receiver may still have to attach.
+            if unsafe { &(*out_shmem.page()).receivers_joined_count }.load(Ordering::Acquire) != 0 {
+                out_shmem.shmem.take_ownership();
+            }
+            shmem_provider.release_shmem(&mut out_shmem.shmem);
+            out_shmem = next?;
+            last_msg_sent_offset = None;
+        };
+        out_shmem.shmem.take_ownership();
+        let client_id = unsafe { (*out_shmem.page()).sender_id };
         let mut sender = Self::from_parts(
             client_id,
             shmem_provider,
@@ -735,9 +825,9 @@ where
             RetentionState::PruneWhenDrained {
                 unused_shmem_cache: Vec::new(),
             },
-            next_page_seq,
+            end.next_page_seq,
             initial_map_size,
-            cursor,
+            end.cursor,
         );
         if let Some(offset) = last_msg_sent_offset {
             sender.last_msg_sent = sender.out_shmems[0].msg_from_offset(offset)?;
@@ -897,7 +987,11 @@ where
                     grant.commit_unchecked(tag, flags);
                     return Ok(len);
                 }
-                Err(postcard::Error::SerializeBufferFull) => drop(grant),
+                // Postcard reports a full buffer inside `Serializer::collect_str` as
+                // `CollectStrError`. The cold path measures the size and returns genuine errors.
+                Err(postcard::Error::SerializeBufferFull | postcard::Error::CollectStrError) => {
+                    drop(grant);
+                }
                 Err(err) => return Err(err_postcard(err)),
             }
         }
@@ -1373,6 +1467,37 @@ where
     #[inline]
     pub fn set_id(&mut self, id: ClientId) {
         self.id = id;
+    }
+
+    /// Whether [`Self::describe`] or [`Self::to_env`] handed the active page to the next process.
+    #[must_use]
+    #[inline]
+    pub fn is_handed_off(&self) -> bool {
+        self.handed_off.get()
+    }
+
+    /// Removes all pages from the OS, except an active page that was handed off, but keeps them
+    /// mapped.
+    ///
+    /// Use this after [`Self::await_safe_to_unmap_blocking`], when the process will exit without
+    /// dropping the sender. Do not send any more messages afterwards.
+    pub fn unlink_out_maps(&mut self) {
+        let count = self.out_shmems.len() - usize::from(self.handed_off.get());
+        for map in &mut self.out_shmems[..count] {
+            map.shmem.unlink_backing();
+        }
+        if let RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut self.retention {
+            for map in unused_shmem_cache {
+                // # Safety
+                // The page is mapped, and `magic` is atomic. This tells receivers to unmap it.
+                unsafe {
+                    (*map.page)
+                        .magic
+                        .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+                }
+                map.shmem.unlink_backing();
+            }
+        }
     }
 
     /// Description of the entry-point shared map that new receivers should attach to.
