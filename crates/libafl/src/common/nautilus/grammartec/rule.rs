@@ -73,7 +73,7 @@ impl RuleChild {
 }
 
 /// A rule ID or a custom rule (e.g. regex generated)
-#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RuleIdOrCustom {
     /// A standard rule ID
     Rule(RuleId),

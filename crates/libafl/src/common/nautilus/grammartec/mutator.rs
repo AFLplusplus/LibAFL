@@ -5,7 +5,6 @@ use hashbrown::HashSet;
 use libafl_bolts::{Error, rands::Rand};
 
 use crate::common::nautilus::grammartec::{
-    MAX_SCRATCH_CAP,
     chunkstore::ChunkStore,
     context::Context,
     newtypes::NodeId,
@@ -224,38 +223,31 @@ impl Mutator {
     {
         let max_len_of_recursions = 2 << rand.between(1, 10);
         if let Some(recursion_info) = rand.choose(recursions) {
-            let (rec0, rec1) = recursion_info.get_random_recursion_pair(rand);
-            let (r0, r1) = (rec0.to_i(), rec1.to_i());
-            let postfix = tree.subtree_size(rec1);
-            let recursion_len_pre = r1 - r0;
-            let recursion_len_total = tree.subtree_size(rec0) - postfix;
-            let recursion_len_post = recursion_len_total - recursion_len_pre;
-            let num_of_recursions = max_len_of_recursions / recursion_len_total;
+            let (outer, inner) = recursion_info.get_random_recursion_pair(rand);
+            let inner_end = inner + tree.subtree_size(inner);
+            let outer_end = outer + tree.subtree_size(outer);
+            let pre = tree.slice(outer, inner);
+            let post = tree.slice(inner_end, outer_end);
+            let recursion_len = pre.len() + post.len();
+            let num_of_recursions = max_len_of_recursions / recursion_len;
             if num_of_recursions == 0 {
                 return Ok(());
             }
-            self.scratchpad.truncate();
-            let rules_new = &mut self.scratchpad.rules;
-            rules_new.reserve(recursion_len_total * num_of_recursions + postfix);
+            let mut rules =
+                Vec::with_capacity(recursion_len * num_of_recursions + tree.subtree_size(inner));
             for _ in 0..num_of_recursions {
-                rules_new.extend_from_slice(&tree.rules[r0..r1]);
+                rules.extend_from_slice(pre);
             }
-            rules_new.extend_from_slice(&tree.rules[r1..r1 + postfix]);
-            if recursion_len_post > 0 {
-                let post_rules = &tree.rules[r1 + postfix..r1 + postfix + recursion_len_post];
-                for _ in 0..num_of_recursions {
-                    rules_new.extend_from_slice(post_rules);
-                }
+            rules.extend_from_slice(tree.slice(inner, inner_end));
+            for _ in 0..num_of_recursions {
+                rules.extend_from_slice(post);
             }
             let repl = TreeMutation {
-                prefix: &tree.rules[..r1],
-                repl: rules_new,
-                postfix: &tree.rules[r1 + postfix..],
+                prefix: tree.slice(0.into(), inner),
+                repl: &rules,
+                postfix: tree.slice(inner_end, tree.size().into()),
             };
-            let res = tester(&repl, ctx);
-            rules_new.clear();
-            rules_new.shrink_to(MAX_SCRATCH_CAP);
-            res?;
+            tester(&repl, ctx)?;
         }
         Ok(())
     }
@@ -509,12 +501,10 @@ mod tests {
 
     #[test]
     fn deterministic_splice() {
-        let work_dir = crate::common::nautilus::grammartec::test_utils::TempWorkDir::new(
-            "libafl_nautilus_splice",
-        );
+        let _ = std::fs::create_dir_all("/tmp/outputs/chunks");
         let mut ctx = Context::new();
         let mut rand = StdRand::new();
-        let mut cks = ChunkStore::new(work_dir.as_str().to_string());
+        let mut cks = ChunkStore::new("/tmp/".to_string());
         let r1 = ctx.add_rule("A", b"a {A:a}");
         let _ = ctx.add_rule("A", b"b {A:a}");
         let r3 = ctx.add_rule("A", b"c {A:a}");
