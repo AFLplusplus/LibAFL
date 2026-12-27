@@ -1,13 +1,9 @@
 //! The `CmpObserver` provides access to the logged values of CMP instructions
 use alloc::{borrow::Cow, vec::Vec};
-use core::{
-    fmt::Debug,
-    ops::{Deref, DerefMut, Range},
-};
+use core::{fmt::Debug, ops::Range};
 
 use arbitrary_int::{u1, u4, u5, u6};
 use bitbybit::bitfield;
-use hashbrown::HashMap;
 use libafl_bolts::{HasLen, Named, ToSlice, ownedref::OwnedRefMut};
 use serde::{Deserialize, Serialize};
 
@@ -113,147 +109,385 @@ pub enum CmpValues {
     U32((u32, u32, bool)),
     /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
     U64((u64, u64, bool)),
-    /// Two vecs of u8 values/byte
+    /// Two byte strings
     Bytes((CmplogBytes, CmplogBytes)),
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U128((u128, u128, bool)),
 }
 
 impl CmpValues {
     /// Returns if the values are numericals
     #[must_use]
     pub fn is_numeric(&self) -> bool {
-        matches!(
-            self,
-            CmpValues::U8(_) | CmpValues::U16(_) | CmpValues::U32(_) | CmpValues::U64(_)
-        )
+        !matches!(self, CmpValues::Bytes(_))
     }
 
-    /// Converts the value to a u64 tuple
+    /// Converts `U8`..=`U64` to a `u64` tuple (returns `None` for `U128` and `Bytes`).
     #[must_use]
     pub fn to_u64_tuple(&self) -> Option<(u64, u64, bool)> {
-        match self {
+        match *self {
             CmpValues::U8(t) => Some((u64::from(t.0), u64::from(t.1), t.2)),
             CmpValues::U16(t) => Some((u64::from(t.0), u64::from(t.1), t.2)),
             CmpValues::U32(t) => Some((u64::from(t.0), u64::from(t.1), t.2)),
-            CmpValues::U64(t) => Some(*t),
-            CmpValues::Bytes(_) => None,
+            CmpValues::U64(t) => Some(t),
+            CmpValues::U128(_) | CmpValues::Bytes(_) => None,
         }
     }
 }
 
-/// A state metadata holding a list of values logged from comparisons
+/// Borrowed view of a comparison stored in [`CmpValuesMetadata`] or [`AflppCmpValuesMetadata`].
+#[derive(Eq, PartialEq, Debug, Copy, Clone)]
+pub enum CmpValuesRef<'a> {
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U8((u8, u8, bool)),
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U16((u16, u16, bool)),
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U32((u32, u32, bool)),
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U64((u64, u64, bool)),
+    /// (side 1 of comparison, side 2 of comparison, side 1 value is const)
+    U128((u128, u128, bool)),
+    /// Two borrowed byte slices of arbitrary length
+    Bytes((&'a [u8], &'a [u8])),
+}
+
+/// Converts a borrowed [`CmpValuesRef`] into an owned [`CmpValues`], clamping bytes to
+/// [`CmplogBytes::MAX_LEN`].
+impl From<CmpValuesRef<'_>> for CmpValues {
+    #[inline]
+    fn from(val: CmpValuesRef<'_>) -> Self {
+        match val {
+            CmpValuesRef::U8(v) => Self::U8(v),
+            CmpValuesRef::U16(v) => Self::U16(v),
+            CmpValuesRef::U32(v) => Self::U32(v),
+            CmpValuesRef::U64(v) => Self::U64(v),
+            CmpValuesRef::U128(v) => Self::U128(v),
+            CmpValuesRef::Bytes((v0, v1)) => Self::Bytes((
+                CmplogBytes::from_slice(&v0[..v0.len().min(CmplogBytes::MAX_LEN)]),
+                CmplogBytes::from_slice(&v1[..v1.len().min(CmplogBytes::MAX_LEN)]),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+struct BytesPair {
+    start: usize,
+    v0_len: usize,
+    v1_len: usize,
+}
+
+impl BytesPair {
+    #[inline]
+    fn slices(self, arena: &[u8]) -> (&[u8], &[u8]) {
+        arena[self.start..][..self.v0_len + self.v1_len].split_at(self.v0_len)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BytesArena {
+    data: Vec<u8>,
+    pairs: Vec<BytesPair>,
+}
+
+impl BytesArena {
+    fn clear(&mut self) {
+        self.data.clear();
+        self.pairs.clear();
+    }
+    fn push(&mut self, v0: &[u8], v1: &[u8]) {
+        self.pairs.push(BytesPair {
+            start: self.data.len(),
+            v0_len: v0.len(),
+            v1_len: v1.len(),
+        });
+        self.data.extend_from_slice(v0);
+        self.data.extend_from_slice(v1);
+    }
+    fn push_row<'a>(&mut self, row: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Range<usize> {
+        let start = self.pairs.len();
+        row.for_each(|(v0, v1)| self.push(v0, v1));
+        start..self.pairs.len()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TypedCmpArena<U16, U32, U64, U128> {
+    u16s: Vec<U16>,
+    u32s: Vec<U32>,
+    u64s: Vec<U64>,
+    u128s: Vec<U128>,
+    bytes: BytesArena,
+}
+
+impl<U16, U32, U64, U128> TypedCmpArena<U16, U32, U64, U128> {
+    fn clear(&mut self) {
+        self.u16s.clear();
+        self.u32s.clear();
+        self.u64s.clear();
+        self.u128s.clear();
+        self.bytes.clear();
+    }
+    fn len(&self) -> usize {
+        self.u16s.len()
+            + self.u32s.len()
+            + self.u64s.len()
+            + self.u128s.len()
+            + self.bytes.pairs.len()
+    }
+}
+
+type ConstPair<T> = (T, T, bool);
+type CmpValuesArena =
+    TypedCmpArena<ConstPair<u16>, ConstPair<u32>, ConstPair<u64>, ConstPair<u128>>;
+
+/// Compact metadata holding comparison operands logged during an execution.
+///
+/// Operands are stored in typed vectors plus a packed byte arena instead of a padded
+/// `Vec<CmpValues>`, supporting arbitrary-length byte slices.
+/// Iteration order is grouped by operand type (`U8`, `U16`, `U32`, `U64`, `U128`, `Bytes`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(
     any(not(feature = "serdeany_autoreg"), miri),
     expect(clippy::unsafe_derive_deserialize)
 )] // for SerdeAny
 pub struct CmpValuesMetadata {
-    /// A `list` of values.
     #[serde(skip)]
-    pub list: Vec<CmpValues>,
+    u8s: Vec<ConstPair<u8>>,
+    #[serde(skip)]
+    arena: CmpValuesArena,
 }
 
 libafl_bolts::impl_serdeany!(CmpValuesMetadata);
 
-impl Deref for CmpValuesMetadata {
-    type Target = [CmpValues];
-    fn deref(&self) -> &[CmpValues] {
-        &self.list
-    }
-}
-
-impl DerefMut for CmpValuesMetadata {
-    fn deref_mut(&mut self) -> &mut [CmpValues] {
-        &mut self.list
-    }
+macro_rules! impl_cmp_push {
+    ($(($push:ident, $ty:ty, $bits:literal, $($field:ident).+)),+ $(,)?) => {
+        $(
+            #[doc = concat!("Pushes a ", $bits, "-bit comparison.")]
+            #[inline]
+            pub fn $push(&mut self, v0: $ty, v1: $ty, v0_is_const: bool) {
+                self.$($field).+.push((v0, v1, v0_is_const));
+            }
+        )+
+    };
 }
 
 impl CmpValuesMetadata {
     /// Creates a new [`struct@CmpValuesMetadata`]
     #[must_use]
     pub fn new() -> Self {
-        Self { list: vec![] }
+        Self::default()
     }
 
+    /// Clears all stored comparisons while retaining allocated capacities.
+    pub fn clear(&mut self) {
+        self.u8s.clear();
+        self.arena.clear();
+    }
+
+    /// Total number of logged comparisons across all types.
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.u8s.len() + self.arena.len()
+    }
+
+    /// Returns `true` if no comparisons are stored.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the comparison at `idx` in `O(1)` time.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, mut idx: usize) -> Option<CmpValuesRef<'_>> {
+        macro_rules! check {
+            ($v:expr, $var:ident) => {
+                if let Some(&val) = $v.get(idx) {
+                    return Some(CmpValuesRef::$var(val));
+                }
+                idx -= $v.len();
+            };
+        }
+        check!(self.u8s, U8);
+        check!(self.arena.u16s, U16);
+        check!(self.arena.u32s, U32);
+        check!(self.arena.u64s, U64);
+        check!(self.arena.u128s, U128);
+        let p = self.arena.bytes.pairs.get(idx)?;
+        Some(CmpValuesRef::Bytes(p.slices(&self.arena.bytes.data)))
+    }
+
+    /// Iterates over all stored comparisons grouped by operand type.
+    #[must_use]
+    pub fn iter(&self) -> CmpValuesIter<'_> {
+        CmpValuesIter {
+            meta: self,
+            range: 0..self.len(),
+        }
+    }
+    /// Pushes a [`CmpValues`] entry into the corresponding typed bucket.
+    #[inline]
+    #[expect(clippy::needless_pass_by_value)]
+    pub fn push(&mut self, val: CmpValues) {
+        match val {
+            CmpValues::U8(v) => self.u8s.push(v),
+            CmpValues::U16(v) => self.arena.u16s.push(v),
+            CmpValues::U32(v) => self.arena.u32s.push(v),
+            CmpValues::U64(v) => self.arena.u64s.push(v),
+            CmpValues::U128(v) => self.arena.u128s.push(v),
+            CmpValues::Bytes((v0, v1)) => self.push_bytes(v0.to_slice(), v1.to_slice()),
+        }
+    }
+    impl_cmp_push!(
+        (push_u8, u8, "8", u8s),
+        (push_u16, u16, "16", arena.u16s),
+        (push_u32, u32, "32", arena.u32s),
+        (push_u64, u64, "64", arena.u64s),
+        (push_u128, u128, "128", arena.u128s),
+    );
+    /// Pushes a byte-slice comparison into the packed byte arena.
+    #[inline]
+    pub fn push_bytes(&mut self, v0: &[u8], v1: &[u8]) {
+        self.arena.bytes.push(v0, v1);
+    }
     /// Add comparisons to a metadata from a `CmpObserver`.
-    pub fn add_from<CM>(&mut self, usable_count: usize, cmp_map: &CM)
-    where
-        CM: CmpMap,
-    {
-        self.list.clear();
-        let count = usable_count;
+    pub fn add_from<CM: CmpMap>(&mut self, usable_count: usize, cmp_map: &CM) {
+        self.clear();
         let mut idx = 0;
-        while let Some(i) = cmp_map.next_usable_idx(idx..count) {
+        while let Some(i) = cmp_map.next_usable_idx(idx..usable_count) {
             idx = i + 1;
             let execs = cmp_map.usable_executions_for(i);
-            if execs == 0 {
-                continue;
-            }
-            if execs <= 4 {
-                for j in 0..execs {
-                    if let Some(val) = cmp_map.values_of(i, j) {
-                        self.list.push(val);
-                    }
-                }
-            } else {
-                self.add_from_with_loop_filter(cmp_map, i, execs);
+            if execs > 0 {
+                cmp_map.extract_row(i, execs, self);
             }
         }
     }
+}
 
-    /// Push `execs` (> 4) logged values for `idx` unless they look like a monotonic loop counter.
-    #[inline(never)]
-    fn add_from_with_loop_filter<CM>(&mut self, cmp_map: &CM, idx: usize, execs: usize)
-    where
-        CM: CmpMap,
+/// Unsigned integer width supported by [`is_loop_counter`].
+pub trait LoopCounterInt: Copy + Eq + private::Sealed {
+    /// Additive step of one.
+    const ONE: Self;
+    /// Wrapping difference `(self - rhs) & mask`.
+    #[must_use]
+    fn masked_sub(self, rhs: Self, mask: Self) -> Self;
+}
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u64 {}
+    impl Sealed for u128 {}
+}
+impl LoopCounterInt for u64 {
+    const ONE: Self = 1;
+    #[inline]
+    fn masked_sub(self, rhs: Self, mask: Self) -> Self {
+        self.wrapping_sub(rhs) & mask
+    }
+}
+impl LoopCounterInt for u128 {
+    const ONE: Self = 1;
+    #[inline]
+    fn masked_sub(self, rhs: Self, mask: Self) -> Self {
+        self.wrapping_sub(rhs) & mask
+    }
+}
+
+/// Shortest logged row that is checked for being a loop counter.
+const MIN_LOOP_ROW: usize = 5;
+
+/// Whether a row of logged operand pairs looks like a loop counter: one side steps by one, in
+/// one direction, in all but one of the steps (one wrap mismatch allowed, wrapping at `mask`).
+#[inline]
+pub fn is_loop_counter<T: LoopCounterInt>(
+    mut row: impl ExactSizeIterator<Item = [T; 2]>,
+    mask: T,
+) -> bool {
+    if row.len() < MIN_LOOP_ROW {
+        return false;
+    }
+    let Some(mut last) = row.next() else {
+        return false;
+    };
+    let threshold = row.len() - 1;
+    let (mut up, mut down) = ([0usize; 2], [0usize; 2]);
+    while let Some(cur) = row.next() {
+        for side in 0..2 {
+            let step = cur[side].masked_sub(last[side], mask);
+            up[side] += usize::from(step == T::ONE);
+            down[side] += usize::from(step == mask);
+        }
+        last = cur;
+        if up[0].max(up[1]).max(down[0]).max(down[1]) + row.len() < threshold {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_loop_row(row: &[CmpValues]) -> bool {
+    if row.len() < MIN_LOOP_ROW || row.iter().any(|v| !v.is_numeric()) {
+        return false;
+    }
+    let u64_pair = |v: &CmpValues| {
+        let (a, b, _) = v.to_u64_tuple().expect("checked <=64-bit numeric");
+        [a, b]
+    };
+    let mask64 = match row[0] {
+        CmpValues::U8(_) => Some(u64::from(u8::MAX)),
+        CmpValues::U16(_) => Some(u64::from(u16::MAX)),
+        CmpValues::U32(_) => Some(u64::from(u32::MAX)),
+        CmpValues::U64(_) => Some(u64::MAX),
+        CmpValues::U128(_) | CmpValues::Bytes(_) => None,
+    };
+    if let Some(mask) = mask64
+        && !row.iter().any(|v| matches!(v, CmpValues::U128(_)))
     {
-        // We check for execs-2 because the logged execs may wrap and have something like
-        // 8 9 10 3 4 5 6 7.
-        let threshold = execs - 2;
+        return is_loop_counter(row.iter().map(u64_pair), mask);
+    }
+    let u128_pair = |v: &CmpValues| match *v {
+        CmpValues::U128((a, b, _)) => [a, b],
+        ref o => u64_pair(o).map(u128::from),
+    };
+    is_loop_counter(
+        row.iter().map(u128_pair),
+        mask64.map_or(u128::MAX, u128::from),
+    )
+}
 
-        // First detect loops without storing anything, bailing out as soon as reaching `threshold`
-        // becomes impossible (at `j == 1` for routine rows, or `j == 2` for non-loop numeric rows).
-        // For routine rows (where `j == 0` and `j == 1` are non-numeric), reuse the two already-
-        // decoded values so routine entries are never decoded twice.
-        let mut counts = [0usize; 4]; // [inc_v0, inc_v1, dec_v0, dec_v1]
-        let mut last: Option<(u64, u64, bool)> = None;
-        let mut saved0: Option<CmpValues> = None;
+/// Iterator over [`CmpValuesRef`] items in a [`CmpValuesMetadata`].
+#[derive(Debug, Clone)]
+pub struct CmpValuesIter<'a> {
+    meta: &'a CmpValuesMetadata,
+    range: Range<usize>,
+}
 
-        for j in 0..execs {
-            let val = cmp_map.values_of(idx, j);
-            let cur = val.as_ref().and_then(CmpValues::to_u64_tuple);
-            if let (Some(l), Some(v)) = (last, cur) {
-                counts[0] += usize::from(l.0.wrapping_add(1) == v.0);
-                counts[1] += usize::from(l.1.wrapping_add(1) == v.1);
-                counts[2] += usize::from(l.0.wrapping_sub(1) == v.0);
-                counts[3] += usize::from(l.1.wrapping_sub(1) == v.1);
-            } else if cur.is_none() && last.is_none() && j <= 1 {
-                if j == 0 {
-                    saved0 = val;
-                    continue;
-                }
-                // `j == 1` and neither of the first two slots was numeric: at most `execs - 3`
-                // adjacent numeric pairs remain, so `threshold = execs - 2` is unreachable.
-                self.list.reserve(execs);
-                self.list.extend(saved0);
-                self.list.extend(val);
-                self.list
-                    .extend((2..execs).filter_map(|k| cmp_map.values_of(idx, k)));
-                return;
-            }
-            if val.is_some() {
-                last = cur;
-            }
-            let best = counts[0].max(counts[1]).max(counts[2]).max(counts[3]);
-            if best + (execs - 1 - j) < threshold {
-                break;
-            }
-        }
-        if counts.iter().any(|&c| c >= threshold) {
-            return;
-        }
-        self.list.reserve(execs);
-        self.list
-            .extend((0..execs).filter_map(|j| cmp_map.values_of(idx, j)));
+impl<'a> Iterator for CmpValuesIter<'a> {
+    type Item = CmpValuesRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.meta.get(self.range.next()?)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+}
+
+impl ExactSizeIterator for CmpValuesIter<'_> {}
+
+impl<'a> IntoIterator for &'a CmpValuesMetadata {
+    type Item = CmpValuesRef<'a>;
+    type IntoIter = CmpValuesIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -294,6 +528,19 @@ pub trait CmpMap: Debug {
 
     /// Get the logged values for a cmp
     fn values_of(&self, idx: usize, execution: usize) -> Option<CmpValues>;
+
+    /// Appends up to `execs` logged comparisons at `idx` to `meta`, unless they are a loop counter.
+    ///
+    /// Callers should pass `execs <= self.usable_executions_for(idx)`. Maps may override this to
+    /// avoid intermediate [`CmpValues`]; overrides must clamp `execs` to their row capacity.
+    fn extract_row(&self, idx: usize, execs: usize, meta: &mut CmpValuesMetadata) {
+        let row: Vec<_> = (0..execs).filter_map(|j| self.values_of(idx, j)).collect();
+        if !is_loop_row(&row) {
+            for val in row {
+                meta.push(val);
+            }
+        }
+    }
 
     /// Reset the state
     fn reset(&mut self) -> Result<(), Error>;
@@ -404,137 +651,244 @@ where
     }
 }
 
-/* From AFL++ cmplog.h
+/// Borrowed view of a homogeneous row of routine byte-pair comparisons stored in an
+/// [`AflppCmpValuesMetadata`] byte arena.
+#[derive(Debug, Copy, Clone)]
+pub struct CmpBytesRow<'a> {
+    arena: &'a [u8],
+    pairs: &'a [BytesPair],
+}
 
-#define CMP_MAP_W 65536
-#define CMP_MAP_H 32
-#define CMP_MAP_RTN_H (CMP_MAP_H / 4)
+impl<'a> CmpBytesRow<'a> {
+    /// Number of logged byte-pair executions in this row.
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+    /// Returns `true` if this row has no entries.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+    /// Returns the `(v0, v1)` byte slices at execution `idx`.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<(&'a [u8], &'a [u8])> {
+        Some(self.pairs.get(idx)?.slices(self.arena))
+    }
+    /// Iterates over all `(v0, v1)` byte-slice pairs in this row.
+    #[inline]
+    #[must_use = "iterators are lazy"]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + 'a {
+        let arena = self.arena;
+        self.pairs.iter().map(move |p| p.slices(arena))
+    }
+}
 
-struct cmp_header {
+impl PartialEq for CmpBytesRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+impl Eq for CmpBytesRow<'_> {}
 
-  unsigned hits : 24;
-  unsigned id : 24;
-  unsigned shape : 5;
-  unsigned type : 2;
-  unsigned attribute : 4;
-  unsigned overflow : 1;
-  unsigned reserved : 4;
+/// Typed borrowed view of a comparison row in [`AflppCmpValuesMetadata`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CmpRowRef<'a> {
+    /// Logged 16-bit operand pairs.
+    U16(&'a [(u16, u16)]),
+    /// Logged 32-bit operand pairs.
+    U32(&'a [(u32, u32)]),
+    /// Logged 64-bit operand pairs.
+    U64(&'a [(u64, u64)]),
+    /// Logged 128-bit operand pairs.
+    U128(&'a [(u128, u128)]),
+    /// Logged byte-slice routine operand pairs.
+    Bytes(CmpBytesRow<'a>),
+}
 
-} __attribute__((packed));
+/// Location of a comparison row in an [`AflppCmpLogArena`].
+#[derive(Debug, Clone)]
+enum CmpRowSpan {
+    U16(Range<usize>),
+    U32(Range<usize>),
+    U64(Range<usize>),
+    U128(Range<usize>),
+    Bytes(Range<usize>),
+}
 
-struct cmp_operands {
+type AflppCmpLogArena = TypedCmpArena<(u16, u16), (u32, u32), (u64, u64), (u128, u128)>;
 
-  u64 v0;
-  u64 v1;
-  u64 v0_128;
-  u64 v1_128;
+impl AflppCmpLogArena {
+    #[inline]
+    fn get_span(&self, span: &CmpRowSpan) -> CmpRowRef<'_> {
+        match span {
+            CmpRowSpan::U16(r) => CmpRowRef::U16(&self.u16s[r.clone()]),
+            CmpRowSpan::U32(r) => CmpRowRef::U32(&self.u32s[r.clone()]),
+            CmpRowSpan::U64(r) => CmpRowRef::U64(&self.u64s[r.clone()]),
+            CmpRowSpan::U128(r) => CmpRowRef::U128(&self.u128s[r.clone()]),
+            CmpRowSpan::Bytes(r) => CmpRowRef::Bytes(CmpBytesRow {
+                arena: &self.bytes.data,
+                pairs: &self.bytes.pairs[r.clone()],
+            }),
+        }
+    }
+}
 
-} __attribute__((packed));
+fn push_span<T>(v: &mut Vec<T>, row: impl Iterator<Item = T>) -> Range<usize> {
+    let start = v.len();
+    v.extend(row);
+    start..v.len()
+}
 
-struct cmpfn_operands {
-
-  u8 v0[31];
-  u8 v0_len;
-  u8 v1[31];
-  u8 v1_len;
-
-} __attribute__((packed));
-
-typedef struct cmp_operands cmp_map_list[CMP_MAP_H];
-
-struct cmp_map {
-
-  struct cmp_header   headers[CMP_MAP_W];
-  struct cmp_operands log[CMP_MAP_W][CMP_MAP_H];
-
-};
-*/
-
-/// A state metadata holding a list of values logged from comparisons. AFL++ RQ version.
+/// Compact flat-arena state metadata holding comparison logs for AFL++ `RedQueen`.
+///
+/// Rows must be pushed in strictly ascending `idx` order after each `clear_*`. 8-bit comparisons
+/// are not stored, as `RedQueen` leaves those to havoc.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(
     any(not(feature = "serdeany_autoreg"), miri),
     expect(clippy::unsafe_derive_deserialize)
 )] // for SerdeAny
 pub struct AflppCmpValuesMetadata {
-    /// The first map of `AflppCmpLogVals` retrieved by running the un-mutated input
+    /// Logged `(map_idx, header)` entries from the un-mutated input run.
     #[serde(skip)]
-    pub orig_cmpvals: HashMap<usize, Vec<CmpValues>>,
-    /// The second map of `AflppCmpLogVals` retrieved by runnning the mutated input
+    headers: Vec<(usize, AflppCmpLogHeader)>,
     #[serde(skip)]
-    pub new_cmpvals: HashMap<usize, Vec<CmpValues>>,
-    /// The list of logged idx and headers retrieved by runnning the mutated input
+    orig_spans: Vec<CmpRowSpan>,
     #[serde(skip)]
-    pub headers: Vec<(usize, AflppCmpLogHeader)>,
+    orig: AflppCmpLogArena,
+    #[serde(skip)]
+    new_rows: Vec<(usize, CmpRowSpan)>,
+    #[serde(skip)]
+    new: AflppCmpLogArena,
 }
 
 libafl_bolts::impl_serdeany!(AflppCmpValuesMetadata);
+
+macro_rules! impl_aflpp_push_int {
+    ($(($orig_fn:ident, $new_fn:ident, $field:ident, $kind:ident, $ty:ty, $bits:literal)),+ $(,)?) => {
+        $(
+            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the original run.")]
+            #[inline]
+            pub fn $orig_fn(&mut self, idx: usize, header: AflppCmpLogHeader, row: impl Iterator<Item = ($ty, $ty)>) {
+                let span = CmpRowSpan::$kind(push_span(&mut self.orig.$field, row));
+                self.record_orig(idx, header, span);
+            }
+            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the mutated run.")]
+            #[inline]
+            pub fn $new_fn(&mut self, idx: usize, row: impl Iterator<Item = ($ty, $ty)>) {
+                let span = CmpRowSpan::$kind(push_span(&mut self.new.$field, row));
+                self.record_new(idx, span);
+            }
+        )+
+    };
+}
 
 impl AflppCmpValuesMetadata {
     /// Constructor for `AflppCmpValuesMetadata`
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            orig_cmpvals: HashMap::new(),
-            new_cmpvals: HashMap::new(),
-            headers: Vec::new(),
-        }
+        Self::default()
     }
-
-    /// Getter for `orig_cmpvals`
-    #[must_use]
-    pub fn orig_cmpvals(&self) -> &HashMap<usize, Vec<CmpValues>> {
-        &self.orig_cmpvals
+    /// Clears original-run headers and rows while retaining heap capacity.
+    pub fn clear_orig(&mut self) {
+        self.headers.clear();
+        self.orig_spans.clear();
+        self.orig.clear();
     }
-
-    /// Getter for `new_cmpvals`
-    #[must_use]
-    pub fn new_cmpvals(&self) -> &HashMap<usize, Vec<CmpValues>> {
-        &self.new_cmpvals
+    /// Clears mutated-run rows while retaining heap capacity.
+    pub fn clear_new(&mut self) {
+        self.new_rows.clear();
+        self.new.clear();
     }
-
     /// Getter for `headers`
-    #[must_use]
-    pub fn headers(&self) -> &Vec<(usize, AflppCmpLogHeader)> {
+    #[must_use = "this only borrows the headers"]
+    pub fn headers(&self) -> &[(usize, AflppCmpLogHeader)] {
         &self.headers
+    }
+    /// Returns the typed comparison row for `idx` from the un-mutated run.
+    #[must_use]
+    #[inline]
+    pub fn orig_row(&self, idx: usize) -> Option<CmpRowRef<'_>> {
+        let slot = self.headers.binary_search_by_key(&idx, |row| row.0).ok()?;
+        Some(self.orig.get_span(&self.orig_spans[slot]))
+    }
+    /// Returns the typed comparison row for `idx` from the mutated run.
+    #[must_use]
+    #[inline]
+    pub fn new_row(&self, idx: usize) -> Option<CmpRowRef<'_>> {
+        let slot = self.new_rows.binary_search_by_key(&idx, |row| row.0).ok()?;
+        Some(self.new.get_span(&self.new_rows[slot].1))
+    }
+    /// Iterates over every logged comparison site present in both the original and mutated runs.
+    pub fn iter_paired_rows(
+        &self,
+    ) -> impl Iterator<Item = (usize, AflppCmpLogHeader, CmpRowRef<'_>, CmpRowRef<'_>)> + '_ {
+        self.headers
+            .iter()
+            .zip(&self.orig_spans)
+            .filter_map(|(&(idx, header), span)| {
+                Some((idx, header, self.orig.get_span(span), self.new_row(idx)?))
+            })
+    }
+    #[inline]
+    fn record_orig(&mut self, idx: usize, header: AflppCmpLogHeader, span: CmpRowSpan) {
+        assert!(self.headers.last().is_none_or(|row| row.0 < idx));
+        self.headers.push((idx, header));
+        self.orig_spans.push(span);
+    }
+    #[inline]
+    fn record_new(&mut self, idx: usize, span: CmpRowSpan) {
+        assert!(self.new_rows.last().is_none_or(|row| row.0 < idx));
+        self.new_rows.push((idx, span));
+    }
+    impl_aflpp_push_int!(
+        (push_orig_u16, push_new_u16, u16s, U16, u16, "16"),
+        (push_orig_u32, push_new_u32, u32s, U32, u32, "32"),
+        (push_orig_u64, push_new_u64, u64s, U64, u64, "64"),
+        (push_orig_u128, push_new_u128, u128s, U128, u128, "128"),
+    );
+    /// Inserts a row of byte-slice comparisons for the original run.
+    #[inline]
+    pub fn push_orig_bytes<'a>(
+        &mut self,
+        idx: usize,
+        header: AflppCmpLogHeader,
+        row: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    ) {
+        let span = CmpRowSpan::Bytes(self.orig.bytes.push_row(row));
+        self.record_orig(idx, header, span);
+    }
+    /// Inserts a row of byte-slice comparisons for the mutated run.
+    #[inline]
+    pub fn push_new_bytes<'a>(
+        &mut self,
+        idx: usize,
+        row: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    ) {
+        let span = CmpRowSpan::Bytes(self.new.bytes.push_row(row));
+        self.record_new(idx, span);
     }
 }
 
-/// Comparison header, used to describe a set of comparison values efficiently.
-///
-/// # Bitfields
-///
-/// - hits:      The number of hits of a particular comparison
-/// - id:        Unused by ``LibAFL``, a unique ID for a particular comparison
-/// - shape:     Whether a comparison is u8/u8, u16/u16, etc.
-/// - type_:     Whether the comparison value represents an instruction (like a `cmp`) or function
-///              call arguments
-/// - attribute: OR-ed bitflags describing whether the comparison is <, >, =, <=, >=, or transform
-/// - overflow:  Whether the comparison overflows
-/// - reserved:  Reserved for future use
+/// Packed 16-bit comparison header describing a row of AFL++ `CmpLog` values.
 #[must_use]
 #[bitfield(u16)]
 #[derive(Debug)]
 pub struct AflppCmpLogHeader {
-    /// The number of hits of a particular comparison
-    ///
-    /// 6 bits up to 63 entries, we have `CMP_MAP_H = 32` (so using half of it)
+    /// Number of hits (6 bits, up to 63).
     #[bits(0..=5, r)]
     hits: u6,
-    /// Whether a comparison is u8/u8, u16/u16, etc.
-    ///
-    /// 31 + 1 bytes max
+    /// Operand width minus one (`0..=31`, representing 1..=32 bytes).
     #[bits(6..=10, r)]
     shape: u5,
-    /// Whether the comparison value represents an instruction (like a `cmp`) or function call
-    /// arguments
-    ///
-    /// 2: cmp, rtn
+    /// Comparison kind: instruction (`0`) or routine (`1`).
     #[bit(11, r)]
     type_: u1,
-    /// OR-ed bitflags describing whether the comparison is <, >, =, <=, >=, or transform
-    ///
-    /// 16 types for arithmetic comparison types
+    /// Bitflags describing the comparison predicate (`<`, `>`, `=`, transform, etc.).
     #[bits(12..=15, r)]
     attribute: u4,
 }
@@ -545,6 +899,47 @@ mod tests {
 
     const MAX_LEN: usize = CmplogBytes::MAX_LEN;
     const MAX_LEN_U8: u8 = MAX_LEN as u8;
+
+    impl AflppCmpValuesMetadata {
+        pub(crate) fn push_pair(
+            &mut self,
+            idx: usize,
+            hdr: AflppCmpLogHeader,
+            orig: &CmpValues,
+            new: &CmpValues,
+        ) {
+            macro_rules! p {
+                ($po:ident, $pn:ident, $o:expr, $n:expr) => {{
+                    self.$po(idx, hdr, core::iter::once($o));
+                    self.$pn(idx, core::iter::once($n));
+                }};
+            }
+            match (orig, new) {
+                (CmpValues::U8(_), CmpValues::U8(_)) => {}
+                (&CmpValues::U16((a, b, _)), &CmpValues::U16((c, d, _))) => {
+                    p!(push_orig_u16, push_new_u16, (a, b), (c, d));
+                }
+                (&CmpValues::U32((a, b, _)), &CmpValues::U32((c, d, _))) => {
+                    p!(push_orig_u32, push_new_u32, (a, b), (c, d));
+                }
+                (&CmpValues::U64((a, b, _)), &CmpValues::U64((c, d, _))) => {
+                    p!(push_orig_u64, push_new_u64, (a, b), (c, d));
+                }
+                (&CmpValues::U128((a, b, _)), &CmpValues::U128((c, d, _))) => {
+                    p!(push_orig_u128, push_new_u128, (a, b), (c, d));
+                }
+                (CmpValues::Bytes((a, b)), CmpValues::Bytes((c, d))) => {
+                    p!(
+                        push_orig_bytes,
+                        push_new_bytes,
+                        (a.to_slice(), b.to_slice()),
+                        (c.to_slice(), d.to_slice())
+                    );
+                }
+                _ => panic!("mismatched variants: {orig:?} and {new:?}"),
+            }
+        }
+    }
 
     #[test]
     fn test_cmplog_bytes_eq_serde_and_bounds() {
@@ -653,7 +1048,7 @@ mod tests {
         let map = Map(vec![rtn], Cell::new(0));
         let mut meta = CmpValuesMetadata::new();
         meta.add_from(1, &map);
-        assert_eq!((meta.list.len(), map.1.get()), (12, 12));
+        assert_eq!((meta.len(), map.1.get()), (12, 12));
 
         // Wrapped/None-padded loops (dropped), non-loop (12), interior Bytes (6), num+2 Bytes (5).
         let (b1, b2, b3) = (bv(b"ab", b"cd"), bv(b"ef", b"gh"), bv(b"ij", b"kl"));
@@ -665,8 +1060,101 @@ mod tests {
             vec![u32v(1), u32v(2), b1, u32v(3), u32v(4), u32v(5)],
             vec![u32v(1), b2, b3, u32v(2), u32v(3)],
         ];
-        meta.add_from(rows.len(), &Map(rows.clone(), Cell::new(0)));
-        let tail: Vec<_> = rows[5].iter().filter_map(Clone::clone).collect();
-        assert_eq!((meta.list.len(), &meta.list[18..]), (23, tail.as_slice()));
+        meta.add_from(rows.len(), &Map(rows, Cell::new(0)));
+        assert_eq!(
+            (
+                meta.len(),
+                meta.arena.u32s.len(),
+                meta.arena.u64s.len(),
+                meta.arena.bytes.pairs.len()
+            ),
+            (23, 8, 12, 3)
+        );
+        for p in [(b"ef", b"gh"), (b"ij", b"kl")] {
+            assert!(meta.iter().any(|v| v == CmpValuesRef::Bytes((p.0, p.1))));
+        }
+
+        // Width-masked wraparound loop counters across u8..=u128 must all be filtered out.
+        assert!(is_loop_row(
+            &[254, 255, 0, 1, 2, 3].map(|v| CmpValues::U8((v, 7, false)))
+        ));
+        let w16 = [1, 0, u16::MAX, u16::MAX - 1, u16::MAX - 2, u16::MAX - 3];
+        assert!(is_loop_row(&w16.map(|v| CmpValues::U16((9, v, false)))));
+        let w32 = [u32::MAX - 1, u32::MAX, 0, 1, 2, 3];
+        assert!(is_loop_row(&w32.map(|v| CmpValues::U32((v, 11, false)))));
+        let w64 = [u64::MAX - 1, u64::MAX, 0, 1, 2, 3];
+        assert!(is_loop_row(&w64.map(|v| CmpValues::U64((v, 13, false)))));
+        let w128 = [1, 0, u128::MAX, u128::MAX - 1, u128::MAX - 2, u128::MAX - 3];
+        assert!(is_loop_row(&w128.map(|v| CmpValues::U128((15, v, false)))));
+    }
+
+    #[test]
+    fn test_cmp_values_and_aflpp_arenas() {
+        let (mut m, la, lb) = (CmpValuesMetadata::new(), [b'A'; 64], [b'B'; 48]);
+        let (bk, bi) = (
+            CmplogBytes::from_slice(b"keep"),
+            CmplogBytes::from_slice(b"it"),
+        );
+        // Binary serde discriminants 0..=4 stay stable; U128 appends at 5.
+        for (disc, val) in [
+            CmpValues::U8((1, 2, true)),
+            CmpValues::U16((3, 4, false)),
+            CmpValues::U32((5, 6, true)),
+            CmpValues::U64((7, 8, false)),
+            CmpValues::Bytes((bk, bi)),
+            CmpValues::U128((9, 10, true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let enc = postcard::to_allocvec(&val).unwrap();
+            assert_eq!(usize::from(enc[0]), disc);
+            assert_eq!(postcard::from_bytes::<CmpValues>(&enc).unwrap(), val);
+            m.push(val);
+        }
+        m.push_bytes(&la, &lb);
+        let cl = CmpValues::Bytes((
+            CmplogBytes::from_slice(&la[..MAX_LEN]),
+            CmplogBytes::from_slice(&lb[..MAX_LEN]),
+        ));
+        assert_eq!((m.len(), m.iter().len(), m.get(7)), (7, 7, None));
+        assert_eq!(
+            CmpValues::from(m.get(4).unwrap()),
+            CmpValues::U128((9, 10, true))
+        );
+        assert_eq!(CmpValues::from(m.get(6).unwrap()), cl);
+        assert!(m.iter().eq([
+            CmpValuesRef::U8((1, 2, true)),
+            CmpValuesRef::U16((3, 4, false)),
+            CmpValuesRef::U32((5, 6, true)),
+            CmpValuesRef::U64((7, 8, false)),
+            CmpValuesRef::U128((9, 10, true)),
+            CmpValuesRef::Bytes((b"keep", b"it")),
+            CmpValuesRef::Bytes((&la[..], &lb[..])),
+        ]));
+        m.clear();
+        assert!(m.is_empty() && m.get(0).is_none());
+
+        let hdr = |h: u16, s: u16| AflppCmpLogHeader::new_with_raw_value(h | (s << 6));
+        let mut am = AflppCmpValuesMetadata::new();
+        am.push_orig_u64(7, hdr(2, 7), [(100, 200), (300, 400)].into_iter());
+        am.push_orig_u32(9, hdr(1, 3), [(10, 20)].into_iter());
+        am.push_new_u64(7, [(500, 600)].into_iter());
+        am.push_new_u32(99, [(1, 2)].into_iter());
+        let (o, n) = (
+            CmpRowRef::U64(&[(100, 200), (300, 400)]),
+            CmpRowRef::U64(&[(500, 600)]),
+        );
+        assert!(
+            am.iter_paired_rows()
+                .map(|(i, h, o, n)| (i, h.raw_value(), o, n))
+                .eq([(7, hdr(2, 7).raw_value(), o, n)])
+        );
+        assert_eq!((am.orig_row(7), am.orig_row(8)), (Some(o), None));
+        am.clear_new();
+        assert_eq!((am.new_row(7), am.orig_row(7)), (None, Some(o)));
+        am.push_new_u64(7, [(500, 600)].into_iter());
+        am.clear_orig();
+        assert!(am.headers().is_empty() && am.new_row(7) == Some(n) && am.orig_row(7).is_none());
     }
 }

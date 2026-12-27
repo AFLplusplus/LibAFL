@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::borrow::Cow;
 use core::fmt::Debug;
 
 use libafl::{
@@ -6,7 +6,7 @@ use libafl::{
     executors::ExitKind,
     observers::{
         Observer,
-        cmp::{AflppCmpValuesMetadata, CmpMap, CmpObserver, CmpValues},
+        cmp::{AflppCmpValuesMetadata, CmpMap, CmpObserver, is_loop_counter},
     },
 };
 use libafl_bolts::{Named, ownedref::OwnedRefMut};
@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cmplog_extended_instrumentation")]
 use crate::cmps::CMPLOG_ENABLED;
-use crate::cmps::{AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS};
+use crate::cmps::{
+    AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS, dispatch_int_shape,
+};
 
 /* From AFL++ cmplog.h
 
@@ -89,9 +91,10 @@ impl CmpObserver for AflppCmpLogObserver<'_> {
 
     /// Get the number of usable cmps (all by default)
     fn usable_count(&self) -> usize {
+        let len = self.cmp_map.as_ref().len();
         match &self.size {
-            None => self.cmp_map.as_ref().len(),
-            Some(o) => *o.as_ref(),
+            None => len,
+            Some(o) => (*o.as_ref()).min(len),
         }
     }
 
@@ -189,10 +192,9 @@ impl<'a> AflppCmpLogObserver<'a> {
         let meta = state.metadata_or_insert_with(AflppCmpValuesMetadata::new);
 
         if self.original {
-            meta.orig_cmpvals.clear();
-            meta.headers.clear();
+            meta.clear_orig();
         } else {
-            meta.new_cmpvals.clear();
+            meta.clear_new();
         }
 
         add_to_aflpp_cmp_metadata(meta, self.usable_count(), self.cmp_map(), self.original);
@@ -211,167 +213,152 @@ pub fn add_to_aflpp_cmp_metadata(
         idx = i + 1;
         let header = cmp_map.headers[i];
         let execs = cmp_map.usable_executions_for(i);
-        let cmp_values: Vec<CmpValues> = if header.type_().value() == CMPLOG_KIND_INS {
-            // Decode the shape once per comparison and drop loop counters before allocating.
+        if header.type_().value() == CMPLOG_KIND_INS {
             let ops = &cmp_map.values().operands()[i][..execs];
-            macro_rules! decode_ins {
-                ($mask:expr, $map:expr) => {{
-                    if execs > 4 && is_loop_counter(ops, $mask) {
-                        continue;
+            macro_rules! emit {
+                ((), $ops_fn:expr, $cast:expr, $mask:expr) => {{}};
+                (($push_orig:ident, $push_new:ident), $ops_fn:expr, $cast:expr, $mask:expr) => {{
+                    let (ops_fn, cast, mask) = ($ops_fn, $cast, $mask);
+                    if !is_loop_counter(ops.iter().map(ops_fn), mask) {
+                        let row = ops.iter().map(|op| {
+                            let [v0, v1] = ops_fn(op).map(|v| cast(v & mask));
+                            (v0, v1)
+                        });
+                        if original {
+                            meta.$push_orig(i, header, row);
+                        } else {
+                            meta.$push_new(i, row);
+                        }
                     }
-                    ops.iter().map($map).collect()
                 }};
             }
-            match header.shape().value() {
-                0 => decode_ins!(u64::from(u8::MAX), |o| CmpValues::U8((
-                    o.v0() as u8,
-                    o.v1() as u8,
-                    false
-                ))),
-                1 => decode_ins!(u64::from(u16::MAX), |o| CmpValues::U16((
-                    o.v0() as u16,
-                    o.v1() as u16,
-                    false
-                ))),
-                2..=3 => decode_ins!(u64::from(u32::MAX), |o| CmpValues::U32((
-                    o.v0() as u32,
-                    o.v1() as u32,
-                    false
-                ))),
-                4..=7 => decode_ins!(u64::MAX, |o| CmpValues::U64((o.v0(), o.v1(), false))),
-                // Wider comparisons are not supported (see `AflppCmpLogMap::values_of`).
-                _ => continue,
-            }
+            dispatch_int_shape!(
+                header.shape().value(),
+                emit,
+                |op: &AflppCmpLogOperands| [op.v0(), op.v1()],
+                |op: &AflppCmpLogOperands| [op.v0_u128(), op.v1_u128()],
+                (),
+                (push_orig_u16, push_new_u16),
+                (push_orig_u32, push_new_u32),
+                (push_orig_u64, push_new_u64),
+                (push_orig_u128, push_new_u128)
+            );
         } else {
-            cmp_map.values().fn_operands()[i][..execs]
+            let it = cmp_map.values().fn_operands()[i][..execs]
                 .iter()
-                .map(AflppCmpLogFnOperands::decode)
-                .collect()
-        };
-        if original {
-            meta.headers.push((i, header));
-            meta.orig_cmpvals.insert(i, cmp_values);
-        } else {
-            meta.new_cmpvals.insert(i, cmp_values);
+                .map(AflppCmpLogFnOperands::decode_slices);
+            if original {
+                meta.push_orig_bytes(i, header, it);
+            } else {
+                meta.push_new_bytes(i, it);
+            }
         }
     }
-}
-
-/// Returns `true` if the (`mask`-truncated) operands of `ops` look like a monotonic loop counter.
-#[inline]
-fn is_loop_counter(ops: &[AflppCmpLogOperands], mask: u64) -> bool {
-    // We check for len - 2 because the logged execs may wrap and have something like
-    // 8 9 10 3 4 5 6 7
-    let threshold = ops.len() - 2;
-    let (mut inc_v0, mut inc_v1, mut dec_v0, mut dec_v1) = (0usize, 0usize, 0usize, 0usize);
-    let mut last = (ops[0].v0() & mask, ops[0].v1() & mask);
-    let rest = &ops[1..];
-    for (idx, o) in rest.iter().enumerate() {
-        let cur = (o.v0() & mask, o.v1() & mask);
-        inc_v0 += usize::from(last.0.wrapping_add(1) == cur.0);
-        inc_v1 += usize::from(last.1.wrapping_add(1) == cur.1);
-        dec_v0 += usize::from(last.0.wrapping_sub(1) == cur.0);
-        dec_v1 += usize::from(last.1.wrapping_sub(1) == cur.1);
-        last = cur;
-        let rem = rest.len() - 1 - idx;
-        if inc_v0.max(inc_v1).max(dec_v0).max(dec_v1) + rem < threshold {
-            return false;
-        }
-    }
-    inc_v0 >= threshold || inc_v1 >= threshold || dec_v0 >= threshold || dec_v1 >= threshold
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use fast_rands::{Rand, StdRand};
-    use libafl::observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpMap, CmpValues};
+    use libafl::observers::cmp::{
+        AflppCmpLogHeader, AflppCmpValuesMetadata, CmpObserver, CmpRowRef,
+    };
+    use libafl_bolts::ownedref::OwnedRefMut;
 
-    use super::add_to_aflpp_cmp_metadata;
+    use super::{AflppCmpLogObserver, add_to_aflpp_cmp_metadata};
     use crate::{
         CMPLOG_MAP_H, CMPLOG_MAP_W,
-        cmps::{AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS},
+        cmps::{AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands},
     };
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_add_to_aflpp_cmp_metadata_filters_and_parity() {
+    fn test_add_to_aflpp_cmp_metadata_filters_rows() {
+        use libafl::observers::{CmpMap, CmpValuesMetadata, cmp::CmpValuesRef};
+
+        use crate::cmps::CMPLOG_MAP_RTN_EXTENDED_H;
+
+        const LOOP_LEN: u16 = 6;
+        const RTN: u16 = 1 << 11;
+        const V0: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        const V1: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        // `hits | (size - 1) << 6`, covering stored, skipped U8, and skipped >128-bit widths.
+        let ints = [1, 2, 4, 8, 9, 16, 17].map(|size: u16| 1 | ((size - 1) << 6));
+        if CMPLOG_MAP_W < 10 || CMPLOG_MAP_H < usize::from(LOOP_LEN) {
+            return;
+        }
+
         let mut map = AflppCmpLogMap::boxed();
-        let hdr = |hits: u16, shape: u16, rtn: bool| {
-            AflppCmpLogHeader::new_with_raw_value(hits | (shape << 6) | (u16::from(rtn) << 11))
-        };
-        let n = CMPLOG_MAP_W.min(512);
-        let mut rng = StdRand::with_seed(0x9e37_79b9_7f4a_7c15);
-
-        // Slots 0..3 cover deterministic filtering (unsupported shape 8, loop, kept U32); rest randomized.
-        for i in 0..n {
-            let (hits, shape, rtn) = match i {
-                0 => (4, 8, false),
-                1 => (CMPLOG_MAP_H.min(32) as u16, 3, false),
-                2 => (1, 3, false),
-                _ => (
-                    (rng.next() % 70) as u16 & 0x3f,
-                    (rng.next() % 10) as u16,
-                    i % 7 == 3,
-                ),
-            };
-            map.headers_mut()[i] = hdr(hits, shape, rtn);
-            let start = rng.next();
-            for j in 0..CMPLOG_MAP_H {
-                if rtn {
-                    let b = rng.next().to_ne_bytes();
-                    let op = AflppCmpLogFnOperands::new(&b[..=(j % 8)], &b);
-                    map.values_mut().fn_operands_mut()[i][j] = op;
-                } else {
-                    let (v0, v1) = match i {
-                        1 => (j as u64, 100),
-                        2 => (0x1234, 0x5678),
-                        _ if i % 4 == 0 => (start.wrapping_add(j as u64), rng.next()),
-                        _ if i % 4 == 1 => (rng.next(), start.wrapping_sub(j as u64)),
-                        _ => (rng.next(), rng.next()),
-                    };
-                    map.values_mut().operands_mut()[i][j] = AflppCmpLogOperands::new(v0, v1);
-                }
-            }
+        for (i, raw) in ints.into_iter().enumerate() {
+            map.headers_mut()[i] = AflppCmpLogHeader::new_with_raw_value(raw);
+            map.values_mut().operands_mut()[i][0] = AflppCmpLogOperands::new_128bit(V0, V1);
         }
-
-        let mut expected = AflppCmpValuesMetadata::new();
-        for i in 0..n {
-            let execs = map.usable_executions_for(i);
-            let vals: Vec<_> = (0..execs).filter_map(|j| map.values_of(i, j)).collect();
-            if vals.is_empty() {
-                continue;
-            }
-            if map.headers()[i].type_().value() == CMPLOG_KIND_INS && execs > 4 {
-                let t: Vec<_> = vals.iter().map(|v| v.to_u64_tuple().unwrap()).collect();
-                let is_loop = |f: fn(u64, u64) -> bool| {
-                    t.windows(2).filter(|w| f(w[0].0, w[1].0)).count() >= execs - 2
-                        || t.windows(2).filter(|w| f(w[0].1, w[1].1)).count() >= execs - 2
-                };
-                if is_loop(|a, b| a.wrapping_add(1) == b) || is_loop(|a, b| a.wrapping_sub(1) == b)
-                {
-                    continue;
-                }
-            }
-            expected.headers.push((i, map.headers()[i]));
-            expected.orig_cmpvals.insert(i, vals);
+        // Slots 7 & 8: u64 and u128 wraparound loop counters (both filtered).
+        map.headers_mut()[7] = AflppCmpLogHeader::new_with_raw_value(LOOP_LEN | (7 << 6));
+        map.headers_mut()[8] = AflppCmpLogHeader::new_with_raw_value(LOOP_LEN | (15 << 6));
+        for j in 0..usize::from(LOOP_LEN) {
+            let ops = map.values_mut().operands_mut();
+            ops[7][j] = AflppCmpLogOperands::new([u64::MAX - 1, u64::MAX, 0, 1, 2, 3][j], 100);
+            ops[8][j] =
+                AflppCmpLogOperands::new_128bit([u128::MAX - 1, u128::MAX, 0, 1, 2, 3][j], 12345);
         }
-        assert!(expected.headers.len() > n / 4);
+        if CMPLOG_MAP_RTN_EXTENDED_H > 0 {
+            map.headers_mut()[9] = AflppCmpLogHeader::new_with_raw_value(1 | (3 << 6) | RTN);
+            map.values_mut().fn_operands_mut()[9][0] = AflppCmpLogFnOperands::new(b"GET", b"POST");
+        }
 
         let mut meta = AflppCmpValuesMetadata::new();
-        add_to_aflpp_cmp_metadata(&mut meta, n, &map, true);
-        add_to_aflpp_cmp_metadata(&mut meta, n, &map, false);
-        if n >= 3 && CMPLOG_MAP_H >= 8 {
-            assert!(!meta.orig_cmpvals.contains_key(&0) && !meta.orig_cmpvals.contains_key(&1));
-            assert_eq!(
-                meta.orig_cmpvals[&2],
-                [CmpValues::U32((0x1234, 0x5678, false))]
-            );
+        add_to_aflpp_cmp_metadata(&mut meta, 10, &map, true);
+        add_to_aflpp_cmp_metadata(&mut meta, 10, &map, false);
+        let rows: Vec<_> = meta.iter_paired_rows().collect();
+        assert!(rows.iter().all(|(_, _, orig, new)| orig == new));
+        let rows: Vec<_> = rows.into_iter().map(|(idx, _, r, _)| (idx, r)).collect();
+        let u72_mask = u128::MAX >> 56;
+        assert_eq!(
+            rows[..5],
+            [
+                (1, CmpRowRef::U16(&[(V0 as u16, V1 as u16)])),
+                (2, CmpRowRef::U32(&[(V0 as u32, V1 as u32)])),
+                (3, CmpRowRef::U64(&[(V0 as u64, V1 as u64)])),
+                (4, CmpRowRef::U128(&[(V0 & u72_mask, V1 & u72_mask)])),
+                (5, CmpRowRef::U128(&[(V0, V1)])),
+            ]
+        );
+        if CMPLOG_MAP_RTN_EXTENDED_H > 0 {
+            let [(9, CmpRowRef::Bytes(rtn))] = rows[5..] else {
+                panic!("expected only the routine row, got {:?}", &rows[5..]);
+            };
+            assert!(rtn.iter().eq([(&b"GET"[..], &b"POST"[..])]));
         }
-        let ids = |m: &AflppCmpValuesMetadata| m.headers.iter().map(|h| h.0).collect::<Vec<_>>();
-        assert_eq!(ids(&meta), ids(&expected));
-        assert_eq!(meta.orig_cmpvals, expected.orig_cmpvals);
-        assert_eq!(meta.new_cmpvals, expected.orig_cmpvals);
+
+        // `AflppCmpLogMap::extract_row` keeps U8, filters wraparound loops, and clamps caps.
+        let mut cm = CmpValuesMetadata::new();
+        cm.add_from(10, &*map);
+        let mut exp = alloc::vec![
+            CmpValuesRef::U8((V0 as u8, V1 as u8, false)),
+            CmpValuesRef::U16((V0 as u16, V1 as u16, false)),
+            CmpValuesRef::U32((V0 as u32, V1 as u32, false)),
+            CmpValuesRef::U64((V0 as u64, V1 as u64, false)),
+            CmpValuesRef::U128((V0 & u72_mask, V1 & u72_mask, false)),
+            CmpValuesRef::U128((V0, V1, false)),
+        ];
+        if CMPLOG_MAP_RTN_EXTENDED_H > 0 {
+            exp.push(CmpValuesRef::Bytes((b"GET", b"POST")));
+        }
+        assert!(cm.iter().eq(exp));
+        for (slot, cap) in [(5, CMPLOG_MAP_H), (9, CMPLOG_MAP_RTN_EXTENDED_H)] {
+            cm.clear();
+            map.extract_row(slot, cap + 50, &mut cm);
+            assert_eq!(cm.len(), cap);
+        }
+        let mut over = CMPLOG_MAP_W + 17;
+        let obs = AflppCmpLogObserver::with_size(
+            "cmplog",
+            OwnedRefMut::Ref(&mut *map),
+            true,
+            true,
+            OwnedRefMut::Ref(&mut over),
+        );
+        assert_eq!(obs.usable_count(), CMPLOG_MAP_W);
     }
 }

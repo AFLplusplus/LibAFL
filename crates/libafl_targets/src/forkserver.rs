@@ -22,10 +22,12 @@ use nix::{
 };
 use shmem_providers::{ShMem, ShMemId, ShMemProvider};
 
-#[cfg(feature = "cmplog_extended_instrumentation")]
-use crate::cmps::EXTENDED_CMPLOG_MAP_PTR;
 #[cfg(feature = "cmplog")]
-use crate::cmps::{AflppCmpLogMap, CMPLOG_MAP_PTR};
+use crate::cmps::AflppCmpLogMap;
+#[cfg(all(feature = "cmplog", not(feature = "cmplog_extended_instrumentation")))]
+use crate::cmps::CMPLOG_MAP_PTR;
+#[cfg(feature = "cmplog_extended_instrumentation")]
+use crate::cmps::{CMPLOG_ENABLED, EXTENDED_CMPLOG_MAP_PTR};
 use crate::{
     EDGES_MAP_ALLOCATED_SIZE, EDGES_MAP_DEFAULT_SIZE,
     coverage::{__afl_map_size, EDGES_MAP_PTR, INPUT_LENGTH_PTR, INPUT_PTR, SHM_FUZZING},
@@ -251,13 +253,14 @@ fn map_input_shared_memory_internal<SHM: ShMemProvider>(
 static CMPLOG_SHM_MAP_GUARD: OnceLock<()> = OnceLock::new();
 
 /// Map the cmplog shared memory region.
-/// The [`CMPLOG_MAP_PTR`] will be updated.
+/// With `cmplog_extended_instrumentation`, `EXTENDED_CMPLOG_MAP_PTR` will be updated and recording
+/// enabled. Without it, only `CMPLOG_MAP_PTR` will be updated.
 ///
 /// If anything failed, the forkserver will be notified with
 /// [`FS_ERROR_SHM_OPEN`].
 /// # Safety
 /// Forkserver fd `FORKSRV_FD + 1` must not alias an unrelated open file, and no thread may
-/// concurrently access [`CMPLOG_MAP_PTR`].
+/// concurrently access the `CmpLog` map pointers.
 #[cfg(feature = "cmplog")]
 pub unsafe fn map_cmplog_shared_memory<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
@@ -289,13 +292,16 @@ fn map_cmplog_shared_memory_internal<SHM: ShMemProvider>(
             "Shared memory cmplog region is too small or unaligned",
         ));
     }
-    let target_ptr = shmem_into_raw(shmem);
-    unsafe {
-        CMPLOG_MAP_PTR = target_ptr;
-    }
+    // Forkserver parents read an `AflppCmpLogMap`, which only the extended hooks write. The plain
+    // hooks use another layout, so they keep their own map and must be enabled by the target.
     #[cfg(feature = "cmplog_extended_instrumentation")]
     unsafe {
-        EXTENDED_CMPLOG_MAP_PTR = target_ptr;
+        EXTENDED_CMPLOG_MAP_PTR = shmem_into_raw(shmem);
+        CMPLOG_ENABLED = 1;
+    }
+    #[cfg(not(feature = "cmplog_extended_instrumentation"))]
+    unsafe {
+        CMPLOG_MAP_PTR = shmem_into_raw(shmem);
     }
     Ok(())
 }
