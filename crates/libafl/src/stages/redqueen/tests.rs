@@ -1,12 +1,19 @@
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
-use libafl_bolts::{HasLen, rands::StdRand};
+use libafl_bolts::{
+    HasLen,
+    rands::{Rand, StdRand},
+};
 
 use super::{
-    AflppRedQueenStage, CandidateAction, FirstByteIndex, RedQueenConfig, RedQueenPass,
-    RedQueenSink,
-    int::{ArithDir, ArithStep, CmpAttr, try_add_int_autotokens},
+    AflppRedQueenStage, CandidateAction, FirstByteIndex, MAX_RETAINED_SCRATCH_BYTES, PassContext,
+    RedQueenConfig, RedQueenPass, RedQueenSink, ScanState,
+    index::U16_DELTA_INDEX_MIN_WINDOWS,
+    int::{
+        ArithDir, ArithStep, ByteOrder, CmpAttr, IntSide, RedQueenInt, check_transform_window,
+        scan_int_transforms, try_add_int_autotokens,
+    },
     rtn::try_add_autotokens,
     run_redqueen_pass, taint_len_at,
 };
@@ -648,4 +655,138 @@ fn test_routine_stage_lifecycle_tokens_and_custom_input() {
             (2, b"a foobar".to_vec()),
         ]
     );
+}
+
+fn check_xform<T: RedQueenInt>(len: usize, w: usize, r: usize, rand: &mut StdRand) {
+    let (kind, bin) = (r % 8, r % 2 == 1);
+    let alpha = |x: u64| b'a' + (x % 26) as u8 - 32 * ((x >> 8) & 1) as u8;
+    let mut mk = || {
+        (0..len)
+            .map(|_| {
+                let x = rand.next();
+                if bin { x as u8 } else { alpha(x) }
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut orig, mut new) = (mk(), mk());
+    let off = rand.next() as usize % (len - w + 1);
+    if bin && kind / 2 >= 2 {
+        for i in off..off + w {
+            (orig[i], new[i]) = (alpha(rand.next()), alpha(rand.next()));
+        }
+    }
+    match kind / 2 {
+        2 => orig[off].make_ascii_uppercase(),
+        3 => orig[off].make_ascii_lowercase(),
+        _ => {}
+    }
+    if orig[off..off + w] == new[off..off + w] {
+        new[off] = if orig[off] == b'a' { b'b' } else { b'a' };
+    }
+    let mask = T::width_mask(w);
+    let mut key = T::from_u64_masked(rand.next()) & mask;
+    if key == T::ZERO {
+        key = T::ONE;
+    }
+    let ord: ByteOrder = [ByteOrder::Big, ByteOrder::Little][kind % 2];
+    let xf = |buf: &[u8]| {
+        let v: T = ord.read_width(buf, off, w);
+        match kind / 2 {
+            0 => v.wrapping_sub(key) & mask,
+            1 => v ^ key,
+            2 => v.to_ascii_lowercase(),
+            _ => v.to_ascii_uppercase(),
+        }
+    };
+    let (pat, o_pat) = (xf(&orig), xf(&new));
+    let mut rep = T::from_u64_masked(rand.next()) & mask;
+    let invert = |r_val: T| match kind / 2 {
+        0 => r_val.wrapping_add(key) & mask,
+        1 => r_val ^ key,
+        2 => r_val.to_ascii_uppercase(),
+        _ => r_val.to_ascii_lowercase(),
+    };
+    let orig_val: T = ord.read_width(&orig, off, w);
+    if invert(rep) == orig_val {
+        rep = rep.wrapping_add(T::ONE) & mask;
+    }
+    let solution = ord.encode(invert(rep));
+    let solution = (off, ord.slice(solution.as_ref(), w).to_vec());
+    let side = IntSide {
+        pat,
+        o_pat,
+        rep,
+        rep_is_stable: true,
+        attr: CmpAttr::EQ,
+        check_case: false,
+        has_direct_match: false,
+    };
+    let taint = if r.is_multiple_of(3) {
+        core::iter::once(off..off + w).collect()
+    } else {
+        vec![]
+    };
+    let mut idx = FirstByteIndex::default();
+    idx.build(&orig, &new, true);
+    let mut ctx = PassContext {
+        cfg: RedQueenConfig::default(),
+        orig: &orig,
+        new: &new,
+        taint: &taint,
+        input_len: idx.indexed_len,
+        max_size: len,
+        index: &mut idx,
+    };
+    let (mut sink, mut st) = (MockSink::default(), ScanState::default());
+    scan_int_transforms(&mut ctx, [Some(side), None], w, &mut st, &mut sink).unwrap();
+    assert!(
+        sink.writes.contains(&solution),
+        "missing {solution:?} in {:?}",
+        sink.writes
+    );
+
+    // Exact parity against unfiltered changed-window scanning (zero false negatives/positives).
+    let (mut direct_sink, mut direct_st, mut ti) = (MockSink::default(), ScanState::default(), 0);
+    let mut side_case = side;
+    side_case.check_case = side.pat.all_ascii_alpha_width(w) && side.o_pat.all_ascii_alpha_width(w);
+    let sides = [Some(side_case), None];
+    for range in ctx.index.changed_window_ranges(w, ctx.input_len) {
+        for o in range {
+            check_transform_window(
+                &ctx,
+                &sides,
+                w,
+                o,
+                &mut ti,
+                &mut direct_st,
+                &mut direct_sink,
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(sink.writes, direct_sink.writes);
+}
+
+#[test]
+fn test_transform_filters_and_retained_index() {
+    let mut rand = StdRand::with_seed(1);
+    for r in 0..32 {
+        let len = 32 + r % 48;
+        check_xform::<u16>(len, 2, r, &mut rand);
+        check_xform::<u32>(len, 3, r, &mut rand);
+        check_xform::<u32>(len, 4, r, &mut rand);
+        check_xform::<u64>(len, 8, r, &mut rand);
+        check_xform::<u128>(len, 16, r, &mut rand);
+    }
+    for r in 0..8 {
+        check_xform::<u16>(U16_DELTA_INDEX_MIN_WINDOWS + 64, 2, r, &mut rand);
+    }
+
+    // One large input does not pin its index.
+    let mut index = FirstByteIndex::default();
+    let big = vec![b' '; MAX_RETAINED_SCRATCH_BYTES + 1];
+    index.build(&big, &big, true);
+    assert!(index.offsets.capacity() >= big.len());
+    index.build(b"foo 12", b"bar 34", true);
+    assert!(index.offsets.capacity() < big.len());
 }

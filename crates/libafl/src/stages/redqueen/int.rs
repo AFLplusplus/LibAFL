@@ -7,8 +7,10 @@ use core::{
 };
 
 use super::{
-    OffsetOutcome, PassContext, RedQueenSink, ScanState, index::AsciiIntSpan,
-    rtn::try_add_autotokens, scan_anchored_positions, taint_len_at,
+    OffsetOutcome, PassContext, RedQueenSink, ScanState,
+    index::{AsciiIntSpan, U16_DELTA_INDEX_MIN_WINDOWS},
+    rtn::try_add_autotokens,
+    scan_anchored_positions, taint_len_at,
 };
 use crate::{Error, mutators::token_mutations::check_if_text};
 
@@ -116,6 +118,7 @@ pub(super) trait RedQueenInt:
     + Sub<Output = Self>
 {
     const WIDTH: usize = size_of::<Self>();
+    const FILTER_SLOT: usize = Self::WIDTH.trailing_zeros() as usize - 1;
     const ADD_AUTOTOKENS: bool = Self::WIDTH >= 4;
     const ALLOW_ARITH: bool = Self::WIDTH >= 4;
     const ZERO: Self;
@@ -128,9 +131,16 @@ pub(super) trait RedQueenInt:
     fn wrapping_add(self, rhs: Self) -> Self;
     fn wrapping_sub(self, rhs: Self) -> Self;
     fn map_bytes(self, f: fn(u8) -> u8) -> Self;
+    fn clear_case_bits(self) -> Self;
+    fn filter_key(self) -> u64;
     fn float_arith(self, dir: ArithDir) -> Option<Self>;
     fn as_u64(self) -> Option<u64>;
     fn from_u64_masked(v: u64) -> Self;
+
+    #[inline]
+    fn read_be(buf: &[u8], off: usize) -> Self {
+        Self::read_be_width(buf, off, Self::WIDTH)
+    }
 
     #[inline]
     fn width_mask(w: usize) -> Self {
@@ -160,6 +170,10 @@ pub(super) trait RedQueenInt:
     #[inline]
     fn to_ascii_uppercase(self) -> Self {
         self.map_bytes(|b| b.to_ascii_uppercase())
+    }
+    #[inline]
+    fn all_ascii_alpha(self) -> bool {
+        self.all_ascii_alpha_width(Self::WIDTH)
     }
     #[inline]
     fn all_ascii_alpha_width(self, w: usize) -> bool {
@@ -192,7 +206,7 @@ pub(super) trait RedQueenInt:
 }
 
 macro_rules! impl_rq_int {
-    ($ty:ty, $flt:expr, $u64:expr, $from:expr) => {
+    ($ty:ty, $fk:expr, $flt:expr, $u64:expr, $from:expr) => {
         impl RedQueenInt for $ty {
             const ZERO: Self = 0;
             const ONE: Self = 1;
@@ -230,6 +244,14 @@ macro_rules! impl_rq_int {
                 Self::from_ne_bytes(Self::to_ne_bytes(self).map(f))
             }
             #[inline]
+            fn clear_case_bits(self) -> Self {
+                self & !<$ty>::from_ne_bytes([0x20; size_of::<$ty>()])
+            }
+            #[inline]
+            fn filter_key(self) -> u64 {
+                ($fk as fn($ty) -> u64)(self)
+            }
+            #[inline]
             fn float_arith(self, d: ArithDir) -> Option<Self> {
                 ($flt as fn($ty, ArithDir) -> Option<$ty>)(self, d)
             }
@@ -251,16 +273,21 @@ fn step_f32(b: u32, d: ArithDir) -> u32 {
 fn step_f64(b: u64, d: ArithDir) -> u64 {
     (f64::from_bits(b) + if d == ArithDir::Greater { 1.0 } else { -1.0 }).to_bits()
 }
+fn mix_u128(v: u128) -> u64 {
+    (v as u64) ^ ((v >> 64) as u64).rotate_left(17)
+}
 
-impl_rq_int!(u16, |_, _| None, |v| Some(u64::from(v)), |v| v as u16);
+impl_rq_int!(u16, u64::from, |_, _| None, |v| Some(u64::from(v)), |v| v
+    as u16);
 impl_rq_int!(
     u32,
+    u64::from,
     |b, d| Some(step_f32(b, d)),
     |v| Some(u64::from(v)),
     |v| v as u32
 );
-impl_rq_int!(u64, |b, d| Some(step_f64(b, d)), Some, |v| v);
-impl_rq_int!(u128, |_, _| None, |_| None, u128::from);
+impl_rq_int!(u64, |v| v, |b, d| Some(step_f64(b, d)), Some, |v| v);
+impl_rq_int!(u128, mix_u128, |_, _| None, |_| None, u128::from);
 
 /// Stack-allocated formatter for `ascii2num` replacements (zero heap allocations).
 #[derive(Default)]
@@ -469,7 +496,7 @@ fn scan_int_direct<T: RedQueenInt, S: RedQueenSink>(
 
 /// Checks every side against the `w`-byte window at `off` in both byte orders.
 #[inline]
-fn check_transform_window<T: RedQueenInt, S: RedQueenSink>(
+pub(super) fn check_transform_window<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     sides: &[Option<IntSide<T>>; 2],
     w: usize,
@@ -519,7 +546,41 @@ fn check_transform_window<T: RedQueenInt, S: RedQueenSink>(
     Ok(!outcome.finish(1, ctx.cfg, state) && !sink.is_stopped())
 }
 
-/// Transform scan (add/sub, XOR, ASCII case) over changed input windows.
+fn scan_u16_transforms_indexed<T: RedQueenInt, S: RedQueenSink>(
+    ctx: &mut PassContext<'_>,
+    sides: &[Option<IntSide<T>>; 2],
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    ctx.index.ensure_u16_delta_index(ctx.orig, ctx.new);
+    let mut hits = core::mem::take(&mut ctx.index.u16_delta_index.hits);
+    hits.clear();
+    for &side in sides.iter().flatten() {
+        ctx.index.u16_delta_index.collect_side(
+            side.pat.filter_key() as u16,
+            side.o_pat.filter_key() as u16,
+            side.check_case,
+            &mut hits,
+        );
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    let mut ti = 0;
+    let res = (|| {
+        for &off in &hits {
+            if !check_transform_window(ctx, sides, T::WIDTH, off as usize, &mut ti, state, sink)? {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    ctx.index.u16_delta_index.hits = hits;
+    res
+}
+
+/// Transform scan (add/sub, XOR, ASCII case) accelerated by the lazy register-blocked delta filter
+/// (and exact 65,536-bucket index for large `u16` inputs) on full-width compares, falling back to
+/// direct changed-window scanning for non-power-of-two `w`.
 pub(super) fn scan_int_transforms<T: RedQueenInt, S: RedQueenSink>(
     ctx: &mut PassContext<'_>,
     sides: [Option<IntSide<T>>; 2],
@@ -530,7 +591,19 @@ pub(super) fn scan_int_transforms<T: RedQueenInt, S: RedQueenSink>(
     if sides.iter().all(Option::is_none) || ctx.index.changed_runs.is_empty() {
         return Ok(());
     }
-    let sides = sides.map(|s| s.map(|s| s.with_case_flag(w)));
+    let mut sides = sides.map(|s| s.map(|s| s.with_case_flag(w)));
+
+    if w == T::WIDTH {
+        if T::WIDTH == 2 && ctx.index.changed_u16_windows > U16_DELTA_INDEX_MIN_WINDOWS {
+            return scan_u16_transforms_indexed(ctx, &sides, state, sink);
+        }
+        let filter = ctx.index.transform_filter::<T>(ctx.orig, ctx.new);
+        sides = sides.map(|s| s.filter(|s| filter.may_match(s.pat, s.o_pat, s.check_case)));
+        if sides.iter().all(Option::is_none) {
+            return Ok(());
+        }
+    }
+
     let mut ti = 0;
     for range in ctx.index.changed_window_ranges(w, ctx.input_len) {
         for off in range {

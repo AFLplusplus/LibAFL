@@ -19,6 +19,7 @@ use core::{
 };
 
 pub(crate) use index::FirstByteIndex;
+use index::cap_retained_vec;
 use int::{CmpAttr, process_int_row};
 use libafl_bolts::Named;
 use rtn::process_rtn_row;
@@ -36,6 +37,9 @@ use crate::{
 
 /// Default stage name prefix for [`AflppRedQueenStage`].
 pub const REDQUEEN_STAGE_NAME: &str = "redqueen";
+/// Retained scratch above this size is shrunk once a smaller testcase arrives so a single large
+/// input does not pin megabytes of idle buffers.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
 static REDQUEEN_STAGE_ID: StageIdCounter = StageIdCounter::new();
 
 /// Number of candidates a sink may still emit (`None` for unlimited).
@@ -515,6 +519,7 @@ where
                 return Ok(());
             }
             self.orig_buf.clear();
+            cap_retained_vec(&mut self.orig_buf, bytes.len(), MAX_RETAINED_SCRATCH_BYTES);
             self.orig_buf.extend_from_slice(bytes);
             input.clone()
         };
