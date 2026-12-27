@@ -3,7 +3,7 @@
 use core::{mem::size_of, ptr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use libafl::observers::{CmpMap, CmpValues};
+use libafl::observers::{CmpMap, CmpObserver, CmpValues};
 use libafl_core::ToSlice;
 #[cfg(feature = "cmplog_extended_instrumentation")]
 use libafl_targets::cmps::{
@@ -11,7 +11,7 @@ use libafl_targets::cmps::{
     CMPLOG_MAP_EXTENDED, CMPLOG_MAP_RTN_EXTENDED_H,
 };
 use libafl_targets::{
-    CMPLOG_MAP_W,
+    CMPLOG_MAP_W, CmpLogObserver,
     cmps::{
         __libafl_targets_cmplog_instructions, __libafl_targets_cmplog_routines,
         __libafl_targets_cmplog_routines_len, CMPLOG_ENABLED, CMPLOG_MAP_PTR,
@@ -161,6 +161,16 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
         };
         assert_eq!(v0.to_slice(), b"HELLO");
         assert_eq!(v1.to_slice(), b"WORLD");
+
+        let mut dynamic_size = Box::new(16_usize);
+        let size_ptr: *mut usize = &raw mut *dynamic_size;
+        let obs = CmpLogObserver::with_size("cmplog_sized", CMPLOG_MAP_PTR, true, size_ptr);
+        assert_eq!(obs.usable_count(), 16);
+        ptr::write(size_ptr, 64);
+        assert_eq!(obs.usable_count(), 64);
+        ptr::write(size_ptr, CMPLOG_MAP_W + 10);
+        assert_eq!(obs.usable_count(), CMPLOG_MAP_W);
+        drop(obs);
     }
 }
 

@@ -5,10 +5,10 @@ use core::{
     hash::{BuildHasher, Hash},
 };
 
-use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
+use hashbrown::{DefaultHashBuilder, HashMap, HashSet, HashTable};
 
 use super::int::CmpAttr;
-use crate::observers::cmp::{AflppCmpValuesMetadata, CmpRowRef};
+use crate::observers::cmp::{AflppCmpValuesMetadata, CmpBytesRow, CmpRowRef};
 
 /// Maximum entries retained in each dedup container across smaller inputs.
 const MAX_RETAINED_DEDUP_ENTRIES: usize = 8 * 1024;
@@ -33,6 +33,28 @@ struct SeenInt128 {
     orig_rhs: u128,
     new_lhs: u128,
     new_rhs: u128,
+}
+
+/// One untainted 16-, 32-, or 64-bit `(pat, rep)` direction (table cleared between widths).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub(super) struct UntaintedInt64 {
+    pub(super) pat: u64,
+    pub(super) rep: u64,
+}
+
+/// One untainted 128-bit `(pat, rep)` direction (allocated only when 128-bit entries exist).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub(super) struct UntaintedInt128 {
+    pub(super) pat: u128,
+    pub(super) rep: u128,
+}
+
+/// Resolution state for one scanned untainted integer direction.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum UntaintedOutcome {
+    Matched,
+    Unmatched,
+    UnmatchedTokenized,
 }
 
 /// Packed location of one logged routine comparison; its bytes stay in the metadata arenas.
@@ -79,6 +101,8 @@ fn canonical_paired_bytes<'a>(
 pub(crate) struct SeenCmps {
     ints64: HashSet<SeenInt64>,
     ints128: HashSet<SeenInt128>,
+    pub(super) untainted64: HashMap<UntaintedInt64, UntaintedOutcome>,
+    pub(super) untainted128: HashMap<UntaintedInt128, UntaintedOutcome>,
     bytes: HashTable<SeenBytes>,
     hasher: DefaultHashBuilder,
 }
@@ -92,9 +116,23 @@ impl SeenCmps {
             self.ints128.clear();
             self.ints128.shrink_to(MAX_RETAINED_DEDUP_ENTRIES);
         }
+        if self.untainted64.capacity() > 0 {
+            self.untainted64.clear();
+            self.untainted64.shrink_to(MAX_RETAINED_DEDUP_ENTRIES);
+        }
+        if self.untainted128.capacity() > 0 {
+            self.untainted128.clear();
+            self.untainted128.shrink_to(MAX_RETAINED_DEDUP_ENTRIES);
+        }
         self.bytes.clear();
         self.bytes
             .shrink_to(MAX_RETAINED_DEDUP_ENTRIES, |entry| entry.hash);
+    }
+
+    /// Clears the untainted 64-bit table between integer widths (`u16` / `u32` / `u64`).
+    #[inline]
+    pub(super) fn clear_untainted64(&mut self) {
+        self.untainted64.clear();
     }
 
     /// Returns `true` if this 16-/32-/64-bit comparison (up to symmetric operand swap) was not
@@ -177,6 +215,35 @@ impl SeenCmps {
                 return false;
             };
             canonical_paired_bytes([so0, so1], [sn0, sn1]) == (c_orig, c_new)
+        })
+    }
+
+    /// Returns `true` if this uncolorized routine comparison was not seen yet in this pass.
+    ///
+    /// Order is canonicalized because uncolorized routine scanning treats both sides symmetrically.
+    pub(super) fn insert_uncolorized_bytes(
+        &mut self,
+        row: CmpBytesRow<'_>,
+        row_idx: usize,
+        pair: [&[u8]; 2],
+    ) -> bool {
+        fn canonical(p: [&[u8]; 2]) -> [&[u8]; 2] {
+            if p[0] <= p[1] { p } else { [p[1], p[0]] }
+        }
+        let Ok(row_idx) = u32::try_from(row_idx) else {
+            return true;
+        };
+        let pair = canonical(pair);
+        let entry = SeenBytes {
+            hash: self.hasher.hash_one(pair),
+            map_idx: 0,
+            row_idx,
+            hshape: 0,
+        };
+        self.insert_entry(entry, |seen| {
+            row.get(seen.row_idx as usize)
+                .map(|(a, b)| canonical([a, b]))
+                == Some(pair)
         })
     }
 

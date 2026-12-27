@@ -237,15 +237,14 @@ impl Default for FirstByteIndex {
 }
 
 impl FirstByteIndex {
-    /// Rebuilds the index in `O(min(orig.len(), new.len()))` while reusing heap allocations.
-    pub(super) fn build(&mut self, orig: &[u8], new: &[u8], build_transforms: bool) {
-        let len = orig.len().min(new.len()).min(u32::MAX as usize);
+    fn build_csr(&mut self, orig: &[u8], len: usize) {
         if self.indexed_len > MAX_RETAINED_SCRATCH_BYTES && len <= MAX_RETAINED_SCRATCH_BYTES {
             // One outlier must not pin its index, which takes many times the input size.
             *self = Self::default();
         }
         self.indexed_len = len;
         self.changed_runs.clear();
+        self.changed_u16_windows = 0;
         self.ascii_ints.clear();
         for f in &mut self.xform_filters {
             f.bits.clear();
@@ -271,6 +270,12 @@ impl FirstByteIndex {
             self.offsets[*slot as usize] = idx as u32;
             *slot += 1;
         }
+    }
+
+    /// Rebuilds the index in `O(min(orig.len(), new.len()))` while reusing heap allocations.
+    pub(super) fn build(&mut self, orig: &[u8], new: &[u8], build_transforms: bool) {
+        let len = orig.len().min(new.len()).min(u32::MAX as usize);
+        self.build_csr(orig, len);
 
         if build_transforms {
             let mut i = 0usize;
@@ -286,9 +291,18 @@ impl FirstByteIndex {
                     self.changed_runs.push(start..i);
                 }
             }
-            self.scan_ascii_ints(&orig[..len], &new[..len]);
+            self.scan_ascii_ints(&orig[..len], &new[..len], true);
         }
         self.changed_u16_windows = self.count_changed_windows(2, len);
+    }
+
+    /// Rebuilds the index over `orig` without a separate colorized buffer (for `CmpValuesMetadata`).
+    pub(super) fn build_untainted(&mut self, orig: &[u8], scan_ascii: bool) {
+        let len = orig.len().min(u32::MAX as usize);
+        self.build_csr(orig, len);
+        if scan_ascii {
+            self.scan_ascii_ints(&orig[..len], &orig[..len], false);
+        }
     }
 
     #[inline]
@@ -385,7 +399,7 @@ impl FirstByteIndex {
         self.u16_delta_index = idx;
     }
 
-    fn scan_ascii_ints(&mut self, orig: &[u8], new: &[u8]) {
+    fn scan_ascii_ints(&mut self, orig: &[u8], new: &[u8], require_changed: bool) {
         let len = orig.len();
         let mut i = 0usize;
         while i < len {
@@ -403,7 +417,10 @@ impl FirstByteIndex {
             {
                 let (d_start, end) = (i + 2, span_end(i + 3, u8::is_ascii_hexdigit));
                 let o_slice = &orig[d_start..end];
-                let nv = if new[i] == b'0' && new[i + 1].eq_ignore_ascii_case(&b'x') {
+                let ov = parse_radix_u64(o_slice, 16);
+                let nv = if !require_changed {
+                    ov
+                } else if new[i] == b'0' && new[i + 1].eq_ignore_ascii_case(&b'x') {
                     parse_radix_u64(&new[d_start..end], 16)
                 } else {
                     // Colorization changed the prefix, so the target parsed another number.
@@ -415,7 +432,7 @@ impl FirstByteIndex {
                     true,
                     false,
                     o_slice.iter().any(u8::is_ascii_uppercase),
-                    parse_radix_u64(o_slice, 16),
+                    ov,
                     nv,
                 )
             } else if orig[i] == b'-' && i + 1 < len && orig[i + 1].is_ascii_digit() {
@@ -423,7 +440,9 @@ impl FirstByteIndex {
                 let ov = parse_radix_u64(&orig[i + 1..end], 10)
                     .filter(|&m| m <= (i64::MAX as u64) + 1)
                     .map(u64::wrapping_neg);
-                let nv = if new[i] == b'-' {
+                let nv = if !require_changed {
+                    ov
+                } else if new[i] == b'-' {
                     parse_radix_u64(&new[i + 1..end], 10).map(u64::wrapping_neg)
                 } else {
                     parse_radix_u64(&new[i..end], 10)
@@ -432,7 +451,10 @@ impl FirstByteIndex {
             } else if orig[i].is_ascii_digit() {
                 let end = span_end(i + 1, u8::is_ascii_digit);
                 let (o_slice, n_slice) = (&orig[i..end], &new[i..end]);
-                let (ov, nv) = if o_slice == n_slice {
+                let (ov, nv) = if !require_changed {
+                    let v = parse_radix_u64(o_slice, 10);
+                    (v, v)
+                } else if o_slice == n_slice {
                     (None, None)
                 } else {
                     (parse_radix_u64(o_slice, 10), parse_radix_u64(n_slice, 10))
@@ -443,7 +465,7 @@ impl FirstByteIndex {
                 continue;
             };
             if let (Some(orig_val), Some(new_val)) = (ov, nv)
-                && orig_val != new_val
+                && (!require_changed || orig_val != new_val)
             {
                 self.ascii_ints.push(AsciiIntSpan {
                     start: start as u32,
