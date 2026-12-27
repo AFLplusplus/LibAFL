@@ -17,7 +17,7 @@ use crate::{
     Error,
     executors::{
         HasObservers, common_signals,
-        hooks::ExecutorHook,
+        hooks::{ExecutorHook, unix::unix_signal_handler::reraise_default},
         inprocess_fork::{ForkHandlerFuncPtr, child_signal_handlers},
     },
     observers::ObserversTuple,
@@ -221,7 +221,9 @@ impl SignalHandler for ForkSignalHandler {
                 let handler = FORK_EXECUTOR_GLOBAL_DATA
                     .crash_handler
                     .load(Ordering::Acquire);
-                if !handler.is_null() {
+                if handler.is_null() {
+                    reraise_default(signal);
+                } else {
                     let func: ForkHandlerFuncPtr = transmute(handler.cast_const());
                     (func)(signal, info, context, &FORK_EXECUTOR_GLOBAL_DATA);
                 }

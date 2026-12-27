@@ -113,13 +113,25 @@ pub mod unix_signal_handler {
                     }
                 }
                 _ => {
-                    if !(*data).crash_handler.is_null() {
+                    if (*data).crash_handler.is_null() {
+                        reraise_default(signal);
+                    } else {
                         let func: HandlerFuncPtr = transmute((*data).crash_handler);
                         func(signal, info, context, data);
                     }
                 }
             }
             (*data).signal_handler_exit();
+        }
+    }
+
+    /// Lets `signal` kill the process once the signal handler returns, as nobody handles it. Only
+    /// returning would run into the same fault again, forever.
+    pub(crate) fn reraise_default(signal: Signal) {
+        // SAFETY: Both functions are async-signal-safe.
+        unsafe {
+            libc::signal(signal.into(), libc::SIG_DFL);
+            libc::raise(signal.into());
         }
     }
 
@@ -290,8 +302,6 @@ pub mod unix_signal_handler {
         I: Input + Clone,
     {
         unsafe {
-            let msg = "DEBUG: inproc_crash_handler enter\n";
-            libc::write(2, msg.as_ptr() as *const _, msg.len());
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             let _context = _context.map(|p| {
                 &mut *(((core::ptr::from_mut(p) as *mut libc::c_void as usize) + 128)
@@ -381,5 +391,37 @@ pub mod unix_signal_handler {
 
             libafl_bolts::os::exit(128 + (signal as i32));
         }
+    }
+}
+
+#[cfg(all(test, feature = "std", not(miri)))]
+mod tests {
+    use libafl_bolts::os::unix_signals::setup_signal_handler;
+    use serial_test::serial;
+
+    use crate::executors::hooks::inprocess::GLOBAL_STATE;
+
+    #[test]
+    #[serial]
+    fn test_crash_outside_of_target_kills_process() {
+        const TIMEOUT_SECS: libc::c_uint = 5;
+
+        let mut status = 0;
+        // SAFETY: The child installs the handler while no target runs, and crashes right away.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                if setup_signal_handler(&raw mut GLOBAL_STATE).is_ok() {
+                    libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                    libc::alarm(TIMEOUT_SECS);
+                    core::ptr::null_mut::<u8>().write_volatile(0);
+                }
+                libc::_exit(0);
+            }
+            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+        }
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGSEGV);
     }
 }
