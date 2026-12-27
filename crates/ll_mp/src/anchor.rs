@@ -29,7 +29,7 @@ use core::{
     hash::{BuildHasher, Hash},
     hint,
     mem::{offset_of, size_of},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence},
     time::Duration,
 };
@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
 use shmem_providers::{SHMEM_ALIGN, ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
 use crate::{
-    AtomicPageU64, LLMP_CFG_INITIAL_MAP_SIZE, LlmpPage, LlmpPageLink, LlmpPayloadSharedMapInfo,
-    LlmpSharedMap, PAGE_DEINITIALIZED_MAGIC, PAGE_INITIALIZED_MAGIC, PageInitMode, RejectedShMem,
-    llmp_page_init, split_u64,
+    AtomicPageU64, LlmpPage, LlmpPageLink, LlmpPayloadSharedMapInfo, LlmpSharedMap,
+    PAGE_DEINITIALIZED_MAGIC, PAGE_INITIALIZED_MAGIC, PAGE_PARKED_MAGIC, PageInitMode, PageReuse,
+    RejectedShMem, llmp_page_init, max_reusable_pages, split_u64,
 };
 
 /// Requested byte size of the permanent 1-to-many broadcast anchor mapping.
@@ -52,8 +52,8 @@ use crate::{
 pub(crate) const LLMP_ANCHOR_MAP_SIZE: usize = size_of::<LlmpAnchorPage>();
 
 /// Magic identifying an initialized [`LlmpAnchorPage`].
-/// Both 32-bit halves are non-zero and distinct from [`PAGE_INITIALIZED_MAGIC`] and
-/// [`PAGE_DEINITIALIZED_MAGIC`].
+/// Both 32-bit halves are non-zero and distinct from [`PAGE_INITIALIZED_MAGIC`],
+/// [`PAGE_PARKED_MAGIC`], and [`PAGE_DEINITIALIZED_MAGIC`].
 pub(crate) const PAGE_ANCHOR_MAGIC: u64 = 0xA4C0_0001_AF1A_4C01;
 
 /// Environment variable suffixes storing anchored-receiver restoration metadata.
@@ -87,14 +87,32 @@ const _: () = assert!(offset_of!(LlmpAnchorPage, magic) == 0);
 const _: () = assert!(offset_of!(LlmpPage, magic) == 0);
 const _: () = {
     let init = split_u64(PAGE_INITIALIZED_MAGIC);
+    let legacy_init = split_u64(0x1A1A_1A1A_1A1A_1AF1);
+    let parked = split_u64(PAGE_PARKED_MAGIC);
     let deinit = split_u64(PAGE_DEINITIALIZED_MAGIC);
     let anchor = split_u64(PAGE_ANCHOR_MAGIC);
-    assert!(anchor.lo != 0 && anchor.hi != 0);
-    assert!(anchor.lo != init.lo && anchor.lo != init.hi);
-    assert!(anchor.hi != init.lo && anchor.hi != init.hi);
-    assert!(anchor.lo != deinit.lo && anchor.lo != deinit.hi);
-    assert!(anchor.hi != deinit.lo && anchor.hi != deinit.hi);
-    assert!(init.lo != deinit.lo && init.hi != deinit.hi);
+    let halves = [
+        init.lo,
+        init.hi,
+        legacy_init.lo,
+        legacy_init.hi,
+        parked.lo,
+        parked.hi,
+        deinit.lo,
+        deinit.hi,
+        anchor.lo,
+        anchor.hi,
+    ];
+    let mut i = 0;
+    while i < halves.len() {
+        assert!(halves[i] != 0);
+        let mut j = i + 1;
+        while j < halves.len() {
+            assert!(halves[i] != halves[j]);
+            j += 1;
+        }
+        i += 1;
+    }
 };
 
 /// Policy controlling when sealed 1-to-many broadcast pages are unlinked and dropped.
@@ -264,7 +282,7 @@ impl AtomicPageLink {
         }
         LlmpPageLink {
             page_seq,
-            map: LlmpPayloadSharedMapInfo { map_size, shm_str },
+            map: LlmpPayloadSharedMapInfo::new(map_size, shm_str),
         }
     }
 }
@@ -476,17 +494,20 @@ impl PruneTiming {
 pub(crate) struct UnlinkSenderState<SHM> {
     pub(crate) anchor: LlmpAnchorMap<SHM>,
     pub(crate) policy: UnlinkPolicy,
+    /// Configured standard page size eligible for zero-syscall reuse.
+    pub(crate) initial_map_size: NonZeroUsize,
     /// Monotonic seal timestamp for each sealed page in `out_shmems[..out_shmems.len() - 1]`.
     pub(crate) sealed_at: Vec<Instant>,
-    /// Single-slot pre-faulted standard-size page reclaimed after eviction when the OS confirms
-    /// zero external mappings (`ShMem::is_sole_mapping`).
-    pub(crate) reusable_page: Option<LlmpSharedMap<SHM>>,
+    /// Bounded pool of pre-faulted standard-size pages reclaimed after eviction when the OS
+    /// confirms zero external mappings (`ShMem::is_sole_mapping`).
+    pub(crate) reusable_pages: Vec<LlmpSharedMap<SHM>>,
 }
 
 impl<SHM: ShMem> UnlinkSenderState<SHM> {
     pub(crate) fn new<SP: ShMemProvider<ShMem = SHM>>(
         shmem_provider: &mut SP,
         policy: UnlinkPolicy,
+        initial_map_size: NonZeroUsize,
         channel_id: NonZeroU64,
         initial_link: LlmpPageLink,
     ) -> Result<Self, Error> {
@@ -496,9 +517,19 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
         Ok(Self {
             anchor,
             policy,
+            initial_map_size,
             sealed_at: Vec::new(),
-            reusable_page: None,
+            reusable_pages: Vec::new(),
         })
+    }
+
+    #[inline]
+    fn max_reusable_pages(&self) -> usize {
+        let by_bytes = max_reusable_pages(self.initial_map_size);
+        match self.policy.max_retained_pages {
+            Some(cap) => by_bytes.min(cap),
+            None => by_bytes,
+        }
     }
 
     #[cold]
@@ -545,6 +576,7 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
         // The owning sender is the sole writer for `self.anchor`.
         unsafe { self.anchor.publish(link) };
 
+        let max_reusable = self.max_reusable_pages();
         self.sealed_at.drain(..evict_count);
         for mut evicted in out_shmems.drain(..evict_count) {
             // Clear `magic` before querying `is_sole_mapping` or releasing so late readers observe
@@ -556,11 +588,11 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
                     .magic
                     .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
             }
-            if self.reusable_page.is_none()
-                && evicted.map_size == LLMP_CFG_INITIAL_MAP_SIZE
+            if self.reusable_pages.len() < max_reusable
+                && evicted.map_size == self.initial_map_size.get()
                 && evicted.shmem.is_sole_mapping()
             {
-                self.reusable_page = Some(evicted);
+                self.reusable_pages.push(evicted);
                 continue;
             }
             shmem_provider.release_shmem(&mut evicted.shmem);
@@ -576,10 +608,10 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
         next_min_shmem_size: usize,
     ) -> Result<LlmpSharedMap<SHM>, Error> {
         let channel_id = Some(self.anchor.channel_id());
-        if next_min_shmem_size == LLMP_CFG_INITIAL_MAP_SIZE
-            && let Some(mut cached) = self.reusable_page.take()
+        if next_min_shmem_size == self.initial_map_size.get()
+            && let Some(mut cached) = self.reusable_pages.pop()
         {
-            debug_assert_eq!(cached.map_size, LLMP_CFG_INITIAL_MAP_SIZE);
+            debug_assert_eq!(cached.map_size, self.initial_map_size.get());
             // # Safety
             // `cached` had `magic` cleared before `is_sole_mapping()` confirmed zero external
             // attachments (synchronizing with prior detaches and totally ordered with concurrent
@@ -591,6 +623,7 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
                     sender_id,
                     channel_id,
                     page_seq,
+                    PageReuse::OneShot,
                     PageInitMode::Fresh,
                 )
             };
@@ -600,6 +633,7 @@ impl<SHM: ShMem> UnlinkSenderState<SHM> {
             sender_id,
             channel_id,
             page_seq,
+            PageReuse::OneShot,
             shmem_provider.new_shmem(next_min_shmem_size)?,
         ))
     }
@@ -726,7 +760,7 @@ mod tests {
             (step.wrapping_mul(0x0001_0000_0000_0001) as usize).wrapping_add(LLMP_ANCHOR_MAP_SIZE);
         LlmpPageLink {
             page_seq,
-            map: LlmpPayloadSharedMapInfo { map_size, shm_str },
+            map: LlmpPayloadSharedMapInfo::new(map_size, shm_str),
         }
     }
 

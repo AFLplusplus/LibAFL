@@ -152,14 +152,15 @@ where
             let meta = state.metadata_map().get::<ProbabilityMetadata>().unwrap();
             let threshold = meta.total_probability * rand_prob;
             let mut k: f64 = 0.0;
-            let mut ret = *meta.map.keys().last().unwrap();
+            let mut ret = None;
             for (idx, prob) in &meta.map {
+                ret = Some(*idx);
                 k += prob;
                 if k >= threshold {
-                    ret = *idx;
                     break;
                 }
             }
+            let ret = ret.unwrap();
             self.set_current_scheduled(state, Some(ret))?;
             Ok(ret)
         }

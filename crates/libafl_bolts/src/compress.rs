@@ -40,6 +40,13 @@ impl Default for GzipCompressor {
 }
 
 impl GzipCompressor {
+    /// Returns the minimum buffer length at which [`Self::maybe_compress`] compresses.
+    #[must_use]
+    #[inline]
+    pub const fn threshold(&self) -> usize {
+        self.threshold
+    }
+
     /// Compression.
     /// If the buffer is smaller than the threshold of this compressor, `None` will be returned.
     /// Else, the buffer is compressed.

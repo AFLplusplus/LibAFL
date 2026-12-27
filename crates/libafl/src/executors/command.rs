@@ -132,9 +132,9 @@ pub struct StdCommandConfigurator {
 
 impl CommandConfigurator<Child> for StdCommandConfigurator {
     fn spawn_child(&mut self, target_bytes: OwnedSlice<'_, u8>) -> Result<Child, Error> {
-        let mut cmd = Command::new(self.command.get_program());
         match &mut self.input_location {
             InputLocation::Arg { argnum } => {
+                let mut cmd = Command::new(self.command.get_program());
                 let args = self.command.get_args();
 
                 if self.debug_child {

@@ -53,6 +53,9 @@ void __sanitizer_cov_trace_cmp8(uint64_t arg1, uint64_t arg2) {
 }
 
 void __sanitizer_cov_trace_switch(uint64_t val, uint64_t *cases) {
+#if !defined(SANCOV_VALUE_PROFILE) && defined(SANCOV_CMPLOG)
+  if (!libafl_cmplog_enabled) { return; }
+#endif
   uintptr_t rt = RETADDR;
 
   // if (!cases[1]) {return;}

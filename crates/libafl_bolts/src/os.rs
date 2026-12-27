@@ -69,28 +69,23 @@ pub fn last_os_error() -> i32 {
 pub fn waitpid_with_signals(pid: i32) -> i32 {
     unsafe {
         let mut status = 0;
-        loop {
-            let res = libc::waitpid(pid, &raw mut status, 0);
-            if res < 0 {
-                #[cfg(feature = "std")]
-                {
-                    let err = std::io::Error::last_os_error();
-                    #[allow(clippy::std_instead_of_core)]
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                }
-                return 0;
-            }
-            if libc::WIFSIGNALED(status) {
-                let sig = libc::WTERMSIG(status);
-                if sig == libc::SIGINT || sig == libc::SIGTERM {
-                    return CTRL_C_EXIT;
-                }
-                return 128 + sig;
-            }
-            return libc::WEXITSTATUS(status);
+        #[cfg_attr(not(feature = "std"), expect(unused_mut))]
+        let mut res = libc::waitpid(pid, &raw mut status, 0);
+        #[cfg(feature = "std")]
+        while res < 0 && last_os_error() == libc::EINTR {
+            res = libc::waitpid(pid, &raw mut status, 0);
         }
+        if res < 0 {
+            return 0;
+        }
+        if libc::WIFSIGNALED(status) {
+            let sig = libc::WTERMSIG(status);
+            if sig == libc::SIGINT || sig == libc::SIGTERM {
+                return CTRL_C_EXIT;
+            }
+            return 128 + sig;
+        }
+        libc::WEXITSTATUS(status)
     }
 }
 

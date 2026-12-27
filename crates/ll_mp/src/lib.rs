@@ -2,8 +2,9 @@
 A library for low level message passing
 
 To send new messages, the clients place a new message at the end of their
-`client_out_mem`. If the current map is filled up, they place an end of page (`EOP`)
-msg and alloc a new [`ShMem`].
+`client_out_mem` (zero-copy via [`LlmpSender::reserve`] / `LlmpSender::send_serialized`,
+or via [`LlmpSender::send_buf`]). If the current map is filled up, they place an end of page (`EOP`)
+msg and roll over to a recycled or newly allocated [`ShMem`].
 Once the broker mapped this same page, it flags it as safe for unmapping.
 
 ```text
@@ -139,27 +140,31 @@ pub use client::{LlmpClient, LlmpClientDescription, LlmpConnection};
 pub use hooks::{LlmpHook, LlmpHookTuple, LlmpMsgHookResult};
 #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
 use libafl_core::ClientId;
-#[cfg(any(feature = "std", doc))]
+#[cfg(feature = "std")]
 use libafl_core::Error;
+#[cfg(feature = "std")]
+pub(crate) use page::max_reusable_pages;
 #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
 pub(crate) use page::shmem2page_mut;
 #[cfg(feature = "std")]
 pub(crate) use page::split_u64;
-pub use page::{AtomicPageU64, LlmpMsg, LlmpPage, LlmpSharedMap};
 pub(crate) use page::{
-    EOP_MSG_SIZE, ExpectedPage, FIRST_PAGE_SEQ, LLMP_MAX_ALLOC_BUF_LEN, LLMP_PAGE_HEADER_LEN,
-    LlmpPageLink, LlmpPayloadSharedMapInfo, PAGE_DEINITIALIZED_MAGIC, PAGE_INITIALIZED_MAGIC,
-    PageInitMode, checked_msg_page_offset, llmp_msg_buf_mut_ptr, llmp_msg_in_map,
-    llmp_next_msg_ptr_checked, llmp_pad_len, llmp_page_init, llmp_page_messages_mut_ptr,
-    next_shmem_size,
+    AtomicMsgId, EOP_MSG_SIZE, ExpectedPage, FIRST_PAGE_SEQ, LLMP_MAX_ALLOC_BUF_LEN,
+    LLMP_PAGE_HEADER_LEN, LlmpPageLink, LlmpPayloadSharedMapInfo, MAX_CACHED_PAGE_BYTES,
+    MAX_CACHED_PAGES, MAX_MAP_SIZE, MIN_PAGE_SIZE, MsgIdInt, PAGE_DEINITIALIZED_MAGIC,
+    PAGE_INITIALIZED_MAGIC, PAGE_PARKED_MAGIC, PageInitMode, PageReuse, is_recyclable_page_size,
+    llmp_msg_buf_mut_ptr, llmp_pad_len, llmp_page_init, llmp_page_messages_mut_ptr,
+    next_shmem_size, reuse_pool_budget,
 };
+pub use page::{AtomicPageU64, LlmpMsg, LlmpPage, LlmpSharedMap};
 #[cfg(feature = "std")]
 pub(crate) use page::{RejectedShMem, msg_offset_from_env};
 pub use receiver::LlmpReceiver;
 pub(crate) use receiver::{ReceiverJoin, ReceiverMode};
-pub use sender::LlmpSender;
+pub(crate) use sender::PublishMode;
 #[cfg(feature = "std")]
 pub(crate) use sender::RetentionState;
+pub use sender::{LlmpSender, SendGrant};
 use serde::{Deserialize, Serialize};
 #[cfg(doc)]
 use shmem_providers::ShMem;
@@ -167,7 +172,7 @@ use shmem_providers::ShMemDescription;
 #[cfg(all(test, unix, feature = "std", not(target_os = "haiku")))]
 pub(crate) use transport::tcp_bind;
 #[cfg(feature = "std")]
-pub use transport::{Listener, ListenerStream, recv_tcp_msg, send_tcp_msg};
+pub use transport::{LLMP_TCP_MAX_MSG_LEN, Listener, ListenerStream, recv_tcp_msg, send_tcp_msg};
 pub use transport::{TcpRemoteNewMessage, TcpRequest, TcpResponse};
 
 /// The max number of pages a client may have mapped that were not yet read by the broker
@@ -182,7 +187,11 @@ pub(crate) const LLMP_CFG_INITIAL_MAP_SIZE: usize = 1 << 28;
 pub(crate) const LLMP_CFG_INITIAL_MAP_SIZE: usize = 1 << 20;
 /// What byte count to align messages to
 /// [`LlmpMsg`] sizes (including header) will always be rounded up to be a multiple of this value.
-pub(crate) const LLMP_CFG_ALIGNNMENT: usize = 64;
+///
+/// Keeping small messages on separate [`page::MIN_CACHE_LINE_SIZE`]-byte slots avoids cross-core
+/// false sharing between a receiver reading message `N` and the sender writing message `N + 1`,
+/// which dominates cross-process round-trip latency for small messages.
+pub(crate) const LLMP_CFG_ALIGNNMENT: usize = page::MIN_CACHE_LINE_SIZE;
 
 /// A msg fresh from the press: No tag got sent by the user yet
 pub(crate) const LLMP_TAG_UNSET: Tag = Tag(0xDEADAF);
@@ -209,11 +218,6 @@ pub const LLMP_FLAG_FROM_B2B: Flags = Flags(0x2);
 /// From another machine (with the `multi_machine` mode)
 pub const LLMP_FLAG_FROM_MM: Flags = Flags(0x4);
 
-/// Timt the broker 2 broker connection waits for incoming data,
-/// before checking for own data to forward again.
-#[cfg(feature = "std")]
-pub(crate) const LLMP_B2B_BLOCK_TIME: Duration = Duration::from_secs(3);
-
 /// If broker2broker is enabled, bind to public IP
 #[cfg(all(feature = "std", feature = "llmp_bind_public"))]
 pub(crate) const LLMP_BIND_ADDR: &str = "0.0.0.0";
@@ -226,10 +230,63 @@ pub(crate) const LLMP_BIND_ADDR: &str = "127.0.0.1";
 #[cfg(feature = "std")]
 pub(crate) const NULL_ENV_STR: &str = "_NULL";
 
+/// Internal broker-side control message tags decoded by [`Tag::as_broker_control`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum BrokerControlTag {
+    /// Client gave up because the broker was too slow.
+    SlowReceiverPanic,
+    /// Client requested disconnection from the broker.
+    ClientExit,
+    /// A new shared-memory client was announced to the broker.
+    NewShmClient,
+}
+
 /// TAGs used throughout llmp
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Tag(pub u32);
+
+impl Tag {
+    /// Returns `true` if `self` is reserved for LLMP internal protocol framing and must not be
+    /// sent directly by user callers or forwarded onto the broadcast page.
+    #[inline]
+    pub(crate) const fn is_reserved_internal(self) -> bool {
+        matches!(
+            self,
+            LLMP_TAG_NEW_SHM_CLIENT
+                | LLMP_TAG_END_OF_PAGE
+                | LLMP_TAG_UNINITIALIZED
+                | LLMP_TAG_UNSET
+        )
+    }
+
+    /// Returns `true` if `self` requires receiver-side control handling (EOP, exit, or unset).
+    #[inline]
+    pub(crate) const fn is_receiver_control(self) -> bool {
+        matches!(
+            self,
+            LLMP_TAG_END_OF_PAGE | LLMP_TAG_EXITING | LLMP_TAG_UNSET
+        )
+    }
+
+    /// Decodes `self` into a [`BrokerControlTag`] if it is an internal broker control message.
+    #[inline]
+    pub(crate) const fn as_broker_control(self) -> Option<BrokerControlTag> {
+        match self {
+            LLMP_SLOW_RECEIVER_PANIC => Some(BrokerControlTag::SlowReceiverPanic),
+            LLMP_TAG_CLIENT_EXIT => Some(BrokerControlTag::ClientExit),
+            LLMP_TAG_NEW_SHM_CLIENT => Some(BrokerControlTag::NewShmClient),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an internal broker control message.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) const fn is_broker_control(self) -> bool {
+        self.as_broker_control().is_some()
+    }
+}
 
 impl Debug for Tag {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -243,6 +300,11 @@ impl Debug for Tag {
     Debug, Default, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 pub struct BrokerId(pub u32);
+
+impl BrokerId {
+    /// Sentinel ID representing a message originating from the local broker.
+    pub(crate) const LOCAL: Self = Self(0);
+}
 /// The flags, indicating, for example, enabled compression.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -258,6 +320,9 @@ impl Debug for Flags {
         if *self & LLMP_FLAG_FROM_B2B == LLMP_FLAG_FROM_B2B {
             f.write_str("FROM_B2B")?;
         }
+        if *self & LLMP_FLAG_FROM_MM == LLMP_FLAG_FROM_MM {
+            f.write_str("FROM_MM")?;
+        }
         f.write_str(" )")
     }
 }
@@ -265,6 +330,7 @@ impl Debug for Flags {
 impl BitAnd for Flags {
     type Output = Self;
 
+    #[inline]
     fn bitand(self, rhs: Self) -> Self::Output {
         Self(self.0 & rhs.0)
     }
@@ -273,6 +339,7 @@ impl BitAnd for Flags {
 impl BitOr for Flags {
     type Output = Self;
 
+    #[inline]
     fn bitor(self, rhs: Self) -> Self::Output {
         Self(self.0 | rhs.0)
     }
@@ -281,6 +348,7 @@ impl BitOr for Flags {
 impl Not for Flags {
     type Output = Self;
 
+    #[inline]
     fn not(self) -> Self::Output {
         Self(!self.0)
     }
@@ -346,6 +414,58 @@ impl PageRetention {
                 "TCP broker listeners cannot use PageRetention::PruneWhenDrained; use KeepForever or UnlinkAfter",
             )),
             Self::UnlinkAfter(policy) => policy.validate(),
+        }
+    }
+}
+
+/// Adaptive spin-then-yield (and optional sleep) backoff for lock-free polling loops.
+pub(crate) struct Backoff {
+    step: u32,
+}
+
+impl Backoff {
+    /// Spin iterations before yielding: long enough (tens of microseconds) to cover a peer
+    /// copying a multi-MiB message, so blocking receives keep spin-wait latency instead of
+    /// paying a scheduler round trip in request/response exchanges.
+    const SPIN_LIMIT: u32 = 4096;
+    #[cfg(feature = "std")]
+    const YIELD_LIMIT: u32 = Self::SPIN_LIMIT + 64;
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    #[inline]
+    pub(crate) fn snooze(&mut self) {
+        if self.step < Self::SPIN_LIMIT {
+            core::hint::spin_loop();
+            self.step += 1;
+        } else {
+            #[cfg(feature = "std")]
+            std::thread::yield_now();
+            #[cfg(not(feature = "std"))]
+            core::hint::spin_loop();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn snooze_with_sleep(&mut self, sleep_dur: Duration) {
+        if self.step < Self::SPIN_LIMIT {
+            core::hint::spin_loop();
+            self.step += 1;
+        } else if self.step < Self::YIELD_LIMIT {
+            std::thread::yield_now();
+            self.step += 1;
+        } else {
+            std::thread::sleep(sleep_dur);
         }
     }
 }

@@ -1,10 +1,11 @@
-//! Receiving end of a unidirectional LLMP shared-memory channel.
+//! Lock-free shared-memory receiver with cached cursor state, bounded zero-syscall EOP reuse
+//! for recyclable refcounted channels, and adaptive blocking wait.
 
+use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::num::NonZeroU64;
 use core::{
     cell::Cell,
-    hint,
     mem::size_of,
     ptr, slice,
     sync::atomic::{Ordering, fence},
@@ -15,15 +16,15 @@ use libafl_core::{ClientId, Error, format};
 use shmem_providers::ShMemDescription;
 use shmem_providers::{ShMem, ShMemId, ShMemProvider};
 
-use crate::{
-    ExpectedPage, Flags, LLMP_TAG_END_OF_PAGE, LLMP_TAG_EXITING, LLMP_TAG_UNSET, LlmpDescription,
-    LlmpMsg, LlmpPage, LlmpPageLink, LlmpSharedMap, MessageId, Tag, llmp_msg_buf_mut_ptr,
-    llmp_next_msg_ptr_checked, llmp_page_messages_mut_ptr,
-};
 #[cfg(feature = "std")]
+use crate::anchor::{AnchorDescription, LlmpAnchorMap, OpenedAnchor};
+#[cfg(feature = "std")]
+use crate::msg_offset_from_env;
 use crate::{
-    anchor::{AnchorDescription, LlmpAnchorMap, OpenedAnchor},
-    msg_offset_from_env,
+    AtomicMsgId, Backoff, ExpectedPage, Flags, LLMP_TAG_END_OF_PAGE, LLMP_TAG_EXITING,
+    LLMP_TAG_UNSET, LlmpDescription, LlmpMsg, LlmpPage, LlmpPageLink, LlmpSharedMap,
+    MAX_CACHED_PAGE_BYTES, MAX_CACHED_PAGES, MessageId, PAGE_DEINITIALIZED_MAGIC, PageReuse, Tag,
+    llmp_msg_buf_mut_ptr, llmp_page_messages_mut_ptr,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -32,6 +33,23 @@ pub(crate) enum ReceiverJoin {
     Fresh,
     /// Inherit a join slot previously handed off via `to_env` or `describe`.
     Inherit,
+}
+
+enum SlowRecv {
+    HeaderOutOfBounds,
+    PayloadOutOfBounds,
+    Misaligned,
+    Control {
+        msg: *mut LlmpMsg,
+        tag: Tag,
+        checked_len: usize,
+    },
+}
+
+enum FastRecv {
+    Msg(*mut LlmpMsg, Tag, usize),
+    Empty,
+    Slow(SlowRecv),
 }
 
 #[cfg(feature = "std")]
@@ -49,8 +67,10 @@ pub(crate) enum ReceiverMode<SHM> {
     Refcounted {
         /// Cleared when handing off the join slot via `to_env` or [`LlmpReceiver::describe`].
         leave_on_drop: Cell<bool>,
-        #[cfg(not(feature = "std"))]
-        _phantom: core::marker::PhantomData<SHM>,
+        /// Bounded FIFO cache of mapped pages for zero-syscall rollovers when a sender recycles
+        /// pages under `PruneWhenDrained`. Skipped on non-recyclable (`KeepForever`) pages and
+        /// never used for `UnlinkAfter` so OS sole-mapping checks remain exact.
+        cached_maps: Vec<LlmpSharedMap<SHM>>,
     },
     #[cfg(feature = "std")]
     Anchored {
@@ -64,8 +84,7 @@ impl<SHM> ReceiverMode<SHM> {
     pub(crate) fn refcounted_joined() -> Self {
         Self::Refcounted {
             leave_on_drop: Cell::new(true),
-            #[cfg(not(feature = "std"))]
-            _phantom: core::marker::PhantomData,
+            cached_maps: Vec::new(),
         }
     }
 
@@ -73,8 +92,7 @@ impl<SHM> ReceiverMode<SHM> {
     fn refcounted_unjoined() -> Self {
         Self::Refcounted {
             leave_on_drop: Cell::new(false),
-            #[cfg(not(feature = "std"))]
-            _phantom: core::marker::PhantomData,
+            cached_maps: Vec::new(),
         }
     }
 
@@ -97,20 +115,28 @@ impl<SHM> ReceiverMode<SHM> {
     }
 }
 
-/// Receiving end on a (unidirectional) sharedmap channel
+/// Receiving end on a unidirectional shared-memory channel.
 #[derive(Debug)]
 pub struct LlmpReceiver<SHM, SP> {
-    /// Client Id of this receiver
-    pub(crate) id: ClientId,
-    /// Pointer to the last message received
+    /// Cached pointer to the next unread message on the current page (pointer-bump cursor).
+    pub(crate) next_msg_ptr: *mut LlmpMsg,
+    /// Cached exclusive end pointer of the current page mapping (`page + map_size`).
+    pub(crate) page_end_ptr: *const u8,
+    /// Cached pointer to `current_recv_shmem.page.current_msg_id` (co-located with cursor fields).
+    pub(crate) current_msg_id_ptr: *const AtomicMsgId,
+    /// Cached ID of `last_msg_recvd` (0 before first message on page) to avoid pointer deref on poll.
+    pub(crate) last_msg_id: MessageId,
+    /// Caches the highest message ID observed on the current page.
+    pub(crate) highest_msg_id: MessageId,
+    /// Pointer to the last message received on the current page.
     pub(crate) last_msg_recvd: *const LlmpMsg,
-    /// The shmem provider
-    shmem_provider: SP,
-    /// current page. After EOP, this gets replaced with the new one
+    /// Client Id of this receiver.
+    pub(crate) id: ClientId,
+    /// Current page; after EOP this is replaced with the next page.
     pub(crate) current_recv_shmem: LlmpSharedMap<SHM>,
-    /// Caches the highest msg id we've seen so far
-    highest_msg_id: MessageId,
-    /// Refcounted join slot or permanent `PageRetention::UnlinkAfter` anchor state.
+    /// The shmem provider.
+    shmem_provider: SP,
+    /// Refcounted join slot (with optional EOP map cache) or permanent `UnlinkAfter` anchor state.
     pub(crate) mode: ReceiverMode<SHM>,
     /// Type-erased `SP::release_shmem` hook so [`Drop`] needs no trait bounds on `LlmpReceiver`.
     release_fn: fn(&mut SP, &mut SHM),
@@ -130,9 +156,16 @@ impl<SHM, SP> Drop for LlmpReceiver<SHM, SP> {
         // `LlmpReceiver` never owns/unlinks segment names; releasing always cleans up only this
         // receiver's local mapping/client handle (and respects `ServedShMemProvider::on_restart`).
         (self.release_fn)(&mut self.shmem_provider, &mut self.current_recv_shmem.shmem);
-        #[cfg(feature = "std")]
-        if let ReceiverMode::Anchored { anchor, .. } = &mut self.mode {
-            (self.release_fn)(&mut self.shmem_provider, &mut anchor.shmem);
+        match &mut self.mode {
+            ReceiverMode::Refcounted { cached_maps, .. } => {
+                for mut cached in cached_maps.drain(..) {
+                    (self.release_fn)(&mut self.shmem_provider, &mut cached.shmem);
+                }
+            }
+            #[cfg(feature = "std")]
+            ReceiverMode::Anchored { anchor, .. } => {
+                (self.release_fn)(&mut self.shmem_provider, &mut anchor.shmem);
+            }
         }
     }
 }
@@ -148,18 +181,22 @@ impl<SHM, SP> LlmpReceiver<SHM, SP> {
     /// Return the current broadcast page ID and the ID of the last consumed message.
     #[must_use]
     #[inline]
-    pub fn recv_cursor(&self) -> (ShMemId, MessageId)
-    where
-        SHM: ShMem,
-    {
-        let last_msg_id = if self.last_msg_recvd.is_null() {
-            MessageId(0)
-        } else {
-            // SAFETY: `self.last_msg_recvd` is either null or points to a validated `LlmpMsg`
-            // inside `self.current_recv_shmem` (same invariant as `recv_checked`).
-            unsafe { (*self.last_msg_recvd).message_id }
-        };
-        (self.current_recv_shmem.shmem.id(), last_msg_id)
+    pub const fn recv_cursor(&self) -> (ShMemId, MessageId) {
+        (self.current_recv_shmem.id, self.last_msg_id)
+    }
+
+    /// Total number of evicted broadcast pages skipped by this receiver across EOP
+    /// transitions or when restoring from a description/env whose saved page was evicted.
+    ///
+    /// Pages already evicted before a fresh [`Self::on_existing_shmem`] attach are not counted.
+    #[cfg(feature = "std")]
+    #[must_use]
+    #[inline]
+    pub const fn skipped_pages(&self) -> u64 {
+        match &self.mode {
+            ReceiverMode::Refcounted { .. } => 0,
+            ReceiverMode::Anchored { skipped_pages, .. } => *skipped_pages,
+        }
     }
 }
 
@@ -168,21 +205,86 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
+    #[inline]
+    fn set_active_page(&mut self, page: *mut LlmpPage, map_size: usize) {
+        self.next_msg_ptr = unsafe { llmp_page_messages_mut_ptr(page) };
+        self.page_end_ptr = unsafe { page.byte_add(map_size).cast::<u8>().cast_const() };
+        self.current_msg_id_ptr = unsafe { ptr::addr_of!((*page).current_msg_id) };
+        self.last_msg_recvd = ptr::null();
+        self.last_msg_id = MessageId(0);
+        self.highest_msg_id = MessageId(0);
+    }
+
     pub(crate) fn from_parts(
         id: ClientId,
         shmem_provider: SP,
         current_recv_shmem: LlmpSharedMap<SHM>,
         mode: ReceiverMode<SHM>,
     ) -> Self {
+        let page = current_recv_shmem.page;
+        let next_msg_ptr = unsafe { llmp_page_messages_mut_ptr(page) };
+        let page_end_ptr = unsafe {
+            page.byte_add(current_recv_shmem.map_size)
+                .cast::<u8>()
+                .cast_const()
+        };
+        let current_msg_id_ptr = unsafe { ptr::addr_of!((*page).current_msg_id) };
         Self {
+            next_msg_ptr,
+            page_end_ptr,
+            current_msg_id_ptr,
+            last_msg_id: MessageId(0),
+            highest_msg_id: MessageId(0),
+            last_msg_recvd: ptr::null(),
             id,
             current_recv_shmem,
-            last_msg_recvd: ptr::null(),
             shmem_provider,
-            highest_msg_id: MessageId(0),
             mode,
             release_fn: SP::release_shmem,
         }
+    }
+
+    fn apply_saved_offset(&mut self, offset: u64) -> Result<(), Error> {
+        let msg = self
+            .current_recv_shmem
+            .msg_from_offset(offset)?
+            .cast_const();
+        let page_off = msg.addr() - self.current_recv_shmem.page.addr();
+        // # Safety
+        // `current_msg_id_ptr` points to the live page's atomic publish cursor, and `msg` was
+        // validated to be aligned and in-bounds for `LlmpMsg`. Load `current_msg_id` with `Acquire`
+        // before inspecting `msg`'s header fields so we synchronize with the sender's `Release`.
+        let (cur, msg_id, padded) = unsafe {
+            let cur = (*self.current_msg_id_ptr).load(Ordering::Acquire);
+            (cur, (*msg).message_id, (*msg).buf_len_padded)
+        };
+        if msg_id.0 > cur {
+            return Err(Error::illegal_state(format!(
+                "Saved LLMP receiver message_id ({}) exceeds published current_msg_id ({cur})",
+                msg_id.0
+            )));
+        }
+        let next_off = usize::try_from(padded)
+            .ok()
+            .and_then(|p| page_off.checked_add(size_of::<LlmpMsg>())?.checked_add(p))
+            .filter(|&end| {
+                end <= self.current_recv_shmem.map_size && end.is_multiple_of(align_of::<LlmpMsg>())
+            })
+            .ok_or_else(|| {
+                Error::illegal_state(
+                    "Saved LLMP receiver message has out-of-bounds or misaligned buf_len_padded",
+                )
+            })?;
+        self.last_msg_recvd = msg;
+        self.last_msg_id = msg_id;
+        self.highest_msg_id = MessageId(cur);
+        self.next_msg_ptr = unsafe {
+            self.current_recv_shmem
+                .page
+                .byte_add(next_off)
+                .cast::<LlmpMsg>()
+        };
+        Ok(())
     }
 
     #[cfg(feature = "std")]
@@ -213,12 +315,12 @@ where
         if attached.page_seq == target.page_seq
             && let Some(offset) = last_msg_recvd_offset
         {
-            rx.last_msg_recvd = rx.current_recv_shmem.msg_from_offset(offset)?.cast_const();
+            rx.apply_saved_offset(offset)?;
         }
         Ok(rx)
     }
 
-    /// Reattach to a vacant `recv_shmem`, to with a previous sender stored the information in an env before.
+    /// Reattach to a vacant `recv_shmem` stored in env by a previous receiver.
     #[cfg(feature = "std")]
     pub fn on_existing_from_env(shmem_provider: SP, env_name: &str) -> Result<Self, Error> {
         // Parse and validate all env metadata before opening any shmem handle so malformed env
@@ -232,8 +334,8 @@ where
     }
 
     /// Create a Receiver, reattaching to an existing sender map.
-    /// It is essential, that the sender (or someone else) keeps a pointer to the `sender_shmem`
-    /// else reattach will get a new, empty page, from the OS, or fail.
+    /// It is essential that the sender (or someone else) keeps a pointer to the `sender_shmem`,
+    /// else reattach will get a new, empty page from the OS, or fail.
     ///
     /// For non-anchored pages, registers a fresh receiver join slot (to inherit a slot handed off
     /// by `to_env` or [`Self::describe`], use `on_existing_from_env` or
@@ -295,7 +397,7 @@ where
             ReceiverMode::refcounted_unjoined(),
         );
         if let Some(offset) = last_msg_recvd_offset {
-            rx.last_msg_recvd = rx.current_recv_shmem.msg_from_offset(offset)?.cast_const();
+            rx.apply_saved_offset(offset)?;
         }
         unsafe {
             match join {
@@ -350,14 +452,12 @@ where
         page: *const LlmpPage,
         pageinfo: &LlmpPageLink,
     ) -> Result<(), Error> {
-        let next_recv_shmem = match &mut self.mode {
+        let (next_recv_shmem, old_reuse) = match &mut self.mode {
             #[cfg(feature = "std")]
             ReceiverMode::Anchored {
                 anchor,
                 skipped_pages,
             } => {
-                // # Safety
-                // `page` is `self.current_recv_shmem`'s live, initialized header.
                 let cur_seq = unsafe { (*page).page_seq.load_relaxed() };
                 if pageinfo.page_seq <= cur_seq {
                     return Err(Error::illegal_state(format!(
@@ -367,212 +467,391 @@ where
                 }
                 let attached = attach_anchored_page(&mut self.shmem_provider, anchor, *pageinfo)?;
                 *skipped_pages = skipped_pages.saturating_add(attached.skipped);
-                attached.map
+                (attached.map, PageReuse::OneShot)
             }
-            ReceiverMode::Refcounted { leave_on_drop, .. } => {
+            ReceiverMode::Refcounted {
+                leave_on_drop,
+                cached_maps,
+            } => {
                 let next_id = ShMemId::from_array(&pageinfo.map.shm_str);
                 if next_id == self.current_recv_shmem.id {
                     return Err(Error::illegal_state(
                         "Illegal self-referencing EOP message in LLMP map",
                     ));
                 }
-                let next_shm = self
-                    .shmem_provider
-                    .shmem_from_id_and_size(next_id, pageinfo.map.map_size)?;
-                let mut next =
+
+                // Zero-syscall fast path: reuse already-mapped recycled page if ID, size, header,
+                // and `page_seq` all match (preserving FIFO order via `remove`). Match by ID alone
+                // so a stale same-ID/different-size mapping is released and dropped before reopen.
+                let cached_hit = cached_maps
+                    .iter()
+                    .position(|m| m.id == next_id)
+                    .and_then(|pos| {
+                        let mut cached = cached_maps.remove(pos);
+                        // # Safety
+                        // `cached` owns a live, aligned `LlmpPage` mapping of `cached.map_size`
+                        // bytes; `validate_page_header` verifies `magic` (`Acquire`), `channel_id`,
+                        // and `page_seq` before reading `size_total`.
+                        let is_hit = cached.map_size == pageinfo.map.map_size
+                            && unsafe {
+                                LlmpSharedMap::<SHM>::validate_page_header(
+                                    cached.page,
+                                    cached.map_size,
+                                    ExpectedPage::UnanchoredSeq(pageinfo.page_seq),
+                                )
+                                .is_ok()
+                            };
+                        if is_hit {
+                            Some(cached)
+                        } else {
+                            self.shmem_provider.release_shmem(&mut cached.shmem);
+                            drop(cached);
+                            None
+                        }
+                    });
+                let mut next = if let Some(cached) = cached_hit {
+                    cached
+                } else {
+                    let next_shm = self
+                        .shmem_provider
+                        .shmem_from_id_and_size(next_id, pageinfo.map.map_size)?;
                     LlmpSharedMap::try_existing_matching(next_shm, ExpectedPage::Unanchored)
-                        .map_err(|rejected| rejected.release_into(&mut self.shmem_provider))?;
-                // Join the next page before leaving the old page (hand-over-hand refcount).
-                // # Safety
-                // Both `next` and `page` are valid initialized `LlmpPage` mappings.
+                        .map_err(|rejected| rejected.release_into(&mut self.shmem_provider))?
+                };
+
+                // Read `recyclable` before `receiver_left(page)` because the sender may recycle
+                // and reinitialize `page` immediately after our leave count is published.
+                let old_reuse = PageReuse::from_u8(unsafe { (*page).recyclable });
+
+                // Hand-over-hand refcount: join the next page before leaving the old page.
                 unsafe {
                     LlmpPage::receiver_joined(next.page_mut());
                     if leave_on_drop.replace(true) {
                         LlmpPage::receiver_left(page);
                     }
                 }
-                next
+                (next, old_reuse)
             }
         };
-        self.last_msg_recvd = ptr::null();
-        self.highest_msg_id = MessageId(0);
-        let mut old = core::mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
-        self.shmem_provider.release_shmem(&mut old.shmem);
+
+        self.set_active_page(next_recv_shmem.page, next_recv_shmem.map_size);
+
+        let old = core::mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
+        self.cache_or_release_old_page(old, old_reuse);
         Ok(())
     }
 
-    // Never inline, to not get some strange effects
-    /// Read next message with its single-fetched [`Tag`] and validated length.
+    fn cache_or_release_old_page(&mut self, mut old: LlmpSharedMap<SHM>, old_reuse: PageReuse) {
+        match &mut self.mode {
+            ReceiverMode::Refcounted { cached_maps, .. } => {
+                // Evict only permanently released pages (`PAGE_DEINITIALIZED_MAGIC`). Pages parked
+                // in the sender's reuse cache carry `PAGE_PARKED_MAGIC` and stay mapped, including
+                // across one-off oversized `OneShot` rollovers.
+                let mut i = 0;
+                while i < cached_maps.len() {
+                    // # Safety
+                    // Each cached entry owns a live `LlmpPage` mapping and `magic` is atomic.
+                    let deinit = unsafe {
+                        (*cached_maps[i].page).magic.load_relaxed() == PAGE_DEINITIALIZED_MAGIC
+                    };
+                    if deinit {
+                        let mut evicted = cached_maps.remove(i);
+                        self.shmem_provider.release_shmem(&mut evicted.shmem);
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                // # Safety
+                // `old` still owns its live `LlmpPage` mapping and `magic` is atomic.
+                let can_cache = old_reuse == PageReuse::Recyclable
+                    && old.map_size <= MAX_CACHED_PAGE_BYTES
+                    && unsafe { (*old.page).magic.load_relaxed() != PAGE_DEINITIALIZED_MAGIC };
+                if can_cache {
+                    let mut cached_bytes: usize = cached_maps.iter().map(|m| m.map_size).sum();
+                    while cached_maps.len() >= MAX_CACHED_PAGES
+                        || cached_bytes.saturating_add(old.map_size) > MAX_CACHED_PAGE_BYTES
+                    {
+                        let mut evicted = cached_maps.remove(0);
+                        cached_bytes -= evicted.map_size;
+                        self.shmem_provider.release_shmem(&mut evicted.shmem);
+                    }
+                    cached_maps.push(old);
+                } else {
+                    self.shmem_provider.release_shmem(&mut old.shmem);
+                }
+            }
+            #[cfg(feature = "std")]
+            ReceiverMode::Anchored { .. } => {
+                self.shmem_provider.release_shmem(&mut old.shmem);
+            }
+        }
+    }
+
+    #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn recv_checked(
+    unsafe fn handle_special_tag(
         &mut self,
+        page: *const LlmpPage,
+        msg: *mut LlmpMsg,
+        tag: Tag,
+        checked_len: usize,
+    ) -> Result<(), Error> {
+        match tag {
+            LLMP_TAG_UNSET => {
+                panic!("BUG: Read unallocated msg (tag was {LLMP_TAG_UNSET:?})")
+            }
+            LLMP_TAG_EXITING => {
+                if checked_len != 0 {
+                    return Err(Error::illegal_state(format!(
+                        "Non-empty LLMP_TAG_EXITING message (len {checked_len})"
+                    )));
+                }
+                Err(Error::shutting_down())
+            }
+            LLMP_TAG_END_OF_PAGE => {
+                #[cfg(feature = "llmp_debug")]
+                log::debug!("Received end of page, allocating next");
+                if checked_len < size_of::<LlmpPageLink>() {
+                    return Err(Error::illegal_state(format!(
+                        "Illegal message length for EOP (got {checked_len}, expected at least {})",
+                        size_of::<LlmpPageLink>()
+                    )));
+                }
+
+                let pageinfo_cpy = unsafe {
+                    llmp_msg_buf_mut_ptr(msg)
+                        .cast::<LlmpPageLink>()
+                        .read_unaligned()
+                };
+
+                unsafe { self.transition_eop(page, &pageinfo_cpy)? };
+
+                #[cfg(feature = "llmp_debug")]
+                log::info!(
+                    "LLMP_DEBUG: Got a new recv map {} with len {:?}",
+                    self.current_recv_shmem.id,
+                    self.current_recv_shmem.map_size
+                );
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    unsafe fn try_recv_fast(&mut self) -> FastRecv {
+        unsafe {
+            let last_id = self.last_msg_id;
+            if self.highest_msg_id <= last_id {
+                let cur = MessageId((*self.current_msg_id_ptr).load(Ordering::Relaxed));
+                if cur <= last_id {
+                    return FastRecv::Empty;
+                }
+                fence(Ordering::Acquire);
+                self.highest_msg_id = cur;
+            }
+
+            let msg = self.next_msg_ptr;
+            let rem = self.page_end_ptr.addr() - msg.addr();
+            if rem < size_of::<LlmpMsg>() {
+                return FastRecv::Slow(SlowRecv::HeaderOutOfBounds);
+            }
+            // Fetch `buf_len_padded` with its own (volatile, so never load-pair-merged) load: it
+            // feeds the next message address, and keeping it a standalone load lets CPUs with
+            // load-value prediction (e.g. Apple M-series) break the pointer-chasing dependency
+            // between consecutive headers while streaming (~2x cross-core throughput for
+            // constant-size messages). It remains a single fetch from shared memory.
+            let buf_len_padded = ptr::read_volatile(&raw const (*msg).buf_len_padded);
+            let buf_len = (*msg).buf_len;
+            let max_buf_len = (rem - size_of::<LlmpMsg>()) as u64;
+            if buf_len > buf_len_padded || buf_len_padded > max_buf_len {
+                return FastRecv::Slow(SlowRecv::PayloadOutOfBounds);
+            }
+            let checked_len = buf_len as usize;
+            let padded_usize = buf_len_padded as usize;
+            let tag = (*msg).tag;
+            if tag.is_receiver_control() {
+                return FastRecv::Slow(SlowRecv::Control {
+                    msg,
+                    tag,
+                    checked_len,
+                });
+            }
+            if (padded_usize & (align_of::<LlmpMsg>() - 1)) != 0 {
+                return FastRecv::Slow(SlowRecv::Misaligned);
+            }
+            let msg_id = (*msg).message_id;
+            #[cfg(feature = "llmp_debug")]
+            log::debug!(
+                "[{} - {:p}] Received message with ID {}...",
+                self.id.0,
+                ptr::from_ref(self),
+                msg_id.0
+            );
+            self.last_msg_recvd = msg;
+            self.last_msg_id = msg_id;
+            self.next_msg_ptr = msg.byte_add(size_of::<LlmpMsg>() + padded_usize);
+            FastRecv::Msg(msg, tag, checked_len)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn recv_checked_slow(
+        &mut self,
+        mut slow: SlowRecv,
     ) -> Result<Option<(*mut LlmpMsg, Tag, usize)>, Error> {
         unsafe {
             loop {
-                let page = self.current_recv_shmem.page_mut();
-                let last_msg = self.last_msg_recvd;
-                let last_id = if last_msg.is_null() {
-                    MessageId(0)
-                } else {
-                    (*last_msg).message_id
-                };
-
-                if self.highest_msg_id <= last_id {
-                    let cur = MessageId((*page).current_msg_id.load(Ordering::Relaxed));
-                    if cur <= last_id {
-                        return Ok(None);
+                match slow {
+                    SlowRecv::HeaderOutOfBounds => {
+                        return Err(Error::illegal_state(
+                            "Unexpected message offset out of sharedmap bounds",
+                        ));
                     }
-                    fence(Ordering::Acquire);
-                    self.highest_msg_id = cur;
+                    SlowRecv::PayloadOutOfBounds => {
+                        return Err(Error::illegal_state(
+                            "Unexpected message in map (out of map bounds) - buggy client or tampered shared map detected!",
+                        ));
+                    }
+                    SlowRecv::Misaligned => {
+                        return Err(Error::illegal_state(
+                            "Misaligned buf_len_padded in LLMP message",
+                        ));
+                    }
+                    SlowRecv::Control {
+                        msg,
+                        tag,
+                        checked_len,
+                    } => {
+                        let page = self.current_recv_shmem.page;
+                        self.handle_special_tag(page.cast_const(), msg, tag, checked_len)?;
+                    }
                 }
 
-                let msg = if last_msg.is_null() {
-                    llmp_page_messages_mut_ptr(page)
-                } else {
-                    // We don't know how big the msg wants to be, assert at least the header has space.
-                    llmp_next_msg_ptr_checked(
-                        &mut self.current_recv_shmem,
-                        last_msg,
-                        size_of::<LlmpMsg>(),
-                    )?
-                };
-
-                let Some(checked_len) = LlmpMsg::checked_buf_len(msg, &self.current_recv_shmem)
-                else {
-                    return Err(Error::illegal_state(
-                        "Unexpected message in map (out of map bounds) - buggy client or tampered shared map detected!",
-                    ));
-                };
-
-                log::debug!(
-                    "[{} - {:#x}] Received message with ID {}...",
-                    self.id.0,
-                    ptr::from_ref::<Self>(self) as u64,
-                    (*msg).message_id.0
-                );
-
-                // Handle special, LLMP internal, messages using single-fetched `checked_len`.
-                let tag = (*msg).tag;
-                match tag {
-                    LLMP_TAG_UNSET => {
-                        panic!("BUG: Read unallocated msg (tag was {LLMP_TAG_UNSET:?})")
-                    }
-                    LLMP_TAG_EXITING => {
-                        // The other side is done.
-                        if checked_len != 0 {
-                            return Err(Error::illegal_state(format!(
-                                "Non-empty LLMP_TAG_EXITING message (len {checked_len})"
-                            )));
-                        }
-                        return Err(Error::shutting_down());
-                    }
-                    LLMP_TAG_END_OF_PAGE => {
-                        log::debug!("Received end of page, allocating next");
-                        if checked_len < size_of::<LlmpPageLink>() {
-                            return Err(Error::illegal_state(format!(
-                                "Illegal message length for EOP (got {checked_len}, expected at least {})",
-                                size_of::<LlmpPageLink>()
-                            )));
-                        }
-
-                        let pageinfo_cpy = llmp_msg_buf_mut_ptr(msg)
-                            .cast::<LlmpPageLink>()
-                            .read_unaligned();
-
-                        self.transition_eop(page.cast_const(), &pageinfo_cpy)?;
-
-                        #[cfg(feature = "llmp_debug")]
-                        log::info!(
-                            "LLMP_DEBUG: Got a new recv map {} with len {:?}",
-                            self.current_recv_shmem.id,
-                            self.current_recv_shmem.map_size
-                        );
-                    }
-                    _ => {
-                        self.last_msg_recvd = msg;
-                        return Ok(Some((msg, tag, checked_len)));
-                    }
+                match self.try_recv_fast() {
+                    FastRecv::Msg(m, t, l) => return Ok(Some((m, t, l))),
+                    FastRecv::Empty => return Ok(None),
+                    FastRecv::Slow(next) => slow = next,
                 }
             }
         }
     }
 
-    /// Read next message.
-    /// Returns a pointer to the [`LlmpMsg`], `None` of no message exists, or an [`Error`].
+    /// Read next message with its single-fetched [`Tag`] and validated length.
+    #[inline]
+    pub(crate) unsafe fn recv_checked(
+        &mut self,
+    ) -> Result<Option<(*mut LlmpMsg, Tag, usize)>, Error> {
+        unsafe {
+            match self.try_recv_fast() {
+                FastRecv::Msg(msg, tag, len) => Ok(Some((msg, tag, len))),
+                FastRecv::Empty => Ok(None),
+                FastRecv::Slow(slow) => self.recv_checked_slow(slow),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn decode_msg<'a>(
+        msg: *mut LlmpMsg,
+        tag: Tag,
+        checked_len: usize,
+    ) -> (ClientId, Tag, Flags, &'a [u8]) {
+        unsafe {
+            let sender = (*msg).sender;
+            let flags = (*msg).flags;
+            let buf = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
+            (sender, tag, flags, buf)
+        }
+    }
+
+    /// Read next message pointer.
     #[inline]
     pub(crate) unsafe fn recv(&mut self) -> Result<Option<*mut LlmpMsg>, Error> {
         unsafe { Ok(self.recv_checked()?.map(|(msg, _, _)| msg)) }
     }
 
+    #[inline]
     unsafe fn recv_blocking_checked(&mut self) -> Result<(*mut LlmpMsg, Tag, usize), Error> {
+        if let Some(res) = unsafe { self.recv_checked()? } {
+            return Ok(res);
+        }
+        unsafe { self.recv_blocking_slow() }
+    }
+
+    #[inline(never)]
+    unsafe fn recv_blocking_slow(&mut self) -> Result<(*mut LlmpMsg, Tag, usize), Error> {
+        let mut backoff = Backoff::new();
         loop {
+            if self.highest_msg_id <= self.last_msg_id {
+                let last_id = self.last_msg_id.0;
+                let cur_ptr = self.current_msg_id_ptr;
+                let cur = loop {
+                    let cur = unsafe { (*cur_ptr).load(Ordering::Relaxed) };
+                    if cur > last_id {
+                        break cur;
+                    }
+                    backoff.snooze();
+                };
+                fence(Ordering::Acquire);
+                self.highest_msg_id = MessageId(cur);
+            }
             if let Some(res) = unsafe { self.recv_checked()? } {
                 return Ok(res);
             }
-            hint::spin_loop();
+            // Crossed an EOP onto an empty new page; spin briefly before yielding while the sender
+            // publishes the first message on it.
+            backoff = Backoff::new();
         }
     }
 
-    /// Blocks/spins until the next message gets posted to the page,
-    /// then returns that message.
+    /// Blocks/waits until the next message gets posted to the page, then returns that message.
+    ///
     /// # Safety
-    /// Returns a raw ptr, on the recv map. Should be safe in general
+    /// Returns a raw pointer into the receive mapping.
     pub unsafe fn recv_blocking(&mut self) -> Result<*mut LlmpMsg, Error> {
         unsafe { Ok(self.recv_blocking_checked()?.0) }
     }
 
-    /// Returns the next message, tag, buf, if available, else None
+    /// Returns the next `(sender, tag, buf)` zero-copy slice if available, else `None`.
     #[expect(clippy::type_complexity)]
     #[inline]
     pub fn recv_buf(&mut self) -> Result<Option<(ClientId, Tag, &[u8])>, Error> {
-        if let Some((sender, tag, _flags, buf)) = self.recv_buf_with_flags()? {
-            Ok(Some((sender, tag, buf)))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .recv_buf_with_flags()?
+            .map(|(sender, tag, _flags, buf)| (sender, tag, buf)))
     }
 
-    /// Receive the buffer, also reading the LLMP internal message flags
+    /// Receive the buffer zero-copy, including LLMP message flags.
     #[expect(clippy::type_complexity)]
     #[inline]
     pub fn recv_buf_with_flags(&mut self) -> Result<Option<(ClientId, Tag, Flags, &[u8])>, Error> {
-        // # Safety
-        // No user-provided potentially unsafe parameters.
         unsafe {
-            match self.recv_checked()? {
-                Some((msg, tag, checked_len)) => {
-                    let sender = (*msg).sender;
-                    let flags = (*msg).flags;
-                    let buf = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
-                    Ok(Some((sender, tag, flags, buf)))
-                }
-                None => Ok(None),
-            }
+            Ok(self
+                .recv_checked()?
+                .map(|(msg, tag, len)| Self::decode_msg(msg, tag, len)))
         }
     }
 
-    /// Receive the buffer, also reading the LLMP internal message flags
+    /// Receive the buffer zero-copy, waiting until a message is available.
     #[inline]
     pub fn recv_buf_blocking_with_flags(&mut self) -> Result<(ClientId, Tag, Flags, &[u8]), Error> {
-        // # Safety
-        // No user-provided potentially unsafe parameters.
         unsafe {
-            let (msg, tag, checked_len) = self.recv_blocking_checked()?;
-            let sender = (*msg).sender;
-            let flags = (*msg).flags;
-            let buf = slice::from_raw_parts(llmp_msg_buf_mut_ptr(msg), checked_len);
-            Ok((sender, tag, flags, buf))
+            let (msg, tag, len) = self.recv_blocking_checked()?;
+            Ok(Self::decode_msg(msg, tag, len))
         }
     }
 
-    /// Returns the next sender, tag, buf, looping until it becomes available
+    /// Returns the next `(sender, tag, buf)` zero-copy slice, waiting until available.
     #[inline]
     pub fn recv_buf_blocking(&mut self) -> Result<(ClientId, Tag, &[u8]), Error> {
         let (sender, tag, _flags, buf) = self.recv_buf_blocking_with_flags()?;
         Ok((sender, tag, buf))
     }
 
-    /// Create this client on an existing map from the given description. acquired with `self.describe`
+    /// Create this receiver on an existing map from the given description acquired with `self.describe`.
     pub fn on_existing_from_description(
         mut shmem_provider: SP,
         description: &LlmpDescription,
@@ -598,24 +877,6 @@ where
     }
 }
 
-/// Receiving end of an llmp channel
-impl<SHM, SP> LlmpReceiver<SHM, SP> {
-    /// Total number of evicted broadcast pages skipped by this receiver across EOP
-    /// transitions or when restoring from a description/env whose saved page was evicted.
-    ///
-    /// Pages already evicted before a fresh [`Self::on_existing_shmem`] attach are not counted.
-    #[cfg(feature = "std")]
-    #[must_use]
-    #[inline]
-    pub const fn skipped_pages(&self) -> u64 {
-        match &self.mode {
-            ReceiverMode::Refcounted { .. } => 0,
-            ReceiverMode::Anchored { skipped_pages, .. } => *skipped_pages,
-        }
-    }
-}
-
-/// Receiving end of an llmp channel
 impl<SHM, SP> LlmpReceiver<SHM, SP>
 where
     SHM: ShMem,
@@ -634,8 +895,7 @@ where
         })
     }
 
-    /// Store the info to this receiver to env.
-    /// A new client can reattach to it using [`LlmpReceiver::on_existing_from_env()`].
+    /// Store the info for this receiver to env so a new client can reattach via [`Self::on_existing_from_env`].
     ///
     /// Transfers this receiver's join slot on the current page to the future reattaching receiver,
     /// so this receiver will not decrement the current page's receiver count on drop or EOP.
@@ -678,7 +938,7 @@ where
         })
     }
 
-    /// Describe this client in a way, that it can be restored later with [`Self::on_existing_from_description`].
+    /// Describe this receiver in a way that it can be restored later with [`Self::on_existing_from_description`].
     ///
     /// Transfers this receiver's join slot on the current page to the future restored receiver,
     /// so this receiver will not decrement the current page's receiver count on drop or EOP.

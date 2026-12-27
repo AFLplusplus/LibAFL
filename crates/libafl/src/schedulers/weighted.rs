@@ -3,6 +3,7 @@
 //! The queue corpus scheduler with weighted queue item selection [from AFL++](https://github.com/AFLplusplus/AFLplusplus/blob/1d4f1e48797c064ee71441ba555b29fc3f467983/src/afl-fuzz-queue.c#L32).
 //! This queue corpus scheduler needs calibration stage.
 
+use alloc::vec::Vec;
 use core::{hash::Hash, marker::PhantomData};
 
 use hashbrown::HashMap;
@@ -153,7 +154,11 @@ where
         &self.strat
     }
 
-    /// Create a new alias table when the fuzzer finds a new corpus entry
+    /// Create a new alias table when the fuzzer finds a new corpus entry.
+    ///
+    /// Returns an error without modifying the existing alias table if any testcase weight is
+    /// negative or non-finite, or if the total weight sum overflows to a non-finite value. When all
+    /// weights are `0.0`, falls back to uniform sampling across all entries.
     #[expect(clippy::cast_precision_loss)]
     pub fn create_alias_table<I, S>(&self, state: &mut S) -> Result<(), Error>
     where
@@ -161,78 +166,100 @@ where
         S: HasCorpus<I> + HasMetadata,
     {
         let n = state.corpus().count();
-
-        let mut alias_table: HashMap<CorpusId, CorpusId> = HashMap::default();
-        let mut alias_probability: HashMap<CorpusId, f64> = HashMap::default();
-        let mut weights: HashMap<CorpusId, f64> = HashMap::default();
-
-        let mut p_arr: HashMap<CorpusId, f64> = HashMap::default();
-        let mut s_arr: HashMap<usize, CorpusId> = HashMap::default();
-        let mut l_arr: HashMap<usize, CorpusId> = HashMap::default();
+        let mut ids: Vec<CorpusId> = Vec::with_capacity(n);
+        let mut p_arr: Vec<f64> = Vec::with_capacity(n);
 
         let mut sum: f64 = 0.0;
 
         for i in state.corpus().ids() {
             let mut testcase = state.corpus().get(i)?.borrow_mut();
             let weight = F::compute(state, &mut *testcase)?;
-            weights.insert(i, weight);
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(Error::illegal_state(format!(
+                    "Invalid testcase weight {weight} for {i}"
+                )));
+            }
+            ids.push(i);
+            p_arr.push(weight);
             sum += weight;
         }
 
-        for (i, w) in &weights {
-            p_arr.insert(*i, w * (n as f64) / sum);
-        }
-
-        // # of items in queue S
-        let mut n_s = 0;
-
-        // # of items in queue L
-        let mut n_l = 0;
-        // Divide P into two queues, S and L
-        for s in state.corpus().ids().rev() {
-            if *p_arr.get(&s).unwrap() < 1.0 {
-                s_arr.insert(n_s, s);
-                n_s += 1;
-            } else {
-                l_arr.insert(n_l, s);
-                n_l += 1;
-            }
-        }
-
-        while n_s > 0 && n_l > 0 {
-            n_s -= 1;
-            n_l -= 1;
-            let a = *s_arr.get(&n_s).unwrap();
-            let g = *l_arr.get(&n_l).unwrap();
-
-            alias_probability.insert(a, *p_arr.get(&a).unwrap());
-            alias_table.insert(a, g);
-            *p_arr.get_mut(&g).unwrap() += p_arr.get(&a).unwrap() - 1.0;
-
-            if *p_arr.get(&g).unwrap() < 1.0 {
-                *s_arr.get_mut(&n_s).unwrap() = g;
-                n_s += 1;
-            } else {
-                *l_arr.get_mut(&n_l).unwrap() = g;
-                n_l += 1;
-            }
-        }
-
-        while n_l > 0 {
-            n_l -= 1;
-            alias_probability.insert(*l_arr.get(&n_l).unwrap(), 1.0);
-        }
-
-        while n_s > 0 {
-            n_s -= 1;
-            alias_probability.insert(*s_arr.get(&n_s).unwrap(), 1.0);
+        if !sum.is_finite() {
+            return Err(Error::illegal_state(format!(
+                "Invalid weight sum {sum} in WeightedScheduler"
+            )));
         }
 
         let wsmeta = state.metadata_mut::<WeightedScheduleMetadata>()?;
+        let len = ids.len();
+        wsmeta.alias_probability.clear();
+        wsmeta.alias_table.clear();
+        wsmeta.alias_probability.reserve(len);
+        wsmeta.alias_table.reserve(len);
 
-        // Update metadata
-        wsmeta.set_alias_probability(alias_probability);
-        wsmeta.set_alias_table(alias_table);
+        if sum == 0.0 {
+            for &id in &ids {
+                wsmeta.alias_probability.insert(id, 1.0);
+                wsmeta.alias_table.insert(id, id);
+            }
+            return Ok(());
+        }
+
+        let n_f64 = len as f64;
+        let scale = n_f64 / sum;
+        let use_scale = scale.is_normal();
+
+        // Single scratch buffer storing `small` in `0..small_end` and `large` in `large_start..len`.
+        let mut work = vec![0usize; len];
+        let mut small_end = 0;
+        let mut large_start = len;
+        // Scale and divide P into two stacks, S and L (iterate reversed to match previous ordering).
+        for idx in (0..len).rev() {
+            let p = if use_scale {
+                p_arr[idx] * scale
+            } else {
+                (p_arr[idx] / sum) * n_f64
+            };
+            p_arr[idx] = p;
+            if p < 1.0 {
+                work[small_end] = idx;
+                small_end += 1;
+            } else {
+                large_start -= 1;
+                work[large_start] = idx;
+            }
+        }
+
+        while small_end > 0 && large_start < len {
+            small_end -= 1;
+            let a_idx = work[small_end];
+            let g_idx = work[large_start];
+            large_start += 1;
+            let a = ids[a_idx];
+            let g = ids[g_idx];
+            let pa = p_arr[a_idx];
+
+            wsmeta.alias_probability.insert(a, pa);
+            wsmeta.alias_table.insert(a, g);
+            // `(pg - 1.0)` is exact by Sterbenz's lemma for `0.5 <= pg <= 2.0`.
+            let rem = (p_arr[g_idx] - 1.0) + pa;
+            p_arr[g_idx] = rem;
+
+            if rem < 1.0 {
+                work[small_end] = g_idx;
+                small_end += 1;
+            } else {
+                large_start -= 1;
+                work[large_start] = g_idx;
+            }
+        }
+
+        for &idx in work[large_start..len].iter().chain(&work[..small_end]) {
+            let id = ids[idx];
+            wsmeta.alias_probability.insert(id, 1.0);
+            wsmeta.alias_table.insert(id, id);
+        }
+
         Ok(())
     }
 
@@ -397,30 +424,123 @@ pub type StdWeightedScheduler<C, O> = WeightedScheduler<C, CorpusWeightTestcaseS
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(not(feature = "std"), any(not(feature = "serdeany_autoreg"), miri)))]
+    extern crate std;
+
+    use alloc::vec::Vec;
     use core::time::Duration;
 
-    use libafl_bolts::rands::StdRand;
+    use hashbrown::HashMap;
+    use libafl_bolts::rands::{Rand, StdRand};
 
+    use super::{WeightedScheduleMetadata, WeightedScheduler};
     use crate::{
-        corpus::{Corpus, EnableDisableCorpus, InMemoryCorpus, Testcase},
-        inputs::NopInput,
+        Error, HasMetadata,
+        corpus::{Corpus, CorpusId, EnableDisableCorpus, InMemoryCorpus, Testcase},
+        inputs::{BytesInput, NopInput},
         observers::StdMapObserver,
-        schedulers::{Scheduler, StdWeightedScheduler},
+        schedulers::{Scheduler, StdWeightedScheduler, TestcaseScore},
         state::{HasCorpus, StdState},
     };
 
+    fn register_test_types() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                // # Safety
+                // Synchronized within this module via `Once` (cross-module `no_std` tests run with `--test-threads 1`).
+                unsafe {
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        crate::schedulers::powersched::SchedulerMetadata,
+                    >();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<WeightedScheduleMetadata>();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        crate::corpus::SchedulerTestcaseMetadata,
+                    >();
+                }
+            });
+        }
+    }
+
+    struct InputWeightScore;
+
+    impl<S> TestcaseScore<BytesInput, S> for InputWeightScore {
+        fn compute(_state: &S, entry: &mut Testcase<BytesInput>) -> Result<f64, Error> {
+            let bytes: &[u8] = entry.input().as_ref().unwrap().as_ref();
+            Ok(f64::from_le_bytes(bytes.try_into().unwrap()))
+        }
+    }
+
+    struct CoinOneRand;
+
+    impl Rand for CoinOneRand {
+        fn set_seed(&mut self, _seed: u64) {}
+
+        fn next(&mut self) -> u64 {
+            0
+        }
+
+        fn next_float(&mut self) -> f64 {
+            1.0
+        }
+    }
+
+    fn make_weight_testcase(weight: f64) -> Testcase<BytesInput> {
+        Testcase::new(BytesInput::new(weight.to_le_bytes().to_vec()))
+    }
+
+    #[expect(clippy::cast_precision_loss)]
+    fn assert_weighted_distribution(weights: &[f64]) {
+        register_test_types();
+        let mut corpus = InMemoryCorpus::new();
+        let ids: Vec<CorpusId> = weights
+            .iter()
+            .map(|&w| corpus.add(make_weight_testcase(w)).unwrap())
+            .collect();
+        let observer = StdMapObserver::owned("map", vec![0u8; 16]);
+        let mut state =
+            StdState::new(CoinOneRand, corpus, InMemoryCorpus::new(), &mut (), &mut ()).unwrap();
+        let mut scheduler: WeightedScheduler<_, InputWeightScore, _> =
+            WeightedScheduler::new(&mut state, &observer);
+        for &id in &ids {
+            scheduler.on_add(&mut state, id).unwrap();
+        }
+        scheduler.create_alias_table(&mut state).unwrap();
+
+        let wsmeta = state.metadata::<WeightedScheduleMetadata>().unwrap();
+        let mut mass: HashMap<CorpusId, f64> = ids.iter().map(|&id| (id, 0.0)).collect();
+        for &id in &ids {
+            let prob = *wsmeta.alias_probability().get(&id).unwrap();
+            let alias = *wsmeta.alias_table().get(&id).unwrap();
+            assert!((0.0..=1.0).contains(&prob), "prob {prob} out of [0, 1]");
+            *mass.get_mut(&id).unwrap() += prob;
+            *mass.get_mut(&alias).unwrap() += 1.0 - prob;
+        }
+
+        let sum: f64 = weights.iter().sum();
+        let n = weights.len() as f64;
+        for (&id, &w) in ids.iter().zip(weights) {
+            let actual = mass[&id] / n;
+            let expected = w / sum;
+            if w == 0.0 {
+                assert!(actual == 0.0, "id {id}: zero-weight entry got {actual}");
+            } else {
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "id {id}: got {actual}, expected {expected}"
+                );
+            }
+        }
+
+        // Even a custom `Rand` returning `1.0` must never panic in `next()`.
+        let picked = scheduler.next(&mut state).unwrap();
+        assert!(ids.contains(&picked));
+    }
+
     #[test]
     fn test_weighted_scheduler_testcase_removal() {
-        #[cfg(not(feature = "serdeany_autoreg"))]
-        unsafe {
-            libafl_bolts::serdeany::RegistryBuilder::register::<
-                crate::schedulers::powersched::SchedulerMetadata,
-            >();
-            libafl_bolts::serdeany::RegistryBuilder::register::<super::WeightedScheduleMetadata>();
-            libafl_bolts::serdeany::RegistryBuilder::register::<
-                crate::corpus::SchedulerTestcaseMetadata,
-            >();
-        }
+        register_test_types();
 
         let mut corpus = InMemoryCorpus::new();
         let mut testcase1 = Testcase::new(NopInput {});
@@ -451,5 +571,108 @@ mod tests {
         *state.corpus_mut().current_mut() = None;
 
         assert_eq!(scheduler.next(&mut state).unwrap(), idx2);
+    }
+
+    #[test]
+    fn test_weighted_scheduler_multi_entry_and_tiny_weights() {
+        assert_weighted_distribution(&[1.0, 2.0, 5.0, 0.0, 12.0]);
+        assert_weighted_distribution(&[10.0, 10.0, 10.0]);
+
+        let mut tiny_normal = vec![0.0; 10];
+        tiny_normal[9] = f64::MIN_POSITIVE;
+        assert_weighted_distribution(&tiny_normal);
+
+        assert_weighted_distribution(&[1e-312, 1e-309]);
+        assert_weighted_distribution(&[f64::MAX / 2.0, f64::MAX / 2.0]);
+    }
+
+    #[test]
+    fn test_weighted_scheduler_all_zero_uniform_fallback() {
+        register_test_types();
+        let mut corpus = InMemoryCorpus::new();
+        let ids: Vec<CorpusId> = [0.0, 0.0, 0.0]
+            .iter()
+            .map(|&w| corpus.add(make_weight_testcase(w)).unwrap())
+            .collect();
+        let observer = StdMapObserver::owned("map", vec![0u8; 16]);
+        let mut state =
+            StdState::new(CoinOneRand, corpus, InMemoryCorpus::new(), &mut (), &mut ()).unwrap();
+        let mut scheduler: WeightedScheduler<_, InputWeightScore, _> =
+            WeightedScheduler::new(&mut state, &observer);
+        for &id in &ids {
+            scheduler.on_add(&mut state, id).unwrap();
+        }
+        scheduler.create_alias_table(&mut state).unwrap();
+
+        let wsmeta = state.metadata::<WeightedScheduleMetadata>().unwrap();
+        for &id in &ids {
+            assert_eq!(
+                wsmeta.alias_probability().get(&id).unwrap().to_bits(),
+                1.0_f64.to_bits()
+            );
+            assert_eq!(*wsmeta.alias_table().get(&id).unwrap(), id);
+        }
+
+        // `CoinOneRand` picks the first corpus entry and returns `coin == 1.0`.
+        assert_eq!(scheduler.next(&mut state).unwrap(), ids[0]);
+    }
+
+    #[test]
+    fn test_weighted_scheduler_invalid_weights() {
+        register_test_types();
+        let invalid_cases: [&[f64]; 5] = [
+            &[-1.0, 2.0],
+            &[f64::NAN, 1.0],
+            &[f64::INFINITY, 1.0],
+            &[f64::NEG_INFINITY, 1.0],
+            &[f64::MAX, f64::MAX],
+        ];
+        for weights in invalid_cases {
+            let mut corpus = InMemoryCorpus::new();
+            let ids: Vec<CorpusId> = weights
+                .iter()
+                .map(|_| corpus.add(make_weight_testcase(1.0)).unwrap())
+                .collect();
+            let observer = StdMapObserver::owned("map", vec![0u8; 16]);
+            let mut state = StdState::new(
+                StdRand::with_seed(0),
+                corpus,
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+            let scheduler: WeightedScheduler<_, InputWeightScore, StdMapObserver<'_, u8, false>> =
+                WeightedScheduler::new(&mut state, &observer);
+
+            // Seed a valid table first and ensure failed validation leaves it intact.
+            scheduler.create_alias_table(&mut state).unwrap();
+            let prev_probs = state
+                .metadata::<WeightedScheduleMetadata>()
+                .unwrap()
+                .alias_probability()
+                .clone();
+            let prev_table = state
+                .metadata::<WeightedScheduleMetadata>()
+                .unwrap()
+                .alias_table()
+                .clone();
+
+            for (&id, &w) in ids.iter().zip(weights) {
+                state
+                    .corpus()
+                    .get(id)
+                    .unwrap()
+                    .borrow_mut()
+                    .set_input(BytesInput::new(w.to_le_bytes().to_vec()));
+            }
+            assert!(
+                scheduler.create_alias_table(&mut state).is_err(),
+                "expected error for weights {weights:?}"
+            );
+            let wsmeta = state.metadata::<WeightedScheduleMetadata>().unwrap();
+            assert_eq!(wsmeta.alias_probability(), &prev_probs);
+            assert_eq!(wsmeta.alias_table(), &prev_table);
+        }
     }
 }
