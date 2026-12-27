@@ -340,27 +340,27 @@ where
             // log::trace!("time: {:#?}", testcase.exec_time());
 
             // If the testcase doesn't have its own `SchedulerTestcaseMetadata`, create it.
-            let data = if let Ok(metadata) = testcase.metadata_mut::<SchedulerTestcaseMetadata>() {
-                metadata
-            } else {
-                let depth = match testcase.parent_id() {
-                    Some(parent_id) => {
-                        match (*state.corpus().get(parent_id)?)
-                            .borrow()
-                            .metadata_map()
-                            .get::<SchedulerTestcaseMetadata>()
-                        {
-                            Some(parent_metadata) => parent_metadata.depth() + 1,
-                            _ => 0,
+            match testcase.metadata::<SchedulerTestcaseMetadata>() {
+                Ok(_) => {}
+                Err(Error::KeyNotFound(_, _)) => {
+                    let depth = match testcase.parent_id() {
+                        Some(parent_id) => {
+                            match (*state.corpus().get(parent_id)?)
+                                .borrow()
+                                .metadata_map()
+                                .get::<SchedulerTestcaseMetadata>()
+                            {
+                                Some(parent_metadata) => parent_metadata.depth() + 1,
+                                _ => 0,
+                            }
                         }
-                    }
-                    _ => 0,
-                };
-                testcase.add_metadata(SchedulerTestcaseMetadata::new(depth));
-                testcase
-                    .metadata_mut::<SchedulerTestcaseMetadata>()
-                    .unwrap()
-            };
+                        _ => 0,
+                    };
+                    testcase.try_add_metadata(SchedulerTestcaseMetadata::new(depth))?;
+                }
+                Err(err) => return Err(err),
+            }
+            let data = testcase.metadata_mut::<SchedulerTestcaseMetadata>()?;
 
             data.set_cycle_and_time((total_time, iter));
             data.set_bitmap_size(bitmap_size);
