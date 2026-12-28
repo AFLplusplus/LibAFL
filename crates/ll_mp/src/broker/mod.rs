@@ -671,7 +671,11 @@ impl Brokers {
                     last_activity = Instant::now();
                 }
 
-                !should_exit(broker.as_ref())
+                if should_exit(broker.as_ref()) {
+                    broker.shut_down();
+                    return false;
+                }
+                true
             });
 
             if self.llmp_brokers.is_empty()

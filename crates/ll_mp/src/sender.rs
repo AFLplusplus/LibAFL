@@ -229,14 +229,7 @@ impl<SHM, SP> Drop for LlmpSender<SHM, SP> {
         // Persist cursor fields and publish any pending deferred messages before releasing/dropping.
         self.flush();
         // Release active/sealed data pages before retention metadata so an anchor outlives them.
-        let released = match (self.handed_off.get(), &self.retention) {
-            (false, _) => self.out_shmems.len(),
-            // The next process only takes over the active page.
-            (true, RetentionState::PruneWhenDrained { .. }) => {
-                self.out_shmems.len().saturating_sub(1)
-            }
-            (true, _) => 0,
-        };
+        let released = self.released_out_shmem_count();
         for mut map in self.out_shmems.drain(..released) {
             (self.release_fn)(&mut self.shmem_provider, &mut map.shmem);
         }
@@ -457,6 +450,19 @@ impl<SHM, SP> LlmpSender<SHM, SP> {
         self.has_unflushed_batch = false;
     }
 
+    /// Number of leading `out_shmems` entries this sender should release or unlink on teardown.
+    #[inline]
+    fn released_out_shmem_count(&self) -> usize {
+        match (self.handed_off.get(), &self.retention) {
+            (false, _) => self.out_shmems.len(),
+            // The next process only takes over the active page.
+            (true, RetentionState::PruneWhenDrained { .. }) => {
+                self.out_shmems.len().saturating_sub(1)
+            }
+            (true, _) => 0,
+        }
+    }
+
     /// Persist `size_used`/`max_alloc_size` and publish any deferred batched messages with a
     /// single `Ordering::Release` store.
     #[inline]
@@ -584,14 +590,17 @@ where
     fn from_parts(
         id: ClientId,
         shmem_provider: SP,
-        first_map: LlmpSharedMap<SHM>,
+        out_shmems: Vec<LlmpSharedMap<SHM>>,
         retention: RetentionState<SHM>,
         next_page_seq: u64,
         initial_map_size: usize,
         cursor: PageCursor,
     ) -> Self {
-        let active_page = first_map.page;
-        let map_size = first_map.map_size;
+        let active_map = out_shmems
+            .last()
+            .expect("LlmpSender::from_parts requires at least one page");
+        let active_page = active_map.page;
+        let map_size = active_map.map_size;
         // # Safety
         // `cursor.size_used` has already been validated (single-fetched) to be
         // `<= map_size - LLMP_PAGE_HEADER_LEN` and aligned to `align_of::<LlmpMsg>()`.
@@ -607,7 +616,7 @@ where
             last_msg_sent: ptr::null(),
             id,
             has_unflushed_batch: false,
-            out_shmems: vec![first_map],
+            out_shmems,
             retention,
             next_page_seq,
             initial_map_size,
@@ -718,7 +727,7 @@ where
         Ok(Self::from_parts(
             id,
             shmem_provider,
-            first_map,
+            vec![first_map],
             retention,
             FIRST_PAGE_SEQ + 1,
             initial_map_size,
@@ -788,6 +797,7 @@ where
             .map_size
             .clamp(MIN_PAGE_SIZE, LLMP_CFG_INITIAL_MAP_SIZE)
             .next_power_of_two();
+        let mut out_shmems: Vec<LlmpSharedMap<SHM>> = Vec::new();
         let end = loop {
             // # Safety
             // `out_shmem` passed `try_existing_matching`, and its previous sender is gone.
@@ -795,6 +805,9 @@ where
                 Ok(end) => end,
                 Err(err) => {
                     shmem_provider.release_shmem(&mut out_shmem.shmem);
+                    for mut old in out_shmems {
+                        shmem_provider.release_shmem(&mut old.shmem);
+                    }
                     return Err(err);
                 }
             };
@@ -808,20 +821,54 @@ where
                     LlmpSharedMap::try_existing_matching(shmem, expected)
                         .map_err(|rejected| rejected.release_into(&mut shmem_provider))
                 });
-            // Nobody else removes a page of a dead sender. Its receiver may still have to attach.
-            if unsafe { &(*out_shmem.page()).receivers_joined_count }.load(Ordering::Acquire) != 0 {
-                out_shmem.shmem.take_ownership();
+            // Nobody else removes a page of a dead sender. Take ownership of every traversed
+            // intermediate page; release it immediately only once all receivers have left, and
+            // retain unjoined or still-active pages ahead of the tail page for later cleanup.
+            out_shmem.shmem.take_ownership();
+            // Load `left` before `joined` (both Acquire) to avoid ABA, matching `prune_old_pages`.
+            // # Safety
+            // `out_shmem` passed `try_existing_matching` and remains mapped.
+            let (left, joined) = unsafe {
+                let page = out_shmem.page();
+                let left = (*page).receivers_left_count.load(Ordering::Acquire);
+                let joined = (*page).receivers_joined_count.load(Ordering::Acquire);
+                (left, joined)
+            };
+            debug_assert!(
+                left <= joined,
+                "LLMP page has more leaves ({left}) than joins ({joined})"
+            );
+            if left != 0 && joined == left {
+                // # Safety
+                // All receivers have left this sealed page and `magic` is atomic; mark it
+                // deinitialized so a receiver caching the mapping evicts it on its next EOP.
+                unsafe {
+                    (*out_shmem.page())
+                        .magic
+                        .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+                }
+                shmem_provider.release_shmem(&mut out_shmem.shmem);
+            } else {
+                out_shmems.push(out_shmem);
             }
-            shmem_provider.release_shmem(&mut out_shmem.shmem);
-            out_shmem = next?;
+            match next {
+                Ok(next_map) => out_shmem = next_map,
+                Err(err) => {
+                    for mut old in out_shmems {
+                        shmem_provider.release_shmem(&mut old.shmem);
+                    }
+                    return Err(err);
+                }
+            }
             last_msg_sent_offset = None;
         };
         out_shmem.shmem.take_ownership();
         let client_id = unsafe { (*out_shmem.page()).sender_id };
+        out_shmems.push(out_shmem);
         let mut sender = Self::from_parts(
             client_id,
             shmem_provider,
-            out_shmem,
+            out_shmems,
             RetentionState::PruneWhenDrained {
                 unused_shmem_cache: Vec::new(),
             },
@@ -830,7 +877,11 @@ where
             end.cursor,
         );
         if let Some(offset) = last_msg_sent_offset {
-            sender.last_msg_sent = sender.out_shmems[0].msg_from_offset(offset)?;
+            sender.last_msg_sent = sender
+                .out_shmems
+                .last_mut()
+                .unwrap()
+                .msg_from_offset(offset)?;
         }
 
         #[cfg(feature = "llmp_debug")]
@@ -1019,6 +1070,32 @@ where
         // `tag` was validated by `send_serialized_with_flags`.
         grant.commit_unchecked(tag, flags);
         Ok(written)
+    }
+
+    /// Returns `true` if a payload of `len` bytes fits in the active page without an EOP rollover.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn can_fit_without_eop(&self, len: usize) -> bool {
+        self.try_fit_alloc(self.next_msg_ptr, len).is_some()
+    }
+
+    /// Returns `true` if fewer than `max_unjoined` sealed pages in `out_shmems` (excluding the
+    /// active page) have not been joined by any receiver yet.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn has_rollover_headroom(&self, max_unjoined: usize) -> bool {
+        let Some((_, old_pages)) = self.out_shmems.split_last() else {
+            return true;
+        };
+        // # Safety
+        // `out_shmems` holds live, initialized `LlmpPage` mappings owned by `self`.
+        unsafe {
+            old_pages
+                .iter()
+                .filter(|map| (*map.page()).receivers_joined_count.load(Ordering::Acquire) == 0)
+                .count()
+                < max_unjoined
+        }
     }
 
     /// Prune old pages that all receivers have left under [`PageRetention::PruneWhenDrained`].
@@ -1476,26 +1553,41 @@ where
         self.handed_off.get()
     }
 
-    /// Removes all pages from the OS, except an active page that was handed off, but keeps them
-    /// mapped.
+    /// Removes all pages from the OS, except pages kept for a handoff, while keeping them mapped.
     ///
+    /// Mirrors [`Drop`] for handed-off senders: under [`PageRetention::PruneWhenDrained`] the
+    /// active page is preserved, and under [`PageRetention::KeepForever`] all pages are preserved.
     /// Use this after [`Self::await_safe_to_unmap_blocking`], when the process will exit without
     /// dropping the sender. Do not send any more messages afterwards.
     pub fn unlink_out_maps(&mut self) {
-        let count = self.out_shmems.len() - usize::from(self.handed_off.get());
+        self.flush();
+        let count = self.released_out_shmem_count();
         for map in &mut self.out_shmems[..count] {
             map.shmem.unlink_backing();
         }
-        if let RetentionState::PruneWhenDrained { unused_shmem_cache } = &mut self.retention {
-            for map in unused_shmem_cache {
-                // # Safety
-                // The page is mapped, and `magic` is atomic. This tells receivers to unmap it.
-                unsafe {
-                    (*map.page)
-                        .magic
-                        .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+        match &mut self.retention {
+            RetentionState::KeepForever => {}
+            RetentionState::PruneWhenDrained { unused_shmem_cache } => {
+                for map in unused_shmem_cache {
+                    // # Safety
+                    // The page is mapped, and `magic` is atomic. This tells receivers to unmap it.
+                    unsafe {
+                        (*map.page)
+                            .magic
+                            .store_clear_release(PAGE_DEINITIALIZED_MAGIC);
+                    }
+                    map.shmem.unlink_backing();
                 }
-                map.shmem.unlink_backing();
+            }
+            #[cfg(feature = "std")]
+            RetentionState::UnlinkAfter(state) => {
+                debug_assert!(!self.handed_off.get());
+                if !self.handed_off.get() {
+                    for cached in &mut state.reusable_pages {
+                        cached.shmem.unlink_backing();
+                    }
+                    state.anchor.shmem.unlink_backing();
+                }
             }
         }
     }
@@ -1707,6 +1799,11 @@ where
     }
 
     /// Describe this [`LlmpSender`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
+    ///
+    /// Marks this sender as handed off (even through `&self`) so dropping it or calling
+    /// [`Self::unlink_out_maps`] transfers ownership of the active page (and all historical pages
+    /// under [`PageRetention::KeepForever`]) to the restored sender instead of releasing it. Use
+    /// [`Self::snapshot_description`] to inspect the descriptor without transferring ownership.
     pub fn describe(&self) -> Result<LlmpDescription, Error> {
         let desc = self.snapshot_description()?;
         self.handed_off.set(true);

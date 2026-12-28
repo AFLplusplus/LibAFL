@@ -662,9 +662,10 @@ where
 
     fn post_fork(&mut self, is_child: bool) -> Result<(), Error> {
         if is_child {
-            // After fork, only the parent keeps the join handle.
+            // After fork, only the parent keeps the join handle; forget it instead of dropping so
+            // the child does not call `pthread_detach` on the parent's `pthread_t`.
             if let ShMemService::Started { bg_thread, .. } = &self.service {
-                bg_thread.lock().unwrap().join_handle = None;
+                mem::forget(bg_thread.lock().unwrap().join_handle.take());
             }
             // After fork, the child needs to reconnect as to not share the fds with the parent.
             self.stream = UnixStream::connect_addr(&service_addr()?)?;
@@ -784,7 +785,8 @@ impl Drop for ShMemServiceThread {
         // exist in this process and the socket belongs to the parent; never stop the parent's
         // service or hang trying to join a nonexistent thread.
         if std::process::id() != self.owner_pid {
-            self.join_handle = None;
+            // Forget rather than drop to avoid calling `pthread_detach` on the parent's `pthread_t`.
+            mem::forget(self.join_handle.take());
             return;
         }
         let mut service = LOCAL_SERVICE

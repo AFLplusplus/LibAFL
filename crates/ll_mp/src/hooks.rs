@@ -97,6 +97,9 @@ impl LlmpHookContext<'_> {
     }
 
     /// See [`crate::LlmpBrokerInner::set_exit_cleanly_after`].
+    ///
+    /// Unlike [`Self::emit`], [`Self::emit_as_sender`], and [`Self::register_client`], this takes
+    /// effect immediately even if a later hook for the current message returns `Err`.
     pub fn set_exit_cleanly_after(&mut self, n_clients: NonZeroUsize) {
         *self.exit_cleanly_after = Some(n_clients);
     }
@@ -152,6 +155,10 @@ pub trait LlmpHook {
     /// Hook called whenever a new message is received. It receives an LLMP message as input,
     /// does something with it (read, forward, emit new messages, etc.), and decides whether to
     /// discard or forward it.
+    ///
+    /// `client_id` is the ID of the local receiver on this broker that delivered the message,
+    /// whereas [`LlmpHookContext::sender`] is the original sender recorded in the message header
+    /// (which may differ for messages forwarded from another broker or sender).
     fn on_new_message(
         &mut self,
         ctx: &mut LlmpHookContext<'_>,

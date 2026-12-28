@@ -1653,13 +1653,20 @@ pub mod unix_shmem {
 
             #[inline]
             fn unlink_backing(&mut self) {
+                if !self.is_owner() {
+                    return;
+                }
                 // # Safety
-                // `self.shmid` is owned by this process; `shmctl(IPC_RMID)` is a raw syscall with
-                // no heap allocations and marks the segment for removal once all peers detach.
-                if self.is_owner()
-                    && unsafe { shmctl(self.shmid, libc::IPC_RMID, ptr::null_mut()) } == 0
-                {
+                // `self.shmid` is owned by this process; `shmctl(IPC_RMID)` marks the segment for
+                // removal once all peers detach.
+                if unsafe { shmctl(self.shmid, libc::IPC_RMID, ptr::null_mut()) } == 0 {
                     self.owner_pid = None;
+                } else {
+                    log::warn!(
+                        "Failed to IPC_RMID SysV shm segment {}: {}",
+                        self.shmid,
+                        io::Error::last_os_error()
+                    );
                 }
             }
         }

@@ -15,6 +15,13 @@ use super::{
 struct SendPagePtr(*mut LlmpPage);
 unsafe impl Send for SendPagePtr {}
 
+fn os_page_size() -> usize {
+    // # Safety
+    // `_SC_PAGESIZE` is a standard read-only `sysconf` query.
+    let size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
+    usize::try_from(size).expect("sysconf(_SC_PAGESIZE) returned invalid size")
+}
+
 #[test]
 #[serial]
 #[cfg_attr(miri, ignore)]
@@ -1015,7 +1022,11 @@ fn test_llmp_eop_rollover_and_reattach() {
         p2p.send_buf(Tag(0x4400 + i), &half_plus).unwrap();
         assert_eq!(p2p.recv_buf().unwrap().unwrap().1, Tag(0x4400 + i));
     }
-    let off = p2p.receiver().describe().unwrap().last_message_offset;
+    let off = p2p
+        .receiver()
+        .snapshot_description()
+        .unwrap()
+        .last_message_offset;
     let shm2 = sp
         .clone_ref(&p2p.receiver().current_recv_shmem.shmem)
         .unwrap();
@@ -3211,21 +3222,25 @@ fn test_b2b_burst_before_broker_once() {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
-    const COUNT: u8 = 8;
+    const COUNT: u8 = 10;
 
+    let map_size = os_page_size();
+    // `next_shmem_size` doubles `3 * map_size` + overhead to `8 * map_size`, fitting 2 frames per
+    // page so `COUNT` frames force 5 rollovers (past `LLMP_CFG_MAX_PENDING_UNREAD_PAGES`).
+    let payload_len = map_size * 3;
     let mut sp = StdShMemProvider::new().unwrap();
     let mut broker =
-        LlmpBroker::with_initial_map_size(sp.clone(), (), PageRetention::KeepForever, 4096)
+        LlmpBroker::with_initial_map_size(sp.clone(), (), PageRetention::KeepForever, map_size)
             .unwrap();
-    let (_tx, mut rx) = attach_local_client(&mut sp, &mut broker, 4096);
+    let (_tx, mut rx) = attach_local_client(&mut sp, &mut broker, map_size);
     let desc = broker.inner().initial_shmem_description();
-    let (addr, server) = spawn_mock_b2b_server(desc, BrokerId(3), TIMEOUT, |mut stream| {
+    let (addr, server) = spawn_mock_b2b_server(desc, BrokerId(3), TIMEOUT, move |mut stream| {
         for i in 0..COUNT {
             let msg = TcpRemoteNewMessageRef {
                 client_id: ClientId(9),
                 tag: Tag(1),
                 flags: Flags(0),
-                payload: &vec![i; 20 * 1024],
+                payload: &vec![i; payload_len],
             };
             send_tcp_msg(&mut stream, &msg).unwrap();
         }
@@ -4395,7 +4410,8 @@ fn test_broker_removes_leftover_client_pages() {
     let mut sp = MmapShMemProvider::with_filename_as_id();
     let retention = PageRetention::PruneWhenDrained;
     let killed =
-        LlmpSender::with_initial_map_size(sp.clone(), ClientId(1), retention, 4096).unwrap();
+        LlmpSender::with_initial_map_size(sp.clone(), ClientId(1), retention, os_page_size())
+            .unwrap();
     let desc = killed.initial_shmem_description();
     core::mem::forget(killed);
 
@@ -4406,4 +4422,183 @@ fn test_broker_removes_leftover_client_pages() {
     broker.loop_with_timeouts_until(Duration::MAX, None, |_| true);
     drop(broker);
     assert!(sp.shmem_from_description(desc).is_err());
+}
+
+/// Restoring across EOP links releases drained pages immediately, retains active and unjoined
+/// intermediate pages in order until drained/dropped, and cleans up retained pages on error.
+#[cfg(not(target_os = "android"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_sender_restore_eop_page_ownership() {
+    use alloc::vec::Vec;
+
+    use shmem_providers::MmapShMemProvider;
+
+    use crate::{LlmpReceiver, LlmpSender, PageRetention};
+
+    let page_size = os_page_size();
+    let mut sp = MmapShMemProvider::with_filename_as_id();
+    let mut tx = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(9),
+        PageRetention::PruneWhenDrained,
+        page_size,
+    )
+    .unwrap();
+    let p0 = sp
+        .shmem_from_description(tx.initial_shmem_description())
+        .unwrap();
+    let mut rx = LlmpReceiver::on_existing_shmem(sp.clone(), p0, None).unwrap();
+    tx.send_buf(Tag(1), b"m0").unwrap();
+    let stale = tx.snapshot_description().unwrap();
+
+    for (tag, msg) in [(2, &b"m1"[..]), (3, b"m2"), (4, b"m3")] {
+        // # Safety
+        // `tx` is the sole writer and has fewer than `LLMP_CFG_MAX_PENDING_UNREAD_PAGES` unjoined.
+        unsafe { tx.handle_out_eop(64).unwrap() };
+        tx.send_buf(Tag(tag), msg).unwrap();
+    }
+    let descs: Vec<_> = tx
+        .out_shmems
+        .iter()
+        .map(LlmpSharedMap::description)
+        .collect();
+    assert_eq!(descs.len(), 4);
+
+    // Advance `rx` off `descs[0]` (drained) onto `descs[1]` (active); `descs[2]` stays unjoined.
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"m0");
+    assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"m1");
+    core::mem::forget(tx);
+
+    let mut restored = LlmpSender::on_existing_from_description(sp.clone(), &stale).unwrap();
+    assert!(sp.shmem_from_description(descs[0]).is_err());
+    for desc in &descs[1..] {
+        assert!(sp.shmem_from_description(*desc).is_ok());
+    }
+    let retained_ids: Vec<_> = restored.out_shmems.iter().map(|m| m.id).collect();
+    assert_eq!(retained_ids, vec![descs[1].id, descs[2].id, descs[3].id]);
+
+    restored.send_buf(Tag(5), b"m4").unwrap();
+    for expected in [&b"m2"[..], b"m3", b"m4"] {
+        assert_eq!(rx.recv_buf().unwrap().unwrap().2, expected);
+    }
+    // # Safety
+    // `restored` is the sole writer under `PageRetention::PruneWhenDrained`.
+    unsafe { restored.prune_old_pages() };
+    assert_eq!(restored.out_shmems.len(), 1);
+    assert_eq!(restored.out_shmems[0].id, descs[3].id);
+
+    drop(restored);
+    drop(rx);
+    for desc in &descs {
+        assert!(sp.shmem_from_description(*desc).is_err());
+    }
+
+    // Error path: if opening a subsequent EOP page fails, previously traversed pages are released.
+    let mut broken = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(10),
+        PageRetention::PruneWhenDrained,
+        page_size,
+    )
+    .unwrap();
+    let broken_stale = broken.snapshot_description().unwrap();
+    // # Safety
+    // `broken` is the sole writer and stays below `LLMP_CFG_MAX_PENDING_UNREAD_PAGES`.
+    unsafe {
+        broken.handle_out_eop(64).unwrap();
+        broken.handle_out_eop(64).unwrap();
+    }
+    let broken_descs: Vec<_> = broken
+        .out_shmems
+        .iter()
+        .map(LlmpSharedMap::description)
+        .collect();
+    core::mem::forget(broken);
+    let mut missing = sp.shmem_from_description(broken_descs[2]).unwrap();
+    missing.take_ownership();
+    sp.release_shmem(&mut missing);
+
+    assert!(LlmpSender::on_existing_from_description(sp.clone(), &broken_stale).is_err());
+    for desc in &broken_descs {
+        assert!(sp.shmem_from_description(*desc).is_err());
+    }
+}
+
+/// `unlink_out_maps` mirrors `Drop` for handed-off `KeepForever` and non-handed-off `UnlinkAfter`.
+#[cfg(not(target_os = "android"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_unlink_out_maps_matches_drop_retention() {
+    use shmem_providers::MmapShMemProvider;
+
+    use crate::{LlmpSender, PageRetention, UnlinkPolicy};
+
+    let page_size = os_page_size();
+    let mut sp = MmapShMemProvider::with_filename_as_id();
+
+    let mut keep = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(1),
+        PageRetention::KeepForever,
+        page_size,
+    )
+    .unwrap();
+    // # Safety
+    // `keep` is the sole writer on this channel.
+    unsafe { keep.handle_out_eop(64).unwrap() };
+    let d0 = keep.out_shmems[0].description();
+    let d1 = keep.out_shmems[1].description();
+    let _desc = keep.describe().unwrap();
+    keep.unlink_out_maps();
+    assert!(sp.shmem_from_description(d0).is_ok());
+    assert!(sp.shmem_from_description(d1).is_ok());
+    drop(keep);
+    for desc in [d0, d1] {
+        let mut map = sp.shmem_from_description(desc).unwrap();
+        map.take_ownership();
+        sp.release_shmem(&mut map);
+    }
+
+    let mut unlinked = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(2),
+        PageRetention::UnlinkAfter(UnlinkPolicy::new(Duration::from_mins(1))),
+        page_size,
+    )
+    .unwrap();
+    let anchor = unlinked.initial_shmem_description();
+    let data = unlinked.out_shmems[0].description();
+    unlinked.unlink_out_maps();
+    assert!(sp.shmem_from_description(data).is_err());
+    assert!(sp.shmem_from_description(anchor).is_err());
+}
+
+/// `Brokers::loop_with_timeouts_until` shuts down a broker removed by `exit_cleanly_after`.
+#[test]
+fn test_brokers_exit_cleanly_after_shuts_down() {
+    use alloc::boxed::Box;
+    use core::num::NonZeroUsize;
+
+    use libafl_core::Error;
+
+    use crate::{Brokers, MIN_PAGE_SIZE, PageRetention, unlink_tests::InMemShMemProvider};
+
+    let mut sp = InMemShMemProvider::new().unwrap();
+    let (mut broker, mut tx, mut rx) = in_mem_broker_with_client(
+        &mut sp,
+        (),
+        MIN_PAGE_SIZE * 4,
+        PageRetention::PruneWhenDrained,
+        MIN_PAGE_SIZE,
+    );
+    broker
+        .inner_mut()
+        .set_exit_cleanly_after(NonZeroUsize::new(1).unwrap());
+    let mut brokers = Brokers::new();
+    brokers.add(Box::new(broker));
+
+    tx.send_exiting().unwrap();
+    brokers.loop_with_timeouts_until(Duration::MAX, None, |_| false);
+    assert!(matches!(rx.recv_buf(), Err(Error::ShuttingDown)));
 }
