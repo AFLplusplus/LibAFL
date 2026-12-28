@@ -8,7 +8,9 @@ use libafl::executors::hooks::ExecutorHook;
 
 /// The list of functions that this execution has observed, synchronized across threads.
 ///
-/// On Unix, do not fork while holding the lock.
+/// On Unix, initialize this (for example via [`CallHook::init`] or [`LazyLock::force`]) before
+/// forking from a multithreaded process so the `pthread_atfork` callbacks are registered first,
+/// and do not fork while holding the lock.
 pub static FUNCTION_LIST: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| {
     #[cfg(all(unix, not(miri)))]
     // SAFETY: The callbacks only take and release the lock.
@@ -35,15 +37,19 @@ fn lock_function_list() -> FunctionListGuard {
 /// Holds the lock during a fork, or the child could inherit it from a thread that it does not have.
 #[cfg(all(unix, not(miri)))]
 extern "C" fn before_fork() {
-    // Within the hook, this thread holds the lock already.
-    if !IN_CALL_HOOK.get() {
+    // Within the hook, this thread holds the lock already. Keep the flag set until `after_fork`
+    // so earlier-registered `pthread_atfork` handlers calling the hook do not deadlock.
+    if !IN_CALL_HOOK.replace(true) {
         FORK_GUARD.set(Some(ManuallyDrop::new(lock_function_list())));
     }
 }
 
 #[cfg(all(unix, not(miri)))]
 extern "C" fn after_fork() {
-    drop(FORK_GUARD.take().map(ManuallyDrop::into_inner));
+    if let Some(guard) = FORK_GUARD.take() {
+        drop(ManuallyDrop::into_inner(guard));
+        IN_CALL_HOOK.set(false);
+    }
 }
 
 struct CallHookGuard;
@@ -109,6 +115,8 @@ mod tests {
     use libafl::executors::hooks::ExecutorHook;
 
     use super::{__libafl_target_call_hook, CallHook, FUNCTION_LIST};
+    #[cfg(all(unix, not(miri)))]
+    use super::{IN_CALL_HOOK, after_fork, before_fork};
 
     #[test]
     fn test_call_hook_concurrent_access() {
@@ -150,6 +158,10 @@ mod tests {
         const FORKS: usize = 64;
         const TIMEOUT_SECS: libc::c_uint = 5;
 
+        // Register the `pthread_atfork` callbacks before spawning threads or forking.
+        let mut hook = CallHook::<(), ()>::new();
+        hook.init(&mut ());
+
         let stop = AtomicBool::new(false);
         thread::scope(|s| {
             s.spawn(|| {
@@ -177,5 +189,51 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             assert_eq!(status, 0);
         });
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn test_call_hook_skipped_between_fork_callbacks() {
+        const SKIPPED_ID: usize = 0xCAFE_BABE;
+        const TIMEOUT_SECS: libc::c_uint = 5;
+
+        let mut hook = CallHook::<(), ()>::new();
+        hook.init(&mut ());
+
+        let mut status = 0;
+        // SAFETY: The child runs in isolation with a `SIGALRM` guard, exercises only the
+        // fork callbacks, the call hook (skipped while guarded), and `try_lock`, then exits.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::alarm(TIMEOUT_SECS);
+                before_fork();
+                __libafl_target_call_hook(SKIPPED_ID);
+                after_fork();
+
+                if IN_CALL_HOOK.get() {
+                    libc::_exit(1);
+                }
+                let Ok(list) = FUNCTION_LIST.try_lock() else {
+                    libc::_exit(2);
+                };
+                if list.contains_key(&SKIPPED_ID) {
+                    libc::_exit(3);
+                }
+                drop(list);
+
+                // When `before_fork` runs inside the hook, `after_fork` must keep the flag set.
+                IN_CALL_HOOK.set(true);
+                before_fork();
+                after_fork();
+                if !IN_CALL_HOOK.get() {
+                    libc::_exit(4);
+                }
+                libc::_exit(0);
+            }
+            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+        }
+        assert_eq!(status, 0);
     }
 }
