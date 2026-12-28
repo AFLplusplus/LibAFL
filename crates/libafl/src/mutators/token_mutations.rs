@@ -1133,8 +1133,17 @@ pub(crate) fn cstr_prefix_len(buf: &[u8]) -> usize {
 }
 
 #[inline]
+fn is_printable_ascii_u8(b: u8) -> u8 {
+    // Branchless `u8` mask so loops over fixed-size chunks auto-vectorize.
+    u8::from(b.wrapping_sub(0x20) < 0x5f)
+        | u8::from(b == b'\t')
+        | u8::from(b == b'\n')
+        | u8::from(b == b'\r')
+}
+
+#[inline]
 fn is_printable_ascii(b: u8) -> bool {
-    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
+    is_printable_ascii_u8(b) != 0
 }
 
 #[inline]
@@ -1154,6 +1163,7 @@ pub(crate) fn is_printable_text(bytes: &[u8], allow_utf8: bool) -> bool {
 
 /// Returns `true` when at least 99% of `buf` is printable ASCII or UTF-8 text (plus `\t`, `\n`, `\r`).
 pub(crate) fn is_mostly_text(buf: &[u8]) -> bool {
+    const CHUNK: usize = 64;
     if buf.is_empty() {
         return false;
     }
@@ -1161,23 +1171,56 @@ pub(crate) fn is_mostly_text(buf: &[u8]) -> bool {
     // guarantees fewer than 99% printable units.
     let max_bad = buf.len() / 100;
     let (mut ctrl, mut non_ascii) = (0usize, 0usize);
-    for chunk in buf.chunks(64) {
-        for &b in chunk {
-            ctrl += usize::from(b.is_ascii() && !is_printable_ascii(b));
-            non_ascii += usize::from(!b.is_ascii());
+    let (chunks, rem) = buf.as_chunks::<CHUNK>();
+    for chunk in chunks {
+        if chunk
+            .iter()
+            .fold(true, |ok, &b| ok & (b.wrapping_sub(0x20) < 0x5f))
+        {
+            continue;
         }
+        // `CHUNK <= u8::MAX`, so `u8` counters cannot overflow and auto-vectorize cleanly.
+        let mut printable = 0u8;
+        for &b in chunk {
+            printable += is_printable_ascii_u8(b);
+        }
+        if usize::from(printable) == CHUNK {
+            continue;
+        }
+        let mut na = 0u8;
+        for &b in chunk {
+            na += u8::from(b >= 0x80);
+        }
+        // `is_printable_ascii` and `b >= 0x80` are disjoint, so `printable + na <= CHUNK`.
+        ctrl += CHUNK - usize::from(printable) - usize::from(na);
+        non_ascii += usize::from(na);
         if ctrl > max_bad {
             return false;
         }
     }
+    for &b in rem {
+        ctrl += usize::from(b < 0x80 && !is_printable_ascii(b));
+        non_ascii += usize::from(b >= 0x80);
+    }
+    if ctrl > max_bad {
+        return false;
+    }
     if ctrl + non_ascii <= max_bad {
         return true;
     }
-    let (mut bad, mut total) = (0usize, 0usize);
+    // ASCII controls are already counted in `ctrl` (ASCII bytes never appear in `chunk.invalid()`).
+    // In valid UTF-8, the only remaining `char::is_control()` code points are C1 (U+0080..=U+009F),
+    // encoded exclusively as `0xC2` followed by `0x80..=0x9F`.
+    let (mut bad, mut total) = (ctrl, 0usize);
     for chunk in buf.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            total += 1;
-            bad += usize::from(!is_printable_char(c));
+        let valid = chunk.valid();
+        total += valid.chars().count();
+        let bytes = valid.as_bytes();
+        if bytes.contains(&0xc2) {
+            bad += bytes
+                .windows(2)
+                .filter(|w| w[0] == 0xc2 && w[1] < 0xa0)
+                .count();
         }
         let invalid = chunk.invalid().len();
         total += invalid;
@@ -1592,5 +1635,36 @@ token5="€"
         let mut c1_bad = alloc::string::String::from_utf8(vec![b'a'; 98]).unwrap();
         c1_bad.push_str("\u{0085}\u{0085}");
         assert!(!is_mostly_text(c1_bad.as_bytes()));
+
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                super::is_printable_ascii(b),
+                matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
+            );
+        }
+        // `U+00A0` (`0xC2 0xA0`) is not a C1 control; `U+009F` and bare `0xC2` are rejected.
+        assert!(is_mostly_text("«\u{00a0}»".as_bytes()));
+        assert!(!is_mostly_text("a\u{009f}b".as_bytes()));
+        assert!(!is_mostly_text(b"abc\xc2"));
+        // Chunk boundaries (64-byte full chunks and trailing remainder) + whitespace.
+        for len in [63, 64, 65, 128, 129] {
+            let mut s = vec![b'x'; len];
+            s[0] = b'\t';
+            s[len - 1] = b'\n';
+            assert!(is_mostly_text(&s));
+            s[len - 1] = 0x7f;
+            assert_eq!(is_mostly_text(&s), len >= 100);
+            s[0] = 0;
+            assert!(!is_mostly_text(&s));
+        }
+        // Truncated UTF-8 followed by NUL must not double-count the ASCII control byte.
+        let mut trunc = vec![b'a'; 297];
+        trunc.extend_from_slice(&[0xe0, 0xa0, 0x00]);
+        assert!(is_mostly_text(&trunc));
+        assert!(!is_mostly_text(&trunc[1..]));
+        let mut mixed = alloc::string::String::from_utf8(vec![b'a'; 198]).unwrap();
+        mixed.push_str("\u{0085}\0");
+        assert!(is_mostly_text(mixed.as_bytes()));
+        assert!(!is_mostly_text(&mixed.as_bytes()[1..]));
     }
 }
