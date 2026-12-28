@@ -100,6 +100,68 @@ pub enum ForkResult {
     Child,
 }
 
+/// Handles a signal until dropped, which restores the previous handler.
+#[cfg(all(unix, feature = "std"))]
+#[must_use]
+pub struct SignalGuard {
+    signal: unix_signals::Signal,
+    previous: libc::sigaction,
+}
+
+#[cfg(all(unix, feature = "std"))]
+impl core::fmt::Debug for SignalGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignalGuard")
+            .field("signal", &self.signal)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(unix, feature = "std"))]
+impl SignalGuard {
+    /// Installs `handler`, which can also be [`libc::SIG_IGN`] or [`libc::SIG_DFL`].
+    ///
+    /// # Safety
+    /// `handler` has to be an async-signal-safe `extern "C" fn(c_int)`, or one of the constants.
+    pub unsafe fn new(
+        signal: unix_signals::Signal,
+        handler: libc::sighandler_t,
+    ) -> Result<Self, Error> {
+        // SAFETY: A zeroed `sigaction` is valid, with an empty mask.
+        unsafe {
+            let mut action: libc::sigaction = core::mem::zeroed();
+            action.sa_sigaction = handler;
+            action.sa_flags = libc::SA_RESTART;
+            let mut previous = core::mem::zeroed();
+            if libc::sigaction(signal.into(), &raw const action, &raw mut previous) != 0 {
+                return Err(Error::last_os_error(format!("Failed to handle {signal}")));
+            }
+            Ok(Self { signal, previous })
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "std"))]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        // SAFETY: `previous` was returned by `sigaction`.
+        if unsafe {
+            libc::sigaction(
+                self.signal.into(),
+                &raw const self.previous,
+                core::ptr::null_mut(),
+            )
+        } != 0
+        {
+            log::warn!(
+                "Failed to restore the {} handler: {}",
+                self.signal,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Unix has forks.
 /// # Safety
 /// A Normal fork. Runs on in two processes. Should be memory safe in general.

@@ -59,6 +59,23 @@ pub(crate) struct Itimerval {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+impl Itimerval {
+    /// A timer that fires once after `timeout`.
+    pub(crate) fn once(timeout: Duration) -> Self {
+        Self {
+            it_interval: Timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: Timeval {
+                tv_sec: timeout.as_secs().cast_signed(),
+                tv_usec: i64::from(timeout.subsec_micros()),
+            },
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 unsafe extern "C" {
     pub(crate) fn setitimer(
         which: libc::c_int,
@@ -154,20 +171,9 @@ impl TimerStruct {
     #[cfg(all(unix, not(target_os = "linux")))]
     #[must_use]
     pub fn new(exec_tmout: Duration) -> Self {
-        let milli_sec = exec_tmout.as_millis();
-        let it_value = Timeval {
-            tv_sec: (milli_sec / 1000) as i64,
-            tv_usec: (milli_sec % 1000) as i64,
-        };
-        let it_interval = Timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        let itimerval = Itimerval {
-            it_interval,
-            it_value,
-        };
-        Self { itimerval }
+        Self {
+            itimerval: Itimerval::once(exec_tmout),
+        }
     }
 
     /// Constructor

@@ -10,7 +10,7 @@ use core::{
 use std::{
     io,
     net::{Shutdown, TcpStream, ToSocketAddrs},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
     thread,
     time::Instant,
 };
@@ -18,12 +18,13 @@ use std::{
 use libafl_core::{ClientId, Error, format};
 use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
 
-use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo};
+use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo, reserve_client_id};
 use crate::{
-    Backoff, BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_FLAG_FROM_B2B,
-    LLMP_TAG_CLIENT_EXIT, LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream,
-    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, MIN_PAGE_SIZE,
-    PageRetention, PageReuse, PublishMode, RetentionState, TcpRequest, TcpResponse,
+    Backoff, BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_CFG_INITIAL_MAP_SIZE,
+    LLMP_CFG_MAX_PENDING_UNREAD_PAGES, LLMP_FLAG_FROM_B2B, LLMP_TAG_CLIENT_EXIT,
+    LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream, LlmpPayloadSharedMapInfo, LlmpReceiver,
+    LlmpSender, LlmpSharedMap, MIN_PAGE_SIZE, PageRetention, PageReuse, PublishMode,
+    RetentionState, TcpRequest, TcpResponse,
     transport::{
         LLMP_TCP_MAX_HANDSHAKE_LEN, LLMP_TCP_MAX_MSG_LEN, ListenerTracker, RecvOutcome,
         SendOutcome, TcpRemoteNewMessageRef, TrackedStreamGuard, recv_stream_msg,
@@ -192,8 +193,7 @@ where
                 }
             }
             TcpRequest::LocalClientHello { shmem_description } => {
-                let assigned_id =
-                    LlmpBrokerInner::<SHM, SP>::reserve_client_id(&self.next_client_id);
+                let assigned_id = reserve_client_id(&self.next_client_id);
                 if let Err(e) = LlmpBrokerInner::announce_new_client(
                     &mut self.sender,
                     assigned_id,
@@ -215,8 +215,7 @@ where
             }
             TcpRequest::RemoteBrokerHello { hostname } => {
                 log::info!("B2B new client: {hostname}");
-                let assigned_id =
-                    LlmpBrokerInner::<SHM, SP>::reserve_client_id(&self.next_client_id);
+                let assigned_id = reserve_client_id(&self.next_client_id);
                 let broker_id = match local_b2b_broker_id(assigned_id) {
                     Ok(id) => id,
                     Err(err) => {
@@ -594,14 +593,20 @@ where
     /// Finish tearing down an RX sender after the caller finishes registering its initial page.
     fn finish_b2b_rx_sender(
         new_sender: &mut LlmpSender<SHM, SP>,
-        attach_rx: &Receiver<()>,
+        attached: bool,
         tracker: &ListenerTracker,
     ) {
-        // Wait for the caller to finish attaching/announcing (or abort) before dropping
-        // `new_sender` and unlinking its shared-memory pages.
-        if attach_rx.recv().is_ok() {
-            if let Err(err) = new_sender.send_exiting() {
-                log::warn!("B2B RX: failed to send exiting notice to local broker: {err}");
+        if attached {
+            if new_sender.can_fit_without_eop(0)
+                || new_sender.has_rollover_headroom(LLMP_CFG_MAX_PENDING_UNREAD_PAGES)
+            {
+                if let Err(err) = new_sender.send_exiting() {
+                    log::warn!("B2B RX: failed to send exiting notice to local broker: {err}");
+                }
+            } else {
+                log::warn!(
+                    "B2B RX: skipping exiting notice because local broker has not drained pending pages"
+                );
             }
             // Even when the caller joined page 0 synchronously (`connect_b2b`), an incoming frame
             // or `send_exiting()` above may have rolled over to a newer page the broker has not
@@ -618,6 +623,42 @@ where
                 }
             }
         }
+    }
+
+    /// Waits until `sender` can write `payload_len` bytes without rolling over past
+    /// `max_unjoined` unjoined sealed pages.
+    ///
+    /// Returns `false` only on local broker shutdown or if the caller aborted registration before
+    /// attaching `sender`; an already-read frame is not dropped on `peer_disconnected`.
+    fn wait_for_b2b_rollover_headroom(
+        sender: &LlmpSender<SHM, SP>,
+        payload_len: usize,
+        max_unjoined: usize,
+        tracker: &ListenerTracker,
+        attach_rx: &Receiver<()>,
+        attach_state: &mut Option<bool>,
+    ) -> bool {
+        if sender.can_fit_without_eop(payload_len) || sender.has_rollover_headroom(max_unjoined) {
+            return true;
+        }
+        let mut backoff = Backoff::new();
+        while !sender.has_rollover_headroom(max_unjoined) {
+            if tracker.is_shutting_down() {
+                return false;
+            }
+            if attach_state.is_none() {
+                match attach_rx.try_recv() {
+                    Ok(()) => *attach_state = Some(true),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        *attach_state = Some(false);
+                        return false;
+                    }
+                }
+            }
+            backoff.snooze_with_sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Full-duplex B2B reader thread (remote TCP -> local sender shmem).
@@ -662,6 +703,7 @@ where
             return;
         }
 
+        let mut attach_state = None;
         let mut recv_buf = Vec::with_capacity(4096);
         while !tracker.is_shutting_down() && !peer_disconnected.load(Ordering::Acquire) {
             match recv_stream_msg_into_interruptible(
@@ -696,6 +738,19 @@ where
                         msg.payload.len()
                     );
 
+                    // Let TCP flow control throttle bursts only when a frame needs an EOP rollover
+                    // and headroom is exhausted. Reserve one slot for `send_exiting()`.
+                    if !Self::wait_for_b2b_rollover_headroom(
+                        &new_sender,
+                        msg.payload.len(),
+                        LLMP_CFG_MAX_PENDING_UNREAD_PAGES.saturating_sub(1),
+                        tracker,
+                        attach_rx,
+                        &mut attach_state,
+                    ) {
+                        break;
+                    }
+
                     if let Err(err) = new_sender.forward_buf_inner(
                         link.b2b_client_id,
                         link.remote_broker_id,
@@ -729,7 +784,10 @@ where
         // down rather than fully closed until `finish_b2b_rx_sender` returns).
         drop(conn);
 
-        Self::finish_b2b_rx_sender(&mut new_sender, attach_rx, tracker);
+        // Wait for the caller to finish attaching/announcing (or abort) before dropping
+        // `new_sender` and unlinking its shared-memory pages.
+        let attached = attach_state.unwrap_or_else(|| attach_rx.recv().is_ok());
+        Self::finish_b2b_rx_sender(&mut new_sender, attached, tracker);
     }
 
     /// Launches full-duplex TX and RX proxy threads for a broker-to-broker TCP connection.

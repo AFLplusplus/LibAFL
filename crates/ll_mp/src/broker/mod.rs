@@ -37,9 +37,9 @@ use shmem_providers::{ShMem, ShMemDescription, ShMemId, ShMemProvider};
 
 use crate::{
     AtomicMsgId, BrokerControlTag, ExpectedPage, Flags, LLMP_CFG_INITIAL_MAP_SIZE,
-    LLMP_TAG_EXITING, LlmpHookTuple, LlmpMsg, LlmpMsgHookResult, LlmpPayloadSharedMapInfo,
-    LlmpReceiver, LlmpSender, LlmpSharedMap, MsgIdInt, PageRetention, PublishMode, ReceiverMode,
-    Tag, llmp_msg_buf_mut_ptr,
+    LLMP_TAG_EXITING, LlmpHookContext, LlmpHookTuple, LlmpMsg, LlmpMsgHookResult,
+    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, MsgIdInt, PageRetention,
+    PublishMode, ReceiverMode, Tag, hooks::HookMsg, llmp_msg_buf_mut_ptr,
 };
 #[cfg(feature = "std")]
 use crate::{
@@ -65,7 +65,7 @@ const NEW_CLIENT_INFO_PAD: usize =
 /// This is an internal message!
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
-struct LlmpNewClientInfo {
+pub(crate) struct LlmpNewClientInfo {
     /// The client's initial shared map info
     pub map_info: LlmpPayloadSharedMapInfo,
     /// The [`ClientId`] atomically reserved for this client
@@ -74,11 +74,10 @@ struct LlmpNewClientInfo {
     _pad: [u8; NEW_CLIENT_INFO_PAD],
 }
 
-#[cfg(feature = "std")]
 impl LlmpNewClientInfo {
     #[inline]
     #[must_use]
-    const fn new(map_info: LlmpPayloadSharedMapInfo, client_id: u32) -> Self {
+    pub(crate) const fn new(map_info: LlmpPayloadSharedMapInfo, client_id: u32) -> Self {
         Self {
             map_info,
             client_id,
@@ -109,6 +108,38 @@ const _: () = assert!(size_of::<LlmpClientExitInfo>() == size_of::<u32>() + 4);
 #[inline(never)]
 fn err_reserved_hook_tag(tag: Tag) -> Error {
     Error::illegal_argument(format!("Hook returned reserved LLMP tag ({tag:?})"))
+}
+
+/// Atomically reserve the next [`ClientId`].
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn reserve_client_id(next_client_id: &AtomicU32) -> ClientId {
+    let mut cur = next_client_id.load(Ordering::Relaxed);
+    loop {
+        match next_client_id.compare_exchange_weak(
+            cur,
+            next_client_id_value(cur),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return ClientId(cur),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Reserve the next [`ClientId`].
+#[cfg(not(feature = "std"))]
+#[inline]
+pub(crate) fn reserve_client_id(next_client_id: &mut u32) -> ClientId {
+    let id = *next_client_id;
+    *next_client_id = next_client_id_value(id);
+    ClientId(id)
+}
+
+#[inline]
+fn next_client_id_value(cur: u32) -> u32 {
+    cur.checked_add(1).expect("More than u32::MAX clients!")
 }
 
 /// Compact hot polling entry kept in parallel with `llmp_clients` so idle scans avoid striding
@@ -193,16 +224,23 @@ impl<T> Drop for ClearOnDrop<'_, T> {
 #[inline(never)]
 fn flush_hook_emitted_msgs<SHM, SP>(
     llmp_out: &mut LlmpSender<SHM, SP>,
-    new_msgs_buf: &mut Vec<(Tag, Flags, Vec<u8>)>,
+    new_msgs_buf: &mut Vec<HookMsg>,
     publish: PublishMode,
 ) -> Result<(), Error>
 where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    // `Drain::drop` clears any remaining queued messages if `send_buf_inner` returns `Err`.
-    for (new_msg_tag, new_msg_flag, new_msg) in new_msgs_buf.drain(..) {
-        llmp_out.send_buf_inner(new_msg_tag, new_msg_flag, new_msg.as_ref(), publish)?;
+    // `Drain::drop` clears any remaining queued messages if `forward_buf_inner` returns `Err`.
+    for msg in new_msgs_buf.drain(..) {
+        llmp_out.forward_buf_inner(
+            msg.sender,
+            msg.broker,
+            msg.tag,
+            msg.flags,
+            &msg.payload,
+            publish,
+        )?;
     }
     Ok(())
 }
@@ -339,7 +377,7 @@ pub struct LlmpBroker<HT, SHM, SP> {
     /// Llmp hooks
     hooks: HT,
     /// Reusable buffer for messages emitted by hooks
-    new_msgs_buf: Vec<(Tag, Flags, Vec<u8>)>,
+    new_msgs_buf: Vec<HookMsg>,
 }
 
 /// The trait for brokers.
@@ -370,6 +408,27 @@ pub trait Broker {
 
     /// Getter to `nb_listeners`
     fn nb_listeners(&self) -> usize;
+
+    /// Tell all clients to exit, after the broker handled its last message.
+    fn shut_down(&mut self) {
+        self.send_buf(LLMP_TAG_EXITING, &[])
+            .expect("Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.");
+    }
+}
+
+/// The number of clients that connected so far, without the listeners.
+fn num_attached<B: Broker + ?Sized>(broker: &B) -> usize {
+    broker
+        .num_clients_seen()
+        .saturating_sub(broker.nb_listeners())
+}
+
+/// If all clients the broker was waiting for connected, and none is left.
+fn should_exit<B: Broker + ?Sized>(broker: &B) -> bool {
+    !broker.has_clients()
+        && broker
+            .exit_after()
+            .is_some_and(|count| num_attached(broker) >= count.get())
 }
 
 impl<HT, SHM, SP> Broker for LlmpBroker<HT, SHM, SP>
@@ -411,6 +470,17 @@ where
 
     fn nb_listeners(&self) -> usize {
         self.inner.listeners.len()
+    }
+
+    fn shut_down(&mut self) {
+        self.inner
+            .llmp_out
+            .send_buf(LLMP_TAG_EXITING, &[])
+            .expect("Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.");
+        // Clients that got a signal exit without removing their pages, so dropping the broker does.
+        for client in &mut self.inner.llmp_clients {
+            client.current_recv_shmem.shmem.take_ownership();
+        }
     }
 }
 
@@ -553,28 +623,44 @@ impl Brokers {
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
+        self.loop_with_timeouts_until(timeout, sleep_time, |_| false);
+    }
+
+    /// Like [`Self::loop_with_timeouts`], but also stops once `should_stop` returns `true`.
+    ///
+    /// It is called when there are no new messages, with the number of clients that connected so
+    /// far to a
+    /// primary broker. Messages that were sent before it returned `true` are still handled.
+    #[cfg(feature = "std")]
+    pub fn loop_with_timeouts_until(
+        &mut self,
+        timeout: Duration,
+        sleep_time: Option<Duration>,
+        mut should_stop: impl FnMut(usize) -> bool,
+    ) {
         #[cfg(any(all(unix, not(miri)), windows))]
         setup_shutdown_handlers();
 
         let has_primary = self.llmp_brokers.iter().any(|(_, primary)| *primary);
         let mut last_activity = Instant::now();
+        let mut stopping = false;
 
         loop {
             let mut did_work = false;
+            let timed_out = last_activity.elapsed() >= timeout;
+            if timed_out {
+                last_activity = Instant::now();
+            }
             self.llmp_brokers.retain_mut(|(broker, _)| {
                 if broker.is_shutting_down() {
-                    broker.send_buf(LLMP_TAG_EXITING, &[]).expect(
-                        "Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.",
-                    );
-
+                    broker.shut_down();
                     return false;
                 }
 
-                if last_activity.elapsed() >= timeout {
+                if timed_out {
                     broker
                         .on_timeout()
                         .expect("An error occurred in broker timeout. Exiting.");
-                    last_activity = Instant::now();
                 }
 
                 if broker
@@ -585,24 +671,10 @@ impl Brokers {
                     last_activity = Instant::now();
                 }
 
-                if let Some(exit_after_count) = broker.exit_after() {
-                    // log::trace!(
-                    //     "Clients connected: {} && > {} - {} >= {}",
-                    //     self.has_clients(),
-                    //     self.num_clients_seen,
-                    //     self.listeners.len(),
-                    //     exit_after_count
-                    // );
-                    if !broker.has_clients()
-                        && (broker.num_clients_seen() - broker.nb_listeners())
-                            >= exit_after_count.into()
-                    {
-                        // No more clients connected, and the amount of clients we were waiting for was previously connected.
-                        // exit cleanly.
-                        return false;
-                    }
+                if should_exit(broker.as_ref()) {
+                    broker.shut_down();
+                    return false;
                 }
-
                 true
             });
 
@@ -612,9 +684,23 @@ impl Brokers {
                 break;
             }
 
-            if !did_work && let Some(time) = sleep_time {
+            if did_work {
+                continue;
+            }
+            if stopping {
+                break;
+            }
+            let primaries = self.llmp_brokers.iter().filter(|(_, primary)| *primary);
+            let attached = primaries
+                .map(|(broker, _)| num_attached(broker.as_ref()))
+                .max();
+            stopping = should_stop(attached.unwrap_or(0));
+            if !stopping && let Some(time) = sleep_time {
                 thread::sleep(time);
             }
+        }
+        for (broker, _) in &mut self.llmp_brokers {
+            broker.shut_down();
         }
     }
 }
@@ -753,13 +839,7 @@ where
                 .broker_once()
                 .expect("An error occurred when brokering. Exiting.");
 
-            if let Some(exit_after_count) = self.inner.exit_cleanly_after
-                && !self.inner.has_clients()
-                && (self.inner.num_clients_seen - self.inner.listeners.len())
-                    >= exit_after_count.into()
-            {
-                // No more clients connected, and the amount of clients we were waiting for was previously connected.
-                // exit cleanly.
+            if should_exit(self) {
                 break;
             }
 
@@ -776,10 +856,7 @@ where
                 }
             }
         }
-        self.inner
-            .llmp_out
-            .send_buf(LLMP_TAG_EXITING, &[])
-            .expect("Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.");
+        self.shut_down();
     }
 
     /// Loops until the last client quits,
@@ -789,10 +866,25 @@ where
     /// 5 millis of sleep can't hurt to keep busywait not at 100%
     #[cfg(feature = "std")]
     pub fn loop_with_timeouts(&mut self, timeout: Duration, sleep_time: Option<Duration>) {
+        self.loop_with_timeouts_until(timeout, sleep_time, |_| false);
+    }
+
+    /// Like [`Self::loop_with_timeouts`], but also stops once `should_stop` returns `true`.
+    ///
+    /// It is called when there are no new messages, with the number of clients that connected so
+    /// far. Messages that were sent before it returned `true` are still handled.
+    #[cfg(feature = "std")]
+    pub fn loop_with_timeouts_until(
+        &mut self,
+        timeout: Duration,
+        sleep_time: Option<Duration>,
+        mut should_stop: impl FnMut(usize) -> bool,
+    ) {
         #[cfg(any(all(unix, not(miri)), windows))]
         setup_shutdown_handlers();
 
         let mut last_activity = Instant::now();
+        let mut stopping = false;
 
         while !self.inner.is_shutting_down() {
             if last_activity.elapsed() >= timeout {
@@ -809,32 +901,18 @@ where
                 last_activity = Instant::now();
             }
 
-            if let Some(exit_after_count) = self.inner.exit_cleanly_after {
-                // log::trace!(
-                //     "Clients connected: {} && > {} - {} >= {}",
-                //     self.has_clients(),
-                //     self.num_clients_seen,
-                //     self.listeners.len(),
-                //     exit_after_count
-                // );
-                if !self.inner.has_clients()
-                    && (self.inner.num_clients_seen - self.inner.listeners.len())
-                        >= exit_after_count.into()
-                {
-                    // No more clients connected, and the amount of clients we were waiting for was previously connected.
-                    // exit cleanly.
-                    break;
-                }
+            if should_exit(self) || (stopping && !did_work) {
+                break;
             }
-
-            if !did_work && let Some(time) = sleep_time {
+            if did_work {
+                continue;
+            }
+            stopping = should_stop(num_attached(self));
+            if !stopping && let Some(time) = sleep_time {
                 thread::sleep(time);
             }
         }
-        self.inner
-            .llmp_out
-            .send_buf(LLMP_TAG_EXITING, &[])
-            .expect("Error when shutting down broker: Could not send LLMP_TAG_EXITING msg.");
+        self.shut_down();
     }
 
     #[inline]
@@ -1044,40 +1122,7 @@ where
                         #[cfg(feature = "std")]
                         return Ok(());
                     }
-                    let mut client_provider = self.inner.shmem_provider.clone();
-                    match client_provider.shmem_from_id_and_size(
-                        ShMemId::from_array(&info.map_info.shm_str),
-                        info.map_info.map_size,
-                    ) {
-                        Ok(new_shmem) => {
-                            match LlmpSharedMap::try_existing_matching(
-                                new_shmem,
-                                ExpectedPage::Unanchored,
-                            ) {
-                                Ok(validated) => {
-                                    self.inner.register_client_with_id(
-                                        reserved_id,
-                                        validated,
-                                        client_provider,
-                                    );
-                                }
-                                Err(rejected) => {
-                                    let e = rejected.release_into(&mut client_provider);
-                                    log::warn!("Rejected invalid client map: {e:?}");
-                                    #[cfg(not(feature = "std"))]
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::info!("Error adding client! Ignoring: {e:?}");
-                            #[cfg(not(feature = "std"))]
-                            return Err(Error::unknown(format!(
-                                "Error adding client! PANIC! {e:?}"
-                            )));
-                        }
-                    }
-                    Ok(())
+                    self.inner.map_and_register_client(&info)
                 }
             }
         }
@@ -1114,6 +1159,7 @@ where
             let mut count = 0_usize;
             while count < MAX_MSGS_PER_CLIENT_TURN {
                 let mut internal = None;
+                let mut new_clients = Vec::new();
 
                 {
                     // Hoist disjoint borrows outside the inner burst loop so `client` and
@@ -1150,12 +1196,23 @@ where
                             let mut local_tag = tag;
                             let mut local_flags = orig_flags;
                             let new_msgs = ClearOnDrop::new(new_msgs_buf);
+                            let mut ctx = LlmpHookContext {
+                                sender: orig_sender,
+                                broker: orig_broker,
+                                new_msgs: &mut *new_msgs.0,
+                                new_clients: &mut new_clients,
+                                exit_cleanly_after: &mut self.inner.exit_cleanly_after,
+                                #[cfg(feature = "std")]
+                                next_client_id: &self.inner.next_client_id,
+                                #[cfg(not(feature = "std"))]
+                                next_client_id: &mut self.inner.next_client_id,
+                            };
                             let hook_result = hooks.on_new_message_all(
+                                &mut ctx,
                                 client_id,
                                 &mut local_tag,
                                 &mut local_flags,
                                 payload,
-                                new_msgs.0,
                             )?;
                             if let LlmpMsgHookResult::ForwardToClients = hook_result {
                                 if local_tag != tag && local_tag.is_reserved_internal() {
@@ -1177,6 +1234,10 @@ where
                                     PublishMode::Deferred,
                                 )?;
                             }
+                            if !new_clients.is_empty() {
+                                // `client` borrows `llmp_clients`, so register them below.
+                                break;
+                            }
                         } else {
                             llmp_out.forward_buf_inner(
                                 orig_sender,
@@ -1190,10 +1251,14 @@ where
                     }
                 }
 
-                let Some((msg, ctrl, checked_len)) = internal else {
+                if let Some((msg, ctrl, checked_len)) = internal {
+                    self.handle_internal_tag(client_id, msg, ctrl, checked_len)?;
+                } else if new_clients.is_empty() {
                     return Ok(());
-                };
-                self.handle_internal_tag(client_id, msg, ctrl, checked_len)?;
+                }
+                for info in &new_clients {
+                    self.inner.map_and_register_client(info)?;
+                }
                 if count < MAX_MSGS_PER_CLIENT_TURN {
                     let Some(new_pos) = self.resync_client_pos(pos, client_id) else {
                         return Ok(());
@@ -1284,39 +1349,14 @@ where
     }
 
     #[inline]
-    fn next_client_id_value(cur: u32) -> u32 {
-        cur.checked_add(1).expect("More than u32::MAX clients!")
-    }
-
-    #[cfg(feature = "std")]
-    #[inline]
-    fn reserve_client_id(next_client_id: &AtomicU32) -> ClientId {
-        let mut cur = next_client_id.load(Ordering::Relaxed);
-        loop {
-            let next = Self::next_client_id_value(cur);
-            match next_client_id.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return ClientId(cur),
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
     fn reserve_next_client_id(&mut self) -> ClientId {
         #[cfg(feature = "std")]
         {
-            Self::reserve_client_id(&self.next_client_id)
+            reserve_client_id(&self.next_client_id)
         }
         #[cfg(not(feature = "std"))]
         {
-            let id = self.next_client_id;
-            self.next_client_id = Self::next_client_id_value(id);
-            ClientId(id)
+            reserve_client_id(&mut self.next_client_id)
         }
     }
 
@@ -1387,6 +1427,36 @@ where
             client_page,
             ReceiverMode::refcounted_joined(),
         ));
+    }
+
+    /// Map, validate, and register the page of a client that already has an id.
+    ///
+    /// Invalid maps are logged and ignored under `std`, and are an error otherwise.
+    #[cold]
+    #[cfg_attr(feature = "std", expect(clippy::unnecessary_wraps))]
+    fn map_and_register_client(&mut self, info: &LlmpNewClientInfo) -> Result<(), Error> {
+        let mut client_provider = self.shmem_provider.clone();
+        let shmem_id = ShMemId::from_array(&info.map_info.shm_str);
+        let page = client_provider
+            .shmem_from_id_and_size(shmem_id, info.map_info.map_size)
+            .and_then(|shmem| {
+                LlmpSharedMap::try_existing_matching(shmem, ExpectedPage::Unanchored)
+                    .map_err(|rejected| rejected.release_into(&mut client_provider))
+            });
+        match page {
+            Ok(page) => {
+                self.register_client_with_id(ClientId(info.client_id), page, client_provider);
+            }
+            Err(err) => {
+                log::warn!(
+                    "Ignoring new client {} with invalid map: {err:?}",
+                    info.client_id
+                );
+                #[cfg(not(feature = "std"))]
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Registers a new client for the given sharedmap str and size.

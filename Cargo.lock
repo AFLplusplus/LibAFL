@@ -1587,6 +1587,7 @@ name = "fast_rands"
 version = "0.16.1"
 dependencies = [
  "document-features",
+ "libc",
  "pyo3",
  "rand_core 0.10.1",
  "rustversion",

@@ -2,7 +2,6 @@
 use alloc::string::String;
 
 use libafl_bolts::{HasLen, HasRefCnt};
-use num_traits::Zero;
 
 use crate::{
     Error, HasMetadata,
@@ -311,9 +310,11 @@ where
             }
         }
 
-        weight *= avg_exec_us / q_exec_us;
-        weight *= if avg_bitmap_size.is_zero() {
-            // This can happen when the bitmap size of the target is as small as 1.
+        if q_exec_us > 0.0 && avg_exec_us > 0.0 {
+            weight *= avg_exec_us / q_exec_us;
+        }
+        weight *= if avg_bitmap_size <= 0.0 || !avg_bitmap_size.is_finite() {
+            // This can happen when the bitmap size is as small as 1, or nothing was calibrated yet.
             1.0
         } else {
             libm::log2(q_bitmap_size).max(1.0) / avg_bitmap_size
@@ -333,7 +334,9 @@ where
             }
         };
 
-        weight *= 1.0 + (tc_ref / avg_top_size);
+        if avg_top_size > 0.0 {
+            weight *= 1.0 + (tc_ref / avg_top_size);
+        }
 
         if favored {
             weight *= 5.0;
@@ -398,5 +401,25 @@ mod tests {
         testcase.found_objective();
         let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
         assert!(weight.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_corpus_weight_zero_denominators_do_not_panic() {
+        let mut psmeta = SchedulerMetadata::new(Some(PowerSchedule::explore()));
+        psmeta.set_cycles(1);
+        psmeta.set_exec_time(Duration::ZERO);
+        psmeta.set_bitmap_entries(0);
+
+        let mut state = StdState::nop().unwrap();
+        state.add_metadata(psmeta);
+        state.add_metadata(TopRatedsMetadata::new());
+
+        let mut testcase = Testcase::new(NopInput {});
+        testcase.set_exec_time(Duration::ZERO);
+        testcase.set_scheduled_count(1);
+        testcase.add_metadata(SchedulerTestcaseMetadata::new(0));
+
+        let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
+        assert!(weight.is_normal() && weight > 0.0);
     }
 }

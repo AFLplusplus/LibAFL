@@ -89,7 +89,12 @@ fn random_seed_deterministic() -> u64 {
 fn random_seed_from_random_state() -> u64 {
     use core::hash::{BuildHasher, Hasher};
     use std::collections::hash_map::RandomState;
-    RandomState::new().build_hasher().finish()
+    #[cfg_attr(not(unix), expect(unused_mut))]
+    let mut hasher = RandomState::new().build_hasher();
+    // Forked children inherit the keys of `RandomState`.
+    #[cfg(unix)]
+    hasher.write_u32(std::process::id());
+    hasher.finish()
 }
 
 // https://prng.di.unimi.it/splitmix64.c
@@ -981,5 +986,31 @@ mod tests {
         assert!(matches!(chosen, Some(10 | 20)));
         assert_eq!(rng.choose([77u32]), Some(77));
         assert_eq!(rng.choose(core::iter::empty::<u32>()), None);
+    }
+
+    #[cfg(all(unix, feature = "std", not(miri)))]
+    #[test]
+    fn test_random_seed_differs_after_fork() {
+        use std::{io::Read, os::fd::FromRawFd};
+
+        // Initializes the keys that the child inherits.
+        let _ = super::random_seed();
+        let mut fds = [0; 2];
+        // SAFETY: The child only calls `random_seed`, `write`, and `_exit`.
+        let mut reader = unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let seed = super::random_seed().to_ne_bytes();
+                libc::write(fds[1], seed.as_ptr().cast(), seed.len());
+                libc::_exit(0);
+            }
+            assert_eq!(libc::waitpid(pid, core::ptr::null_mut(), 0), pid);
+            std::fs::File::from_raw_fd(fds[0])
+        };
+        let mut child_seed = [0; size_of::<u64>()];
+        reader.read_exact(&mut child_seed).unwrap();
+        assert_ne!(super::random_seed(), u64::from_ne_bytes(child_seed));
     }
 }

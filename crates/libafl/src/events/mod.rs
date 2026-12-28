@@ -310,6 +310,78 @@ impl<I> EventWithStats<I> {
     }
 }
 
+/// Serializes `Option<Vec<u8>>` as a byte buffer on binary formats for fast decoding while
+/// keeping standard sequence encoding on human-readable formats.
+mod opt_bytes_serde {
+    use alloc::vec::Vec;
+    use core::fmt;
+
+    use serde::{
+        Deserialize, Deserializer, Serialize, Serializer,
+        de::{SeqAccess, Visitor},
+    };
+
+    struct Bytes<'a>(&'a [u8]);
+
+    impl Serialize for Bytes<'_> {
+        #[inline]
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+
+    struct ByteBuf(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for ByteBuf {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct BytesVisitor;
+            impl<'de> Visitor<'de> for BytesVisitor {
+                type Value = Vec<u8>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a byte buffer")
+                }
+                #[inline]
+                fn visit_bytes<E>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                    Ok(v.to_vec())
+                }
+                #[inline]
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                    Ok(v)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(b) = seq.next_element()? {
+                        out.push(b);
+                    }
+                    Ok(out)
+                }
+            }
+            d.deserialize_byte_buf(BytesVisitor).map(Self)
+        }
+    }
+
+    #[inline]
+    #[expect(clippy::ref_option)] // required by `#[serde(with)]`
+    pub(super) fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            v.serialize(s)
+        } else {
+            v.as_deref().map(Bytes).serialize(s)
+        }
+    }
+
+    #[inline]
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        if d.is_human_readable() {
+            Option::<Vec<u8>>::deserialize(d)
+        } else {
+            Ok(Option::<ByteBuf>::deserialize(d)?.map(|b| b.0))
+        }
+    }
+}
+
 // TODO remove forward_id as not anymore needed for centralized
 /// Events sent around in the library
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -321,6 +393,7 @@ pub enum Event<I> {
         /// The input for the new testcase
         input: I,
         /// The state of the observers when this testcase was found
+        #[serde(with = "opt_bytes_serde")]
         observers_buf: Option<Vec<u8>>,
         /// The exit kind
         exit_kind: ExitKind,
@@ -807,6 +880,30 @@ mod tests {
                 assert_eq!("test", o.0.name());
             }
             _ => panic!("mistmatch"),
+        }
+    }
+
+    #[test]
+    fn test_opt_bytes_serde_wire_parity() {
+        use alloc::vec::Vec;
+
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Plain(Option<Vec<u8>>);
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Fast(#[serde(with = "super::opt_bytes_serde")] Option<Vec<u8>>);
+
+        for data in [None, Some(vec![]), Some((0..=255u8).collect())] {
+            let p_bytes = postcard::to_allocvec(&Plain(data.clone())).unwrap();
+            let f_bytes = postcard::to_allocvec(&Fast(data.clone())).unwrap();
+            assert_eq!(p_bytes, f_bytes);
+            assert_eq!(postcard::from_bytes::<Fast>(&p_bytes).unwrap().0, data);
+            #[cfg(feature = "std")]
+            {
+                let p_json = serde_json::to_vec(&Plain(data.clone())).unwrap();
+                let f_json = serde_json::to_vec(&Fast(data.clone())).unwrap();
+                assert_eq!(p_json, f_json);
+                assert_eq!(serde_json::from_slice::<Fast>(&p_json).unwrap().0, data);
+            }
         }
     }
 }

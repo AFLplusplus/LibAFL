@@ -463,7 +463,11 @@ where
         Ok(LlmpClientDescription { sender, receiver })
     }
 
-    /// Describe this client in a way that it can be recreated, for example after crash
+    /// Describe this client in a way that it can be recreated, for example after a crash.
+    ///
+    /// Transfers both the sender's page ownership and the receiver's join slot on the current page
+    /// to the future restored client (even through `&self`). Use [`Self::snapshot_description`] to
+    /// inspect the descriptor without transferring ownership.
     pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
         let prev_leave = self.receiver.mode.leave_on_drop();
         let receiver = self.receiver.describe()?;

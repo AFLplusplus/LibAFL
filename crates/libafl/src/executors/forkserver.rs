@@ -16,6 +16,7 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
+    time::Instant,
 };
 
 #[cfg(feature = "regex")]
@@ -24,12 +25,13 @@ use libafl_bolts::{
     InputLocation, StdTargetArgs, StdTargetArgsInner, Truncate,
     core_affinity::CoreId,
     fs::{InputFile, get_unique_std_input_file},
-    os::{dup2, last_error_str, pipes::Pipe},
+    os::{last_error_str, pipes::Pipe},
     shmem::{ShMem, ShMemProvider, UnixShMem, UnixShMemProvider},
     tuples::{MatchNameRef, Prepend, RefIndexable},
 };
 use libc::RLIM_INFINITY;
 use nix::{
+    errno::Errno,
     sys::{
         signal::{SigSet, Signal, kill},
         time::TimeSpec,
@@ -196,7 +198,7 @@ pub trait ConfigTarget {
         ctl_write: RawFd,
     ) -> &mut Self;
 
-    /// [`dup2`] the specific `fd`, used for `stdio`
+    /// [`libc::dup2`] the specific `fd`, used for `stdio`
     ///
     /// # Safety
     /// The file descriptors must be valid. They will be `dup2-ed`.
@@ -234,18 +236,12 @@ impl ConfigTarget for Command {
         // If this was called with correct parameters, we're good.
         unsafe {
             let func = move || {
-                match dup2(ctl_read, FORKSRV_FD) {
-                    Ok(()) => (),
-                    Err(_) => {
-                        return Err(io::Error::last_os_error());
-                    }
+                if libc::dup2(ctl_read, FORKSRV_FD) == -1 {
+                    return Err(io::Error::last_os_error());
                 }
 
-                match dup2(st_write, FORKSRV_FD + 1) {
-                    Ok(()) => (),
-                    Err(_) => {
-                        return Err(io::Error::last_os_error());
-                    }
+                if libc::dup2(st_write, FORKSRV_FD + 1) == -1 {
+                    return Err(io::Error::last_os_error());
                 }
                 libc::close(st_read);
                 libc::close(st_write);
@@ -352,6 +348,15 @@ pub struct Forkserver {
     kill_signal: Signal,
 }
 
+/// Sends `signal` to `pid`, which may have exited already.
+fn kill_or_warn(pid: Pid, signal: Signal) {
+    if let Err(err) = kill(pid, signal)
+        && err != Errno::ESRCH
+    {
+        log::warn!("Failed to send {signal} to {pid}: {err}");
+    }
+}
+
 impl Drop for Forkserver {
     fn drop(&mut self) {
         // Modelled after <https://github.com/AFLplusplus/AFLplusplus/blob/dee76993812fa9b5d8c1b75126129887a10befae/src/afl-forkserver.c#L1429>
@@ -376,7 +381,7 @@ impl Drop for Forkserver {
                 forkserver_pid,
                 io::Error::last_os_error()
             );
-            let _ = kill(forkserver_pid, Signal::SIGKILL);
+            kill_or_warn(forkserver_pid, Signal::SIGKILL);
         } else {
             self.ctl_pipe.close_write_end();
             self.st_pipe.close_read_end();
@@ -387,7 +392,7 @@ impl Drop for Forkserver {
                     forkserver_pid,
                     io::Error::last_os_error()
                 );
-                let _ = kill(forkserver_pid, Signal::SIGKILL);
+                kill_or_warn(forkserver_pid, Signal::SIGKILL);
             }
         }
     }
@@ -618,18 +623,10 @@ impl Forkserver {
     /// Read from the st pipe
     pub fn read_st(&mut self) -> Result<i32, Error> {
         let mut buf: [u8; 4] = [0_u8; 4];
-        let rlen = self.st_pipe.read(&mut buf)?;
-        if rlen == size_of::<i32>() {
-            Ok(i32::from_ne_bytes(buf))
-        } else {
-            // NOTE: The underlying API does not guarantee that the read will return
-            //       exactly four bytes, but the chance of this happening is very low.
-            //       This is a sacrifice of correctness for performance.
-            Err(Error::illegal_state(format!(
-                "Could not read from st pipe. Expected {} bytes, got {rlen} bytes",
-                size_of::<i32>()
-            )))
-        }
+        self.st_pipe
+            .read_exact(&mut buf)
+            .map_err(|err| Error::os_error(err, "Could not read from st pipe"))?;
+        Ok(i32::from_ne_bytes(buf))
     }
 
     /// Read bytes of any length from the st pipe
@@ -651,18 +648,9 @@ impl Forkserver {
 
     /// Write to the ctl pipe
     pub fn write_ctl(&mut self, val: i32) -> Result<(), Error> {
-        let slen = self.ctl_pipe.write(&val.to_ne_bytes())?;
-        if slen == size_of::<i32>() {
-            Ok(())
-        } else {
-            // NOTE: The underlying API does not guarantee that exactly four bytes
-            //       are written, but the chance of this happening is very low.
-            //       This is a sacrifice of correctness for performance.
-            Err(Error::illegal_state(format!(
-                "Could not write to ctl pipe. Expected {} bytes, wrote {slen} bytes",
-                size_of::<i32>()
-            )))
-        }
+        self.ctl_pipe
+            .write_all(&val.to_ne_bytes())
+            .map_err(|err| Error::os_error(err, "Could not write to ctl pipe"))
     }
 
     /// Read a message from the child process.
@@ -683,14 +671,10 @@ impl Forkserver {
         // `st_read` comes from `self.st_pipe.read_end()` and remains open for the call.
         let st_read = unsafe { BorrowedFd::borrow_raw(st_read) };
         if wait_for_readable(st_read, timeout)? == WaitOutcome::Ready {
-            if self.st_pipe.read_exact(&mut buf).is_ok() {
-                let val: i32 = i32::from_ne_bytes(buf);
-                Ok(Some(val))
-            } else {
-                Err(Error::unknown(
-                    "Unable to communicate with fork server (OOM?)".to_string(),
-                ))
-            }
+            self.st_pipe.read_exact(&mut buf).map_err(|err| {
+                Error::os_error(err, "Unable to communicate with fork server (OOM?)")
+            })?;
+            Ok(Some(i32::from_ne_bytes(buf)))
         } else {
             Ok(None)
         }
@@ -703,6 +687,24 @@ enum WaitOutcome {
     TimedOut,
 }
 
+/// Wait until `st_read` is readable (or closed/errored) or `timeout` elapses, even if signals
+/// interrupt the wait.
+fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Error> {
+    // Timeouts too long for a deadline start over after a signal.
+    let deadline = Instant::now().checked_add((*timeout).into());
+    let mut remaining = *timeout;
+    loop {
+        match poll_readable(st_read, &remaining) {
+            Err(Errno::EINTR) => {
+                if let Some(deadline) = deadline {
+                    remaining = deadline.saturating_duration_since(Instant::now()).into();
+                }
+            }
+            outcome => return Ok(outcome?),
+        }
+    }
+}
+
 /// Wait until `st_read` is readable (or closed/errored) or `timeout` elapses.
 #[cfg(any(
     target_os = "linux",
@@ -711,11 +713,8 @@ enum WaitOutcome {
     target_os = "dragonfly",
 ))]
 #[inline]
-fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Error> {
-    use nix::{
-        errno::Errno,
-        poll::{PollFd, PollFlags, ppoll},
-    };
+fn poll_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Errno> {
+    use nix::poll::{PollFd, PollFlags, ppoll};
 
     let mut fds = [PollFd::new(st_read, PollFlags::POLLIN)];
     let sret = ppoll(&mut fds, Some(*timeout), Some(SigSet::empty()))?;
@@ -724,7 +723,7 @@ fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<Wait
             .revents()
             .is_some_and(|rev| rev.contains(PollFlags::POLLNVAL))
         {
-            return Err(Errno::EBADF.into());
+            return Err(Errno::EBADF);
         }
         Ok(WaitOutcome::Ready)
     } else {
@@ -740,7 +739,7 @@ fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<Wait
     target_os = "dragonfly",
 )))]
 #[inline]
-fn wait_for_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Error> {
+fn poll_readable(st_read: BorrowedFd<'_>, timeout: &TimeSpec) -> Result<WaitOutcome, Errno> {
     use std::os::fd::AsRawFd;
 
     use nix::sys::select::{FdSet, pselect};
@@ -938,7 +937,7 @@ where
             self.forkserver.set_last_run_timed_out(true);
 
             // We need to kill the child in case he has timed out, or we can't get the correct pid in the next call to self.executor.forkserver_mut().read_st()?
-            let _ = kill(self.forkserver().child_pid(), self.forkserver.kill_signal);
+            kill_or_warn(self.forkserver().child_pid(), self.forkserver.kill_signal);
             if let Err(err) = self.forkserver.read_st() {
                 return Err(Error::unknown(format!(
                     "Could not kill timed-out child: {err:?}"
@@ -1402,7 +1401,6 @@ where
         Ok(())
     }
 
-    #[expect(clippy::cast_sign_loss)]
     fn set_map_size(&mut self, fsrv_map_size: i32) -> Result<usize, Error> {
         // When 0, we assume that map_size was filled by the user or const
         /* TODO autofill map size from the observer
@@ -1411,30 +1409,33 @@ where
             self.map_size = Some(fsrv_map_size as usize);
         }
         */
-        let mut actual_map_size = fsrv_map_size;
-        if actual_map_size % 64 != 0 {
-            actual_map_size = ((actual_map_size + 63) >> 6) << 6;
-        }
+        let reported_map_size = usize::try_from(fsrv_map_size).map_err(|err| {
+            Error::illegal_state(format!(
+                "The target reported an invalid map size ({fsrv_map_size}): {err}"
+            ))
+        })?;
 
         // TODO set AFL_MAP_SIZE
-        if let Some(max_size) = self.map_size {
-            if actual_map_size as usize > max_size {
-                return Err(Error::illegal_state(format!(
-                    "The target map size is {actual_map_size} but the allocated map size is {max_size}. \
-                    Increase the initial size of the forkserver map to at least that size using the forkserver builder's `coverage_map_size`."
-                )));
-            }
-        } else {
+        let Some(max_size) = self.map_size else {
             return Err(Error::illegal_state(format!(
-                "The target map size is {actual_map_size} but we did not create a coverage map before launching the target! \
+                "The target map size is {reported_map_size} but we did not create a coverage map before launching the target! \
                 Set an initial forkserver map to at least that size using the forkserver builder's `coverage_map_size`."
             )));
+        };
+        if reported_map_size > max_size {
+            return Err(Error::illegal_state(format!(
+                "The target map size is {reported_map_size} but the allocated map size is {max_size}. \
+                Increase the initial size of the forkserver map to at least that size using the forkserver builder's `coverage_map_size`."
+            )));
         }
+        let actual_map_size = reported_map_size
+            .checked_next_multiple_of(64)
+            .map_or(max_size, |rounded| rounded.min(max_size));
 
         // we'll use this later when we truncate the observer
-        self.map_size = Some(actual_map_size as usize);
+        self.map_size = Some(actual_map_size);
 
-        Ok(actual_map_size as usize)
+        Ok(actual_map_size)
     }
 
     #[must_use]
@@ -1847,5 +1848,64 @@ mod tests {
         pipe.close_write_end();
         assert_eq!(wait(&TimeSpec::new(5, 0)).unwrap(), WaitOutcome::Ready);
         assert_eq!(pipe.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore = "uses OS pipes and signals")]
+    #[cfg(not(target_env = "musl"))] // `RawPthread` is not a `pthread_t` there
+    fn test_wait_for_readable_continues_after_signals() {
+        use std::{os::unix::thread::JoinHandleExt, time::Instant};
+
+        use libafl_bolts::os::{SignalGuard, unix_signals::Signal};
+
+        const INTERVAL: Duration = Duration::from_millis(20);
+        const TIMEOUT: Duration = Duration::from_millis(100);
+
+        extern "C" fn ignore(_signal: libc::c_int) {}
+
+        // SAFETY: The handler does nothing.
+        let _guard = unsafe {
+            SignalGuard::new(Signal::SigUser2, ignore as *const () as libc::sighandler_t)
+        }
+        .unwrap();
+        let mut pipe = Pipe::new().unwrap();
+        let read_fd = pipe.read_end().unwrap();
+        let waiter = thread::spawn(move || {
+            // SAFETY: `pipe` stays open until this thread was joined.
+            let fd = unsafe { BorrowedFd::borrow_raw(read_fd) };
+            let start = Instant::now();
+            assert_eq!(
+                wait_for_readable(fd, &TIMEOUT.into()).unwrap(),
+                WaitOutcome::TimedOut
+            );
+            assert!(start.elapsed() >= TIMEOUT);
+            assert_eq!(
+                wait_for_readable(fd, &TimeSpec::new(10, 0)).unwrap(),
+                WaitOutcome::Ready
+            );
+        });
+        // Interrupts both waits.
+        for _ in 0..10 {
+            thread::sleep(INTERVAL);
+            // SAFETY: The thread was not joined yet.
+            let res = unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR2) };
+            assert_eq!(res, 0);
+        }
+        pipe.write_all(&[0]).unwrap();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn test_set_map_size_does_not_round_above_the_allocation() {
+        let set = |reported| {
+            ForkserverExecutor::builder()
+                .coverage_map_size(100_000)
+                .set_map_size(reported)
+        };
+        assert_eq!(set(100_000).unwrap(), 100_000);
+        assert_eq!(set(65_535).unwrap(), 65_536);
+        assert!(set(100_001).is_err());
+        assert!(set(-1).is_err());
     }
 }

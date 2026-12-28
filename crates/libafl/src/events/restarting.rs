@@ -12,7 +12,7 @@ use core::{fmt::Debug, num::NonZeroUsize, sync::atomic::Ordering, time::Duration
 #[cfg(all(unix, not(miri)))]
 use libafl_bolts::os::unix_signals::setup_signal_handler;
 #[cfg(unix)]
-use libafl_bolts::os::{ForkResult, fork};
+use libafl_bolts::os::{ForkResult, SignalGuard, fork, unix_signals::Signal};
 use libafl_bolts::{
     os::{CTRL_C_EXIT, startable_self},
     shmem::{ShMemProvider, StdShMemProvider},
@@ -56,38 +56,6 @@ extern "C" fn respawn_supervisor_sigterm_handler(_sig: libc::c_int) {
             libc::kill(child_pid, libc::SIGTERM);
         }
     }
-}
-
-#[cfg(unix)]
-fn install_respawn_supervisor_handlers() -> Result<(), Error> {
-    RESPAWN_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
-    RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
-    // SAFETY: Installs an async-signal-safe SIGTERM handler for this supervisor process and ignores
-    // SIGINT so Ctrl-C is handled by the active child process.
-    unsafe {
-        if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR {
-            return Err(Error::os_error(
-                std::io::Error::last_os_error(),
-                "Failed to ignore SIGINT in respawn supervisor",
-            ));
-        }
-        let mut sa: libc::sigaction = core::mem::zeroed();
-        sa.sa_sigaction = respawn_supervisor_sigterm_handler as *const () as usize;
-        if libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
-            return Err(Error::os_error(
-                std::io::Error::last_os_error(),
-                "sigemptyset failed in respawn supervisor",
-            ));
-        }
-        sa.sa_flags = libc::SA_RESTART;
-        if libc::sigaction(libc::SIGTERM, &raw const sa, core::ptr::null_mut()) != 0 {
-            return Err(Error::os_error(
-                std::io::Error::last_os_error(),
-                "sigaction(SIGTERM) failed in respawn supervisor",
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -566,10 +534,6 @@ where
         self.inner.spawns_broker()
     }
 
-    fn prepare_launch(&mut self) -> Result<(), Error> {
-        self.inner.prepare_launch()
-    }
-
     fn pre_fork(&mut self) -> Result<(), Error> {
         self.inner.pre_fork()?;
         self.shmem_provider.pre_fork()
@@ -600,8 +564,12 @@ where
         )
     }
 
-    fn run_broker(self, expected_clients: NonZeroUsize) -> Result<(), Error> {
-        self.inner.run_broker(expected_clients)
+    fn run_broker(
+        self,
+        expected_clients: NonZeroUsize,
+        all_clients_exited: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Error> {
+        self.inner.run_broker(expected_clients, all_clients_exited)
     }
 }
 
@@ -794,7 +762,18 @@ where
     SP: ShMemProvider,
 {
     #[cfg(unix)]
-    install_respawn_supervisor_handlers()?;
+    let signal_guards = {
+        RESPAWN_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+        RESPAWN_ACTIVE_CHILD_PID.store(0, Ordering::Release);
+        let on_sigterm = respawn_supervisor_sigterm_handler as *const () as libc::sighandler_t;
+        // SAFETY: The handler is async-signal-safe. The active child handles Ctrl-C.
+        unsafe {
+            [
+                SignalGuard::new(Signal::SigInterrupt, libc::SIG_IGN)?,
+                SignalGuard::new(Signal::SigTerm, on_sigterm)?,
+            ]
+        }
+    };
 
     let mut ctr: u64 = 0;
     loop {
@@ -850,6 +829,8 @@ where
                         exit?
                     }
                     ForkResult::Child => {
+                        // Keep the default handlers when this returns.
+                        core::mem::forget(signal_guards);
                         reset_child_signal_handlers()?;
                         drop(sigterm_guard);
                         if RESPAWN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
