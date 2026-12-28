@@ -8,7 +8,9 @@ use libafl::executors::hooks::ExecutorHook;
 
 /// The list of functions that this execution has observed, synchronized across threads.
 ///
-/// On Unix, do not fork while holding the lock.
+/// On Unix, initialize this (for example via [`CallHook::init`] or [`LazyLock::force`]) before
+/// forking from a multithreaded process so the `pthread_atfork` callbacks are registered first,
+/// and do not fork while holding the lock.
 pub static FUNCTION_LIST: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| {
     #[cfg(all(unix, not(miri)))]
     // SAFETY: The callbacks only take and release the lock.
@@ -149,6 +151,10 @@ mod tests {
     fn test_call_hook_works_in_forked_child() {
         const FORKS: usize = 64;
         const TIMEOUT_SECS: libc::c_uint = 5;
+
+        // Register the `pthread_atfork` callbacks before spawning threads or forking.
+        let mut hook = CallHook::<(), ()>::new();
+        hook.init(&mut ());
 
         let stop = AtomicBool::new(false);
         thread::scope(|s| {
