@@ -5,7 +5,7 @@ use core::{
     marker::PhantomData,
     mem::transmute,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 
 #[cfg(not(miri))]
@@ -177,6 +177,9 @@ impl InProcessForkExecutorGlobalData {
         self.state_ptr.store(null_mut(), Ordering::Release);
     }
 }
+
+/// Whether the current process is a forked child spawned by `InProcessForkExecutor`.
+pub(crate) static IN_FORK_CHILD: AtomicBool = AtomicBool::new(false);
 
 /// Atomic static variable storing the global in-process-fork state.
 pub(crate) static FORK_EXECUTOR_GLOBAL_DATA: InProcessForkExecutorGlobalData =

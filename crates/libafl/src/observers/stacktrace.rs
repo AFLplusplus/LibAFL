@@ -6,6 +6,8 @@ use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::fmt::Debug;
 #[cfg(feature = "casr")]
 use core::hash::{Hash, Hasher};
+#[cfg(unix)]
+use core::sync::atomic::Ordering;
 #[cfg(feature = "casr")]
 use std::collections::hash_map::DefaultHasher;
 use std::{
@@ -173,9 +175,12 @@ impl<'a> BacktraceObserver<'a> {
         *self.hash.as_mut() = Some(hash);
     }
 
-    /// Clears the current hash value (sets it to `None`)
+    /// Clears the current hash value (sets it to `None`), skipping the write when already empty
+    /// to avoid dirtying shared-memory cache lines on non-crashing executions.
     fn clear_hash(&mut self) {
-        *self.hash.as_mut() = None;
+        if self.hash.as_ref().is_some() {
+            *self.hash.as_mut() = None;
+        }
     }
 
     /// Fill the hash value if the harness type is external
@@ -197,9 +202,35 @@ impl ObserverWithHashField for BacktraceObserver<'_> {
     }
 }
 
+#[inline]
+fn is_fork_child() -> bool {
+    #[cfg(unix)]
+    {
+        crate::executors::hooks::inprocess_fork::IN_FORK_CHILD.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 impl<I, S> Observer<I, S> for BacktraceObserver<'_> {
+    fn pre_exec(&mut self, _state: &mut S, _input: &I) -> Result<(), Error> {
+        // Clear any prior child hash before execution so an unhooked death (e.g. SIGKILL)
+        // cannot inherit a stale backtrace hash from an earlier crash.
+        if self.harness_type == HarnessType::Child {
+            self.clear_hash();
+        }
+        Ok(())
+    }
+
     fn post_exec(&mut self, _state: &mut S, _input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
-        if self.harness_type == HarnessType::InProcess {
+        let should_collect = match self.harness_type {
+            HarnessType::InProcess => true,
+            HarnessType::Child => is_fork_child(),
+            HarnessType::External => false,
+        };
+        if should_collect {
             if *exit_kind == ExitKind::Crash {
                 self.update_hash(collect_backtrace());
             } else {
