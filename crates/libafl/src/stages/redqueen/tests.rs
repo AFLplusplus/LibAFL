@@ -15,7 +15,7 @@ use super::{
         ArithDir, ArithStep, ByteOrder, CmpAttr, IntSide, RedQueenInt, check_transform_window,
         scan_int_transforms,
     },
-    rtn::try_add_autotokens,
+    rtn::{scan_rtn_cmp_indexed, try_add_autotokens},
     run_redqueen_pass, taint_len_at,
 };
 use crate::{
@@ -1122,7 +1122,8 @@ fn test_early_exit_heuristics_and_ascii_index() {
     mixed_idx.build_untainted(b"12 34", true);
     assert_eq!(mixed_idx.positions(b'1'), &[0]);
     assert_eq!(mixed_idx.positions(b'z'), &[] as &[u32]);
-    assert_eq!(mixed_idx.ascii_ints.len(), 2);
+    // Both decimal and all-digit bare-hex spans are indexed for `12` and `34`.
+    assert_eq!(mixed_idx.ascii_ints.len(), 4);
     let mut found_12 = false;
     mixed_idx
         .for_each_ascii_int(12, |s| {
@@ -1140,4 +1141,119 @@ fn test_early_exit_heuristics_and_ascii_index() {
         })
         .unwrap();
     assert!(found_1137);
+    mixed_idx.build_untainted(b"", true);
+    assert!(mixed_idx.ascii_ints.is_empty());
+    assert_eq!(mixed_idx.positions(b'1'), &[] as &[u32]);
+
+    // `emit_rtn_at` keeps the full in-place overwrite when `repl.len() < matched_len` and the
+    // shrink splice already triggered `early_exit_on_find`, while skipping shorter prefixes.
+    let shrunk = run_early(
+        b"abcdef\0TAIL",
+        b"uvwxyz\0TAIL",
+        &[crtn(b"abcdef\0", b"uvwxyz\0", b"XY\0")],
+        &|b| b == b"XY\0TAIL",
+    );
+    assert_eq!(
+        shrunk,
+        vec![b"XY\0TAIL".to_vec(), b"XY\0def\0TAIL".to_vec()]
+    );
+
+    // `scan_ascii_ints`: all-digit bare-hex (`len >= 2`, non-alnum bounded) and `-0x` / `id-0x`.
+    chk_s(
+        "len=12\r\n",
+        "len=34\r\n",
+        c32(CmpAttr::EQ, 4, 0x12, 0x34, 0xfe),
+        &["len=fe\r\n"],
+    );
+    chk_s("n=5;", "n=9;", c32(CmpAttr::EQ, 4, 5, 9, 0xfe), &["n=254;"]);
+    chk_s("id12", "id34", c32(CmpAttr::EQ, 4, 0x12, 0x34, 0xfe), &[]);
+    chk_s("12px", "34px", c32(CmpAttr::EQ, 4, 0x12, 0x34, 0xfe), &[]);
+    chk_s(
+        "-0x1a",
+        "-0x3c",
+        c32(CmpAttr::EQ, 4, 0x1a, 0x3c, 0xfe),
+        &["-0xfe"],
+    );
+    chk_s(
+        "id-0x1a",
+        "id-0x3c",
+        c32(CmpAttr::EQ, 4, 0x1a, 0x3c, 0xfe),
+        &["id-0xfe"],
+    );
+    chk_s(
+        "id-0X1A",
+        "id-0X3C",
+        c32(CmpAttr::EQ, 4, 0x1a, 0x3c, 0xfe),
+        &["id-0XFE"],
+    );
+    chk_s(
+        "id-12",
+        "id-34",
+        c32(CmpAttr::EQ, 4, 0x12, 0x34, 0xfe),
+        &["id-fe"],
+    );
+    mixed_idx.build_untainted(b"-0x1a", true);
+    assert_eq!(mixed_idx.ascii_ints.len(), 1);
+    assert_eq!(mixed_idx.ascii_ints[0].orig_val, 0x1a);
+    assert!(mixed_idx.ascii_ints[0].is_hex);
+
+    // Binary (all-NUL) inputs do not truncate unmatched `memcmp` autotokens at interior NULs.
+    let (_, bin_toks) = run_tok(
+        &[0x00; 256],
+        &[0x01; 256],
+        0..256,
+        &[crtn(b"ZZZZZ", b"YYYYY", b"AB\0CD")],
+        None,
+    );
+    assert!(bin_toks.contains(&b"AB\0CD".to_vec()));
+    assert!(!bin_toks.contains(&b"AB".to_vec()));
+
+    // `CmpValuesRedQueenStage` enforces `min_match_len = 2` on 1-byte `memcmp` and `b"a\0"`.
+    let run_std_rtn = |seed: &[u8], v0: &[u8], v1: &[u8]| {
+        let mut st = mk_state(vec![BytesInput::new(seed.to_vec())], &[], 0..0, &[]);
+        let mut meta = CmpValuesMetadata::new();
+        meta.push_bytes(v0, v1);
+        st.add_metadata(meta);
+        let mut seen = Vec::new();
+        let mut ev = Eval(|_: &mut TS, i: &BytesInput| {
+            seen.push(i.as_ref().clone());
+            Ok(ExecuteInputResult::None)
+        });
+        CmpValuesRedQueenStage::with_options(true, true)
+            .with_early_exit_on_find(false)
+            .perform(&mut ev, &mut (), &mut st, &mut ())
+            .unwrap();
+        seen
+    };
+    assert_eq!(run_std_rtn(b"aaaaaaaa", b"a", b"Z"), [] as [Vec<u8>; 0]);
+    assert_eq!(run_std_rtn(b"aaaaaaaa", b"a\0", b"Z\0"), [] as [Vec<u8>; 0]);
+    let nul_hits = run_std_rtn(b"aaa\0aa", b"a\0", b"LONG\0");
+    assert!(nul_hits.contains(&b"aaLONG\0aa".to_vec()));
+    assert!(
+        nul_hits
+            .iter()
+            .all(|b| b.starts_with(b"aa") && b.ends_with(b"aa"))
+    );
+    let mut empty_pat_idx = FirstByteIndex::default();
+    empty_pat_idx.build(b"aaaa", b"bbbb", false);
+    let empty_pat_ctx = PassContext {
+        cfg: RedQueenConfig::default(),
+        orig: b"aaaa",
+        new: b"bbbb",
+        taint: &[],
+        input_len: 4,
+        max_size: 8,
+        index: &mut empty_pat_idx,
+    };
+    let mut empty_pat_sink = MockSink::default();
+    let matched = scan_rtn_cmp_indexed(
+        &empty_pat_ctx,
+        [b"", b"ZZ"],
+        [b"b", b"ZZ"],
+        2,
+        2,
+        &mut empty_pat_sink,
+    )
+    .unwrap();
+    assert!(!matched && empty_pat_sink.writes.is_empty() && empty_pat_sink.splices == 0);
 }

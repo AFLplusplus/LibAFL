@@ -210,11 +210,7 @@ fn fill_u8_csr<T>(
         sum += c;
     }
     starts[256] = sum;
-    if order.len() < items.len() {
-        order.resize(items.len(), 0);
-    } else {
-        order.truncate(items.len());
-    }
+    order.resize(items.len(), 0);
     let mut write_pos: [u32; 256] = starts[..256].try_into().unwrap();
     for (idx, item) in items.iter().enumerate() {
         let slot = &mut write_pos[usize::from(key(item))];
@@ -481,6 +477,12 @@ impl FirstByteIndex {
 
     fn scan_ascii_ints(&mut self, orig: &[u8], new: &[u8], require_changed: bool) {
         let len = orig.len();
+        let is_hex_prefix = |p: usize| {
+            p + 2 < len
+                && orig[p] == b'0'
+                && orig[p + 1].eq_ignore_ascii_case(&b'x')
+                && orig[p + 2].is_ascii_hexdigit()
+        };
         let mut i = 0;
         while i < len {
             let cap = (i + MAX_ASCII_INT_LEN).min(len);
@@ -490,11 +492,7 @@ impl FirstByteIndex {
                     .position(|b| !pred(b))
                     .map_or(cap, |k| s + k)
             };
-            if i + 2 < len
-                && orig[i] == b'0'
-                && orig[i + 1].eq_ignore_ascii_case(&b'x')
-                && orig[i + 2].is_ascii_hexdigit()
-            {
+            if is_hex_prefix(i) {
                 let (ds, end) = (i + 2, span_end(i + 3, u8::is_ascii_hexdigit));
                 let os = &orig[ds..end];
                 let ov = parse_radix_u64(os, 16);
@@ -522,9 +520,15 @@ impl FirstByteIndex {
                         new_val,
                     });
                 }
-            } else if orig[i] == b'-' && i + 1 < len && orig[i + 1].is_ascii_digit() {
+            } else if orig[i] == b'-'
+                && i + 1 < len
+                && orig[i + 1].is_ascii_digit()
+                && !is_hex_prefix(i + 1)
+            {
                 let (start, end) = (i, span_end(i + 2, u8::is_ascii_digit));
-                i = end;
+                // Step only past `'-'` so the next iteration also records hyphen-delimited
+                // unsigned decimal/hex spans (`2026-04-12`, `id-42`) in ascending `start` order.
+                i = start + 1;
                 let ov = parse_radix_u64(&orig[start + 1..end], 10)
                     .filter(|&m| m <= (i64::MAX as u64) + 1)
                     .map(u64::wrapping_neg);
@@ -548,9 +552,6 @@ impl FirstByteIndex {
                         new_val,
                     });
                 }
-                // Also record the unsigned digits so hyphen-delimited values (`2026-04-12`, `id-42`)
-                // still match unsigned comparisons while preserving ascending `start` order.
-                self.push_unsigned_ascii_int(orig, new, start + 1..end, 10, require_changed);
             } else if orig[i].is_ascii_digit() {
                 let start = i;
                 let dec_end = span_end(start + 1, u8::is_ascii_digit);
@@ -559,7 +560,7 @@ impl FirstByteIndex {
                 if !prev_alnum {
                     let hex_end = span_end(dec_end, u8::is_ascii_hexdigit);
                     let next_alnum = hex_end < len && orig[hex_end].is_ascii_alphanumeric();
-                    if hex_end > dec_end && !next_alnum {
+                    if hex_end - start >= 2 && !next_alnum {
                         self.push_unsigned_ascii_int(
                             orig,
                             new,

@@ -37,7 +37,7 @@ use crate::{
     corpus::HasCurrentCorpusId,
     fuzzer::{Evaluator, ExecuteInputResult},
     inputs::{HasMutatorBytes, ResizableMutator},
-    mutators::token_mutations::{Tokens, is_mostly_text},
+    mutators::token_mutations::{Tokens, is_mostly_text, is_printable_text},
     observers::cmp::{AflppCmpValuesMetadata, CmpRowRef},
     stages::{Restartable, RetryCountRestartHelper, Stage, StageIdCounter, TaintMetadata},
     state::{HasCorpus, HasCurrentTestcase, HasMaxSize},
@@ -312,23 +312,6 @@ fn taint_len_at(
 enum ScanMode {
     Primary,
     Fallback,
-}
-
-/// Returns `true` when `bytes` consists solely of printable ASCII plus `\t`, `\n`, `\r`, or (when
-/// `allow_utf8` is set) valid UTF-8 without control characters other than those whitespace bytes.
-#[inline]
-fn is_printable_text(bytes: &[u8], allow_utf8: bool) -> bool {
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
-    {
-        return true;
-    }
-    allow_utf8
-        && core::str::from_utf8(bytes).is_ok_and(|s| {
-            s.chars()
-                .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-        })
 }
 
 /// Parameters describing an anchored scan over a bucket of indexed byte positions.

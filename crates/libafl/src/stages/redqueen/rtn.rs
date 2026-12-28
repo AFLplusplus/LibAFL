@@ -129,8 +129,9 @@ fn emit_rtn_at<S: RedQueenSink>(
     if let Some((removed, resize_repl)) = side.resize(matched_len) {
         emit_resize_with_nul_pad(ctx, &mut outcome, sink, off, removed, resize_repl, state)?;
     }
-    for len in (1..=matched_len.min(repl.len())).rev() {
-        let stop = if len < matched_len {
+    let full_len = matched_len.min(repl.len());
+    for len in (1..=full_len).rev() {
+        let stop = if len < full_len {
             outcome.should_stop(ctx.cfg, *state)
         } else {
             outcome.truncated
@@ -157,10 +158,11 @@ fn scan_rtn_forward<S: RedQueenSink>(
         if sink.is_stopped() || side.repl.is_empty() {
             continue;
         }
-        let eff_len = side.pat.len() - usize::from(side.pat.len() > 1 && side.pat.ends_with(b"\0"));
-        let min_req = min_match_len.min(eff_len.max(1));
         if !side.pat.is_empty() {
-            let min_len = side.min_emitting_len().max(min_req);
+            if side.pat.len() < min_match_len {
+                continue;
+            }
+            let min_len = side.min_emitting_len().max(min_match_len);
             if hshape < min_len {
                 continue;
             }
@@ -180,18 +182,26 @@ fn scan_rtn_forward<S: RedQueenSink>(
                 state,
                 sink,
                 |off, taint_len, state, sink| {
-                    emit_rtn_at(ctx, side, taint_len.min(hshape), min_req, off, state, sink)?;
+                    emit_rtn_at(
+                        ctx,
+                        side,
+                        taint_len.min(hshape),
+                        min_match_len,
+                        off,
+                        state,
+                        sink,
+                    )?;
                     Ok(true)
                 },
             )?;
-        } else if !side.o_pat.is_empty() {
+        } else if side.o_pat.len() >= min_match_len.max(1) && hshape >= min_match_len {
             let mut ti = 0;
             for off in 0..ctx.input_len {
                 if sink.is_stopped() {
                     break;
                 }
                 let max_len = taint_len_at(ctx.taint, &mut ti, off, ctx.input_len).min(hshape);
-                emit_rtn_at(ctx, side, max_len, min_req, off, state, sink)?;
+                emit_rtn_at(ctx, side, max_len, min_match_len, off, state, sink)?;
             }
         }
     }

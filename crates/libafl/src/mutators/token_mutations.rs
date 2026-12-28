@@ -1132,29 +1132,61 @@ pub(crate) fn cstr_prefix_len(buf: &[u8]) -> usize {
     buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
 }
 
-/// Returns `true` when at least 99% of `buf` is ASCII or printable UTF-8 text.
+#[inline]
+fn is_printable_ascii(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
+}
+
+#[inline]
+fn is_printable_char(c: char) -> bool {
+    !c.is_control() || matches!(c, '\t' | '\n' | '\r')
+}
+
+/// Returns `true` when `bytes` consists solely of printable ASCII plus `\t`, `\n`, `\r`, or (when
+/// `allow_utf8` is set) valid UTF-8 without control characters other than those whitespace bytes.
+#[inline]
+pub(crate) fn is_printable_text(bytes: &[u8], allow_utf8: bool) -> bool {
+    if bytes.iter().all(|&b| is_printable_ascii(b)) {
+        return true;
+    }
+    allow_utf8 && core::str::from_utf8(bytes).is_ok_and(|s| s.chars().all(is_printable_char))
+}
+
+/// Returns `true` when at least 99% of `buf` is printable ASCII or UTF-8 text (plus `\t`, `\n`, `\r`).
 pub(crate) fn is_mostly_text(buf: &[u8]) -> bool {
     if buf.is_empty() {
         return false;
     }
-    if buf.is_ascii() {
+    // Every ASCII control byte is one non-text unit and `total <= buf.len()`, so `bad > max_bad`
+    // guarantees fewer than 99% printable units.
+    let max_bad = buf.len() / 100;
+    let (mut ctrl, mut non_ascii) = (0usize, 0usize);
+    for chunk in buf.chunks(64) {
+        for &b in chunk {
+            ctrl += usize::from(b.is_ascii() && !is_printable_ascii(b));
+            non_ascii += usize::from(!b.is_ascii());
+        }
+        if ctrl > max_bad {
+            return false;
+        }
+    }
+    if ctrl + non_ascii <= max_bad {
         return true;
     }
-    let ascii = buf.iter().filter(|b| b.is_ascii()).count();
-    if (ascii as u128) * 100 >= (buf.len() as u128) * 99 {
-        return true;
-    }
-    let (mut text, mut total) = (0usize, 0usize);
+    let (mut bad, mut total) = (0usize, 0usize);
     for chunk in buf.utf8_chunks() {
         for c in chunk.valid().chars() {
             total += 1;
-            if !c.is_ascii() || matches!(c, '\t' | '\n' | '\r' | ' '..='~') {
-                text += 1;
-            }
+            bad += usize::from(!is_printable_char(c));
         }
-        total += chunk.invalid().len();
+        let invalid = chunk.invalid().len();
+        total += invalid;
+        bad += invalid;
+        if bad > max_bad {
+            return false;
+        }
     }
-    total > 0 && (text as u128) * 100 >= (total as u128) * 99
+    total > 0 && bad <= total / 100
 }
 
 #[cfg(test)]
@@ -1532,5 +1564,33 @@ token5="€"
         );
         assert_eq!(i2s_binonly_replace::<8, 2>(&mut b, 0, s0, s1), Mutated);
         assert_eq!(b, [0, 0x33, 0x44, 0]);
+    }
+
+    #[test]
+    fn test_is_mostly_text_rejects_controls() {
+        use super::is_mostly_text;
+
+        assert!(!is_mostly_text(&[]));
+        assert!(!is_mostly_text(&[0x00; 256]));
+        assert!(!is_mostly_text(b"\x01\x07\x1f\x7f"));
+        assert!(!is_mostly_text(b"hello\x7f"));
+        assert!(!is_mostly_text(b"abc\xff\xfe"));
+        assert!(!is_mostly_text("\u{0080}\u{0085}\u{009f}".as_bytes()));
+        assert!(is_mostly_text(b"hello\tworld\r\n"));
+        assert!(is_mostly_text("café\t日本語\n".as_bytes()));
+
+        let mut ascii = vec![b'a'; 99];
+        ascii.push(0);
+        assert!(is_mostly_text(&ascii));
+        assert!(!is_mostly_text(&ascii[1..]));
+        ascii[0] = 0;
+        assert!(!is_mostly_text(&ascii));
+
+        let mut c1 = alloc::string::String::from_utf8(vec![b'a'; 99]).unwrap();
+        c1.push('\u{0085}');
+        assert!(is_mostly_text(c1.as_bytes()));
+        let mut c1_bad = alloc::string::String::from_utf8(vec![b'a'; 98]).unwrap();
+        c1_bad.push_str("\u{0085}\u{0085}");
+        assert!(!is_mostly_text(c1_bad.as_bytes()));
     }
 }

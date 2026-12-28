@@ -40,7 +40,7 @@ struct SeenBytes {
     hash: u64,
     map_idx: u32,
     row_idx: u32,
-    hshape: u8,
+    hshape: usize,
 }
 
 const _: () = assert!(size_of::<SeenBytes>() <= 24);
@@ -116,7 +116,6 @@ impl SeenCmps {
         let (Ok(map_idx), Ok(row_idx)) = (u32::try_from(map_idx), u32::try_from(row_idx)) else {
             return true;
         };
-        let hshape = u8::try_from(hshape).unwrap_or(u8::MAX);
         let key = canon_pair(orig, new);
         let entry = SeenBytes {
             hash: self.hasher.hash_one((hshape, key)),
