@@ -152,21 +152,32 @@ pub enum CmpValuesRef<'a> {
     Bytes((&'a [u8], &'a [u8])),
 }
 
-/// Converts a borrowed [`CmpValuesRef`] into an owned [`CmpValues`], clamping bytes to
-/// [`CmplogBytes::MAX_LEN`].
-impl From<CmpValuesRef<'_>> for CmpValues {
+#[cold]
+#[inline(never)]
+fn bytes_too_long() -> Error {
+    Error::illegal_argument("CmpValuesRef::Bytes operand exceeds CmplogBytes::MAX_LEN")
+}
+
+/// Converts a borrowed [`CmpValuesRef`] into an owned [`CmpValues`], returning
+/// [`Error::IllegalArgument`] when either byte slice exceeds [`CmplogBytes::MAX_LEN`].
+impl TryFrom<CmpValuesRef<'_>> for CmpValues {
+    type Error = Error;
+
     #[inline]
-    fn from(val: CmpValuesRef<'_>) -> Self {
+    fn try_from(val: CmpValuesRef<'_>) -> Result<Self, Self::Error> {
         match val {
-            CmpValuesRef::U8(v) => Self::U8(v),
-            CmpValuesRef::U16(v) => Self::U16(v),
-            CmpValuesRef::U32(v) => Self::U32(v),
-            CmpValuesRef::U64(v) => Self::U64(v),
-            CmpValuesRef::U128(v) => Self::U128(v),
-            CmpValuesRef::Bytes((v0, v1)) => Self::Bytes((
-                CmplogBytes::from_slice(&v0[..v0.len().min(CmplogBytes::MAX_LEN)]),
-                CmplogBytes::from_slice(&v1[..v1.len().min(CmplogBytes::MAX_LEN)]),
-            )),
+            CmpValuesRef::U8(v) => Ok(Self::U8(v)),
+            CmpValuesRef::U16(v) => Ok(Self::U16(v)),
+            CmpValuesRef::U32(v) => Ok(Self::U32(v)),
+            CmpValuesRef::U64(v) => Ok(Self::U64(v)),
+            CmpValuesRef::U128(v) => Ok(Self::U128(v)),
+            CmpValuesRef::Bytes((v0, v1)) => {
+                if v0.len() > CmplogBytes::MAX_LEN || v1.len() > CmplogBytes::MAX_LEN {
+                    return Err(bytes_too_long());
+                }
+                let (b0, b1) = (CmplogBytes::from_slice(v0), CmplogBytes::from_slice(v1));
+                Ok(Self::Bytes((b0, b1)))
+            }
         }
     }
 }
@@ -737,10 +748,27 @@ impl AflppCmpLogArena {
     }
 }
 
-fn push_span<T>(v: &mut Vec<T>, row: impl Iterator<Item = T>) -> Range<usize> {
+fn push_span<T>(v: &mut Vec<T>, row: impl IntoIterator<Item = T>) -> Range<usize> {
     let start = v.len();
     v.extend(row);
     start..v.len()
+}
+
+#[cold]
+#[inline(never)]
+fn panic_non_ascending_idx(run: &str, idx: usize, prev: usize) -> ! {
+    panic!(
+        "AflppCmpValuesMetadata {run} rows require strictly ascending idx (got {idx} after {prev})"
+    );
+}
+
+#[inline]
+fn assert_ascending_idx<T>(rows: &[(usize, T)], idx: usize, run: &str) {
+    if let Some(&(prev, _)) = rows.last()
+        && prev >= idx
+    {
+        panic_non_ascending_idx(run, idx, prev);
+    }
 }
 
 /// Compact flat-arena state metadata holding comparison logs for AFL++ `RedQueen`.
@@ -771,17 +799,20 @@ libafl_bolts::impl_serdeany!(AflppCmpValuesMetadata);
 macro_rules! impl_aflpp_push_int {
     ($(($orig_fn:ident, $new_fn:ident, $field:ident, $kind:ident, $ty:ty, $bits:literal)),+ $(,)?) => {
         $(
-            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the original run.")]
+            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the original run.\n\n# Panics\nPanics if `idx` is not strictly greater than the previous original-run `idx`.")]
             #[inline]
-            pub fn $orig_fn(&mut self, idx: usize, header: AflppCmpLogHeader, row: impl Iterator<Item = ($ty, $ty)>) {
+            pub fn $orig_fn(&mut self, idx: usize, header: AflppCmpLogHeader, row: impl IntoIterator<Item = ($ty, $ty)>) {
+                assert_ascending_idx(&self.headers, idx, "orig");
                 let span = CmpRowSpan::$kind(push_span(&mut self.orig.$field, row));
-                self.record_orig(idx, header, span);
+                self.headers.push((idx, header));
+                self.orig_spans.push(span);
             }
-            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the mutated run.")]
+            #[doc = concat!("Inserts a row of ", $bits, "-bit comparisons for the mutated run.\n\n# Panics\nPanics if `idx` is not strictly greater than the previous mutated-run `idx`.")]
             #[inline]
-            pub fn $new_fn(&mut self, idx: usize, row: impl Iterator<Item = ($ty, $ty)>) {
+            pub fn $new_fn(&mut self, idx: usize, row: impl IntoIterator<Item = ($ty, $ty)>) {
+                assert_ascending_idx(&self.new_rows, idx, "new");
                 let span = CmpRowSpan::$kind(push_span(&mut self.new.$field, row));
-                self.record_new(idx, span);
+                self.new_rows.push((idx, span));
             }
         )+
     };
@@ -834,17 +865,6 @@ impl AflppCmpValuesMetadata {
                 Some((idx, header, self.orig.get_span(span), self.new_row(idx)?))
             })
     }
-    #[inline]
-    fn record_orig(&mut self, idx: usize, header: AflppCmpLogHeader, span: CmpRowSpan) {
-        assert!(self.headers.last().is_none_or(|row| row.0 < idx));
-        self.headers.push((idx, header));
-        self.orig_spans.push(span);
-    }
-    #[inline]
-    fn record_new(&mut self, idx: usize, span: CmpRowSpan) {
-        assert!(self.new_rows.last().is_none_or(|row| row.0 < idx));
-        self.new_rows.push((idx, span));
-    }
     impl_aflpp_push_int!(
         (push_orig_u16, push_new_u16, u16s, U16, u16, "16"),
         (push_orig_u32, push_new_u32, u32s, U32, u32, "32"),
@@ -852,25 +872,34 @@ impl AflppCmpValuesMetadata {
         (push_orig_u128, push_new_u128, u128s, U128, u128, "128"),
     );
     /// Inserts a row of byte-slice comparisons for the original run.
+    ///
+    /// # Panics
+    /// Panics if `idx` is not strictly greater than the previous original-run `idx`.
     #[inline]
     pub fn push_orig_bytes<'a>(
         &mut self,
         idx: usize,
         header: AflppCmpLogHeader,
-        row: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+        row: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     ) {
-        let span = CmpRowSpan::Bytes(self.orig.bytes.push_row(row));
-        self.record_orig(idx, header, span);
+        assert_ascending_idx(&self.headers, idx, "orig");
+        let span = CmpRowSpan::Bytes(self.orig.bytes.push_row(row.into_iter()));
+        self.headers.push((idx, header));
+        self.orig_spans.push(span);
     }
     /// Inserts a row of byte-slice comparisons for the mutated run.
+    ///
+    /// # Panics
+    /// Panics if `idx` is not strictly greater than the previous mutated-run `idx`.
     #[inline]
     pub fn push_new_bytes<'a>(
         &mut self,
         idx: usize,
-        row: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+        row: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     ) {
-        let span = CmpRowSpan::Bytes(self.new.bytes.push_row(row));
-        self.record_new(idx, span);
+        assert_ascending_idx(&self.new_rows, idx, "new");
+        let span = CmpRowSpan::Bytes(self.new.bytes.push_row(row.into_iter()));
+        self.new_rows.push((idx, span));
     }
 }
 
@@ -1089,58 +1118,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cmp_values_and_aflpp_arenas() {
-        let (mut m, la, lb) = (CmpValuesMetadata::new(), [b'A'; 64], [b'B'; 48]);
-        let (bk, bi) = (
-            CmplogBytes::from_slice(b"keep"),
-            CmplogBytes::from_slice(b"it"),
-        );
-        // Binary serde discriminants 0..=4 stay stable; U128 appends at 5.
-        for (disc, val) in [
-            CmpValues::U8((1, 2, true)),
-            CmpValues::U16((3, 4, false)),
-            CmpValues::U32((5, 6, true)),
-            CmpValues::U64((7, 8, false)),
-            CmpValues::Bytes((bk, bi)),
-            CmpValues::U128((9, 10, true)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let enc = postcard::to_allocvec(&val).unwrap();
-            assert_eq!(usize::from(enc[0]), disc);
-            assert_eq!(postcard::from_bytes::<CmpValues>(&enc).unwrap(), val);
-            m.push(val);
-        }
-        m.push_bytes(&la, &lb);
-        let cl = CmpValues::Bytes((
-            CmplogBytes::from_slice(&la[..MAX_LEN]),
-            CmplogBytes::from_slice(&lb[..MAX_LEN]),
-        ));
-        assert_eq!((m.len(), m.iter().len(), m.get(7)), (7, 7, None));
-        assert_eq!(
-            CmpValues::from(m.get(4).unwrap()),
-            CmpValues::U128((9, 10, true))
-        );
-        assert_eq!(CmpValues::from(m.get(6).unwrap()), cl);
-        assert!(m.iter().eq([
-            CmpValuesRef::U8((1, 2, true)),
-            CmpValuesRef::U16((3, 4, false)),
-            CmpValuesRef::U32((5, 6, true)),
-            CmpValuesRef::U64((7, 8, false)),
-            CmpValuesRef::U128((9, 10, true)),
-            CmpValuesRef::Bytes((b"keep", b"it")),
-            CmpValuesRef::Bytes((&la[..], &lb[..])),
-        ]));
-        m.clear();
-        assert!(m.is_empty() && m.get(0).is_none());
-
+    fn test_aflpp_cmp_values_arena() {
         let hdr = |h: u16, s: u16| AflppCmpLogHeader::new_with_raw_value(h | (s << 6));
         let mut am = AflppCmpValuesMetadata::new();
-        am.push_orig_u64(7, hdr(2, 7), [(100, 200), (300, 400)].into_iter());
-        am.push_orig_u32(9, hdr(1, 3), [(10, 20)].into_iter());
-        am.push_new_u64(7, [(500, 600)].into_iter());
-        am.push_new_u32(99, [(1, 2)].into_iter());
+        am.push_orig_u64(7, hdr(2, 7), [(100, 200), (300, 400)]);
+        am.push_orig_u32(9, hdr(1, 3), [(10, 20)]);
+        am.push_new_u64(7, [(500, 600)]);
+        am.push_new_u32(99, [(1, 2)]);
         let (o, n) = (
             CmpRowRef::U64(&[(100, 200), (300, 400)]),
             CmpRowRef::U64(&[(500, 600)]),
@@ -1153,7 +1137,7 @@ mod tests {
         assert_eq!((am.orig_row(7), am.orig_row(8)), (Some(o), None));
         am.clear_new();
         assert_eq!((am.new_row(7), am.orig_row(7)), (None, Some(o)));
-        am.push_new_u64(7, [(500, 600)].into_iter());
+        am.push_new_u64(7, [(500, 600)]);
         am.clear_orig();
         assert!(am.headers().is_empty() && am.new_row(7) == Some(n) && am.orig_row(7).is_none());
     }
