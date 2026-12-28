@@ -370,6 +370,15 @@ impl<I> Testcase<I> {
         self.input_on_disk.get()
     }
 
+    /// Drops the input from memory, unless it cannot be loaded from disk again.
+    #[inline]
+    #[cfg(feature = "std")]
+    pub(crate) fn evict_input(&mut self) {
+        if self.is_input_on_disk() {
+            self.input = None;
+        }
+    }
+
     /// If a metadata cache tracks this testcase, and can load the current metadata from disk.
     #[inline]
     #[cfg(feature = "std")]

@@ -1,6 +1,6 @@
 //! The [`InMemoryOnDiskCorpus`] stores [`Testcase`]s to disk.
 //!
-//! Additionally, _all_ of them are kept in memory.
+//! Additionally, the inputs of all enabled testcases are kept in memory.
 //! For a lower memory footprint, consider using [`crate::corpus::CachedOnDiskCorpus`]
 //! which only stores a certain number of [`Testcase`]s and removes additional ones in a FIFO manner.
 
@@ -66,7 +66,10 @@ fn remove_file_if_exists(path: &Path, label: &str) {
     }
 }
 
-/// A corpus able to store [`Testcase`]s to disk, while also keeping all of them in memory.
+/// A corpus able to store [`Testcase`]s to disk, while also keeping all enabled ones in memory.
+///
+/// Inputs of disabled testcases, and those left out of a snapshot because they are on disk, are
+/// loaded again when used.
 ///
 /// Metadata is written to a `.<filename>.metadata` file in the same folder by default.
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
@@ -217,9 +220,9 @@ where
                 "No input available for testcase. Could not store anything.",
             ));
         };
-        input.to_file(file_path)?;
-        testcase.set_input_on_disk(true);
-        Ok(())
+        let stored = input.to_file(file_path);
+        testcase.set_input_on_disk(stored.is_ok());
+        stored
     }
 }
 
@@ -232,6 +235,7 @@ where
         {
             let mut testcase = self.inner.get(id)?.borrow_mut();
             self.flush_metadata_if_dirty(&mut testcase)?;
+            testcase.evict_input();
         }
         self.inner.disable(id)
     }
@@ -269,7 +273,7 @@ where
 impl<I> InMemoryOnDiskCorpus<I> {
     /// Creates an [`InMemoryOnDiskCorpus`].
     ///
-    /// This corpus stores all testcases to disk, and keeps all of them in memory, as well.
+    /// This corpus stores all testcases to disk, and keeps all enabled ones in memory, as well.
     ///
     /// By default, it stores metadata for each [`Testcase`] as prettified json.
     /// Metadata will be written to a file named `.<testcase>.metadata`
@@ -426,7 +430,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
             return Err(err);
         }
         if !had_input {
-            *testcase.input_mut() = None;
+            testcase.evict_input();
         }
         if was_offloaded {
             self.evict_metadata_from(testcase)?;
@@ -445,6 +449,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
         if let Err(err) = Self::ensure_metadata_resident(&testcase) {
             return (Err(err), false);
         }
+        testcase.set_corpus_id(Some(id));
         let new_file_name = match self.target_filename(&testcase, Some(id)) {
             Ok(name) => name,
             Err(err) => return (Err(err), false),
@@ -489,7 +494,6 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 restore_on_disk = true;
                 let mut new_tc = self.get(id)?.borrow_mut();
                 self.save_testcase_with_name(&mut new_tc, new_file_name.clone())
-                    .map(|()| *new_tc.input_mut() = None)
             });
             if let Err(err) = save_res {
                 let mut disk_restored = !restore_on_disk;
@@ -505,7 +509,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 }
                 if disk_restored {
                     if !existing_had_input {
-                        *old.input_mut() = None;
+                        old.evict_input();
                     }
                     if existing_was_offloaded
                         && old.metadata_path().is_some()
@@ -531,10 +535,10 @@ impl<I> InMemoryOnDiskCorpus<I> {
             }
             old
         } else {
+            testcase.detach_from_disk();
             if let Err(err) = self.save_testcase_with_name(&mut testcase, new_file_name.clone()) {
                 return (Err(err), false);
             }
-            *testcase.input_mut() = None;
             let load_res = {
                 let mut existing = match self.inner.get(id) {
                     Ok(cell) => cell.borrow_mut(),
@@ -552,8 +556,9 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 }
                 return (Err(err), false);
             }
-            let old = match self.inner.replace(id, testcase) {
-                Ok(old) => old,
+            // Unlike `replace` on the inner corpus, this keeps track of the input being on disk.
+            let old = match self.inner.get(id) {
+                Ok(cell) => cell.replace(testcase),
                 Err(err) => return (Err(err), false),
             };
             if let Err(err) = self.remove_testcase(&old) {
@@ -578,8 +583,11 @@ impl<I> InMemoryOnDiskCorpus<I> {
         };
         let save_res = {
             let mut tc = self.get_from_all(id)?.borrow_mut();
-            self.save_testcase(&mut tc, Some(id))
-                .map(|()| *tc.input_mut() = None)
+            let save_res = self.save_testcase(&mut tc, Some(id));
+            if disabled {
+                tc.evict_input();
+            }
+            save_res
         };
         if let Err(err) = save_res {
             if let Err(rm_err) = self.inner.remove(id) {
@@ -756,7 +764,8 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 *testcase.file_path_mut() = Some(self.dir_path.join(&file_name));
             }
 
-            // Only write input bytes when `ctr == 1`; duplicates reuse the existing input file.
+            // Only write input bytes when `ctr == 1`; duplicates reuse the existing input file. If
+            // that holds another input, this one stays in memory and in snapshots.
             if ctr == 1 {
                 match self.store_input_from(testcase) {
                     Ok(()) => wrote_input = true,
@@ -765,6 +774,21 @@ impl<I> InMemoryOnDiskCorpus<I> {
                         "An error occurred when trying to write a testcase without locking: {err}"
                     ),
                 }
+            } else if let (Some(file_path), Some(input)) = (testcase.file_path(), testcase.input())
+            {
+                // Default filenames already encode `generic_hash_std`, so compare exact serialized
+                // bytes instead of hashes to avoid treating a hash collision as a duplicate.
+                let is_same = I::from_file(file_path).and_then(|existing| {
+                    Ok(postcard::to_allocvec(&existing)? == postcard::to_allocvec(input)?)
+                });
+                let on_disk = matches!(is_same, Ok(true));
+                if !on_disk {
+                    log::warn!(
+                        "Keeping an input in memory, as {} may hold another one (same: {is_same:?})",
+                        file_path.display()
+                    );
+                }
+                testcase.set_input_on_disk(on_disk);
             }
 
             if let Some((ref mut lockfile, _)) = lockfile_guard {
@@ -1099,5 +1123,103 @@ mod tests {
             42
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn hash_collision_keeps_distinct_input_in_memory() {
+        use alloc::vec::Vec;
+        use core::hash::{Hash, Hasher};
+        use std::{io, path::PathBuf};
+
+        use serde::{Deserialize, Serialize};
+
+        use super::{Corpus, EnableDisableCorpus, InMemoryOnDiskCorpus, Input, Testcase};
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct CollidingInput(Vec<u8>);
+
+        impl Hash for CollidingInput {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u64.hash(state);
+            }
+        }
+
+        impl Input for CollidingInput {}
+
+        struct TempDirGuard(PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    assert!(
+                        std::thread::panicking(),
+                        "failed to remove temp dir {}: {err}",
+                        self.0.display()
+                    );
+                    eprintln!("failed to remove temp dir {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        let dir = TempDirGuard(
+            env::temp_dir().join(format!("libafl_hash_collision_{}", std::process::id())),
+        );
+        if let Err(err) = fs::remove_dir_all(&dir.0)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            panic!("failed to clean stale temp dir {}: {err}", dir.0.display());
+        }
+
+        let first = CollidingInput(vec![1, 2, 3]);
+        let second = CollidingInput(vec![4, 5, 6]);
+        assert_eq!(first.generate_name(None), second.generate_name(None));
+
+        let mut corpus = InMemoryOnDiskCorpus::no_meta(&dir.0).unwrap();
+        let first_id = corpus.add(Testcase::new(first.clone())).unwrap();
+        assert!(corpus.get(first_id).unwrap().borrow().is_input_on_disk());
+
+        let second_id = corpus.add(Testcase::new(second.clone())).unwrap();
+        {
+            let mut tc = corpus.get(second_id).unwrap().borrow_mut();
+            assert!(!tc.is_input_on_disk());
+            tc.evict_input();
+            assert_eq!(tc.input().as_ref(), Some(&second));
+        }
+
+        corpus.disable(second_id).unwrap();
+        assert_eq!(
+            corpus
+                .get_from_all(second_id)
+                .unwrap()
+                .borrow()
+                .input()
+                .as_ref(),
+            Some(&second)
+        );
+
+        let snapshot = postcard::to_allocvec(&corpus).unwrap();
+        let restored: InMemoryOnDiskCorpus<CollidingInput> =
+            postcard::from_bytes(&snapshot).unwrap();
+        assert_eq!(
+            restored
+                .get_from_all(second_id)
+                .unwrap()
+                .borrow_mut()
+                .load_input(&restored)
+                .unwrap(),
+            &second
+        );
+
+        let dup_id = corpus.add(Testcase::new(first.clone())).unwrap();
+        {
+            let mut tc = corpus.get(dup_id).unwrap().borrow_mut();
+            assert!(tc.is_input_on_disk());
+            tc.evict_input();
+            assert!(tc.input().is_none());
+            assert_eq!(tc.load_input(&corpus).unwrap(), &first);
+        }
     }
 }

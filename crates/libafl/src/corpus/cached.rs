@@ -119,7 +119,7 @@ where
                 let to_be_evicted = self.cached_indexes.borrow_mut().pop_front().unwrap();
 
                 if let Ok(mut borrowed) = self.inner.get_from_all(to_be_evicted)?.try_borrow_mut() {
-                    *borrowed.input_mut() = None;
+                    borrowed.evict_input();
                 } else {
                     self.cached_indexes.borrow_mut().push_back(to_be_evicted);
                     borrowed_num += 1;
@@ -191,10 +191,7 @@ where
     /// Stops tracking the input of `id`, and drops it from memory unless it was edited.
     fn evict_input(&self, id: CorpusId) -> Result<(), Error> {
         self.cached_indexes.borrow_mut().retain(|e| *e != id);
-        let mut testcase = self.inner.get_from_all_raw(id)?.borrow_mut();
-        if testcase.is_input_on_disk() {
-            *testcase.input_mut() = None;
-        }
+        self.inner.get_from_all_raw(id)?.borrow_mut().evict_input();
         Ok(())
     }
 
@@ -232,6 +229,7 @@ where
     #[inline]
     fn add(&mut self, testcase: Testcase<I>) -> Result<CorpusId, Error> {
         let id = self.inner.add(testcase)?;
+        self.inner.get(id)?.borrow_mut().evict_input();
         if let Some(max_len) = self.metadata_cache_max_len {
             let cell = self.inner.get(id)?;
             self.load_and_track_metadata(id, cell, max_len, false)?;
@@ -251,12 +249,12 @@ where
     }
 
     /// Replaces the testcase at `id` (same id, new testcase).
-    /// Inner save clears the in-memory input, drop `id` from `cached_indexes` so the RAM cache list matches.
+    /// The new input is not cached until it is used.
     fn replace(&mut self, id: CorpusId, testcase: Testcase<I>) -> Result<Testcase<I>, Error> {
         let was_meta_tracked = self.is_metadata_tracked(id);
         let (res, slot_replaced) = self.inner.replace_inner(id, testcase);
         if slot_replaced {
-            self.cached_indexes.borrow_mut().retain(|e| *e != id);
+            self.evict_input(id)?;
             if was_meta_tracked {
                 self.cached_metadata.borrow_mut().retain(|e| *e != id);
             }
