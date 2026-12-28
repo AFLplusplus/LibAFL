@@ -198,8 +198,8 @@ where
     }
 }
 
-/// Shared broker-side event stats update and monitor dispatch used by [`SimpleEventManager`]
-/// and [`crate::events::broker_hooks::StdLlmpEventHook`].
+/// Shared broker-side event stats update and monitor dispatch used by [`SimpleEventManager`],
+/// [`crate::events::broker_hooks::StdLlmpEventHook`], and `TcpEventBroker`.
 pub(crate) fn handle_event_in_broker<I, MT: Monitor>(
     monitor: &mut MT,
     client_stats_manager: &mut ClientStatsManager,

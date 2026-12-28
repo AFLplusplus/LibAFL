@@ -76,6 +76,15 @@ impl Drop for ActiveMutatorGuard {
     }
 }
 
+/// Maximum retained crossover scratch capacity once `max_len` drops back to or below this size.
+const SCRATCH_SHRINK_THRESHOLD: usize = 256 * 1024;
+
+fn replace_bytes(input: &mut BytesInput, src: &[u8]) {
+    let buf = input.as_mut();
+    buf.clear();
+    buf.extend_from_slice(src);
+}
+
 struct ActiveContext<'a, S, SM> {
     state: &'a mut S,
     mutator: &'a mut SM,
@@ -96,10 +105,9 @@ where
 {
     let ctx = unsafe { &mut *ctx.cast::<ActiveContext<'_, S, SM>>() };
     let clamped_size = size.min(max_size);
-    ctx.intermediary.resize(clamped_size, 0);
-    ctx.intermediary
-        .mutator_bytes_mut()
-        .copy_from_slice(unsafe { core::slice::from_raw_parts(data, clamped_size) });
+    replace_bytes(ctx.intermediary, unsafe {
+        core::slice::from_raw_parts(data, clamped_size)
+    });
 
     let old = ctx.state.max_size();
     ctx.state.set_max_size(max_size);
@@ -163,7 +171,6 @@ where
 /// # Safety
 /// If `max_size > 0`, `data` must be non-null and valid for reads of `size.min(max_size)` bytes
 /// and writes of `max_size` bytes within a single live allocation for the duration of the call.
-#[allow(non_snake_case)] // expect breaks here for some reason
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn LLVMFuzzerMutate(data: *mut u8, size: usize, max_size: usize) -> usize {
     if data.is_null() || max_size == 0 {
@@ -188,6 +195,7 @@ pub struct LLVMCustomMutator<S, SM, const CROSSOVER: bool> {
     mutator: SM,
     intermediary: BytesInput,
     scratch: Vec<u8>,
+    scratch_dirty: usize,
     other_buf: Vec<u8>,
     phantom: PhantomData<S>,
 }
@@ -198,6 +206,7 @@ impl<S, SM, const CROSSOVER: bool> LLVMCustomMutator<S, SM, CROSSOVER> {
             mutator,
             intermediary: BytesInput::new(Vec::new()),
             scratch: Vec::new(),
+            scratch_dirty: 0,
             other_buf: Vec::new(),
             phantom: PhantomData,
         }
@@ -253,6 +262,35 @@ impl<S, SM> LLVMCustomMutator<S, SM, true> {
     /// Only safe if the custom mutator crossover implementation is correct and exists.
     pub unsafe fn crossover_unchecked(mutator: SM) -> Self {
         Self::from_inner(mutator)
+    }
+
+    /// Ensure `self.scratch` holds at least `max_len` initialized bytes without re-zeroing the
+    /// entire buffer on every call.
+    ///
+    /// Clears only the prefix marked dirty by the previous call (`..self.scratch_dirty`), keeping
+    /// all bytes initialized while matching libFuzzer's contract that `Out` is an output buffer
+    /// (bytes scribbled past a previously returned length stay initialized, not re-zeroed).
+    fn prepare_scratch(&mut self, max_len: usize) {
+        if max_len > self.scratch.capacity().saturating_mul(2) {
+            // Allocate freshly zeroed memory so large `max_len` values can use lazily zeroed OS
+            // pages and skip copying dead bytes from a much smaller buffer.
+            self.scratch = vec![0u8; max_len];
+            self.scratch_dirty = 0;
+        } else if self.scratch.len() < max_len {
+            self.scratch.resize(max_len, 0);
+        } else if max_len <= SCRATCH_SHRINK_THRESHOLD
+            && self.scratch.capacity() > SCRATCH_SHRINK_THRESHOLD
+        {
+            self.scratch.truncate(max_len);
+            self.scratch.shrink_to(SCRATCH_SHRINK_THRESHOLD);
+            self.scratch_dirty = self.scratch_dirty.min(max_len);
+        }
+
+        let dirty_end = self.scratch_dirty.min(self.scratch.len());
+        self.scratch[..dirty_end].fill(0);
+        // Treat the full window as dirty until the callback returns a valid length so errors and
+        // unwinds still clear anything it may have written.
+        self.scratch_dirty = max_len;
     }
 }
 
@@ -401,10 +439,7 @@ where
         drop(other_testcase);
 
         let seed = state.rand_mut().next();
-        // Reuse allocation while zero-initializing the output slice so custom crossovers never
-        // observe stale bytes from previous iterations.
-        self.scratch.clear();
-        self.scratch.resize(max_len, 0);
+        self.prepare_scratch(max_len);
         let len_orig = input.mutator_bytes().len();
         let out_ptr = self.scratch.as_mut_ptr();
         let data2_ptr = self.other_buf.as_ptr();
@@ -433,10 +468,8 @@ where
             )));
         }
 
-        input.resize(new_len, 0);
-        input
-            .mutator_bytes_mut()
-            .copy_from_slice(&self.scratch[..new_len]);
+        self.scratch_dirty = new_len;
+        replace_bytes(input, &self.scratch[..new_len]);
         Ok(MutationResult::Mutated)
     }
 }
@@ -454,7 +487,9 @@ mod tests {
         state::StdState,
     };
 
-    use super::{LLVMFuzzerMutate, MUTATOR, with_active_mutator};
+    use super::{
+        LLVMCustomMutator, LLVMFuzzerMutate, MUTATOR, SCRATCH_SHRINK_THRESHOLD, with_active_mutator,
+    };
 
     #[test]
     fn test_llvm_fuzzer_mutate_null_and_zero_max_size() {
@@ -483,5 +518,57 @@ mod tests {
         .unwrap();
         assert!(new_len <= buf.len());
         assert!(MUTATOR.with(|slot| slot.get().is_none()));
+    }
+
+    #[test]
+    fn test_prepare_scratch_reuses_clears_dirty_and_shrinks_outlier() {
+        let mut mutator: LLVMCustomMutator<(), _, true> =
+            unsafe { LLVMCustomMutator::crossover_unchecked(()) };
+
+        mutator.prepare_scratch(1024);
+        let ptr = mutator.scratch.as_ptr();
+        assert_eq!(mutator.scratch.len(), 1024);
+        assert!(mutator.scratch.iter().all(|&b| b == 0));
+        assert_eq!(mutator.scratch_dirty, 1024);
+
+        // Simulate a callback returning 16 bytes; a sentinel past `scratch_dirty` verifies that
+        // the untouched tail is not re-zeroed on the next call.
+        mutator.scratch[..16].fill(0xAA);
+        mutator.scratch[512] = 0x55;
+        mutator.scratch_dirty = 16;
+
+        mutator.prepare_scratch(1024);
+        assert_eq!(mutator.scratch.as_ptr(), ptr);
+        assert!(mutator.scratch[..16].iter().all(|&b| b == 0));
+        assert_eq!(mutator.scratch[512], 0x55);
+
+        // Leaving `scratch_dirty` at `max_len` (error/unwind path) clears the whole window.
+        mutator.prepare_scratch(1024);
+        assert_eq!(mutator.scratch[512], 0);
+
+        // A smaller `max_len` below the shrink threshold still clears the full prior dirty prefix
+        // so later growth back to 1024 cannot observe stale bytes.
+        mutator.scratch[..200].fill(0xCC);
+        mutator.scratch_dirty = 200;
+        mutator.prepare_scratch(64);
+        assert!(mutator.scratch[..200].iter().all(|&b| b == 0));
+        mutator.scratch_dirty = 8;
+
+        // Large outlier is reused while `max_len` stays large, then shrunk once `max_len` drops.
+        let large = SCRATCH_SHRINK_THRESHOLD * 4;
+        mutator.prepare_scratch(large);
+        let large_ptr = mutator.scratch.as_ptr();
+        mutator.scratch[..16].fill(0xDD);
+        mutator.scratch_dirty = 16;
+        mutator.prepare_scratch(large);
+        assert_eq!(mutator.scratch.as_ptr(), large_ptr);
+        assert!(mutator.scratch[..16].iter().all(|&b| b == 0));
+
+        mutator.scratch[..32].fill(0xEE);
+        mutator.scratch_dirty = 32;
+        mutator.prepare_scratch(1024);
+        assert!(mutator.scratch.capacity() <= SCRATCH_SHRINK_THRESHOLD);
+        assert_eq!(mutator.scratch.len(), 1024);
+        assert!(mutator.scratch[..32].iter().all(|&b| b == 0));
     }
 }

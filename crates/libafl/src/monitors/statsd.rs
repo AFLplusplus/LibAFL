@@ -19,7 +19,7 @@ use alloc::{
 use std::net::UdpSocket;
 
 use cadence::{BufferedUdpMetricSink, Gauged, QueuingMetricSink, StatsdClient};
-use libafl_bolts::{ClientId, Error};
+use libafl_bolts::{ClientId, Error, current_time};
 
 use super::{
     Monitor,
@@ -236,6 +236,7 @@ impl StatsdMonitor {
 
         // Report Per-Client Stats if enabled
         if self.enable_per_client_stats {
+            let now = current_time();
             for (client_id, client) in client_stats_manager.client_stats() {
                 let core_id_str = client
                     .user_stats_by_tag(TAG_CORE_ID)
@@ -250,7 +251,7 @@ impl StatsdMonitor {
                 ];
 
                 let execs = client.executions();
-                let client_execs_per_sec = 0.0;
+                let client_execs_per_sec = client.execs_per_sec_cached(now);
 
                 let corpus_size = client.corpus_size();
                 let objective_size = client.objective_size();
