@@ -135,7 +135,7 @@ impl From<LogSeverity> for log::Level {
         match value {
             LogSeverity::Debug => log::Level::Debug,
             LogSeverity::Info => log::Level::Info,
-            LogSeverity::Warn => log::Level::Trace,
+            LogSeverity::Warn => log::Level::Warn,
             LogSeverity::Error => log::Level::Error,
         }
     }
@@ -840,7 +840,7 @@ mod tests {
     use tuple_list::tuple_list_type;
 
     use crate::{
-        events::{Event, EventConfig},
+        events::{Event, EventConfig, LogSeverity},
         executors::ExitKind,
         inputs::bytes::BytesInput,
         observers::StdMapObserver,
@@ -905,5 +905,13 @@ mod tests {
                 assert_eq!(serde_json::from_slice::<Fast>(&p_json).unwrap().0, data);
             }
         }
+    }
+
+    #[test]
+    fn test_log_severity_into_level() {
+        assert_eq!(log::Level::from(LogSeverity::Debug), log::Level::Debug);
+        assert_eq!(log::Level::from(LogSeverity::Info), log::Level::Info);
+        assert_eq!(log::Level::from(LogSeverity::Warn), log::Level::Warn);
+        assert_eq!(log::Level::from(LogSeverity::Error), log::Level::Error);
     }
 }
