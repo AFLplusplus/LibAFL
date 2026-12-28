@@ -292,12 +292,20 @@ fn extended_map_high_index_and_32_slot_ring_wrap() {
 fn forkserver_repoints_and_enables_only_the_extended_map() {
     use libafl::executors::forkserver::SHM_CMPLOG_ENV_VAR;
     use libafl_bolts::shmem::{ShMem, ShMemProvider, StdShMemProvider};
-    use libafl_targets::{cmps::AflppCmpLogMap, map_cmplog_shared_memory};
+    use libafl_targets::{
+        cmps::{AflppCmpLogMap, CmpLogMap},
+        map_cmplog_shared_memory,
+    };
 
     let _guard = CmpLogGuard::enter();
     let is_extended = cfg!(feature = "cmplog_extended_instrumentation");
+    let map_size = if is_extended {
+        size_of::<AflppCmpLogMap>()
+    } else {
+        size_of::<CmpLogMap>()
+    };
     let mut provider = StdShMemProvider::new().unwrap();
-    let shmem = provider.new_shmem(size_of::<AflppCmpLogMap>()).unwrap();
+    let shmem = provider.new_shmem(map_size).unwrap();
     unsafe {
         shmem.write_to_env(SHM_CMPLOG_ENV_VAR).unwrap();
         CMPLOG_ENABLED = 0;
