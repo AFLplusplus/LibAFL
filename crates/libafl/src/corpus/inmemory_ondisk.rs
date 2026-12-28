@@ -18,7 +18,6 @@ use std::{
 };
 
 use fs2::FileExt;
-use libafl_bolts::generic_hash_std;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -777,8 +776,11 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 }
             } else if let (Some(file_path), Some(input)) = (testcase.file_path(), testcase.input())
             {
-                let is_same = I::from_file(file_path)
-                    .map(|existing| generic_hash_std(&existing) == generic_hash_std(input));
+                // Default filenames already encode `generic_hash_std`, so compare exact serialized
+                // bytes instead of hashes to avoid treating a hash collision as a duplicate.
+                let is_same = I::from_file(file_path).and_then(|existing| {
+                    Ok(postcard::to_allocvec(&existing)? == postcard::to_allocvec(input)?)
+                });
                 let on_disk = matches!(is_same, Ok(true));
                 if !on_disk {
                     log::warn!(
@@ -1121,5 +1123,103 @@ mod tests {
             42
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn hash_collision_keeps_distinct_input_in_memory() {
+        use alloc::vec::Vec;
+        use core::hash::{Hash, Hasher};
+        use std::{io, path::PathBuf};
+
+        use serde::{Deserialize, Serialize};
+
+        use super::{Corpus, EnableDisableCorpus, InMemoryOnDiskCorpus, Input, Testcase};
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct CollidingInput(Vec<u8>);
+
+        impl Hash for CollidingInput {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u64.hash(state);
+            }
+        }
+
+        impl Input for CollidingInput {}
+
+        struct TempDirGuard(PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    assert!(
+                        std::thread::panicking(),
+                        "failed to remove temp dir {}: {err}",
+                        self.0.display()
+                    );
+                    eprintln!("failed to remove temp dir {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        let dir = TempDirGuard(
+            env::temp_dir().join(format!("libafl_hash_collision_{}", std::process::id())),
+        );
+        if let Err(err) = fs::remove_dir_all(&dir.0)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            panic!("failed to clean stale temp dir {}: {err}", dir.0.display());
+        }
+
+        let first = CollidingInput(vec![1, 2, 3]);
+        let second = CollidingInput(vec![4, 5, 6]);
+        assert_eq!(first.generate_name(None), second.generate_name(None));
+
+        let mut corpus = InMemoryOnDiskCorpus::no_meta(&dir.0).unwrap();
+        let first_id = corpus.add(Testcase::new(first.clone())).unwrap();
+        assert!(corpus.get(first_id).unwrap().borrow().is_input_on_disk());
+
+        let second_id = corpus.add(Testcase::new(second.clone())).unwrap();
+        {
+            let mut tc = corpus.get(second_id).unwrap().borrow_mut();
+            assert!(!tc.is_input_on_disk());
+            tc.evict_input();
+            assert_eq!(tc.input().as_ref(), Some(&second));
+        }
+
+        corpus.disable(second_id).unwrap();
+        assert_eq!(
+            corpus
+                .get_from_all(second_id)
+                .unwrap()
+                .borrow()
+                .input()
+                .as_ref(),
+            Some(&second)
+        );
+
+        let snapshot = postcard::to_allocvec(&corpus).unwrap();
+        let restored: InMemoryOnDiskCorpus<CollidingInput> =
+            postcard::from_bytes(&snapshot).unwrap();
+        assert_eq!(
+            restored
+                .get_from_all(second_id)
+                .unwrap()
+                .borrow_mut()
+                .load_input(&restored)
+                .unwrap(),
+            &second
+        );
+
+        let dup_id = corpus.add(Testcase::new(first.clone())).unwrap();
+        {
+            let mut tc = corpus.get(dup_id).unwrap().borrow_mut();
+            assert!(tc.is_input_on_disk());
+            tc.evict_input();
+            assert!(tc.input().is_none());
+            assert_eq!(tc.load_input(&corpus).unwrap(), &first);
+        }
     }
 }
