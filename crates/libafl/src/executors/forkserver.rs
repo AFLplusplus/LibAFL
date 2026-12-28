@@ -35,7 +35,7 @@ use nix::{
     sys::{
         signal::{SigSet, Signal, kill},
         time::TimeSpec,
-        wait::waitpid,
+        wait::{WaitPidFlag, waitpid},
     },
     unistd::Pid,
 };
@@ -380,24 +380,34 @@ impl Drop for Forkserver {
         let raw_pid: libc::pid_t = self.fsrv_handle.id().try_into().unwrap();
         let forkserver_pid = Pid::from_raw(raw_pid);
         // Signal the `setsid()` process group so `SIGSTOP`ped persistent workers are not orphaned.
-        let target = Pid::from_raw(if raw_pid > 0 { -raw_pid } else { raw_pid });
-        let should_wait = kill_or_warn(target, self.kill_signal)
-            || (self.kill_signal != Signal::SIGKILL && kill_or_warn(target, Signal::SIGKILL));
+        // Fall back to signaling `forkserver_pid` directly if the group is gone or inaccessible
+        // (e.g., if `setsid()` failed or macOS returns `EPERM` when only a zombie remains in it).
+        let pgrp = Pid::from_raw(if raw_pid > 0 { -raw_pid } else { raw_pid });
+        let kill_fsrv = |signal| match kill(pgrp, signal) {
+            Ok(()) => true,
+            Err(Errno::ESRCH) => kill_or_warn(forkserver_pid, signal),
+            Err(err) => {
+                log::debug!("Failed to send {signal} to process group {pgrp}: {err}");
+                kill_or_warn(forkserver_pid, signal)
+            }
+        };
+        let should_wait = kill_fsrv(self.kill_signal)
+            || (self.kill_signal != Signal::SIGKILL && kill_fsrv(Signal::SIGKILL));
 
         self.ctl_pipe.close_write_end();
         self.st_pipe.close_read_end();
 
-        if should_wait {
-            while let Err(err) = waitpid(forkserver_pid, None) {
-                if err == Errno::EINTR {
-                    continue;
-                }
-                if err != Errno::ECHILD {
-                    log::warn!("Waitpid on forkserver {forkserver_pid} failed: {err}");
-                    kill_or_warn(target, Signal::SIGKILL);
-                }
-                break;
+        let wait_flags = (!should_wait).then_some(WaitPidFlag::WNOHANG);
+        while let Err(err) = waitpid(forkserver_pid, wait_flags) {
+            if err == Errno::EINTR {
+                continue;
             }
+            if err != Errno::ECHILD {
+                log::warn!("Waitpid on forkserver {forkserver_pid} failed: {err}");
+                kill_or_warn(pgrp, Signal::SIGKILL);
+                kill_or_warn(forkserver_pid, Signal::SIGKILL);
+            }
+            break;
         }
     }
 }
@@ -2012,8 +2022,10 @@ mod tests {
             }
         }
 
-        let (exited, exited_pid) = spawn(vec![OsString::from("-c"), OsString::from("exit 0")]);
-        thread::sleep(Duration::from_millis(50));
+        let (mut exited, exited_pid) = spawn(vec![OsString::from("-c"), OsString::from("exit 0")]);
+        // Wait for EOF on `st_pipe` so `exited_pid` has actually exited before `drop` runs.
+        let mut eof = [0u8; 1];
+        assert_eq!(exited.st_pipe.read(&mut eof).unwrap(), 0);
         drop(exited);
         assert_eq!(kill(exited_pid, None), Err(Errno::ESRCH));
         // # Safety
