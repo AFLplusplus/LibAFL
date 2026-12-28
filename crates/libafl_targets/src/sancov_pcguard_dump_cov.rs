@@ -8,7 +8,7 @@ use alloc::{
 use std::{
     collections::HashMap,
     fs::File,
-    io::Write as IoWrite,
+    io::{BufWriter, Write as IoWrite},
     path::PathBuf,
     sync::{Mutex, PoisonError},
 };
@@ -143,12 +143,12 @@ where
                 .unwrap_or(filename_path.as_os_str());
 
             let output_path = output_dir.join(format!("{}.info", filename.to_string_lossy()));
-            let mut file = File::create(output_path)?;
+            let mut file = BufWriter::new(File::create(output_path)?);
 
             let mut lcov_map: HashMap<String, Vec<SrcLoc>> = HashMap::new();
-            for loc in map {
-                if let Some(filename) = &loc.filename {
-                    lcov_map.entry(filename.clone()).or_default().push(loc);
+            for mut loc in map {
+                if let Some(filename) = loc.filename.take() {
+                    lcov_map.entry(filename).or_default().push(loc);
                 } else {
                     writeln!(file, "PC: {:x}", loc.pc)?;
                 }
@@ -168,6 +168,7 @@ where
                 }
                 writeln!(file, "end_of_record")?;
             }
+            file.flush()?;
         }
         Ok(())
     }

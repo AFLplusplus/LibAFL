@@ -19,7 +19,7 @@ use alloc::{
 use std::net::UdpSocket;
 
 use cadence::{BufferedUdpMetricSink, Gauged, QueuingMetricSink, StatsdClient};
-use libafl_bolts::{ClientId, Error};
+use libafl_bolts::{ClientId, Error, current_time};
 
 use super::{
     Monitor,
@@ -149,21 +149,6 @@ impl StatsdMonitor {
         edges_coverage: Option<&EdgeCoverage>,
         extra_tags: &[(&str, &str)],
     ) -> Option<()> {
-        // Add extra tags to the metric name if needed, or use the client's default tags
-        // Note: Cadence doesn't support adding tags *per metric* in a pipeline cleanly without
-        // recreating the client or using a specific sink.
-        // However, DogStatsD supports tags. The `cadence` crate supports tags by
-        // `gauge_with_tags`.
-        // Let's use `gauge_with_tags` if we have extra tags, otherwise standard `gauge`.
-
-        // Actually, we can just use the client to send metrics.
-        // If we have extra tags, we need to handle them.
-        // The `StatsdClient` struct holds the tags.
-        // If we want to vary tags per metric (e.g. for different clients), we might need
-        // to clone the client or use the sink directly?
-        // Wait, typical DogStatsD Usage with Cadence:
-        // client.gauge_with_tags("metric", val).with_tag("k", "v").send();
-
         let send_gauge = |name: &str, val: f64| -> Option<()> {
             let metric = format!("{prefix}{name}");
             let mut gauge = client.gauge_with_tags(&metric, val);
@@ -187,10 +172,12 @@ impl StatsdMonitor {
         send_gauge("saved_solutions", objective_size as f64)?;
         if let Some(coverage) = edges_coverage {
             send_gauge("edges_found", coverage.edges_hit as f64)?;
-            send_gauge(
-                "map_density",
-                (coverage.edges_hit as f64) / (coverage.edges_total as f64),
-            )?;
+            let density = if coverage.edges_total == 0 {
+                0.0
+            } else {
+                (coverage.edges_hit as f64) / (coverage.edges_total as f64)
+            };
+            send_gauge("map_density", density)?;
         }
         Some(())
     }
@@ -249,9 +236,7 @@ impl StatsdMonitor {
 
         // Report Per-Client Stats if enabled
         if self.enable_per_client_stats {
-            // Need to iterate clients.
-            // ClientStatsManager doesn't expose `client_stats` directly securely?
-            // It has `client_stats()` method which returns `&HashMap<ClientId, ClientStats>`.
+            let now = current_time();
             for (client_id, client) in client_stats_manager.client_stats() {
                 let core_id_str = client
                     .user_stats_by_tag(TAG_CORE_ID)
@@ -265,39 +250,8 @@ impl StatsdMonitor {
                     ("core_id", core_id_str.as_str()),
                 ];
 
-                // Collect per-client metrics
                 let execs = client.executions();
-                // execs_per_sec for client requires current time, but `client.execs_per_sec` mutates `last_window_time`?
-                // `client_stats_manager.global_stats()` updates everything.
-                // We can't easily get mutable access to client here to call `execs_per_sec(cur_time)`.
-                // But `client.execs_per_sec_pretty` calls `execs_per_sec` which takes `&mut self`.
-                // `ClientStatsManager::client_stats()` returns `&HashMap`. So we only have read access.
-                // We have to rely on what's available or stored.
-                // `ClientStats` has `last_execs_per_sec` field but it is used for calculation.
-                // Wait, `ClientStats` struct has `last_execs_per_sec` (f64).
-                // IF feature="afl_exec_sec" is on.
-                #[cfg(feature = "afl_exec_sec")]
-                let client_execs_per_sec = {
-                    // We can't access private fields or mutable methods.
-                    // But we *can* enable the feature and hopefully use a getter?
-                    // There is no public getter for `last_execs_per_sec` that is non-mutating?
-                    // `execs_per_sec` is `&mut self`.
-                    // This is a problem. We can't calculate execs/sec without mutating state (for time window).
-                    // However, `ClientStatsManager::update_client_stats_for` is where updates happen.
-                    // The GlobalStats calculation iterates and updates.
-                    // Ideally `ClientStats` should cache the last calculated/current execs/sec.
-                    // But `ClientStats` definition:
-                    // `last_execs_per_sec: f64` is private.
-
-                    // Workaround: Calculate simple average or accept 0 for now if we can't access it?
-                    // Or maybe we can just use 0.0 or skip it.
-                    // Let's look at `ClientStats` again.
-                    // It has `execs_per_sec_pretty`.
-
-                    0.0 // Placeholder as we can't get it easily without mutability
-                };
-                #[cfg(not(feature = "afl_exec_sec"))]
-                let client_execs_per_sec = 0.0;
+                let client_execs_per_sec = client.execs_per_sec_cached(now);
 
                 let corpus_size = client.corpus_size();
                 let objective_size = client.objective_size();
@@ -343,7 +297,6 @@ impl Monitor for StatsdMonitor {
         _event_msg: &str,
         _sender_id: ClientId,
     ) -> Result<(), Error> {
-        let _ = client_stats_manager.global_stats();
         if self.try_display(client_stats_manager).is_none() {
             // The client failed to send metrics, which means the server is down
             // or something else happened. We then de-initialize the client, and

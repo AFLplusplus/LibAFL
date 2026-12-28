@@ -78,26 +78,10 @@ pub enum PerfFeature {
            // !! No more values here since Count is last! !!
 }
 
-// TryFromPrimitive requires `std` so these are implemented manually
 impl From<PerfFeature> for usize {
+    #[inline]
     fn from(val: PerfFeature) -> usize {
-        match val {
-            PerfFeature::GetInputFromCorpus => PerfFeature::GetInputFromCorpus as usize,
-            PerfFeature::Mutate => PerfFeature::Mutate as usize,
-            PerfFeature::MutatePostExec => PerfFeature::MutatePostExec as usize,
-            PerfFeature::TargetExecution => PerfFeature::TargetExecution as usize,
-            PerfFeature::PreExec => PerfFeature::PreExec as usize,
-            PerfFeature::PostExec => PerfFeature::PostExec as usize,
-            PerfFeature::PreExecObservers => PerfFeature::PreExecObservers as usize,
-            PerfFeature::PostExecObservers => PerfFeature::PostExecObservers as usize,
-            PerfFeature::GetFeedbackInterestingAll => {
-                PerfFeature::GetFeedbackInterestingAll as usize
-            }
-            PerfFeature::GetObjectivesInterestingAll => {
-                PerfFeature::GetObjectivesInterestingAll as usize
-            }
-            PerfFeature::Count => PerfFeature::Count as usize,
-        }
+        val as usize
     }
 }
 
@@ -259,14 +243,11 @@ impl ClientPerfStats {
 
     /// Update the time spent in the feedback
     pub fn update_feedback(&mut self, name: &str, time: u64) {
-        self.feedbacks.insert(
-            name.into(),
-            self.feedbacks
-                .get(name)
-                .unwrap_or(&0)
-                .checked_add(time)
-                .expect("update_feedback overflow"),
-        );
+        if let Some(entry) = self.feedbacks.get_mut(name) {
+            *entry = entry.checked_add(time).expect("update_feedback overflow");
+        } else {
+            self.feedbacks.insert(name.into(), time);
+        }
     }
 
     /// Update the time spent in all the feedbacks
@@ -337,11 +318,10 @@ impl ClientPerfStats {
     pub fn used_stages(
         &self,
     ) -> impl Iterator<Item = (usize, &[u64; PerfFeature::Count as usize])> {
-        let used = self.stages_used.clone();
         self.stages
             .iter()
             .enumerate()
-            .filter(move |(stage_index, _)| used[*stage_index])
+            .filter(|(stage_index, _)| self.stages_used[*stage_index])
     }
 
     /// A map of all `feedbacks`

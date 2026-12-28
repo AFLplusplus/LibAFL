@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use libafl_bolts::Error;
 use rangemap::RangeMap;
 
@@ -116,24 +116,45 @@ impl<'a> DrCovWriter<'a> {
         P: AsRef<Path>,
     {
         let mut writer = BufWriter::new(File::create(path)?);
-        let modules = self.module_entries();
+        let module_count = self.module_mapping.iter().count();
 
-        writer.write_all(b"DRCOV VERSION: 2\nDRCOV FLAVOR: libafl\n")?;
-        writer
-            .write_all(format!("Module Table: version 2, count {}\n", modules.len()).as_bytes())?;
-        writer.write_all(b"Columns: id, base, end, entry, checksum, timestamp, path\n")?;
-        for module in modules {
-            writer.write_all(module.to_module_line().as_bytes())?;
-            writer.write_all(b"\n")?;
+        writeln!(
+            writer,
+            "DRCOV VERSION: 2\nDRCOV FLAVOR: libafl\nModule Table: version 2, count {module_count}\nColumns: id, base, end, entry, checksum, timestamp, path"
+        )?;
+        for (range, (id, path)) in self.module_mapping.iter() {
+            writeln!(
+                writer,
+                "{id:03}, 0x{:x}, 0x{:x}, 0x0, 0x0, 0x0, {path}",
+                range.start, range.end
+            )?;
         }
 
-        writer.write_all(format!("BB Table: {} bbs\n", basic_blocks.len()).as_bytes())?;
-        for block in self.basic_block_entries(basic_blocks) {
-            writer.write_all((&block).into()).unwrap();
+        writeln!(writer, "BB Table: {} bbs", basic_blocks.len())?;
+        for block in basic_blocks {
+            let entry = self.encode_block(*block);
+            writer.write_all((&entry).into())?;
         }
 
         writer.flush()?;
         Ok(())
+    }
+
+    fn encode_block(&self, block: DrCovBasicBlock) -> DrCovBasicBlockEntry {
+        let (range, (id, _)) = self
+            .module_mapping
+            .get_key_value(&block.start)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Could not read module at addr {:?}. Module list: {:?}.",
+                    block.start, self.module_mapping
+                )
+            });
+        DrCovBasicBlockEntry {
+            start: (block.start - range.start) as u32,
+            size: (block.end - block.start) as u16,
+            mod_id: *id,
+        }
     }
 
     /// Gets a [`Vec`] of all [`DrCovModuleEntry`] elements in this [`DrCovWriter`].
@@ -162,25 +183,10 @@ impl<'a> DrCovWriter<'a> {
         &self,
         basic_blocks: &[DrCovBasicBlock],
     ) -> Vec<DrCovBasicBlockEntry> {
-        let mut ret = Vec::with_capacity(basic_blocks.len());
-        for block in basic_blocks {
-            let (range, (id, _)) = self
-                .module_mapping
-                .get_key_value(&block.start)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "Could not read module at addr {:?}. Module list: {:?}.",
-                        block.start, self.module_mapping
-                    )
-                });
-            let basic_block = DrCovBasicBlockEntry {
-                start: (block.start - range.start) as u32,
-                size: (block.end - block.start) as u16,
-                mod_id: *id,
-            };
-            ret.push(basic_block);
-        }
-        ret
+        basic_blocks
+            .iter()
+            .map(|&block| self.encode_block(block))
+            .collect()
     }
 
     /// Creates a [`DrCovReader`] module out of this [`DrCovWriter`]
@@ -416,12 +422,16 @@ impl DrCovReader {
     /// Get a list of traversed [`DrCovBasicBlock`] nodes
     #[must_use]
     pub fn basic_blocks(&self) -> Vec<DrCovBasicBlock> {
+        let module_bases: HashMap<u16, u64> = self
+            .module_entries
+            .iter()
+            .map(|module| (module.id, module.base))
+            .collect();
         let mut ret = Vec::with_capacity(self.basic_block_entries.len());
 
         for basic_block in &self.basic_block_entries {
-            let bb_id = basic_block.mod_id;
-            if let Some(module) = self.module_by_id(bb_id) {
-                let start = module.base + u64::from(basic_block.start);
+            if let Some(&base) = module_bases.get(&basic_block.mod_id) {
+                let start = base + u64::from(basic_block.start);
                 let end = start + u64::from(basic_block.size);
                 ret.push(DrCovBasicBlock::new(start, end));
             } else {
@@ -449,27 +459,47 @@ impl DrCovReader {
 
     /// Writes this data out to disk (again).
     pub fn write<P: AsRef<Path>>(&self, path: P) -> Result<(), Error> {
-        let ranges = self.module_map();
-        let mut writer = DrCovWriter::new(&ranges);
-        writer.write(path, &self.basic_blocks())
+        let mut writer = BufWriter::new(File::create(path)?);
+        writeln!(
+            writer,
+            "DRCOV VERSION: 2\nDRCOV FLAVOR: libafl\nModule Table: version 2, count {}\nColumns: id, base, end, entry, checksum, timestamp, path",
+            self.module_entries.len()
+        )?;
+        for module in &self.module_entries {
+            writeln!(
+                writer,
+                "{:03}, 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}, {}",
+                module.id,
+                module.base,
+                module.end,
+                module.entry,
+                module.checksum,
+                module.timestamp,
+                module.path.display()
+            )?;
+        }
+        writeln!(writer, "BB Table: {} bbs", self.basic_block_entries.len())?;
+        for block in &self.basic_block_entries {
+            writer.write_all(block.into())?;
+        }
+        writer.flush()?;
+        Ok(())
     }
 
     /// Gets a list of all basic blocks, as absolute addresses, for u64 targets.
     /// Useful for example for [`JmpScare`](https://github.com/fgsect/JMPscare) and other analyses.
     #[must_use]
     pub fn basic_block_addresses_u64(&self) -> Vec<u64> {
-        self.basic_blocks().iter().map(|x| x.start).collect()
+        self.basic_blocks().into_iter().map(|x| x.start).collect()
     }
 
     /// Gets a list of all basic blocks, as absolute addresses, for u32 targets.
     /// Will return an [`Error`] if addresses are larger than 32 bit.
     pub fn basic_block_addresses_u32(&self) -> Result<Vec<u32>, Error> {
-        let blocks = self.basic_blocks();
-        let mut ret = Vec::with_capacity(blocks.len());
-        for block in self.basic_blocks() {
-            ret.push(u32::try_from(block.start)?);
-        }
-        Ok(ret)
+        self.basic_blocks()
+            .into_iter()
+            .map(|block| Ok(u32::try_from(block.start)?))
+            .collect()
     }
 
     /// Merges the contents of another [`DrCovReader`] instance into this one.
@@ -496,19 +526,16 @@ impl DrCovReader {
             }
         }
 
+        let mut blocks = HashSet::with_capacity(self.basic_block_entries.len());
         if unique {
-            self.make_unique();
-        }
-        let mut blocks = HashSet::new();
-
-        for block in &self.basic_block_entries {
-            blocks.insert(*block);
+            self.basic_block_entries.retain(|x| blocks.insert(*x));
+        } else {
+            blocks.extend(self.basic_block_entries.iter().copied());
         }
 
-        for block in &other.basic_block_entries {
-            if !blocks.contains(block) {
-                blocks.insert(*block);
-                self.basic_block_entries.push(*block);
+        for &block in &other.basic_block_entries {
+            if blocks.insert(block) {
+                self.basic_block_entries.push(block);
             }
         }
 
@@ -517,23 +544,8 @@ impl DrCovReader {
 
     /// Remove blocks that exist more than once in the trace, in-place.
     pub fn make_unique(&mut self) {
-        let mut blocks = HashSet::new();
-        let new_vec = self
-            .basic_block_entries
-            .iter()
-            .filter(|x| {
-                if blocks.contains(x) {
-                    false
-                } else {
-                    blocks.insert(*x);
-                    true
-                }
-            })
-            .copied()
-            .collect();
-        drop(blocks);
-
-        self.basic_block_entries = new_vec;
+        let mut blocks = HashSet::with_capacity(self.basic_block_entries.len());
+        self.basic_block_entries.retain(|x| blocks.insert(*x));
     }
 
     /// Returns the module for a given `id`, or [`None`].

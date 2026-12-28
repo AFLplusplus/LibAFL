@@ -12,7 +12,7 @@ use super::{
     ItemGeometry,
     user_stats::{
         TAG_AFL_STATS_IMPORTED, TAG_AFL_STATS_OWN_FINDS, TAG_AFL_STATS_PENDING,
-        TAG_AFL_STATS_PENDING_FAV, TAG_CALIBRATE_STABILITY, UserStats,
+        TAG_AFL_STATS_PENDING_FAV, TAG_CALIBRATE_STABILITY,
     },
 };
 
@@ -66,17 +66,29 @@ impl ClientStatsManager {
 
     /// The client monitor for a specific id, creating new if it doesn't exist
     pub fn client_stats_insert(&mut self, client_id: ClientId) -> Result<(), Error> {
-        // if it doesn't contain this new client then insert it
-        if !self.client_stats.contains_key(&client_id) {
-            let stats = ClientStats {
-                enabled: false,
-                last_window_time: Duration::from_secs(0),
-                start_time: Duration::from_secs(0),
-                ..ClientStats::default()
-            };
-            self.client_stats.insert(client_id, stats);
-            self.cached_global_stats = None;
+        self.update_or_insert_client_stats(client_id, |_| ());
+        Ok(())
+    }
 
+    /// Ensure `client_id` exists and is enabled, then apply `update` in a single map lookup.
+    pub(crate) fn update_or_insert_client_stats<T, F: FnOnce(&mut ClientStats) -> T>(
+        &mut self,
+        client_id: ClientId,
+        update: F,
+    ) -> T {
+        let mut inserted = false;
+        let stat = self.client_stats.entry(client_id).or_insert_with(|| {
+            inserted = true;
+            let timestamp = current_time();
+            ClientStats {
+                enabled: true,
+                last_window_time: timestamp,
+                start_time: timestamp,
+                ..ClientStats::default()
+            }
+        });
+        if inserted {
+            self.cached_global_stats = None;
             if self
                 .sorted_client_ids
                 .last()
@@ -87,18 +99,19 @@ impl ClientStatsManager {
                 self.sorted_client_ids.insert(idx, client_id);
             }
         }
-
-        self.update_client_stats_for(client_id, |new_stat| {
-            if !new_stat.enabled {
-                let timestamp = current_time();
-                // I have never seen this man in my life
-                new_stat.start_time = timestamp;
-                new_stat.last_window_time = timestamp;
-                new_stat.enabled = true;
-                new_stat.stats_status.basic_stats_updated = true;
-            }
-        })?;
-        Ok(())
+        stat.clear_stats_status();
+        if !stat.enabled {
+            let timestamp = current_time();
+            stat.start_time = timestamp;
+            stat.last_window_time = timestamp;
+            stat.enabled = true;
+            stat.stats_status.basic_stats_updated = true;
+        }
+        let res = update(stat);
+        if stat.stats_status.basic_stats_updated {
+            self.cached_global_stats = None;
+        }
+        res
     }
 
     /// Update sepecific client stats.
@@ -166,25 +179,17 @@ impl ClientStatsManager {
     ///
     /// This global stats will be cached until the underlined client stats are modified.
     pub fn global_stats(&mut self) -> &GlobalStats {
-        let global_stats = self.cached_global_stats.get_or_insert_with(|| GlobalStats {
-            client_stats_count: self
-                .client_stats
-                .iter()
-                .filter(|(_, client)| client.enabled)
-                .count(),
-            corpus_size: self
-                .client_stats
-                .iter()
-                .fold(0_u64, |acc, (_, client)| acc + client.corpus_size),
-            objective_size: self
-                .client_stats
-                .iter()
-                .fold(0_u64, |acc, (_, client)| acc + client.objective_size),
-            total_execs: self
-                .client_stats
-                .iter()
-                .fold(0_u64, |acc, (_, client)| acc + client.executions),
-            ..GlobalStats::default()
+        let global_stats = self.cached_global_stats.get_or_insert_with(|| {
+            let mut stats = GlobalStats::default();
+            for client in self.client_stats.values() {
+                if client.enabled {
+                    stats.client_stats_count += 1;
+                }
+                stats.corpus_size += client.corpus_size;
+                stats.objective_size += client.objective_size;
+                stats.total_execs += client.executions;
+            }
+            stats
         });
 
         // Time-related data are always re-computed, since it is related with current time.
@@ -193,8 +198,8 @@ impl ClientStatsManager {
         global_stats.run_time_pretty = format_duration(&global_stats.run_time);
         global_stats.execs_per_sec = self
             .client_stats
-            .iter_mut()
-            .fold(0.0, |acc, (_, client)| acc + client.execs_per_sec(cur_time));
+            .values_mut()
+            .fold(0.0, |acc, client| acc + client.execs_per_sec(cur_time));
         global_stats.execs_per_sec_pretty = super::prettify_float(global_stats.execs_per_sec);
 
         global_stats
@@ -232,15 +237,19 @@ impl ClientStatsManager {
     #[must_use]
     pub fn edges_coverage(&self) -> Option<EdgeCoverage> {
         self.client_stats()
-            .iter()
-            .filter(|(_, client)| client.enabled())
-            .map(|(_, client)| client)
+            .values()
+            .filter(|client| client.enabled())
             .filter_map(ClientStats::edges_coverage)
             .max_by_key(
                 |EdgeCoverage {
                      edges_hit,
                      edges_total,
-                 }| { *edges_hit * 100 / *edges_total },
+                 }| {
+                    edges_hit
+                        .saturating_mul(100)
+                        .checked_div(*edges_total)
+                        .unwrap_or(0)
+                },
             )
     }
 
@@ -258,42 +267,36 @@ impl ClientStatsManager {
         let mut ratio_b: u64 = 0;
         let mut has_stats = false;
 
-        for (_, client) in self
-            .client_stats()
-            .iter()
-            .filter(|(_, client)| client.enabled())
-        {
-            let stability = client
-                .user_stats
-                .values()
-                .filter(|v| v.tag() == Some(TAG_CALIBRATE_STABILITY))
-                .map(UserStats::value)
-                .next();
-
-            for stat in client.user_stats_by_tag(TAG_AFL_STATS_PENDING) {
-                total_item_geometry.pending += stat.value().as_u64().unwrap_or_default();
-                has_stats = true;
-            }
-
-            for stat in client.user_stats_by_tag(TAG_AFL_STATS_PENDING_FAV) {
-                total_item_geometry.pend_fav += stat.value().as_u64().unwrap_or_default();
-                has_stats = true;
-            }
-
-            for stat in client.user_stats_by_tag(TAG_AFL_STATS_OWN_FINDS) {
-                total_item_geometry.own_finds += stat.value().as_u64().unwrap_or_default();
-                has_stats = true;
-            }
-
-            for stat in client.user_stats_by_tag(TAG_AFL_STATS_IMPORTED) {
-                total_item_geometry.imported += stat.value().as_u64().unwrap_or_default();
-                has_stats = true;
-            }
-
-            if let Some(UserStatsValue::Ratio(a, b)) = stability {
-                ratio_a += a;
-                ratio_b += b;
-                has_stats = true;
+        for client in self.client_stats().values().filter(|c| c.enabled()) {
+            let mut saw_stability = false;
+            for stat in client.user_stats.values() {
+                match stat.tag() {
+                    Some(TAG_AFL_STATS_PENDING) => {
+                        total_item_geometry.pending += stat.value().as_u64().unwrap_or_default();
+                        has_stats = true;
+                    }
+                    Some(TAG_AFL_STATS_PENDING_FAV) => {
+                        total_item_geometry.pend_fav += stat.value().as_u64().unwrap_or_default();
+                        has_stats = true;
+                    }
+                    Some(TAG_AFL_STATS_OWN_FINDS) => {
+                        total_item_geometry.own_finds += stat.value().as_u64().unwrap_or_default();
+                        has_stats = true;
+                    }
+                    Some(TAG_AFL_STATS_IMPORTED) => {
+                        total_item_geometry.imported += stat.value().as_u64().unwrap_or_default();
+                        has_stats = true;
+                    }
+                    Some(TAG_CALIBRATE_STABILITY) if !saw_stability => {
+                        saw_stability = true;
+                        if let UserStatsValue::Ratio(a, b) = stat.value() {
+                            ratio_a += a;
+                            ratio_b += b;
+                            has_stats = true;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 

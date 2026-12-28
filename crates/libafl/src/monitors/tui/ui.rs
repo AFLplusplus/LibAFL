@@ -29,7 +29,7 @@ use super::{
     },
 };
 #[cfg(feature = "introspection")]
-use crate::monitors::stats::PerfFeature;
+use crate::monitors::stats::{ClientPerfStats, PerfFeature};
 use crate::monitors::{
     stats::{
         ProcessTiming, TimedStat,
@@ -126,6 +126,119 @@ enum ChartKind {
     },
 }
 
+fn hash_style(key: impl Hash) -> Style {
+    const COLORS: [Color; 4] = [Color::Green, Color::Blue, Color::Magenta, Color::Cyan];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    Style::default().fg(COLORS[hasher.finish() as usize % COLORS.len()])
+}
+
+fn page_last_offset(total: usize, page_size: usize) -> usize {
+    if page_size == 0 {
+        return 0;
+    }
+    let remainder = total % page_size;
+    if remainder == 0 {
+        total.saturating_sub(page_size)
+    } else {
+        total - remainder
+    }
+}
+
+/// Advance or rewind a paginated scroll offset, returning `true` when it wraps around.
+fn scroll_pane(scroll: &mut usize, page_size: usize, total: usize, forward: bool) -> bool {
+    if total == 0 {
+        return false;
+    }
+    if forward {
+        let next = *scroll + page_size;
+        if next >= total {
+            *scroll = 0;
+            return true;
+        }
+        *scroll = next;
+    } else if *scroll == 0 {
+        *scroll = page_last_offset(total, page_size);
+        return true;
+    } else {
+        *scroll = scroll.saturating_sub(page_size);
+    }
+    false
+}
+
+#[cfg(feature = "introspection")]
+#[expect(clippy::cast_precision_loss)]
+fn count_perf_stats(stats: &ClientPerfStats) -> usize {
+    let mut total = 2;
+    let elapsed = stats.elapsed_cycles() as f64;
+    if elapsed != 0.0 {
+        for (_, features) in stats.used_stages() {
+            total += features
+                .iter()
+                .filter(|&&feature| feature as f64 / elapsed > 0.0)
+                .count();
+        }
+        total += stats
+            .feedbacks()
+            .values()
+            .filter(|&&val| val as f64 / elapsed > 0.0)
+            .count();
+    }
+    total
+}
+
+fn scale_windows(ctx: &mut TuiContext, double: bool) {
+    let scale = |w: Duration| if double { w * 2 } else { w / 2 };
+    let w = scale(ctx.corpus_size_timed.window);
+    ctx.corpus_size_timed.update_window(w);
+    ctx.objective_size_timed.update_window(w);
+    ctx.execs_per_sec_timed.update_window(w);
+    for timer in ctx.custom_timed.values_mut() {
+        let w = scale(timer.window);
+        timer.update_window(w);
+    }
+}
+
+fn active_chart_color(chart: Option<&ChartKind>) -> Color {
+    if let Some(ChartKind::Single { style, .. }) = chart {
+        style.fg.unwrap_or(Color::LightYellow)
+    } else {
+        Color::LightYellow
+    }
+}
+
+fn render_tab_bar(
+    f: &mut Frame,
+    area: Rect,
+    block_title: &str,
+    hint: &str,
+    tabs: &[String],
+    selected_idx: usize,
+    highlight_color: Color,
+) {
+    let available_width = area.width.saturating_sub(4) as usize;
+    let (start, end, selected) = calculate_tab_window(tabs, available_width, selected_idx);
+    let visible_titles: Vec<Span> = tabs[start..end]
+        .iter()
+        .map(|s| Span::from(s.as_str()))
+        .collect();
+    let tabs_widget = Tabs::new(visible_titles)
+        .block(draw_main_block(
+            block_title,
+            Borders::TOP | Borders::LEFT | Borders::RIGHT,
+            Some(Line::from(Span::styled(
+                hint,
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            None,
+        ))
+        .select(selected)
+        .highlight_style(Style::default().fg(highlight_color));
+    f.render_widget(tabs_widget, area);
+}
+
 fn next_larger(sorted: &[usize], value: usize) -> Option<usize> {
     sorted.iter().position(|x| *x > value).map(|i| sorted[i])
 }
@@ -153,27 +266,18 @@ impl TuiUi {
             version,
             enhanced_graphics,
             show_logs: true,
-            client_idx: 0,
-            clients: vec![],
-            charts_tab_idx: 0,
-            graph_data: vec![],
-            multi_graph_data: vec![],
-            is_narrow: false,
-            logs_wrap: false,
             tabs: vec!["Overview".to_string()],
-            should_quit: false,
-            should_refresh: false,
-            user_stats_scroll: 0,
             user_stats_page_size: 10,
             #[cfg(feature = "introspection")]
-            perf_stats_scroll: 0,
-            #[cfg(feature = "introspection")]
             perf_stats_page_size: 10,
-            show_geometry: false,
-            item_geometry_scroll: 0,
             item_geometry_page_size: 10,
-            pizza_mode: crate::monitors::pizza_is_served(),
+            pizza_mode,
+            ..Self::default()
         }
+    }
+
+    fn label<'a>(&self, normal: &'a str, pizza: &'a str) -> &'a str {
+        if self.pizza_mode { pizza } else { normal }
     }
 
     /// Adds pineapple.
@@ -182,11 +286,7 @@ impl TuiUi {
     }
 
     fn get_tabs(&self, ctx: &TuiContext) -> Vec<String> {
-        let mut tabs = vec![if self.pizza_mode {
-            "Baking overview".to_string()
-        } else {
-            "Overview".to_string()
-        }];
+        let mut tabs = vec![self.label("Overview", "Baking overview").to_string()];
         if self.pizza_mode {
             for graph in &ctx.graphs {
                 tabs.push(match graph.as_str() {
@@ -205,9 +305,9 @@ impl TuiUi {
 
     /// Some stats are already displayed in other contexts. We can filter those.
     fn is_redundant_userstat(tag: Option<UserStatsTag>) -> bool {
-        if let Some(tag) = tag {
-            matches!(
-                tag,
+        matches!(
+            tag,
+            Some(
                 TAG_AFL_STATS_CYCLES_DONE
                     | TAG_AFL_STATS_CYCLES_WO_FINDS
                     | TAG_AFL_STATS_IMPORTED
@@ -216,9 +316,7 @@ impl TuiUi {
                     | TAG_AFL_STATS_PENDING_FAV
                     | TAG_AFL_STATS_PENDING_FAVORED
             )
-        } else {
-            false
-        }
+        )
     }
 
     fn update_clients_list(&mut self, ctx: &TuiContext) {
@@ -233,27 +331,23 @@ impl TuiUi {
     }
 
     fn prepare_overall_stats(&self, ctx: &TuiContext) -> GenericStats {
-        let (corpus, objectives, executions) = if self.pizza_mode {
-            ("pizzas on the menu", "deliveries", "doughs")
-        } else {
-            ("corpus count", "solutions", "total execs")
-        };
-
         let mut labels = vec![
             (
-                Span::raw(if self.pizza_mode {
-                    "customers"
-                } else {
-                    "clients"
-                }),
+                Span::raw(self.label("clients", "customers")),
                 format!("{}", ctx.clients.len()),
             ),
-            (Span::raw(executions), format_big_number(ctx.total_execs)),
             (
-                Span::raw(objectives),
+                Span::raw(self.label("total execs", "doughs")),
+                format_big_number(ctx.total_execs),
+            ),
+            (
+                Span::raw(self.label("solutions", "deliveries")),
                 format_big_number(ctx.total_solutions),
             ),
-            (Span::raw(corpus), format_big_number(ctx.total_corpus_count)),
+            (
+                Span::raw(self.label("corpus count", "pizzas on the menu")),
+                format_big_number(ctx.total_corpus_count),
+            ),
         ];
 
         if self.pizza_mode {
@@ -267,16 +361,13 @@ impl TuiUi {
         ctx: &TuiContext,
         run_time: Duration,
     ) -> Option<(ProcessTiming, Duration)> {
-        if ctx.total_process_timing.exec_speed != "0/sec" {
-            Some((ctx.total_process_timing.clone(), run_time))
-        } else if let Some(client) = ctx.clients.get(&0) {
-            if client.process_timing.exec_speed == "0/sec" {
-                None
-            } else {
-                Some((client.process_timing.clone(), run_time))
-            }
+        if ctx.total_process_timing.exec_speed == "0/sec" {
+            ctx.clients
+                .get(&0)
+                .filter(|c| c.process_timing.exec_speed != "0/sec")
+                .map(|c| (c.process_timing.clone(), run_time))
         } else {
-            None
+            Some((ctx.total_process_timing.clone(), run_time))
         }
     }
 
@@ -290,207 +381,164 @@ impl TuiUi {
         Option<ItemGeometry>,
         Vec<(Span<'static>, String)>,
     ) {
-        if let Some(client) = ctx.clients.get(&self.client_idx) {
-            let timing = if client.process_timing.exec_speed == "0/sec" {
-                None
-            } else {
-                Some((
-                    client.process_timing.clone(),
-                    current_time().saturating_sub(client.process_timing.client_start_time),
-                ))
-            };
-
-            let (corpus, objectives, executions) = if self.pizza_mode {
-                ("pizzas", "deliveries", "doughs")
-            } else {
-                ("corpus count", "solutions", "total execs")
-            };
-
-            let generic = GenericStats {
-                labels: vec![
-                    (
-                        Span::raw(corpus),
-                        format_big_number(client.client_stats.corpus_size()),
-                    ),
-                    (
-                        Span::raw(executions),
-                        format_big_number(client.client_stats.executions()),
-                    ),
-                    (
-                        Span::raw(if self.pizza_mode {
-                            "ovens heated"
-                        } else {
-                            "cycles done"
-                        }),
-                        client
-                            .cycles_done()
-                            .map_or(String::new(), |c| c.to_string()),
-                    ),
-                    (
-                        Span::raw(objectives),
-                        format_big_number(client.client_stats.objective_size()),
-                    ),
-                    (
-                        Span::raw(if self.pizza_mode {
-                            "current order"
-                        } else {
-                            "current testcase"
-                        }),
-                        client
-                            .client_stats
-                            .user_stats()
-                            .get("current_testcase_idx")
-                            .and_then(|s| s.value().as_u64())
-                            .map_or_else(|| "-".to_string(), |v| v.to_string()),
-                    ),
-                ],
-            };
-
-            // Format user stats
-            let mut keys: Vec<_> = client.client_stats.user_stats().keys().collect();
-            keys.sort();
-            let user_stats_vec = keys
-                .into_iter()
-                .filter(|k| {
-                    let val = client.client_stats.user_stats().get(*k).unwrap();
-                    !Self::is_redundant_userstat(val.tag())
-                })
-                .map(|k| {
-                    let val = client.client_stats.user_stats().get(k).unwrap();
-                    let val_str = match val.value() {
-                        UserStatsValue::Number(n) => format_big_number(*n),
-                        UserStatsValue::Float(f) => format!("{f:.2}"),
-                        UserStatsValue::String(s) => s.to_string(),
-                        UserStatsValue::Ratio(a, b) => {
-                            if *b == 0 {
-                                "0/0".into()
-                            } else {
-                                let percentage = (*a as f64 / *b as f64) * 100.0;
-                                format!("{a}/{b} ({percentage:.2}%)")
-                            }
-                        }
-                        UserStatsValue::Percent(p) => format!("{:.2}%", p * 100.0),
-                    };
-
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-
-                    if let Some(tag) = val.tag() {
-                        tag.hash(&mut hasher);
-                    } else {
-                        k.hash(&mut hasher);
-                    }
-                    let color_idx = hasher.finish() as usize % 4;
-                    let colors = [Color::Green, Color::Blue, Color::Magenta, Color::Cyan];
-                    let style = Style::default().fg(colors[color_idx]);
-
-                    // Map keys if pizza mode is active
-                    let key_str = if self.pizza_mode {
-                        match k.as_ref() {
-                            "cycles done" => "seasons done",
-                            "unique crashes" => "at table",
-                            "unique hangs" => "number of Peroni",
-                            "map density" => "Baking progress",
-                            "edges" => "toppings",
-                            "stability" => "dough consistency",
-                            "havoc_inc" => "spice level",
-                            "havoc_mod" => "topping variety",
-                            "imported" => "takeouts",
-                            "favored" => "chef's choice",
-                            "pending" => "waiting orders",
-                            _ => k.as_ref(),
-                        }
-                    } else {
-                        k.as_ref()
-                    };
-
-                    (Span::styled(key_str.to_string(), style), val_str)
-                })
-                .collect();
-
+        let Some(client) = ctx.clients.get(&self.client_idx) else {
+            return (GenericStats { labels: vec![] }, None, None, vec![]);
+        };
+        let timing = (client.process_timing.exec_speed != "0/sec").then(|| {
             (
-                generic,
-                timing,
-                client.item_geometry.clone(),
-                user_stats_vec,
+                client.process_timing.clone(),
+                current_time().saturating_sub(client.process_timing.client_start_time),
             )
-        } else {
-            (GenericStats { labels: vec![] }, None, None, vec![])
-        }
+        });
+
+        let generic = GenericStats {
+            labels: vec![
+                (
+                    Span::raw(self.label("corpus count", "pizzas")),
+                    format_big_number(client.client_stats.corpus_size()),
+                ),
+                (
+                    Span::raw(self.label("total execs", "doughs")),
+                    format_big_number(client.client_stats.executions()),
+                ),
+                (
+                    Span::raw(self.label("cycles done", "ovens heated")),
+                    client
+                        .cycles_done()
+                        .map_or(String::new(), |c| c.to_string()),
+                ),
+                (
+                    Span::raw(self.label("solutions", "deliveries")),
+                    format_big_number(client.client_stats.objective_size()),
+                ),
+                (
+                    Span::raw(self.label("current testcase", "current order")),
+                    client
+                        .client_stats
+                        .user_stats()
+                        .get("current_testcase_idx")
+                        .and_then(|s| s.value().as_u64())
+                        .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                ),
+            ],
+        };
+
+        // Format user stats
+        let mut entries: Vec<_> = client
+            .client_stats
+            .user_stats()
+            .iter()
+            .filter(|(_, val)| !Self::is_redundant_userstat(val.tag()))
+            .collect();
+        entries.sort_by_key(|(k, _)| *k);
+        let user_stats_vec = entries
+            .into_iter()
+            .map(|(k, val)| {
+                let val_str = match val.value() {
+                    UserStatsValue::Number(n) => format_big_number(*n),
+                    UserStatsValue::Float(f) => format!("{f:.2}"),
+                    UserStatsValue::String(s) => s.to_string(),
+                    UserStatsValue::Ratio(a, b) => {
+                        if *b == 0 {
+                            "0/0".into()
+                        } else {
+                            let percentage = (*a as f64 / *b as f64) * 100.0;
+                            format!("{a}/{b} ({percentage:.2}%)")
+                        }
+                    }
+                    UserStatsValue::Percent(p) => format!("{:.2}%", p * 100.0),
+                };
+
+                let style = match val.tag() {
+                    Some(tag) => hash_style(tag),
+                    None => hash_style(k),
+                };
+
+                // Map keys if pizza mode is active
+                let key_str = if self.pizza_mode {
+                    match k.as_ref() {
+                        "cycles done" => "seasons done",
+                        "unique crashes" => "at table",
+                        "unique hangs" => "number of Peroni",
+                        "map density" => "Baking progress",
+                        "edges" => "toppings",
+                        "stability" => "dough consistency",
+                        "havoc_inc" => "spice level",
+                        "havoc_mod" => "topping variety",
+                        "imported" => "takeouts",
+                        "favored" => "chef's choice",
+                        "pending" => "waiting orders",
+                        _ => k.as_ref(),
+                    }
+                } else {
+                    k.as_ref()
+                };
+
+                (Span::styled(key_str.to_string(), style), val_str)
+            })
+            .collect();
+
+        (
+            generic,
+            timing,
+            client.item_geometry.clone(),
+            user_stats_vec,
+        )
     }
 
     #[cfg(feature = "introspection")]
     #[allow(clippy::cast_precision_loss)]
     fn prepare_client_perf_stats(&self, ctx: &TuiContext) -> Vec<(Span<'static>, String)> {
-        if let Some(client) = ctx.clients.get(&self.client_idx) {
-            let stats = &client.client_stats.introspection_stats;
-            let mut vec = Vec::new();
-            let elapsed = stats.elapsed_cycles() as f64;
-            let scheduler_percent = if elapsed == 0.0 {
+        let Some(client) = ctx.clients.get(&self.client_idx) else {
+            return vec![];
+        };
+        let stats = &client.client_stats.introspection_stats;
+        let elapsed = stats.elapsed_cycles() as f64;
+        let pct = |cycles: u64| {
+            if elapsed == 0.0 {
                 0.0
             } else {
-                stats.scheduler_cycles() as f64 / elapsed
-            };
-            vec.push((
-                Span::raw(if self.pizza_mode {
-                    "pizza chef"
-                } else {
-                    "scheduler"
-                }),
-                format!("{:.2}%", scheduler_percent * 100.0),
-            ));
+                (cycles as f64 / elapsed) * 100.0
+            }
+        };
+        let mut vec = vec![
+            (
+                Span::raw(self.label("scheduler", "pizza chef")),
+                format!("{:.2}%", pct(stats.scheduler_cycles())),
+            ),
+            (
+                Span::raw(self.label("manager", "delivery boy")),
+                format!("{:.2}%", pct(stats.manager_cycles())),
+            ),
+        ];
 
-            let manager_percent = if elapsed == 0.0 {
-                0.0
-            } else {
-                stats.manager_cycles() as f64 / elapsed
-            };
-            vec.push((
-                Span::raw(if self.pizza_mode {
-                    "delivery boy"
-                } else {
-                    "manager"
-                }),
-                format!("{:.2}%", manager_percent * 100.0),
-            ));
-
-            if elapsed != 0.0 {
-                for (stage_index, features) in stats.used_stages() {
-                    for (feature_index, feature) in features.iter().enumerate() {
-                        let feature_percent = *feature as f64 / elapsed;
-                        if feature_percent > 0.0 {
-                            let feature_name: PerfFeature = feature_index.into();
-                            let label = if self.pizza_mode {
-                                format!("topping {stage_index}: {feature_name:?}")
-                            } else {
-                                format!("stage {stage_index}: {feature_name:?}")
-                            };
-                            vec.push((
-                                Span::raw(label),
-                                format!("{:.2}%", feature_percent * 100.0),
-                            ));
-                        }
-                    }
-                }
-
-                for (name, val) in stats.feedbacks() {
-                    let feedback_percent = *val as f64 / elapsed;
-                    if feedback_percent > 0.0 {
-                        let label = if self.pizza_mode {
-                            format!("taste test: {name}")
-                        } else {
-                            format!("feedback: {name}")
-                        };
+        if elapsed != 0.0 {
+            let stage_pfx = self.label("stage", "topping");
+            for (stage_index, features) in stats.used_stages() {
+                for (feature_index, &feature) in features.iter().enumerate() {
+                    let feature_pct = pct(feature);
+                    if feature_pct > 0.0 {
+                        let feature_name: PerfFeature = feature_index.into();
                         vec.push((
-                            Span::raw(label),
-                            format!("{:.2}%", feedback_percent * 100.0),
+                            Span::raw(format!("{stage_pfx} {stage_index}: {feature_name:?}")),
+                            format!("{feature_pct:.2}%"),
                         ));
                     }
                 }
             }
-            vec
-        } else {
-            vec![]
+
+            let fb_pfx = self.label("feedback", "taste test");
+            for (name, &val) in stats.feedbacks() {
+                let feedback_pct = pct(val);
+                if feedback_pct > 0.0 {
+                    vec.push((
+                        Span::raw(format!("{fb_pfx}: {name}")),
+                        format!("{feedback_pct:.2}%"),
+                    ));
+                }
+            }
         }
+        vec
     }
 
     fn prepare_charts(
@@ -514,91 +562,60 @@ impl TuiUi {
             if chart_idx < tabs.len() {
                 let key = &tabs[chart_idx];
 
+                let highlight = Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD);
+                let make_single =
+                    |name: String, timed: &crate::monitors::stats::TimedStats, style| {
+                        ChartKind::Single {
+                            name,
+                            series: timed.series.clone().into(),
+                            window: timed.window,
+                            run_time,
+                            style,
+                        }
+                    };
                 active_chart = match key.as_str() {
                     "Overview" | "Baking overview" => None,
                     "User Stats" | "Kitchen Stats" => {
-                        let mut series = vec![];
-                        let colors = [Color::Green, Color::Blue, Color::Magenta, Color::Cyan];
-                        for (key, stats) in &ctx.custom_timed {
-                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                            key.hash(&mut hasher);
-                            let color_idx = hasher.finish() as usize % 4;
-                            let style = Style::default().fg(colors[color_idx]);
-                            series.push((
-                                key.clone(),
-                                stats.series.clone().into(),
-                                stats.window,
-                                style,
-                            ));
-                        }
+                        let mut series: Vec<_> = ctx
+                            .custom_timed
+                            .iter()
+                            .map(|(k, stats)| {
+                                (
+                                    k.clone(),
+                                    stats.series.clone().into(),
+                                    stats.window,
+                                    hash_style(k),
+                                )
+                            })
+                            .collect();
                         series.sort_by(|a, b| a.0.cmp(&b.0));
                         Some(ChartKind::Multi {
-                            name: if self.pizza_mode {
-                                "Kitchen Stats".to_string()
-                            } else {
-                                "User Stats".to_string()
-                            },
+                            name: key.clone(),
                             series,
                             run_time,
                         })
                     }
-                    "corpus" | "pizzas" => Some(ChartKind::Single {
-                        name: if self.pizza_mode {
-                            "pizzas".to_string()
-                        } else {
-                            "corpus".to_string()
-                        },
-                        series: ctx.corpus_size_timed.series.clone().into(),
-                        window: ctx.corpus_size_timed.window,
-                        run_time,
-                        style: Style::default()
-                            .fg(Color::LightYellow)
-                            .add_modifier(Modifier::BOLD),
-                    }),
-                    "objectives" | "deliveries" => Some(ChartKind::Single {
-                        name: if self.pizza_mode {
-                            "deliveries".to_string()
-                        } else {
-                            "objectives".to_string()
-                        },
-                        series: ctx.objective_size_timed.series.clone().into(),
-                        window: ctx.objective_size_timed.window,
-                        run_time,
-                        style: Style::default()
-                            .fg(Color::LightYellow)
-                            .add_modifier(Modifier::BOLD),
-                    }),
-                    "exec/sec" | "p/s" => Some(ChartKind::Single {
-                        name: if self.pizza_mode {
-                            "p/s".to_string()
-                        } else {
-                            "exec/sec".to_string()
-                        },
-                        series: ctx.execs_per_sec_timed.series.clone().into(),
-                        window: ctx.execs_per_sec_timed.window,
-                        run_time,
-                        style: Style::default()
-                            .fg(Color::LightYellow)
-                            .add_modifier(Modifier::BOLD),
-                    }),
+                    "corpus" | "pizzas" => {
+                        Some(make_single(key.clone(), &ctx.corpus_size_timed, highlight))
+                    }
+                    "objectives" | "deliveries" => Some(make_single(
+                        key.clone(),
+                        &ctx.objective_size_timed,
+                        highlight,
+                    )),
+                    "exec/sec" | "p/s" => Some(make_single(
+                        key.clone(),
+                        &ctx.execs_per_sec_timed,
+                        highlight,
+                    )),
                     custom => ctx.custom_timed.get(custom).map(|stats| {
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        if let Some(tag) = ctx.tags.get(custom) {
-                            tag.hash(&mut hasher);
-                        } else {
-                            custom.hash(&mut hasher);
-                        }
-                        let color_idx = hasher.finish() as usize % 4;
-                        let colors = [Color::Green, Color::Blue, Color::Magenta, Color::Cyan];
-                        let style = Style::default().fg(colors[color_idx]);
-
-                        ChartKind::Single {
-                            name: custom.to_string(),
-                            series: stats.series.clone().into(),
-                            window: stats.window,
-                            run_time,
-                            style,
-                        }
+                        let style = match ctx.tags.get(custom) {
+                            Some(tag) => hash_style(tag),
+                            None => hash_style(custom),
+                        };
+                        make_single(custom.to_string(), stats, style)
                     }),
                 };
             }
@@ -677,193 +694,55 @@ impl TuiUi {
             'w' => {
                 self.logs_wrap = !self.logs_wrap;
             }
-            '+' => {
-                let mut ctx = app.write().unwrap();
-                let w = ctx.corpus_size_timed.window * 2;
-                ctx.corpus_size_timed.update_window(w);
-                ctx.objective_size_timed.update_window(w);
-                ctx.execs_per_sec_timed.update_window(w);
-                for timer in ctx.custom_timed.values_mut() {
-                    let w = timer.window * 2;
-                    timer.update_window(w);
-                }
-            }
-            '-' => {
-                let mut ctx = app.write().unwrap();
-                let w = ctx.corpus_size_timed.window / 2;
-                ctx.corpus_size_timed.update_window(w);
-                ctx.objective_size_timed.update_window(w);
-                ctx.execs_per_sec_timed.update_window(w);
-                for timer in ctx.custom_timed.values_mut() {
-                    let w = timer.window / 2;
-                    timer.update_window(w);
-                }
-            }
-            'u' => {
+            '+' | '-' => scale_windows(&mut app.write().unwrap(), c == '+'),
+            'u' | 'U' => {
                 let ctx = app.read().unwrap();
                 if let Some(client) = ctx.clients.get(&self.client_idx) {
-                    let total = client.client_stats.user_stats().len();
-                    if total > 0 {
-                        self.user_stats_scroll += self.user_stats_page_size;
-                        if self.user_stats_scroll >= total {
-                            self.user_stats_scroll = 0;
-                        }
-                    }
-                }
-            }
-            'U' => {
-                let ctx = app.read().unwrap();
-                if let Some(client) = ctx.clients.get(&self.client_idx) {
-                    let total = client.client_stats.user_stats().len();
-                    if total > 0 {
-                        if self.user_stats_scroll == 0 {
-                            let remainder = total % self.user_stats_page_size;
-                            if remainder == 0 {
-                                self.user_stats_scroll =
-                                    total.saturating_sub(self.user_stats_page_size);
-                            } else {
-                                self.user_stats_scroll = total - remainder;
-                            }
-                        } else {
-                            self.user_stats_scroll = self
-                                .user_stats_scroll
-                                .saturating_sub(self.user_stats_page_size);
-                        }
-                    }
+                    scroll_pane(
+                        &mut self.user_stats_scroll,
+                        self.user_stats_page_size,
+                        client.client_stats.user_stats().len(),
+                        c == 'u',
+                    );
                 }
             }
             #[cfg(feature = "introspection")]
-            'i' => {
+            'i' | 'I' => {
+                const GEO_TOTAL: usize = 5;
                 let ctx = app.read().unwrap();
-                #[allow(clippy::cast_precision_loss)]
                 if let Some(client) = ctx.clients.get(&self.client_idx) {
+                    let forward = c == 'i';
                     let has_geometry = client.item_geometry.is_some();
-                    let stats = &client.client_stats.introspection_stats;
-
-                    let mut total = 2;
-                    let elapsed = stats.elapsed_cycles() as f64;
-                    if elapsed != 0.0 {
-                        for (_, features) in stats.used_stages() {
-                            for feature in features {
-                                #[allow(clippy::cast_precision_loss)]
-                                if *feature as f64 / elapsed > 0.0 {
-                                    total += 1;
-                                }
-                            }
-                        }
-                        for (_, val) in stats.feedbacks() {
-                            #[allow(clippy::cast_precision_loss)]
-                            if *val as f64 / elapsed > 0.0 {
-                                total += 1;
-                            }
-                        }
-                    }
+                    let total = count_perf_stats(&client.client_stats.introspection_stats);
 
                     if self.show_geometry {
-                        let geo_total = 5;
-                        let next = self.item_geometry_scroll + self.item_geometry_page_size;
-                        if next >= geo_total {
-                            if total > 0 {
-                                self.show_geometry = false;
-                                self.perf_stats_scroll = 0;
+                        if scroll_pane(
+                            &mut self.item_geometry_scroll,
+                            self.item_geometry_page_size,
+                            GEO_TOTAL,
+                            forward,
+                        ) && total > 0
+                        {
+                            self.show_geometry = false;
+                            self.perf_stats_scroll = if forward {
+                                0
                             } else {
-                                self.item_geometry_scroll = 0;
-                            }
+                                page_last_offset(total, self.perf_stats_page_size)
+                            };
+                        }
+                    } else if scroll_pane(
+                        &mut self.perf_stats_scroll,
+                        self.perf_stats_page_size,
+                        total,
+                        forward,
+                    ) && has_geometry
+                    {
+                        self.show_geometry = true;
+                        self.item_geometry_scroll = if forward {
+                            0
                         } else {
-                            self.item_geometry_scroll = next;
-                        }
-                    } else {
-                        let next = self.perf_stats_scroll + self.perf_stats_page_size;
-                        if next >= total {
-                            if has_geometry {
-                                self.show_geometry = true;
-                                self.item_geometry_scroll = 0;
-                            } else {
-                                self.perf_stats_scroll = 0;
-                            }
-                        } else {
-                            self.perf_stats_scroll = next;
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "introspection")]
-            'I' => {
-                let ctx = app.read().unwrap();
-                #[allow(clippy::cast_precision_loss)]
-                if let Some(client) = ctx.clients.get(&self.client_idx) {
-                    let has_geometry = client.item_geometry.is_some();
-                    let stats = &client.client_stats.introspection_stats;
-
-                    let mut total = 2;
-                    let elapsed = stats.elapsed_cycles() as f64;
-                    if elapsed != 0.0 {
-                        for (_, features) in stats.used_stages() {
-                            for feature in features {
-                                #[allow(clippy::cast_precision_loss)]
-                                if *feature as f64 / elapsed > 0.0 {
-                                    total += 1;
-                                }
-                            }
-                        }
-                        for (_, val) in stats.feedbacks() {
-                            #[allow(clippy::cast_precision_loss)]
-                            if *val as f64 / elapsed > 0.0 {
-                                total += 1;
-                            }
-                        }
-                    }
-
-                    if self.show_geometry {
-                        if self.item_geometry_scroll == 0 {
-                            if total > 0 {
-                                self.show_geometry = false;
-                                let remainder = total % self.perf_stats_page_size;
-                                if remainder == 0 {
-                                    self.perf_stats_scroll =
-                                        total.saturating_sub(self.perf_stats_page_size);
-                                } else {
-                                    self.perf_stats_scroll = total - remainder;
-                                }
-                            } else {
-                                let geo_total = 5;
-                                let remainder = geo_total % self.item_geometry_page_size;
-                                if remainder == 0 {
-                                    self.item_geometry_scroll =
-                                        geo_total.saturating_sub(self.item_geometry_page_size);
-                                } else {
-                                    self.item_geometry_scroll = geo_total - remainder;
-                                }
-                            }
-                        } else {
-                            self.item_geometry_scroll = self
-                                .item_geometry_scroll
-                                .saturating_sub(self.item_geometry_page_size);
-                        }
-                    } else if self.perf_stats_scroll == 0 {
-                        if has_geometry {
-                            self.show_geometry = true;
-                            let geo_total = 5;
-                            let remainder = geo_total % self.item_geometry_page_size;
-                            if remainder == 0 {
-                                self.item_geometry_scroll =
-                                    geo_total.saturating_sub(self.item_geometry_page_size);
-                            } else {
-                                self.item_geometry_scroll = geo_total - remainder;
-                            }
-                        } else if total > 0 {
-                            let remainder = total % self.perf_stats_page_size;
-                            if remainder == 0 {
-                                self.perf_stats_scroll =
-                                    total.saturating_sub(self.perf_stats_page_size);
-                            } else {
-                                self.perf_stats_scroll = total - remainder;
-                            }
-                        }
-                    } else {
-                        self.perf_stats_scroll = self
-                            .perf_stats_scroll
-                            .saturating_sub(self.perf_stats_page_size);
+                            page_last_offset(GEO_TOTAL, self.item_geometry_page_size)
+                        };
                     }
                 }
             }
@@ -976,37 +855,20 @@ impl TuiUi {
         let (tab_area, content_area) = split_title(overall_layout);
 
         if self.is_narrow {
-            let available_width = area.width.saturating_sub(4) as usize;
-            let (start, end, selected) =
-                calculate_tab_window(&data.tabs, available_width, self.charts_tab_idx);
-            let visible_titles: Vec<Span> = data.tabs[start..end]
-                .iter()
-                .map(|s| Span::from(s.clone()))
-                .collect();
-
-            let tabs_widget = Tabs::new(visible_titles)
-                .block(draw_main_block(
-                    &self.title,
-                    Borders::TOP | Borders::LEFT | Borders::RIGHT,
-                    Some(Line::from(Span::styled(
-                        " G/g ",
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD),
-                    ))),
-                    None,
-                ))
-                .select(selected)
-                .highlight_style(Style::default().fg(if self.charts_tab_idx > 0 {
-                    if let Some(ChartKind::Single { style, .. }) = &data.active_chart {
-                        style.fg.unwrap_or(Color::LightYellow)
-                    } else {
-                        Color::LightYellow
-                    }
-                } else {
-                    Color::LightYellow
-                }));
-            f.render_widget(tabs_widget, tab_area);
+            let highlight = if self.charts_tab_idx > 0 {
+                active_chart_color(data.active_chart.as_ref())
+            } else {
+                Color::LightYellow
+            };
+            render_tab_bar(
+                f,
+                tab_area,
+                &self.title,
+                " G/g ",
+                &data.tabs,
+                self.charts_tab_idx,
+                highlight,
+            );
 
             if self.charts_tab_idx == 0 {
                 Self::draw_stats_column(f, content_area, data, true);
@@ -1019,8 +881,6 @@ impl TuiUi {
             } else {
                 (overall_layout, Rect::default())
             };
-
-            let has_charts = data.tabs.len() > 1;
 
             let (left_title, left_stats) = split_title(left_col);
             let status_bar = format!("{} ({})", self.title, self.version);
@@ -1036,50 +896,25 @@ impl TuiUi {
 
             Self::draw_stats_column(f, left_stats, data, false);
 
-            if !has_charts || data.tabs.len() <= 1 {
+            if data.tabs.len() <= 1 {
                 return;
             }
 
-            let chart_titles: Vec<String> = data.tabs[1..].to_vec();
-            let available_width = right_col.width.saturating_sub(4) as usize;
-            let visual_selected_idx = self.charts_tab_idx.saturating_sub(1);
-
-            let (start, end, selected) =
-                calculate_tab_window(&chart_titles, available_width, visual_selected_idx);
-
-            let visible_titles: Vec<Span> = chart_titles[start..end]
-                .iter()
-                .map(|s| Span::from(s.clone()))
-                .collect();
-
-            let tabs_widget = Tabs::new(visible_titles)
-                .block(draw_main_block(
-                    "charts",
-                    Borders::TOP | Borders::LEFT | Borders::RIGHT,
-                    Some(Line::from(Span::styled(
-                        format!(
-                            " {}/{} (switch g/G) ",
-                            self.charts_tab_idx.max(1),
-                            data.tabs.len().saturating_sub(1)
-                        ),
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD),
-                    ))),
-                    None,
-                ))
-                .select(selected)
-                .highlight_style(Style::default().fg(
-                    if let Some(ChartKind::Single { style, .. }) = &data.active_chart {
-                        style.fg.unwrap_or(Color::LightYellow)
-                    } else {
-                        Color::LightYellow
-                    },
-                ));
-
+            let hint = format!(
+                " {}/{} (switch g/G) ",
+                self.charts_tab_idx.max(1),
+                data.tabs.len().saturating_sub(1)
+            );
             let (right_title, right_chart) = split_title(right_col);
-            f.render_widget(tabs_widget, right_title);
-
+            render_tab_bar(
+                f,
+                right_title,
+                "charts",
+                &hint,
+                &data.tabs[1..],
+                self.charts_tab_idx.saturating_sub(1),
+                active_chart_color(data.active_chart.as_ref()),
+            );
             self.draw_chart(f, right_chart, data);
         }
     }
@@ -1204,21 +1039,13 @@ impl TuiUi {
         show_logs: bool,
         data: &PreparedFrameData,
     ) {
-        let client_pfx = if self.pizza_mode {
-            "customer"
+        let client_pfx = self.label("client", "customer");
+        let switch_hint = if self.clients.len() > 1 {
+            " (←/→ arrows to switch)"
         } else {
-            "client"
+            ""
         };
-        let title = format!(
-            "{} #{}{}",
-            client_pfx,
-            data.client_idx,
-            if self.clients.len() > 1 {
-                " (←/→ arrows to switch)"
-            } else {
-                ""
-            }
-        );
+        let title = format!("{client_pfx} #{}{switch_hint}", data.client_idx);
 
         let top_right_hint = if show_logs {
             None
@@ -1277,15 +1104,10 @@ impl TuiUi {
 
         let mut next_idx = 0;
         if let Some((timing, run_time)) = &data.client_timing {
-            let title = if self.pizza_mode {
-                "Baking status"
-            } else {
-                "General"
-            };
             draw_process_timing_text(
                 f,
                 right_chunks[next_idx],
-                title,
+                self.label("General", "Baking status"),
                 timing,
                 *run_time,
                 self.pizza_mode,
@@ -1318,15 +1140,10 @@ impl TuiUi {
             } else {
                 #[cfg(feature = "introspection")]
                 if has_perf_stats {
-                    let title = if self.pizza_mode {
-                        "chef's performance"
-                    } else {
-                        "Client Perf Stats"
-                    };
                     self.perf_stats_page_size = draw_scrolled_stats(
                         f,
                         *chunk,
-                        title,
+                        self.label("Client Perf Stats", "chef's performance"),
                         &data.client_perf_stats,
                         self.perf_stats_scroll,
                         " (i/I)",

@@ -122,11 +122,18 @@ impl InputFile {
 
     /// Writes the given buffer to the file
     pub fn write_buf(&mut self, buf: &[u8]) -> Result<(), Error> {
-        self.rewind()?;
-        self.file.write_all(buf)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(buf, 0)?;
+        }
+        #[cfg(not(unix))]
+        {
+            self.rewind()?;
+            self.file.write_all(buf)?;
+        }
         self.file.set_len(buf.len() as u64)?;
-        self.file.flush()?;
-        // Rewind again otherwise the target will not read stdin from the beginning
+        // Rewind so targets reading this fd as stdin start from offset 0.
         self.rewind()
     }
 

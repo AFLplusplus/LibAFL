@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use crate::events::llmp::COMPRESS_THRESHOLD;
 use crate::{
     Error,
-    events::{BrokerEventResult, Event, llmp::LLMP_TAG_EVENT_TO_BOTH},
+    events::{BrokerEventResult, llmp::LLMP_TAG_EVENT_TO_BOTH, simple::handle_event_in_broker},
     monitors::{Monitor, stats::ClientStatsManager},
 };
 
@@ -118,97 +118,12 @@ where
         client_id: ClientId,
         event: &EventWithStats<I>,
     ) -> Result<BrokerEventResult, Error> {
-        let stats = event.stats();
-
-        client_stats_manager.client_stats_insert(client_id)?;
-        client_stats_manager.update_client_stats_for(client_id, |client_stat| {
-            client_stat.update_executions(stats.executions, stats.time);
-        })?;
-
-        let event = event.event();
-        match &event {
-            Event::NewTestcase {
-                corpus_size,
-                forward_id,
-                ..
-            } => {
-                let id = if let Some(id) = *forward_id {
-                    id
-                } else {
-                    client_id
-                };
-
-                client_stats_manager.client_stats_insert(id)?;
-                client_stats_manager.update_client_stats_for(id, |client_stat| {
-                    client_stat.update_corpus_size(*corpus_size as u64);
-                })?;
-                monitor.display(client_stats_manager, event.name(), id)?;
-                Ok(BrokerEventResult::Forward)
-            }
-            Event::Heartbeat => {
-                monitor.display(client_stats_manager, event.name(), client_id)?;
-                Ok(BrokerEventResult::Handled)
-            }
-            Event::UpdateUserStats { name, value, .. } => {
-                client_stats_manager.client_stats_insert(client_id)?;
-                client_stats_manager.update_client_stats_for(client_id, |client_stat| {
-                    client_stat.update_user_stats(name.clone(), value.clone());
-                })?;
-                client_stats_manager.aggregate(name);
-                monitor.display(client_stats_manager, event.name(), client_id)?;
-                Ok(BrokerEventResult::Handled)
-            }
-            Event::UpdateUserStatsMap { stats, .. } => {
-                client_stats_manager.client_stats_insert(client_id)?;
-                for (name, value) in stats {
-                    client_stats_manager.update_client_stats_for(client_id, |client_stat| {
-                        client_stat.update_user_stats(name.clone(), value.clone());
-                    })?;
-                    client_stats_manager.aggregate(name);
-                }
-                monitor.display(client_stats_manager, event.name(), client_id)?;
-                Ok(BrokerEventResult::Handled)
-            }
-            #[cfg(feature = "introspection")]
-            Event::UpdatePerfMonitor {
-                introspection_stats,
-                phantom: _,
-            } => {
-                // TODO: The monitor buffer should be added on client add.
-
-                // Get the client for the staterestorer ID
-                client_stats_manager.client_stats_insert(client_id)?;
-                client_stats_manager.update_client_stats_for(client_id, |client_stat| {
-                    // Update the performance monitor for this client
-                    client_stat.update_introspection_stats(introspection_stats);
-                })?;
-
-                // Display the monitor via `.display` only on core #1
-                monitor.display(client_stats_manager, event.name(), client_id)?;
-
-                // Correctly handled the event
-                Ok(BrokerEventResult::Handled)
-            }
-            Event::Objective { objective_size, .. } => {
-                client_stats_manager.client_stats_insert(client_id)?;
-                client_stats_manager.update_client_stats_for(client_id, |client_stat| {
-                    client_stat.update_objective_size(*objective_size as u64);
-                })?;
-                monitor.display(client_stats_manager, event.name(), client_id)?;
-                Ok(BrokerEventResult::Handled)
-            }
-            Event::Log {
-                severity_level,
-                message,
-                phantom: _,
-            } => {
-                let (_, _) = (severity_level, message);
-                // TODO rely on Monitor
-                log::log!((*severity_level).into(), "{message}");
-                Ok(BrokerEventResult::Handled)
-            }
-            Event::Stop => Ok(BrokerEventResult::Forward),
-            //_ => Ok(BrokerEventResult::Forward),
-        }
+        handle_event_in_broker(
+            monitor,
+            client_stats_manager,
+            client_id,
+            event,
+            BrokerEventResult::Forward,
+        )
     }
 }
