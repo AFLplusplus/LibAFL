@@ -1401,7 +1401,6 @@ where
         Ok(())
     }
 
-    #[expect(clippy::cast_sign_loss)]
     fn set_map_size(&mut self, fsrv_map_size: i32) -> Result<usize, Error> {
         // When 0, we assume that map_size was filled by the user or const
         /* TODO autofill map size from the observer
@@ -1410,7 +1409,11 @@ where
             self.map_size = Some(fsrv_map_size as usize);
         }
         */
-        let reported_map_size = fsrv_map_size as usize;
+        let reported_map_size = usize::try_from(fsrv_map_size).map_err(|err| {
+            Error::illegal_state(format!(
+                "The target reported an invalid map size ({fsrv_map_size}): {err}"
+            ))
+        })?;
 
         // TODO set AFL_MAP_SIZE
         let Some(max_size) = self.map_size else {
@@ -1425,7 +1428,9 @@ where
                 Increase the initial size of the forkserver map to at least that size using the forkserver builder's `coverage_map_size`."
             )));
         }
-        let actual_map_size = reported_map_size.next_multiple_of(64).min(max_size);
+        let actual_map_size = reported_map_size
+            .checked_next_multiple_of(64)
+            .map_or(max_size, |rounded| rounded.min(max_size));
 
         // we'll use this later when we truncate the observer
         self.map_size = Some(actual_map_size);

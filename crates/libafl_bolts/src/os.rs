@@ -102,11 +102,19 @@ pub enum ForkResult {
 
 /// Handles a signal until dropped, which restores the previous handler.
 #[cfg(all(unix, feature = "std"))]
-#[expect(missing_debug_implementations)] // `sigaction` does not implement `Debug`
 #[must_use]
 pub struct SignalGuard {
     signal: unix_signals::Signal,
     previous: libc::sigaction,
+}
+
+#[cfg(all(unix, feature = "std"))]
+impl core::fmt::Debug for SignalGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignalGuard")
+            .field("signal", &self.signal)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(all(unix, feature = "std"))]

@@ -25,7 +25,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{broadcast, broadcast::error::RecvError, mpsc},
-    task::{JoinHandle, spawn},
+    task::{JoinHandle, JoinSet, spawn},
 };
 
 use super::{AwaitRestartSafe, SendExiting, std_maybe_report_progress, std_report_progress};
@@ -52,6 +52,9 @@ const TCP_CONNECT_MAX_RETRIES: usize = 200;
 
 /// Delay between TCP broker connection retries.
 const TCP_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Maximum time to wait for open client reader tasks to drain after all clients have exited.
+const TCP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Framing length sentinel sent by a client before its 4-byte `ClientId` to signal a clean exit.
 const TCP_CLIENT_EXIT_LEN: u32 = 0;
@@ -141,13 +144,18 @@ where
         self.broker_loop_until(|| false)
     }
 
-    /// Like [`Self::broker_loop`], but also stops after handling all messages that were sent before
-    /// `all_clients_exited` returned `true`.
+    /// Like [`Self::broker_loop`], but also stops after draining messages sent before
+    /// `all_clients_exited` returned `true` (bounded by [`TCP_SHUTDOWN_DRAIN_TIMEOUT`]).
+    fn broker_loop_until(&mut self, all_clients_exited: impl FnMut() -> bool) -> Result<(), Error> {
+        self.broker_loop_until_with_drain_timeout(all_clients_exited, TCP_SHUTDOWN_DRAIN_TIMEOUT)
+    }
+
     #[tokio::main(flavor = "current_thread")]
     #[expect(clippy::too_many_lines)]
-    async fn broker_loop_until(
+    async fn broker_loop_until_with_drain_timeout(
         &mut self,
         mut all_clients_exited: impl FnMut() -> bool,
+        drain_timeout: Duration,
     ) -> Result<(), Error> {
         #[cfg(unix)]
         let _signal_guards = {
@@ -172,6 +180,10 @@ where
             .take()
             .ok_or_else(|| Error::illegal_state("Listener has already been used / was none"))?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
+
+        let readers: Arc<tokio::sync::Mutex<JoinSet<()>>> =
+            Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
+        let readers_inner = Arc::clone(&readers);
 
         let tokio_broker = spawn(async move {
             struct BrokerClient {
@@ -329,7 +341,17 @@ where
                     Arc::new(tokio::sync::Mutex::new(rx.resubscribe()))
                 };
 
-                spawn(handle);
+                {
+                    let mut readers = readers_inner.lock().await;
+                    while let Some(res) = readers.try_join_next() {
+                        if let Err(err) = res
+                            && !err.is_cancelled()
+                        {
+                            log::warn!("TCP client read task failed: {err}");
+                        }
+                    }
+                    readers.spawn(handle);
+                }
                 let send_handle = spawn({
                     let rx_inner = Arc::clone(&rx_inner);
                     async move {
@@ -398,7 +420,7 @@ where
         });
 
         let mut exited_clients = HashSet::new();
-        let mut stopping = false;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
         loop {
             #[cfg(unix)]
             if TCP_BROKER_SHUTDOWN.load(Ordering::Acquire) {
@@ -406,10 +428,24 @@ where
                 break;
             }
 
-            let buf = match tokio::time::timeout(Duration::from_millis(50), rx_mpsc.recv()).await {
+            let wait = match drain_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        log::warn!(
+                            "TCP Manager - Timed out draining client connections; aborting remaining readers."
+                        );
+                        break;
+                    }
+                    remaining.min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+
+            let buf = match tokio::time::timeout(wait, rx_mpsc.recv()).await {
                 Ok(Some(buf)) => buf,
                 Ok(None) => break,
-                Err(_elapsed) if stopping => continue,
+                Err(_elapsed) if drain_deadline.is_some() => continue,
                 Err(_elapsed) => {
                     if tokio_broker.is_finished() {
                         tokio_broker.await.map_err(|err| {
@@ -418,8 +454,8 @@ where
                         break;
                     }
                     if all_clients_exited() {
-                        // `rx_mpsc` closes once the connections are drained.
-                        stopping = true;
+                        // `rx_mpsc` closes once the connections are drained, or we abort on expiry.
+                        drain_deadline = Some(tokio::time::Instant::now() + drain_timeout);
                         tokio_broker.abort();
                     }
                     continue;
@@ -464,11 +500,22 @@ where
                 BrokerEventResult::Handled => (),
             }
 
-            if !stopping && tokio_broker.is_finished() {
+            if drain_deadline.is_none() && tokio_broker.is_finished() {
                 tokio_broker
                     .await
                     .map_err(|err| Error::unknown(format!("TCP broker task failed: {err}")))?;
                 break;
+            }
+        }
+        {
+            let mut readers = readers.lock().await;
+            readers.abort_all();
+            while let Some(res) = readers.join_next().await {
+                if let Err(err) = res
+                    && !err.is_cancelled()
+                {
+                    log::warn!("TCP client read task failed: {err}");
+                }
             }
         }
         log::info!("TCP Manager - The last client quit. Exiting.");
@@ -1349,6 +1396,58 @@ mod tests {
         assert!(matches!(res, Err(Error::ShuttingDown)));
         drop(broker);
         assert_eq!(displayed, 2 * COUNT);
+    }
+
+    /// Shutdown finishes once the drain deadline expires even if a client socket stays open (for
+    /// example, held by a forked grandchild or a stray connection).
+    #[test]
+    #[serial_test::serial]
+    fn broker_shutdown_does_not_hang_on_open_connection() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let displayed = Arc::new(AtomicUsize::new(0));
+        let displayed_in_monitor = Arc::clone(&displayed);
+        let monitor = SimpleMonitor::new(move |msg| {
+            if msg.contains("Objective") {
+                displayed_in_monitor.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let listener = create_nonblocking_listener("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_for_broker = Arc::clone(&exited);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let broker_thread = thread::spawn(move || {
+            let mut broker = TcpEventBroker::<BytesInput, _>::with_listener(listener, monitor);
+            let res = broker.broker_loop_until_with_drain_timeout(
+                || exited_for_broker.load(Ordering::Acquire),
+                Duration::from_millis(200),
+            );
+            done_tx.send(res).unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut id = UNDEFINED_CLIENT_ID.0.to_le_bytes();
+        stream.write_all(&id).unwrap();
+        stream.read_exact(&mut id).unwrap();
+        stream.write_all(&objective_frame()).unwrap();
+        exited.store(true, Ordering::Release);
+
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TCP broker hung waiting on an open client socket");
+        assert!(matches!(res, Err(Error::ShuttingDown)));
+        broker_thread.join().unwrap();
+        assert_eq!(displayed.load(Ordering::Relaxed), 1);
+
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0_u8; 1];
+        assert_eq!(stream.read(&mut buf).unwrap(), 0);
     }
 
     #[test]
