@@ -650,42 +650,8 @@ mod tests {
     }
 
     #[cfg(not(miri))]
-    struct TempDirGuard(std::path::PathBuf);
-
-    #[cfg(not(miri))]
-    impl core::ops::Deref for TempDirGuard {
-        type Target = std::path::Path;
-
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    #[cfg(not(miri))]
-    impl AsRef<std::path::Path> for TempDirGuard {
-        fn as_ref(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-
-    #[cfg(not(miri))]
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            if let Err(err) = fs::remove_dir_all(&self.0)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("failed to remove temp dir {}: {err}", self.0.display());
-            }
-        }
-    }
-
-    #[cfg(not(miri))]
-    fn fresh_temp_dir(name: &str) -> TempDirGuard {
-        let dir = std::env::temp_dir().join(format!("libafl_{name}_{}", std::process::id()));
-        if dir.exists() {
-            fs::remove_dir_all(&dir).expect("clean stale temp dir");
-        }
-        TempDirGuard(dir)
+    fn fresh_temp_dir(name: &str) -> crate::corpus::TempDirGuard {
+        crate::corpus::TempDirGuard::new(name)
     }
 
     #[cfg(not(miri))]

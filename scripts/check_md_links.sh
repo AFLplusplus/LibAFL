@@ -5,7 +5,7 @@ LIBAFL_DIR=$(realpath "$SCRIPT_DIR/..")
 
 echo "[*] Checking MD links..."
 
-cd "$LIBAFL" || exit 1
+cd "$LIBAFL_DIR" || exit 1
 
 if ! command -v linkspector > /dev/null; then
   echo "Error: install linkspector to check MD file links."

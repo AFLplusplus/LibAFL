@@ -715,7 +715,15 @@ impl<I> InMemoryOnDiskCorpus<I> {
                 // Default filenames already encode `generic_hash_std`, so compare exact serialized
                 // bytes instead of hashes to avoid treating a hash collision as a duplicate.
                 let is_same = I::from_file(file_path).and_then(|existing| {
-                    Ok(postcard::to_allocvec(&existing)? == postcard::to_allocvec(input)?)
+                    // Pre-size with varint headroom to avoid repeated growth reallocations.
+                    let cap = usize::try_from(fs::metadata(file_path)?.len())?.saturating_add(16);
+                    let existing_bytes =
+                        postcard::to_extend(&existing, alloc::vec::Vec::with_capacity(cap))?;
+                    let input_bytes = postcard::to_extend(
+                        input,
+                        alloc::vec::Vec::with_capacity(existing_bytes.len()),
+                    )?;
+                    Ok(existing_bytes == input_bytes)
                 });
                 let on_disk = matches!(is_same, Ok(true));
                 if !on_disk {

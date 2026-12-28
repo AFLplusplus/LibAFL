@@ -329,6 +329,22 @@ impl TempDirGuard {
 }
 
 #[cfg(all(test, feature = "std"))]
+impl core::ops::Deref for TempDirGuard {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+impl AsRef<std::path::Path> for TempDirGuard {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if let Err(err) = std::fs::remove_dir_all(&self.0)
