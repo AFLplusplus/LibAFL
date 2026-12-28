@@ -352,10 +352,7 @@ where
     #[inline]
     fn enable(&mut self, id: CorpusId) -> Result<(), Error> {
         self.inner.enable(id)?;
-        if self.inner.get(id)?.borrow().input().is_some() {
-            self.evict_input(id)?;
-        }
-        Ok(())
+        self.evict_input(id)
     }
 }
 

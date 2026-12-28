@@ -278,6 +278,8 @@ where
             ));
         };
         let testcase = state.corpus().get(corpus_idx)?.borrow();
+        let queue_cycles = fuzzer.scheduler().queue_cycles();
+        self.update_cycles(queue_cycles);
         // NOTE: scheduled_count represents the amount of fuzz runs a
         // testcase has had. Since this stage is kept at the very end of stage list,
         // the entry would have been fuzzed already (and should contain IsFavoredMetadata) but would have a scheduled count of zero
@@ -305,10 +307,6 @@ where
         let corpus_size = state.corpus().count();
         let total_executions = *state.executions();
         let execs_per_sec = self.update_execs_per_sec(total_executions);
-
-        let scheduler = fuzzer.scheduler();
-        let queue_cycles = scheduler.queue_cycles();
-        self.update_cycles(queue_cycles);
 
         let map_feedback = state
             .named_metadata_map()
@@ -639,9 +637,7 @@ where
     }
     fn update_cycles(&mut self, queue_cycles: u64) {
         if queue_cycles > self.cycles_done {
-            if self.last_find < current_time() {
-                self.cycles_wo_finds += queue_cycles - self.cycles_done;
-            }
+            self.cycles_wo_finds += queue_cycles - self.cycles_done;
             self.cycles_done = queue_cycles;
         }
     }
@@ -963,5 +959,145 @@ mod tests {
             calculate_execs_per_sec(prev, Duration::from_secs(120), 10),
             0
         );
+    }
+
+    #[test]
+    fn cycles_wo_finds_resets_without_inflating_on_report() {
+        use core::cell::Cell;
+
+        use libafl_bolts::{
+            rands::StdRand,
+            tuples::{RefIndexable, tuple_list},
+        };
+
+        use super::AflStatsStage;
+        use crate::{
+            Error, StdFuzzer,
+            corpus::{Corpus, CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+            events::NopEventManager,
+            executors::HasObservers,
+            feedbacks::MaxMapFeedback,
+            inputs::BytesInput,
+            observers::StdMapObserver,
+            schedulers::{HasQueueCycles, Scheduler},
+            stages::Stage,
+            state::{HasCorpus, StdState},
+        };
+
+        struct FixedCycleScheduler<'a>(&'a Cell<u64>);
+
+        impl<I, S> Scheduler<I, S> for FixedCycleScheduler<'_> {
+            fn on_add(&mut self, _state: &mut S, _id: CorpusId) -> Result<(), Error> {
+                Ok(())
+            }
+            fn next(&mut self, _state: &mut S) -> Result<CorpusId, Error> {
+                Ok(CorpusId(0))
+            }
+            fn set_current_scheduled(
+                &mut self,
+                _state: &mut S,
+                _next_id: Option<CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        impl HasQueueCycles for FixedCycleScheduler<'_> {
+            fn queue_cycles(&self) -> u64 {
+                self.0.get()
+            }
+        }
+
+        struct ObsExecutor<OT>(OT);
+
+        impl<OT> HasObservers for ObsExecutor<OT> {
+            type Observers = OT;
+            fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
+                RefIndexable::from(&self.0)
+            }
+            fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
+                RefIndexable::from(&mut self.0)
+            }
+        }
+
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        {
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                // SAFETY: Registered once before inserting into a test `NamedSerdeAnyMap`.
+                unsafe {
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        crate::feedbacks::MapFeedbackMetadata<u8>,
+                    >();
+                }
+            });
+        }
+
+        let observer = StdMapObserver::owned("edges", vec![0u8; 16]);
+        let mut feedback = MaxMapFeedback::new(&observer);
+        let mut stage = AflStatsStage::builder()
+            .map_feedback(&feedback)
+            .report_interval(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        stage.start_time = 0;
+
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::<BytesInput>::new(),
+            &mut feedback,
+            &mut (),
+        )
+        .unwrap();
+        let mut old_tc = Testcase::new(BytesInput::new(vec![0]));
+        old_tc.set_scheduled_count(1);
+        let old_id = state.corpus_mut().add(old_tc).unwrap();
+        let new_id = state
+            .corpus_mut()
+            .add(Testcase::new(BytesInput::new(vec![1])))
+            .unwrap();
+
+        let cycles = Cell::new(0);
+        let mut fuzzer = StdFuzzer::new(FixedCycleScheduler(&cycles), feedback, ());
+        let mut executor = ObsExecutor(tuple_list!(observer));
+        let mut mgr = NopEventManager::new();
+
+        // Advance 5 cycles without finds inside the report interval (even with a future last_find).
+        stage.last_find = Duration::MAX;
+        cycles.set(5);
+        state.set_corpus_id(old_id).unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(stage.cycles_done, 5);
+        assert_eq!(stage.cycles_wo_finds, 5);
+
+        // A new find mid-cycle 5 resets cycles_wo_finds while cycles_done stays at 5.
+        state.set_corpus_id(new_id).unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(stage.cycles_done, 5);
+        assert_eq!(stage.cycles_wo_finds, 0);
+
+        // Triggering the report on cycle 6 counts only the 1 cycle since the find, not all 6.
+        cycles.set(6);
+        stage.last_report_time = Duration::ZERO;
+        state.set_corpus_id(old_id).unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(stage.cycles_done, 6);
+        assert_eq!(stage.cycles_wo_finds, 1);
+
+        // A new find arriving on a cycle jump (6 -> 9) advances cycles_done first, then resets.
+        cycles.set(9);
+        state.set_corpus_id(new_id).unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(stage.cycles_done, 9);
+        assert_eq!(stage.cycles_wo_finds, 0);
     }
 }

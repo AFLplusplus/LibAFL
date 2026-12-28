@@ -490,17 +490,17 @@ mod tests {
 
     #[test]
     fn tmin_shrinks_iteratively_and_terminates_on_skipped() {
-        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
-        unsafe {
-            crate::stages::ExecutionCountRestartHelperMetadata::register();
-        }
-
         struct AlwaysInterestingFactory;
 
         impl super::FeedbackFactory<ConstFeedback, ()> for AlwaysInterestingFactory {
             fn create_feedback(&self, _ctx: &()) -> ConstFeedback {
                 ConstFeedback::new(true)
             }
+        }
+
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        unsafe {
+            crate::stages::ExecutionCountRestartHelperMetadata::register();
         }
 
         let mut corpus = InMemoryCorpus::new();

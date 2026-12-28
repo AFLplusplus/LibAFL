@@ -18,9 +18,7 @@ use crate::{
     corpus::{Corpus, HasCurrentCorpusId},
     executors::{Executor, ExitKind, HasObservers},
     feedbacks::map::MapNoveltiesMetadata,
-    inputs::{
-        BytesInput, GeneralizedInputMetadata, GeneralizedItem, HasMutatorBytes, ResizableMutator,
-    },
+    inputs::{BytesInput, GeneralizedInputMetadata, GeneralizedItem, HasMutatorBytes},
     mark_feature_time,
     observers::{CanTrack, MapObserver, ObserversTuple},
     require_novelties_tracking,
@@ -146,33 +144,23 @@ where
             return Ok(());
         }
 
-        let mut tested_empty = false;
+        let remaining_bytes = payload.len();
+        let mut ctx = GapSearchCtx {
+            fuzzer,
+            executor,
+            state,
+            manager,
+            payload: &mut payload,
+            novelties: &novelties,
+            remaining_bytes,
+            tested_empty: false,
+        };
         for offset in [255, 127, 63, 31, 0] {
-            self.find_gaps(
-                fuzzer,
-                executor,
-                state,
-                manager,
-                &mut payload,
-                &novelties,
-                increment_by_offset,
-                offset,
-                &mut tested_empty,
-            )?;
+            self.find_gaps(&mut ctx, increment_by_offset, offset)?;
         }
 
         for delim in *b".;,\n\r# " {
-            self.find_gaps(
-                fuzzer,
-                executor,
-                state,
-                manager,
-                &mut payload,
-                &novelties,
-                find_next_char,
-                delim,
-                &mut tested_empty,
-            )?;
+            self.find_gaps(&mut ctx, find_next_char, delim)?;
         }
 
         for (open, close) in [
@@ -183,17 +171,7 @@ where
             (b'\'', b'\''),
             (b'"', b'"'),
         ] {
-            self.find_gaps_in_closures(
-                fuzzer,
-                executor,
-                state,
-                manager,
-                &mut payload,
-                &novelties,
-                open,
-                close,
-                &mut tested_empty,
-            )?;
+            self.find_gaps_in_closures(&mut ctx, open, close)?;
         }
 
         // Save the modified input in the corpus
@@ -278,131 +256,102 @@ where
         payload.retain(|&x| !(x.is_none() & core::mem::replace(&mut previous, x.is_none())));
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn try_drop_range<E>(
         &self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-        payload: &mut [Option<u8>],
-        novelties: &[usize],
-        candidate: &mut BytesInput,
+        ctx: &mut GapSearchCtx<'_, E, EM, S, Z>,
         start: usize,
         end: usize,
-        tested_empty: &mut bool,
     ) -> Result<(), Error>
     where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
-        if !payload[start..end].iter().any(Option::is_some) {
+        let dropped = ctx.payload[start..end]
+            .iter()
+            .filter(|b| b.is_some())
+            .count();
+        if dropped == 0 {
             return Ok(());
         }
-        candidate.as_mut().clear();
-        candidate.extend(payload[..start].iter().flatten());
-        candidate.extend(payload[end..].iter().flatten());
-        if candidate.as_ref().is_empty() {
-            if *tested_empty {
+        let len = ctx.remaining_bytes - dropped;
+        if len == 0 {
+            if ctx.tested_empty {
                 return Ok(());
             }
-            *tested_empty = true;
+            ctx.tested_empty = true;
         }
-        if self.verify_input(fuzzer, executor, state, manager, novelties, candidate)? {
-            payload[start..end].fill(None);
+        // Allocate exact capacity so spare bytes cannot mask ASan over-reads in the target.
+        let mut buf = Vec::with_capacity(len);
+        buf.extend(ctx.payload[..start].iter().flatten().copied());
+        buf.extend(ctx.payload[end..].iter().flatten().copied());
+        debug_assert_eq!(buf.len(), len);
+        debug_assert_eq!(buf.capacity(), len);
+        let candidate = BytesInput::new(buf);
+        if self.verify_input(
+            ctx.fuzzer,
+            ctx.executor,
+            ctx.state,
+            ctx.manager,
+            ctx.novelties,
+            &candidate,
+        )? {
+            ctx.payload[start..end].fill(None);
+            ctx.remaining_bytes = len;
         }
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn find_gaps<E>(
         &self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-        payload: &mut Vec<Option<u8>>,
-        novelties: &[usize],
+        ctx: &mut GapSearchCtx<'_, E, EM, S, Z>,
         find_next_index: fn(&[Option<u8>], usize, u8) -> usize,
         split_char: u8,
-        tested_empty: &mut bool,
     ) -> Result<(), Error>
     where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
-        let mut candidate = BytesInput::new(Vec::with_capacity(payload.len()));
         let mut start = 0;
-        while start < payload.len() {
-            let end = find_next_index(payload, start, split_char).min(payload.len());
-            self.try_drop_range(
-                fuzzer,
-                executor,
-                state,
-                manager,
-                payload,
-                novelties,
-                &mut candidate,
-                start,
-                end,
-                tested_empty,
-            )?;
+        while start < ctx.payload.len() {
+            let end = find_next_index(ctx.payload, start, split_char).min(ctx.payload.len());
+            self.try_drop_range(ctx, start, end)?;
             start = end;
         }
 
-        Self::trim_payload(payload);
+        Self::trim_payload(ctx.payload);
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn find_gaps_in_closures<E>(
         &self,
-        fuzzer: &mut Z,
-        executor: &mut E,
-        state: &mut S,
-        manager: &mut EM,
-        payload: &mut Vec<Option<u8>>,
-        novelties: &[usize],
+        ctx: &mut GapSearchCtx<'_, E, EM, S, Z>,
         opening_char: u8,
         closing_char: u8,
-        tested_empty: &mut bool,
     ) -> Result<(), Error>
     where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
-        if payload.is_empty() {
+        if ctx.payload.is_empty() {
             return Ok(());
         }
-        let mut candidate = BytesInput::new(Vec::with_capacity(payload.len()));
         let mut index = 0;
-        while index < payload.len() {
+        while index < ctx.payload.len() {
             // Find start index
-            while index < payload.len() {
-                if payload[index] == Some(opening_char) {
+            while index < ctx.payload.len() {
+                if ctx.payload[index] == Some(opening_char) {
                     break;
                 }
                 index += 1;
             }
             let mut start = index;
-            let mut end = payload.len() - 1;
+            let mut end = ctx.payload.len() - 1;
             let mut endings = 0;
             // Process every ending
             while end > start {
-                if payload[end] == Some(closing_char) {
+                if ctx.payload[end] == Some(closing_char) {
                     endings += 1;
-                    self.try_drop_range(
-                        fuzzer,
-                        executor,
-                        state,
-                        manager,
-                        payload,
-                        novelties,
-                        &mut candidate,
-                        start,
-                        end,
-                        tested_empty,
-                    )?;
+                    self.try_drop_range(ctx, start, end)?;
                     start = end;
                 }
                 end -= 1;
@@ -414,7 +363,18 @@ where
             }
         }
 
-        Self::trim_payload(payload);
+        Self::trim_payload(ctx.payload);
         Ok(())
     }
+}
+
+struct GapSearchCtx<'a, E, EM, S, Z> {
+    fuzzer: &'a mut Z,
+    executor: &'a mut E,
+    state: &'a mut S,
+    manager: &'a mut EM,
+    payload: &'a mut Vec<Option<u8>>,
+    novelties: &'a [usize],
+    remaining_bytes: usize,
+    tested_empty: bool,
 }

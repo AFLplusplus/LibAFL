@@ -9,7 +9,7 @@ use crate::Error;
 /// Delegates common read-only and traversal [`Corpus`] methods to `self.$field`.
 #[cfg(feature = "std")]
 macro_rules! delegate_corpus_common {
-    ($field:ident) => {
+    ($field:ident,without_store_input_from) => {
         #[inline]
         fn count(&self) -> usize {
             self.$field.count()
@@ -58,6 +58,9 @@ macro_rules! delegate_corpus_common {
         fn nth_from_all(&self, nth: usize) -> CorpusId {
             self.$field.nth_from_all(nth)
         }
+    };
+    ($field:ident) => {
+        $crate::corpus::delegate_corpus_common!($field, without_store_input_from);
         #[inline]
         fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
             self.$field.store_input_from(testcase)
@@ -304,6 +307,39 @@ where
             Some(cur_back)
         } else {
             None
+        }
+    }
+}
+
+/// Test-only guard that cleans up a temporary directory on drop, ignoring only `NotFound`.
+#[cfg(all(test, feature = "std"))]
+pub(crate) struct TempDirGuard(pub(crate) std::path::PathBuf);
+
+#[cfg(all(test, feature = "std"))]
+impl TempDirGuard {
+    pub(crate) fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("libafl_{name}_{}", std::process::id()));
+        if let Err(err) = std::fs::remove_dir_all(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("failed to clean stale temp dir {}: {err}", path.display());
+        }
+        Self(path)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            assert!(
+                std::thread::panicking(),
+                "failed to remove temp dir {}: {err}",
+                self.0.display()
+            );
+            eprintln!("failed to remove temp dir {}: {err}", self.0.display());
         }
     }
 }

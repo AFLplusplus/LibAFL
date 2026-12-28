@@ -271,7 +271,6 @@ impl<I> TestcaseStorage<I> {
     fn insert_inner(&mut self, testcase: RefCell<Testcase<I>>, is_disabled: bool) -> CorpusId {
         let id = CorpusId::from(self.progressive_id);
         testcase.borrow().detach_from_disk();
-        testcase.borrow_mut().set_corpus_id(Some(id));
         self.progressive_id += 1;
         self.insert_inner_with_id(testcase, is_disabled, id)
             .unwrap();
@@ -279,6 +278,7 @@ impl<I> TestcaseStorage<I> {
     }
 
     /// Insert a testcase with a specific `CorpusId`. Handle with care!
+    #[inline]
     pub fn insert_inner_with_id(
         &mut self,
         testcase: RefCell<Testcase<I>>,
@@ -290,6 +290,7 @@ impl<I> TestcaseStorage<I> {
                 "trying to insert a testcase with an id bigger than the internal Id counter",
             ));
         }
+        testcase.borrow_mut().set_corpus_id(Some(id));
         let corpus = if is_disabled {
             &mut self.disabled
         } else {
@@ -319,7 +320,6 @@ impl<I> TestcaseStorage<I> {
         }
         #[cfg(feature = "corpus_btreemap")]
         {
-            testcase.borrow_mut().set_corpus_id(Some(id));
             corpus.insert_key(id);
             corpus.map.insert(id, testcase);
         }
@@ -738,5 +738,50 @@ mod tests {
         assert_eq!(corpus.prev(ids[1]), Some(ids[0]));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use core::cell::RefCell;
+
+    use super::TestcaseStorage;
+    use crate::{corpus::Testcase, inputs::BytesInput};
+
+    #[test]
+    fn insert_inner_with_id_sets_corpus_id() {
+        let mut storage = TestcaseStorage::new();
+        let id0 = storage.insert(RefCell::new(Testcase::new(BytesInput::new(vec![0]))));
+        let id1 = storage.insert(RefCell::new(Testcase::new(BytesInput::new(vec![1]))));
+        assert_eq!(
+            storage.enabled.get(id0).unwrap().borrow().corpus_id(),
+            Some(id0)
+        );
+        storage.enabled.remove(id0).unwrap();
+        storage.enabled.remove(id1).unwrap();
+
+        storage
+            .insert_inner_with_id(
+                RefCell::new(Testcase::new(BytesInput::new(vec![2]))),
+                false,
+                id0,
+            )
+            .unwrap();
+        storage
+            .insert_inner_with_id(
+                RefCell::new(Testcase::new(BytesInput::new(vec![3]))),
+                true,
+                id1,
+            )
+            .unwrap();
+
+        assert_eq!(
+            storage.enabled.get(id0).unwrap().borrow().corpus_id(),
+            Some(id0)
+        );
+        assert_eq!(
+            storage.disabled.get(id1).unwrap().borrow().corpus_id(),
+            Some(id1)
+        );
     }
 }

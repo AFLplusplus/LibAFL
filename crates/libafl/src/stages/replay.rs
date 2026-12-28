@@ -215,7 +215,6 @@ where
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use alloc::vec::Vec;
-    use std::fs;
 
     use libafl_bolts::rands::StdRand;
 
@@ -261,9 +260,8 @@ mod tests {
             super::ReplayRestarterMetadata::register();
         }
 
-        let dir = std::env::temp_dir().join(format!("libafl_replay_sol_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let solutions = OnDiskCorpus::<BytesInput>::no_meta(&dir).unwrap();
+        let dir = crate::corpus::TempDirGuard::new("replay_sol");
+        let solutions = OnDiskCorpus::<BytesInput>::no_meta(&dir.0).unwrap();
         let mut state = StdState::new(
             StdRand::with_seed(0),
             InMemoryCorpus::<BytesInput>::new(),
@@ -287,6 +285,5 @@ mod tests {
         stage.clear_progress(&mut state).unwrap();
 
         assert_eq!(stage.hook.0, vec![b"crash!".to_vec()]);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

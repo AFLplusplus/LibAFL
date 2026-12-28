@@ -1400,12 +1400,10 @@ mod test {
             state::HasCorpus,
         };
 
-        let root =
-            std::env::temp_dir().join(format!("libafl_multicore_rem_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let root = crate::corpus::TempDirGuard::new("multicore_rem");
+        fs::create_dir_all(&root.0).unwrap();
         for idx in 0..5u8 {
-            fs::write(root.join(format!("seed_{idx}")), [idx]).unwrap();
+            fs::write(root.0.join(format!("seed_{idx}")), [idx]).unwrap();
         }
 
         let cores = Cores::from(vec![0, 1, 2]);
@@ -1426,7 +1424,7 @@ mod test {
                     &mut fuzzer,
                     &mut executor,
                     &mut mgr,
-                    core::slice::from_ref(&root),
+                    core::slice::from_ref(&root.0),
                     &CoreId(cid),
                     &cores,
                 )
@@ -1434,6 +1432,5 @@ mod test {
             counts.push(state.corpus().count());
         }
         assert_eq!(counts, vec![2, 2, 1]);
-        let _ = fs::remove_dir_all(&root);
     }
 }

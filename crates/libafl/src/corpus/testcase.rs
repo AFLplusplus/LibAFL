@@ -413,10 +413,19 @@ impl<I> Testcase<I> {
         &self.metadata_path
     }
 
-    /// Get the metadata path, if any (mutable)
+    /// Get the metadata path, if any (mutable).
+    ///
+    /// Marks the metadata dirty so a changed path is not treated as holding the current metadata
+    /// without flushing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this testcase's metadata is currently offloaded.
     #[inline]
     #[cfg(feature = "std")]
     pub fn metadata_path_mut(&mut self) -> &mut Option<PathBuf> {
+        self.assert_metadata_resident("mutated");
+        self.mark_metadata_dirty();
         &mut self.metadata_path
     }
 
@@ -833,5 +842,39 @@ mod tests {
         Testcase::serialize_snapshot(&testcase, &mut serde_json::Serializer::new(&mut snapshot))
             .unwrap();
         assert_eq!(snapshot, serde_json::to_vec(&testcase).unwrap());
+    }
+
+    #[test]
+    fn metadata_path_mut_marks_dirty() {
+        let mut testcase = Testcase::new(BytesInput::new(vec![1]));
+        assert!(!testcase.is_metadata_dirty());
+        *testcase.metadata_path_mut() = Some("other.metadata".into());
+        assert!(testcase.is_metadata_dirty());
+    }
+
+    #[test]
+    #[should_panic(expected = "while offloaded")]
+    fn metadata_path_mut_panics_when_offloaded() {
+        use super::SchedulerTestcaseMetadata;
+        use crate::HasMetadata;
+
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        {
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                // SAFETY: Registered once before inserting into a test `SerdeAnyMap`.
+                unsafe {
+                    libafl_bolts::serdeany::RegistryBuilder::register::<SchedulerTestcaseMetadata>(
+                    );
+                }
+            });
+        }
+
+        let mut testcase = Testcase::new(BytesInput::new(vec![1]));
+        testcase.add_metadata(SchedulerTestcaseMetadata::new(1));
+        testcase.mark_metadata_clean();
+        testcase.offload_metadata();
+        assert!(testcase.is_metadata_offloaded());
+        let _path = testcase.metadata_path_mut();
     }
 }
