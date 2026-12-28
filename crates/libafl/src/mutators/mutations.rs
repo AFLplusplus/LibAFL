@@ -94,11 +94,51 @@ pub(crate) fn self_insert_copy<T: Copy>(
     }
 }
 
-/// Swap two disjoint non-empty ranges `a` and `b` (`a.end <= b.start`) without heap allocation.
+/// Single-pass swap of `window[..la]` and `window[la + lm..la + lm + lb]` using `scratch`.
+#[inline]
+fn swap_ranges_with_scratch(
+    window: &mut [u8],
+    la: usize,
+    lm: usize,
+    lb: usize,
+    scratch: &mut [core::mem::MaybeUninit<u8>],
+) {
+    let tmp_ptr = scratch[..la.max(lb)].as_mut_ptr().cast::<u8>();
+    if la < lb {
+        let b_src = window[la + lm..la + lm + lb].as_ptr();
+        // SAFETY: `scratch[..lb]` and `window[la + lm..la + lm + lb]` are disjoint and in bounds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(b_src, tmp_ptr, lb);
+        }
+        window.copy_within(0..la, lb + lm);
+        window.copy_within(la..la + lm, lb);
+        let b_dst = window[..lb].as_mut_ptr();
+        // SAFETY: `tmp_ptr[..lb]` was initialized above and is disjoint from `window[..lb]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(tmp_ptr, b_dst, lb);
+        }
+    } else {
+        let a_src = window[..la].as_ptr();
+        // SAFETY: `scratch[..la]` and `window[..la]` are disjoint and in bounds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(a_src, tmp_ptr, la);
+        }
+        window.copy_within(la + lm..la + lm + lb, 0);
+        window.copy_within(la..la + lm, lb);
+        let a_dst = window[lb + lm..lb + lm + la].as_mut_ptr();
+        // SAFETY: `tmp_ptr[..la]` was initialized above and is disjoint from `window[lb + lm..]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(tmp_ptr, a_dst, la);
+        }
+    }
+}
+
+/// Swap two disjoint non-empty ranges `a` and `b` (`a.end <= b.start`).
 /// Uses an uninitialized 4 KiB stack scratch buffer for single-pass SIMD copies on typical inputs
-/// and falls back to an in-place rotate for larger ranges.
-fn swap_ranges(data: &mut [u8], a: Range<usize>, b: Range<usize>) {
+/// and reuses `tmp_buf` for larger ranges, shrinking it back after outliers above 256 KiB.
+fn swap_ranges(data: &mut [u8], a: Range<usize>, b: Range<usize>, tmp_buf: &mut Vec<u8>) {
     const STACK_SWAP_CAP: usize = 4096;
+    const MAX_RETAINED_SWAP_CAP: usize = 256 * 1024;
     debug_assert!(a.end <= b.start && b.end <= data.len());
     let la = a.len();
     let lb = b.len();
@@ -109,41 +149,17 @@ fn swap_ranges(data: &mut [u8], a: Range<usize>, b: Range<usize>) {
         a_slice.swap_with_slice(&mut rest[lm..]);
         return;
     }
-    if la.max(lb) <= STACK_SWAP_CAP {
+    let max_len = la.max(lb);
+    if max_len <= STACK_SWAP_CAP {
         let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); STACK_SWAP_CAP];
-        let tmp_ptr = tmp.as_mut_ptr().cast::<u8>();
-        if la < lb {
-            unsafe {
-                core::ptr::copy_nonoverlapping(window.as_ptr().add(la + lm), tmp_ptr, lb);
-            }
-            window.copy_within(0..la, lb + lm);
-            window.copy_within(la..la + lm, lb);
-            unsafe {
-                core::ptr::copy_nonoverlapping(tmp_ptr, window.as_mut_ptr(), lb);
-            }
-        } else {
-            unsafe {
-                core::ptr::copy_nonoverlapping(window.as_ptr(), tmp_ptr, la);
-            }
-            window.copy_within(la + lm..la + lm + lb, 0);
-            window.copy_within(la..la + lm, lb);
-            unsafe {
-                core::ptr::copy_nonoverlapping(tmp_ptr, window.as_mut_ptr().add(lb + lm), la);
-            }
-        }
+        swap_ranges_with_scratch(window, la, lm, lb, &mut tmp);
         return;
     }
-    if la < lb {
-        let diff = lb - la;
-        let (a_slice, rest) = window.split_at_mut(la);
-        let (_, b_head_and_tail) = rest.split_at_mut(lm);
-        a_slice.swap_with_slice(&mut b_head_and_tail[..la]);
-        window[la..].rotate_right(diff);
-    } else {
-        let diff = la - lb;
-        let (left, b_slice) = window.split_at_mut(la + lm);
-        left[diff..la].swap_with_slice(b_slice);
-        left.rotate_left(diff);
+    tmp_buf.clear();
+    tmp_buf.reserve(max_len);
+    swap_ranges_with_scratch(window, la, lm, lb, tmp_buf.spare_capacity_mut());
+    if tmp_buf.capacity() > MAX_RETAINED_SWAP_CAP {
+        tmp_buf.shrink_to(MAX_RETAINED_SWAP_CAP);
     }
 }
 
@@ -858,7 +874,9 @@ impl BytesInsertCopyMutator {
 
 /// Bytes swap mutation for inputs with a bytes vector
 #[derive(Debug, Default)]
-pub struct BytesSwapMutator;
+pub struct BytesSwapMutator {
+    tmp_buf: Vec<u8>,
+}
 
 impl<I, S> Mutator<I, S> for BytesSwapMutator
 where
@@ -891,7 +909,7 @@ where
             return Ok(MutationResult::Skipped);
         };
 
-        swap_ranges(input.mutator_bytes_mut(), lo, hi);
+        swap_ranges(input.mutator_bytes_mut(), lo, hi, &mut self.tmp_buf);
         Ok(MutationResult::Mutated)
     }
     #[inline]
@@ -915,7 +933,9 @@ impl BytesSwapMutator {
     /// Creates a new [`BytesSwapMutator`].
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self {
+            tmp_buf: Vec::new(),
+        }
     }
 }
 
@@ -1782,6 +1802,7 @@ mod tests {
     #[test]
     fn test_swap_ranges_exhaustive() {
         let orig: Vec<u8> = (0..10).collect();
+        let mut tmp_buf = Vec::new();
         for a_start in 0..orig.len() {
             for a_end in (a_start + 1)..=orig.len() {
                 for b_start in a_end..orig.len() {
@@ -1794,7 +1815,7 @@ mod tests {
                         expected.extend_from_slice(&orig[b_end..]);
 
                         let mut actual = orig.clone();
-                        swap_ranges(&mut actual, a_start..a_end, b_start..b_end);
+                        swap_ranges(&mut actual, a_start..a_end, b_start..b_end, &mut tmp_buf);
                         assert_eq!(
                             actual, expected,
                             "a={a_start}..{a_end} b={b_start}..{b_end}"
@@ -1803,8 +1824,9 @@ mod tests {
                 }
             }
         }
+        assert_eq!(tmp_buf.capacity(), 0);
 
-        // Also cover the >4 KiB in-place rotate fallback in both length orders (adjacent & gapped).
+        // Also cover the >4 KiB reused-scratch path in both length orders (adjacent & gapped).
         let big: Vec<u8> = (0..10_000usize)
             .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
             .collect();
@@ -1821,8 +1843,25 @@ mod tests {
             expected.extend_from_slice(&big[b.end..]);
 
             let mut actual = big.clone();
-            swap_ranges(&mut actual, a.clone(), b.clone());
+            swap_ranges(&mut actual, a.clone(), b.clone(), &mut tmp_buf);
             assert_eq!(actual, expected, "big a={a:?} b={b:?}");
+            assert_eq!(tmp_buf, [] as [u8; 0]);
         }
+        let retained_cap = tmp_buf.capacity();
+        assert!(retained_cap >= 4500);
+        let mut actual = big;
+        swap_ranges(&mut actual, 10..4210, 4210..8710, &mut tmp_buf);
+        assert_eq!(tmp_buf.capacity(), retained_cap);
+
+        // Outliers above 256 KiB shrink `tmp_buf` back down after the swap.
+        let mut huge = vec![1u8; 300_010];
+        huge[300_000..300_005].fill(2);
+        huge[300_005..].fill(3);
+        swap_ranges(&mut huge, 0..300_000, 300_005..300_010, &mut tmp_buf);
+        assert_eq!(&huge[..5], &[3; 5]);
+        assert_eq!(&huge[5..10], &[2; 5]);
+        assert!(huge[10..].iter().all(|&b| b == 1));
+        assert_eq!(tmp_buf, [] as [u8; 0]);
+        assert!(tmp_buf.capacity() <= 256 * 1024);
     }
 }

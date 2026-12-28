@@ -113,7 +113,7 @@
 
 ### libafl (mutators)
 
-- `BytesInsertCopyMutator`, `BytesSwapMutator`, and `EncodedInsertCopyMutator` are now zero-sized unit structs (their internal scratch buffers were removed).
+- `BytesInsertCopyMutator` and `EncodedInsertCopyMutator` are now zero-sized unit structs (their internal scratch buffers were removed).
 
 ## 0.15.0 -> 0.16.0
 
