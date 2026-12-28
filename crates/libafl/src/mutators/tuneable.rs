@@ -128,8 +128,10 @@ impl<MT> Named for TuneableScheduledMutator<MT> {
 
 #[inline]
 fn sample_cumulative(cumulative: &[f32], coin: f32) -> usize {
+    let last = *cumulative.last().expect("empty cumulative distribution");
+    let coin = coin.min(last);
     cumulative
-        .partition_point(|&p| p == 0.0 || p < coin)
+        .partition_point(|&p| p <= 0.0 || p < coin)
         .min(cumulative.len() - 1)
 }
 
@@ -454,5 +456,45 @@ mod test {
         assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5), 0);
         assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5001), 2);
         assert_eq!(super::sample_cumulative(&[0.3, 0.9999], 1.0), 1);
+
+        // Trailing zero-probability buckets must never be chosen, including for user-supplied CDFs
+        // whose final plateau is slightly below 1.0, as well as negative or NaN coins.
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999, 0.9999], 1.0), 1);
+        assert_eq!(
+            super::sample_cumulative(&[0.3, 0.9999, 0.9999], f32::INFINITY),
+            1
+        );
+        assert_eq!(
+            super::sample_cumulative(&[0.3, 0.9999, 0.9999], f32::NAN),
+            1
+        );
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999, 0.9999], -0.5), 0);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], 0.0), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], -0.5), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], 1.0), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], f32::NAN), 1);
+        assert_eq!(super::sample_cumulative(&[-0.1, 0.5, 1.0], -1.0), 1);
+        for coin in [0.0, 1.0, -1.0, f32::NAN] {
+            assert_eq!(super::sample_cumulative(&[1.0], coin), 0);
+        }
+        assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], 1.0) < 3);
+
+        tuneable
+            .set_mutation_probabilities(&mut state, vec![0.3, 0.69995, 0.0])
+            .unwrap();
+        let cdf = &TuneableScheduledMutatorMetadata::get(&state)
+            .unwrap()
+            .mutation_probabilities_cumulative;
+        assert_eq!(cdf.as_slice(), &[0.3, f32::INFINITY, f32::INFINITY]);
+        assert_eq!(super::sample_cumulative(cdf, 0.0), 0);
+        assert_eq!(super::sample_cumulative(cdf, 0.99999), 1);
+        assert_eq!(super::sample_cumulative(cdf, 1.0), 1);
+        assert_eq!(super::sample_cumulative(cdf, f32::NAN), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "empty cumulative distribution")]
+    fn test_sample_cumulative_empty_panics() {
+        let _ = super::sample_cumulative(&[], 0.5);
     }
 }

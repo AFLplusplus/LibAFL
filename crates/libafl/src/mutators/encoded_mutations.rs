@@ -372,39 +372,34 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let other_size = {
-            // new scope to make the borrow checker happy
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            other_testcase.load_input(state.corpus())?.codes().len()
-        };
+        // Draw before borrowing `other_testcase` so it is borrowed only once.
+        let from_raw = state.rand_mut().next();
+        let len_raw = state.rand_mut().next();
+        let to_raw = state.rand_mut().next();
 
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other = other_testcase.load_input(state.corpus())?;
+        let other_size = other.codes().len();
         if other_size < 2 {
             return Ok(MutationResult::Skipped);
         }
-        // # Safety
-        // other_size >= 2
-        let from = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(other_size) });
 
         // # Safety
-        // size >= 2 (checked above), other_size > from
-        let len = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(min(other_size - from, size)) });
+        // `other_size >= 2`.
+        let from = fast_bound(from_raw, unsafe { NonZero::new_unchecked(other_size) });
+
+        // # Safety
+        // `size >= 2` (checked above) and `other_size > from`.
+        let len = fast_bound(len_raw, unsafe {
+            NonZero::new_unchecked(min(other_size - from, size))
+        });
         if len == 0 {
             return Ok(MutationResult::Skipped);
         }
 
         // # Safety
-        // size is non-zero, len is below min(size, ...), so the subtraction will always be positive.
-        let to = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size - len) });
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // no need to load the input again, it'll already be present at this point.
-        let other = other_testcase.input().as_ref().unwrap();
+        // `len < min(other_size - from, size) <= size`, so `size - len > 0`.
+        let to = fast_bound(to_raw, unsafe { NonZero::new_unchecked(size - len) });
 
         unsafe {
             buffer_copy(input.codes_mut(), other.codes(), from, to, len);
@@ -543,24 +538,24 @@ mod tests {
     fn encoded_crossover_replace_skips_zero_len() {
         let mut mutator = EncodedCrossoverReplaceMutator::new();
 
-        // id = 0, from = 0, len = 0 -> Skipped without sampling `to`.
-        let mut state = make_state(&[0, 0, 0], Some(&[10, 20, 30]));
+        // id = 0, from = 0, len = 0, to_raw = 0 (pre-drawn before borrowing) -> Skipped.
+        let mut state = make_state(&[0, 0, 0, 0], Some(&[10, 20, 30]));
         let mut input = EncodedInput::new(vec![1, 2, 3]);
         assert_eq!(
             mutator.mutate(&mut state, &mut input).unwrap(),
             MutationResult::Skipped
         );
         assert_eq!(input.codes(), &[1, 2, 3]);
-        assert_eq!(state.rand().pos, 3);
+        assert_eq!(state.rand().pos, 4);
 
-        // id = 0, from = other_size - 1 (2), len = below(1) = 0 -> Skipped.
-        let mut state = make_state(&[0, u64::MAX, u64::MAX], Some(&[10, 20, 30]));
+        // id = 0, from = other_size - 1 (2), len = below(1) = 0, to_raw = 0 -> Skipped.
+        let mut state = make_state(&[0, u64::MAX, u64::MAX, 0], Some(&[10, 20, 30]));
         assert_eq!(
             mutator.mutate(&mut state, &mut input).unwrap(),
             MutationResult::Skipped
         );
         assert_eq!(input.codes(), &[1, 2, 3]);
-        assert_eq!(state.rand().pos, 3);
+        assert_eq!(state.rand().pos, 4);
 
         // id = 0, from = 0, len = 2, to = 0 -> Mutated.
         let mut state = make_state(&[0, 0, u64::MAX, 0], Some(&[10, 20, 30]));

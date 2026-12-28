@@ -182,9 +182,11 @@ macro_rules! impl_numeric {
             }
 
             #[inline]
-            #[allow(trivial_numeric_casts, clippy::cast_possible_wrap)] // only for some macro calls
             fn randomize<R: Rand>(&mut self, $rand: &mut R) {
-                *self = ($rand_expr) as $t;
+                let bytes = ($rand_expr).to_le_bytes();
+                let mut out = [0u8; size_of::<$t>()];
+                out.copy_from_slice(&bytes[..size_of::<$t>()]);
+                *self = <$t>::from_le_bytes(out);
             }
 
             #[inline]

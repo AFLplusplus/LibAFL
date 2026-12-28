@@ -175,10 +175,13 @@ fn shift_range(base: usize, range: Range<usize>) -> Range<usize> {
     (base + range.start)..(base + range.end)
 }
 
-fn choose_category_range<R: Rand>(
-    rand: &mut R,
-    string: &str,
-) -> (Range<usize>, &'static [(u32, u32)], usize) {
+struct CategoryRange {
+    range: Range<usize>,
+    category: &'static [(u32, u32)],
+    size: usize,
+}
+
+fn choose_category_range<R: Rand>(rand: &mut R, string: &str) -> CategoryRange {
     let (char_start, c) = pick_random_char(rand, string);
     let expanded = c as u32;
 
@@ -199,13 +202,13 @@ fn choose_category_range<R: Rand>(
     let (cat_idx, cat_size) = active[selected_idx];
     let selected = unicode_categories::BY_NAME[cat_idx].1;
 
-    (
-        find_range(string, char_start, c.len_utf8(), |c| {
+    CategoryRange {
+        range: find_range(string, char_start, c.len_utf8(), |c| {
             get_subcategory(c as u32, selected).is_some()
         }),
-        selected,
-        cat_size,
-    )
+        category: selected,
+        size: cat_size,
+    }
 }
 
 fn choose_subcategory_range<R: Rand>(rand: &mut R, string: &str) -> (Range<usize>, (u32, u32)) {
@@ -346,7 +349,11 @@ where
             return Ok(MutationResult::Skipped);
         };
         let substring = core::str::from_utf8(&bytes[base..][..len])?;
-        let (rel_range, category, options) = choose_category_range(state.rand_mut(), substring);
+        let CategoryRange {
+            range: rel_range,
+            category,
+            size: options,
+        } = choose_category_range(state.rand_mut(), substring);
         let range = shift_range(base, rel_range);
         let options = NonZero::new(options).expect("Empty category in UnicodeCategoryRandMutator");
 
@@ -436,7 +443,7 @@ where
 {
     fn mutate(&mut self, state: &mut S, input: &mut UnicodeInput) -> Result<MutationResult, Error> {
         token_replace_range(state, input, |rand, substring| {
-            choose_category_range(rand, substring).0
+            choose_category_range(rand, substring).range
         })
     }
     #[inline]
