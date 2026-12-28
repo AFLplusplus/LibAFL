@@ -172,8 +172,19 @@ pub const AFL_LLVM_ONLY_FSRV_VAR: &str = "AFL_LLVM_ONLY_FSRV";
 /// Environment variable keys to skip instrumentation (GCC variant).
 pub const AFL_GCC_ONLY_FSRV_VAR: &str = "AFL_GCC_ONLY_FSRV";
 
-/// The default signal to use to kill child processes
-const KILL_SIGNAL_DEFAULT: Signal = Signal::SIGTERM;
+/// The default signal to use to kill child processes.
+/// Uses `SIGKILL` so a `SIGSTOP`ped persistent worker cannot deadlock a timeout wait.
+const KILL_SIGNAL_DEFAULT: Signal = Signal::SIGKILL;
+
+/// Converts a memory limit in MiB to bytes, saturating to `RLIM_INFINITY` on overflow.
+#[inline]
+fn memlimit_mib_to_bytes(memlimit: u64) -> libc::rlim_t {
+    const BYTES_PER_MIB: libc::rlim_t = 1 << 20;
+    libc::rlim_t::try_from(memlimit)
+        .ok()
+        .and_then(|limit| limit.checked_mul(BYTES_PER_MIB))
+        .unwrap_or(RLIM_INFINITY)
+}
 
 /// Configure the target, `limit`, `setsid`, `pipe_stdin`, the code was borrowed from the [`Angora`](https://github.com/AngoraFuzzer/Angora) fuzzer
 pub trait ConfigTarget {
@@ -253,8 +264,6 @@ impl ConfigTarget for Command {
         }
     }
 
-    // libc::rlim_t is i64 in freebsd and trivial_numeric_casts check will failed
-    #[allow(trivial_numeric_casts)] // on 32 bit it does not trigger
     fn setlimit(&mut self, memlimit: u64) -> &mut Self {
         if memlimit == 0 {
             return self;
@@ -263,7 +272,7 @@ impl ConfigTarget for Command {
         // This method does not do shady pointer foo.
         // It merely call libc functions.
         let func = move || {
-            let memlimit: libc::rlim_t = (memlimit as libc::rlim_t) << 20;
+            let memlimit = memlimit_mib_to_bytes(memlimit);
             let r = libc::rlimit {
                 rlim_cur: memlimit,
                 rlim_max: memlimit,
@@ -348,12 +357,14 @@ pub struct Forkserver {
     kill_signal: Signal,
 }
 
-/// Sends `signal` to `pid`, which may have exited already.
-fn kill_or_warn(pid: Pid, signal: Signal) {
-    if let Err(err) = kill(pid, signal)
-        && err != Errno::ESRCH
-    {
-        log::warn!("Failed to send {signal} to {pid}: {err}");
+/// Sends `signal` to `pid`, returning `true` when delivered or already gone (`ESRCH`).
+fn kill_or_warn(pid: Pid, signal: Signal) -> bool {
+    match kill(pid, signal) {
+        Ok(()) | Err(Errno::ESRCH) => true,
+        Err(err) => {
+            log::warn!("Failed to send {signal} to {pid}: {err}");
+            false
+        }
     }
 }
 
@@ -363,36 +374,29 @@ impl Drop for Forkserver {
         log::debug!("Dropping forkserver");
 
         if let Some(pid) = self.child_pid {
-            log::debug!("Sending {} to child {pid}", self.kill_signal);
-            if let Err(err) = kill(pid, self.kill_signal) {
-                log::warn!(
-                    "Failed to deliver kill signal to child process {}: {err} ({})",
-                    pid,
-                    io::Error::last_os_error()
-                );
-            }
+            kill_or_warn(pid, self.kill_signal);
         }
 
-        let forkserver_pid = Pid::from_raw(self.fsrv_handle.id().try_into().unwrap());
-        if let Err(err) = kill(forkserver_pid, self.kill_signal) {
-            log::warn!(
-                "Failed to deliver {} signal to forkserver {}: {err} ({})",
-                self.kill_signal,
-                forkserver_pid,
-                io::Error::last_os_error()
-            );
-            kill_or_warn(forkserver_pid, Signal::SIGKILL);
-        } else {
-            self.ctl_pipe.close_write_end();
-            self.st_pipe.close_read_end();
+        let raw_pid: libc::pid_t = self.fsrv_handle.id().try_into().unwrap();
+        let forkserver_pid = Pid::from_raw(raw_pid);
+        // Signal the `setsid()` process group so `SIGSTOP`ped persistent workers are not orphaned.
+        let target = Pid::from_raw(if raw_pid > 0 { -raw_pid } else { raw_pid });
+        let should_wait = kill_or_warn(target, self.kill_signal)
+            || (self.kill_signal != Signal::SIGKILL && kill_or_warn(target, Signal::SIGKILL));
 
-            if let Err(err) = waitpid(forkserver_pid, None) {
-                log::warn!(
-                    "Waitpid on forkserver {} failed: {err} ({})",
-                    forkserver_pid,
-                    io::Error::last_os_error()
-                );
-                kill_or_warn(forkserver_pid, Signal::SIGKILL);
+        self.ctl_pipe.close_write_end();
+        self.st_pipe.close_read_end();
+
+        if should_wait {
+            while let Err(err) = waitpid(forkserver_pid, None) {
+                if err == Errno::EINTR {
+                    continue;
+                }
+                if err != Errno::ECHILD {
+                    log::warn!("Waitpid on forkserver {forkserver_pid} failed: {err}");
+                    kill_or_warn(target, Signal::SIGKILL);
+                }
+                break;
             }
         }
     }
@@ -407,7 +411,7 @@ const fn fs_opt_get_mapsize(x: i32) -> i32 {
 impl Forkserver {
     /// Create a new [`Forkserver`] that will kill child processes
     /// with the given `kill_signal`.
-    /// Using `Forkserver::new(..)` will default to [`Signal::SIGTERM`].
+    /// Using `ForkserverExecutorBuilder` without `.kill_signal(..)` defaults to [`Signal::SIGKILL`].
     #[expect(clippy::too_many_arguments)]
     fn new(
         target: OsString,
@@ -1775,12 +1779,13 @@ mod tests {
         let scheduler = QueueScheduler::new();
         let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-        // Uses default kill signal (SIGTERM). This runtime's SIGTERM handler
-        // does not exit and does not interrupt the blocked read, so the
-        // forkserver's only option is to close the pipes in `Drop`.
+        // Explicitly request SIGTERM: this runtime's SIGTERM handler does not
+        // exit and does not interrupt the blocked read, so the forkserver's
+        // only option is to close the pipes in `Drop`.
         let mut executor = ForkserverExecutor::builder()
             .program(OsString::from(program))
             .coverage_map_size(MAP_SIZE)
+            .kill_signal(super::Signal::SIGTERM)
             .shmem_provider(&mut shmem_provider)
             .build::<BytesInput, _, _>(tuple_list!(edges_observer))
             .expect("failed to start the forkserver against the instrumented target");
@@ -1907,5 +1912,112 @@ mod tests {
         assert_eq!(set(65_535).unwrap(), 65_536);
         assert!(set(100_001).is_err());
         assert!(set(-1).is_err());
+    }
+
+    #[test]
+    fn test_kill_signal_default_and_memlimit_overflow() {
+        assert_eq!(super::KILL_SIGNAL_DEFAULT, super::Signal::SIGKILL);
+        assert_eq!(super::memlimit_mib_to_bytes(1), 1 << 20);
+        // `libc::rlim_t` is `i64` on FreeBSD and narrower on 32-bit Unix targets.
+        let max_mib = u64::try_from(i128::from(libc::rlim_t::MAX) >> 20).unwrap();
+        assert_eq!(
+            super::memlimit_mib_to_bytes(max_mib),
+            libc::rlim_t::MAX & !((1 << 20) - 1)
+        );
+        assert_eq!(
+            super::memlimit_mib_to_bytes(max_mib + 1),
+            super::RLIM_INFINITY
+        );
+        assert_eq!(super::memlimit_mib_to_bytes(u64::MAX), super::RLIM_INFINITY);
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore)]
+    fn test_forkserver_drop_kills_sigstopped_pgrp_and_reaps_zombie() {
+        use alloc::vec::Vec;
+        use std::{fs, time::Instant};
+
+        use libafl_bolts::shmem::ShMem;
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+        // # Safety
+        // `_SC_PAGESIZE` is a standard read-only `sysconf` query.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .expect("sysconf(_SC_PAGESIZE) returned invalid size");
+        let mut sp = UnixShMemProvider::new().unwrap();
+        let shm = sp.new_shmem(page_size).unwrap();
+        // # Safety
+        // Serialized test setting `__AFL_SHM_ID` solely for `Forkserver::new`.
+        unsafe { shm.write_to_env(super::SHM_ENV_VAR).unwrap() };
+
+        let pid_file =
+            std::env::temp_dir().join(format!("libafl_fsrv_drop_test_{}.pid", std::process::id()));
+        if let Err(err) = fs::remove_file(&pid_file) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        }
+
+        let spawn = |args: Vec<OsString>| {
+            let fsrv = super::Forkserver::new(
+                OsString::from("/bin/sh"),
+                args,
+                vec![],
+                0,
+                false,
+                0,
+                false,
+                false,
+                false,
+                false,
+                Some(page_size),
+                false,
+                super::KILL_SIGNAL_DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let pid = Pid::from_raw(libc::pid_t::try_from(fsrv.fsrv_handle.id()).unwrap());
+            (fsrv, pid)
+        };
+        let (fsrv, fsrv_pid) = spawn(vec![
+            OsString::from("-c"),
+            OsString::from("sleep 30 & p=$!; kill -STOP $p; printf '%s\\n' \"$p\" > \"$0\"; wait"),
+            pid_file.as_os_str().to_os_string(),
+        ]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let child_pid = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && text.ends_with('\n')
+                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            {
+                break Pid::from_raw(pid);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for child pid");
+            thread::sleep(Duration::from_millis(10));
+        };
+        if let Err(err) = fs::remove_file(&pid_file) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        }
+
+        drop(fsrv);
+
+        for pid in [fsrv_pid, child_pid] {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while kill(pid, None) != Err(Errno::ESRCH) {
+                assert!(Instant::now() < limit, "process {pid} survived drop");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let (exited, exited_pid) = spawn(vec![OsString::from("-c"), OsString::from("exit 0")]);
+        thread::sleep(Duration::from_millis(50));
+        drop(exited);
+        assert_eq!(kill(exited_pid, None), Err(Errno::ESRCH));
+        // # Safety
+        // Serialized test restoring the environment variable it set above.
+        unsafe { std::env::remove_var(super::SHM_ENV_VAR) };
     }
 }
