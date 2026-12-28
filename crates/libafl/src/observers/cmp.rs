@@ -1004,32 +1004,39 @@ mod tests {
         }
     }
 
+    use alloc::vec;
+    use core::cell::Cell;
+
+    #[derive(Debug)]
+    struct Map(Vec<Vec<Option<CmpValues>>>, Cell<usize>);
+
+    impl HasLen for Map {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    impl CmpMap for Map {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn executions_for(&self, i: usize) -> usize {
+            self.0[i].len()
+        }
+        fn usable_executions_for(&self, i: usize) -> usize {
+            self.0[i].len()
+        }
+        fn values_of(&self, i: usize, e: usize) -> Option<CmpValues> {
+            self.1.set(self.1.get() + 1);
+            self.0[i][e].clone()
+        }
+        fn reset(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_cmp_values_metadata_loop_filter_and_single_decode() {
-        use alloc::{vec, vec::Vec};
-        use core::cell::Cell;
-
-        #[derive(Debug)]
-        struct Map(Vec<Vec<Option<CmpValues>>>, Cell<usize>);
-        impl CmpMap for Map {
-            fn len(&self) -> usize {
-                self.0.len()
-            }
-            fn executions_for(&self, i: usize) -> usize {
-                self.0[i].len()
-            }
-            fn usable_executions_for(&self, i: usize) -> usize {
-                self.0[i].len()
-            }
-            fn values_of(&self, i: usize, e: usize) -> Option<CmpValues> {
-                self.1.set(self.1.get() + 1);
-                self.0[i][e].clone()
-            }
-            fn reset(&mut self) -> Result<(), Error> {
-                Ok(())
-            }
-        }
-
         let u32v = |v| Some(CmpValues::U32((v, 0, false)));
         let u64s = |xs: &[u64]| {
             xs.iter()
@@ -1161,34 +1168,7 @@ mod tests {
 
     #[test]
     fn test_std_cmp_observer_usable_count_clamps() {
-        #[derive(Debug)]
-        struct DummyMap(usize);
-
-        impl HasLen for DummyMap {
-            fn len(&self) -> usize {
-                self.0
-            }
-        }
-
-        impl CmpMap for DummyMap {
-            fn len(&self) -> usize {
-                self.0
-            }
-            fn executions_for(&self, _idx: usize) -> usize {
-                0
-            }
-            fn usable_executions_for(&self, _idx: usize) -> usize {
-                0
-            }
-            fn values_of(&self, _idx: usize, _execution: usize) -> Option<CmpValues> {
-                None
-            }
-            fn reset(&mut self) -> Result<(), Error> {
-                Ok(())
-            }
-        }
-
-        let mut map = DummyMap(4);
+        let mut map = Map(vec![vec![]; 4], Cell::new(0));
         assert_eq!(
             StdCmpObserver::new("cmp", OwnedRefMut::Ref(&mut map), false).usable_count(),
             4
