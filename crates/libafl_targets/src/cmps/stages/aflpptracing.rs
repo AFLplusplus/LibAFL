@@ -6,7 +6,7 @@ use libafl::{
     corpus::HasCurrentCorpusId,
     executors::{Executor, HasObservers},
     inputs::BytesInput,
-    observers::ObserversTuple,
+    observers::{Observer, ObserversTuple, cmp::AflppCmpValuesMetadata},
     stages::{Restartable, RetryCountRestartHelper, Stage, colorization::TaintMetadata},
     state::{HasCorpus, HasCurrentTestcase},
 };
@@ -52,20 +52,40 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
+        // Check taint before running the tracer: if ColorizationStage skipped an empty, oversized,
+        // or failing (non-Ok) testcase, clear stale CmpLog metadata and skip both tracing runs.
+        let is_empty = match state.metadata_map().get::<TaintMetadata>() {
+            Some(meta) => meta.input_vec().is_empty(),
+            None => return Err(Error::unknown("No metadata found")),
+        };
+        if is_empty {
+            if let Some(cmp_meta) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
+                cmp_meta.clear_orig();
+                cmp_meta.clear_new();
+            }
+            return Ok(());
+        }
+
         // First run with the un-mutated input
         let unmutated_input = state.current_input_cloned()?;
+        let mutated_input = {
+            let meta = state.metadata::<TaintMetadata>()?;
+            // Skip the redundant second trace when colorization left every byte unchanged on a
+            // verified-deterministic target (flaky/unverified runs still execute twice so `o == n`
+            // filters non-deterministic operands out of autotokens).
+            let unchanged_deterministic = meta.is_deterministic()
+                && meta.ranges().is_empty()
+                && meta.input_vec().as_slice() == unmutated_input.as_ref().as_slice();
+            (!unchanged_deterministic).then(|| BytesInput::from(meta.input_vec().as_ref()))
+        };
 
         if let Some(ob) = self
             .tracer_executor
             .observers_mut()
             .get_mut(&self.cmplog_observer_handle)
         {
-            // This is not the original input,
-            // Set it to false
             ob.set_original(true);
         }
-        // I can't think of any use of this stage if you don't use AflppCmpLogObserver
-        // but do nothing ofcourse
 
         self.tracer_executor
             .observers_mut()
@@ -79,23 +99,27 @@ where
             .observers_mut()
             .post_exec_all(state, &unmutated_input, &exit_kind)?;
 
-        // Second run with the mutated input
-        let mutated_input = match state.metadata_map().get::<TaintMetadata>() {
-            Some(meta) => BytesInput::from(meta.input_vec().as_ref()),
-            None => return Err(Error::unknown("No metadata found")),
+        // Reuse the already-captured map as `new` when the second trace would be identical.
+        let Some(mutated_input) = mutated_input else {
+            if let Some(ob) = self
+                .tracer_executor
+                .observers_mut()
+                .get_mut(&self.cmplog_observer_handle)
+            {
+                ob.set_original(false);
+                ob.post_exec(state, &unmutated_input, &exit_kind)?;
+            }
+            return Ok(());
         };
 
+        // Second run with the colorized input
         if let Some(ob) = self
             .tracer_executor
             .observers_mut()
             .get_mut(&self.cmplog_observer_handle)
         {
-            // This is not the original input,
-            // Set it to false
             ob.set_original(false);
         }
-        // I can't think of any use of this stage if you don't use AflppCmpLogObserver
-        // but do nothing ofcourse
 
         self.tracer_executor
             .observers_mut()
@@ -153,5 +177,172 @@ impl<'a, EM, TE, S, Z> AflppCmplogTracingStage<'a, EM, TE, S, Z> {
     /// Gets the underlying tracer executor (mut)
     pub fn executor_mut(&mut self) -> &mut TE {
         &mut self.tracer_executor
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use alloc::{vec, vec::Vec};
+    use core::{cell::Cell, ops::Range};
+
+    use libafl::{
+        Error, HasMetadata,
+        corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+        executors::{Executor, ExitKind, HasObservers},
+        inputs::BytesInput,
+        observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata},
+        stages::{Stage, colorization::TaintMetadata},
+        state::{HasCorpus, StdState},
+    };
+    use libafl_bolts::{
+        ownedref::OwnedRefMut,
+        rands::StdRand,
+        tuples::{Handled, RefIndexable, tuple_list},
+    };
+
+    use super::AflppCmplogTracingStage;
+    use crate::{
+        CMPLOG_MAP_W,
+        cmps::{AflppCmpLogMap, AflppCmpLogOperands, observers::AflppCmpLogObserver},
+    };
+
+    struct MockTracer<OT> {
+        observers: OT,
+        map_ptr: *mut AflppCmpLogMap,
+        execs: Cell<usize>,
+    }
+
+    impl<EM, OT, S, Z> Executor<EM, BytesInput, S, Z> for MockTracer<OT> {
+        fn run_target(
+            &mut self,
+            _fuzzer: &mut Z,
+            _state: &mut S,
+            _mgr: &mut EM,
+            _input: &BytesInput,
+        ) -> Result<ExitKind, Error> {
+            let n = self.execs.get() + 1;
+            self.execs.set(n);
+            // SAFETY: `map_ptr` stays valid and unaliased during `run_target`.
+            let map = unsafe { &mut *self.map_ptr };
+            map.headers_mut()[0] = AflppCmpLogHeader::new_with_raw_value(1 | (3 << 6));
+            map.values_mut().operands_mut()[0][0] = AflppCmpLogOperands::new(n as u64, 0x1337);
+            Ok(ExitKind::Ok)
+        }
+    }
+
+    impl<OT> HasObservers for MockTracer<OT> {
+        type Observers = OT;
+        fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
+            RefIndexable::from(&self.observers)
+        }
+        fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
+            RefIndexable::from(&mut self.observers)
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn skips_second_trace_only_for_deterministic_unchanged_taint() {
+        struct TraceCase<'a> {
+            tainted: &'a [u8],
+            ranges: Vec<Range<usize>>,
+            deterministic: bool,
+            expected_execs: usize,
+            expect_identical: bool,
+        }
+        if CMPLOG_MAP_W == 0 {
+            return;
+        }
+        {
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                // SAFETY: Registered once before inserting into the test `SerdeAnyMap`.
+                unsafe {
+                    TaintMetadata::register();
+                    AflppCmpValuesMetadata::register();
+                }
+            });
+        }
+        let mut map = AflppCmpLogMap::boxed();
+        let map_ptr = core::ptr::from_mut(&mut *map);
+        let obs = AflppCmpLogObserver::new("cmplog", OwnedRefMut::Ref(&mut *map), true);
+        let handle = obs.handle();
+        let tracer = MockTracer {
+            observers: tuple_list!(obs),
+            map_ptr,
+            execs: Cell::new(0),
+        };
+        let mut stage = AflppCmplogTracingStage::new(tracer, handle);
+        let mut state: StdState<
+            InMemoryCorpus<BytesInput>,
+            BytesInput,
+            StdRand,
+            InMemoryCorpus<BytesInput>,
+        > = StdState::new(
+            StdRand::with_seed(1),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let id = state
+            .corpus_mut()
+            .add(Testcase::new(BytesInput::new(b"ABCD".to_vec())))
+            .unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        for case in [
+            TraceCase {
+                tainted: b"ABCD",
+                ranges: vec![],
+                deterministic: false,
+                expected_execs: 2,
+                expect_identical: false,
+            },
+            TraceCase {
+                tainted: b"ABCD",
+                ranges: vec![],
+                deterministic: true,
+                expected_execs: 1,
+                expect_identical: true,
+            },
+            TraceCase {
+                tainted: b"XBCD",
+                ranges: core::iter::once(0..1).collect(),
+                deterministic: true,
+                expected_execs: 2,
+                expect_identical: false,
+            },
+            TraceCase {
+                tainted: b"XBCD",
+                ranges: vec![],
+                deterministic: true,
+                expected_execs: 2,
+                expect_identical: false,
+            },
+            TraceCase {
+                tainted: b"",
+                ranges: vec![],
+                deterministic: true,
+                expected_execs: 0,
+                expect_identical: true,
+            },
+        ] {
+            let mut taint = TaintMetadata::new(case.tainted.to_vec(), case.ranges);
+            taint.set_deterministic(case.deterministic);
+            state.add_metadata(taint);
+            stage.executor().execs.set(0);
+            stage
+                .perform(&mut (), &mut (), &mut state, &mut ())
+                .unwrap();
+            assert_eq!(stage.executor().execs.get(), case.expected_execs);
+            let cmp = state.metadata::<AflppCmpValuesMetadata>().unwrap();
+            if case.expected_execs == 0 {
+                assert!(cmp.headers().is_empty());
+            } else {
+                assert_eq!(cmp.orig_row(0) == cmp.new_row(0), case.expect_identical);
+            }
+        }
     }
 }

@@ -9,7 +9,10 @@ use libafl::{
     executors::ExitKind,
     observers::{CmpMap, CmpObserver, Observer, cmp::CmpValuesMetadata},
 };
-use libafl_bolts::{Named, ownedref::OwnedMutPtr};
+use libafl_bolts::{
+    Named,
+    ownedref::{OwnedMutPtr, OwnedPtr},
+};
 
 #[cfg(feature = "cmplog")]
 use crate::cmps::libafl_cmplog_map_ptr;
@@ -18,7 +21,7 @@ use crate::cmps::{CMPLOG_ENABLED, CmpLogMap};
 #[derive(Debug)]
 pub struct CmpLogObserver {
     map: OwnedMutPtr<CmpLogMap>,
-    size: Option<OwnedMutPtr<usize>>,
+    size: Option<OwnedPtr<usize>>,
     add_meta: bool,
     name: Cow<'static, str>,
 }
@@ -28,9 +31,10 @@ impl CmpObserver for CmpLogObserver {
     type Map = CmpLogMap;
     /// Get the number of usable cmps (all by default)
     fn usable_count(&self) -> usize {
+        let len = self.map.as_ref().len();
         match &self.size {
-            None => self.map.as_ref().len(),
-            Some(o) => *o.as_ref(),
+            None => len,
+            Some(o) => (*o.as_ref()).min(len),
         }
     }
 
@@ -110,5 +114,30 @@ impl CmpLogObserver {
         unsafe { Self::with_map_ptr(name, libafl_cmplog_map_ptr, add_meta) }
     }
 
-    // TODO with_size
+    /// Creates a new [`CmpLogObserver`] with the given map pointer, name, and dynamic usable
+    /// count pointer.
+    ///
+    /// # Safety
+    /// `map` must be non-null, aligned, and uniquely point to a valid, pinned [`CmpLogMap`] for
+    /// the lifetime of this observer. `size` must be non-null, aligned, and point to a valid
+    /// `usize` with no concurrent writes during observer method calls (such as `usable_count` or
+    /// `post_exec`).
+    #[must_use]
+    pub unsafe fn with_size(
+        name: &'static str,
+        map: *mut CmpLogMap,
+        add_meta: bool,
+        size: *const usize,
+    ) -> Self {
+        assert!(
+            !size.is_null(),
+            "CmpLogObserver size pointer must not be null"
+        );
+        let mut obs = unsafe { Self::with_map_ptr(name, map, add_meta) };
+        // # Safety
+        // Caller guarantees `size` is non-null, aligned, and valid with no concurrent writes
+        // whenever observer methods dereference it.
+        obs.size = Some(unsafe { OwnedPtr::from_raw(size) });
+        obs
+    }
 }
