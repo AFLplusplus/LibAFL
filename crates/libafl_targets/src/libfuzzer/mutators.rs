@@ -1,10 +1,5 @@
-use alloc::{
-    borrow::Cow,
-    boxed::Box,
-    rc::{Rc, Weak},
-    vec::Vec,
-};
-use core::{cell::RefCell, marker::PhantomData, ops::Deref};
+use alloc::{borrow::Cow, vec::Vec};
+use core::{cell::Cell, marker::PhantomData};
 
 use fast_rands::Rand;
 use libafl::{
@@ -51,15 +46,116 @@ pub fn has_custom_crossover() -> bool {
     unsafe { libafl_targets_has_libfuzzer_custom_crossover() != 0 }
 }
 
-/// Erased mutator for dynamic mutator access by the custom mutator/crossover
-trait ErasedLLVMFuzzerMutator {
-    /// Perform mutation on the desired buffer
-    fn mutate(&self, data: *mut u8, size: usize, max_size: usize) -> usize;
+/// Stack-allocated erased callback installed in thread-local storage for `LLVMFuzzerMutate`.
+#[derive(Copy, Clone)]
+struct ActiveMutator {
+    ctx: *mut (),
+    mutate_fn: unsafe fn(*mut (), *mut u8, usize, usize) -> usize,
 }
 
 thread_local! {
-    /// The globally accessible mutator reference, if available
-    static MUTATOR: RefCell<Option<Box<dyn ErasedLLVMFuzzerMutator>>> = RefCell::new(None);
+    /// The globally accessible mutator callback for the current custom mutator call, if any.
+    static MUTATOR: Cell<Option<ActiveMutator>> = const { Cell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local mutator on normal return or unwind.
+struct ActiveMutatorGuard {
+    prev: Option<ActiveMutator>,
+}
+
+impl ActiveMutatorGuard {
+    fn enter(active: ActiveMutator) -> Self {
+        let prev = MUTATOR.with(|slot| slot.replace(Some(active)));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveMutatorGuard {
+    fn drop(&mut self) {
+        MUTATOR.with(|slot| slot.set(self.prev));
+    }
+}
+
+struct ActiveContext<'a, S, SM> {
+    state: &'a mut S,
+    mutator: &'a mut SM,
+    intermediary: &'a mut BytesInput,
+    result: Result<MutationResult, Error>,
+}
+
+unsafe fn invoke_active_mutator<S, SM>(
+    ctx: *mut (),
+    data: *mut u8,
+    size: usize,
+    max_size: usize,
+) -> usize
+where
+    S: HasMaxSize,
+    SM: ScheduledMutator<BytesInput, S>,
+    SM::Mutations: MutatorsTuple<BytesInput, S>,
+{
+    let ctx = unsafe { &mut *ctx.cast::<ActiveContext<'_, S, SM>>() };
+    let clamped_size = size.min(max_size);
+    ctx.intermediary.resize(clamped_size, 0);
+    ctx.intermediary
+        .mutator_bytes_mut()
+        .copy_from_slice(unsafe { core::slice::from_raw_parts(data, clamped_size) });
+
+    let old = ctx.state.max_size();
+    ctx.state.set_max_size(max_size);
+    let res = ctx.mutator.scheduled_mutate(ctx.state, ctx.intermediary);
+    ctx.state.set_max_size(old);
+
+    let succeeded = res.is_ok();
+    if ctx.result.is_ok() {
+        ctx.result = res;
+    }
+    if !succeeded {
+        return 0;
+    }
+
+    let target = ctx.intermediary.mutator_bytes();
+    if target.len() > max_size {
+        if ctx.result.is_ok() {
+            ctx.result = Err(Error::illegal_state("Mutation result was too long!"));
+        }
+        return 0;
+    }
+
+    // `data[clamped_size..max_size]` may be uninitialized in C callers.
+    unsafe {
+        core::ptr::copy_nonoverlapping(target.as_ptr(), data, target.len());
+    }
+    target.len()
+}
+
+fn with_active_mutator<S, SM, F>(
+    state: &mut S,
+    mutator: &mut SM,
+    intermediary: &mut BytesInput,
+    f: F,
+) -> Result<usize, Error>
+where
+    S: HasMaxSize,
+    SM: ScheduledMutator<BytesInput, S>,
+    SM::Mutations: MutatorsTuple<BytesInput, S>,
+    F: FnOnce() -> usize,
+{
+    let mut ctx = ActiveContext {
+        state,
+        mutator,
+        intermediary,
+        result: Ok(MutationResult::Mutated),
+    };
+    let new_len = {
+        let _guard = ActiveMutatorGuard::enter(ActiveMutator {
+            ctx: (&raw mut ctx).cast::<()>(),
+            mutate_fn: invoke_active_mutator::<S, SM>,
+        });
+        f()
+    };
+    ctx.result?;
+    Ok(new_len)
 }
 
 /// Mutator which is available for user-defined mutator/crossover
@@ -73,131 +169,12 @@ pub unsafe extern "C" fn LLVMFuzzerMutate(data: *mut u8, size: usize, max_size: 
     if data.is_null() || max_size == 0 {
         return 0;
     }
-    MUTATOR.with(|mutator| {
-        if let Ok(mut mutator) = mutator.try_borrow_mut()
-            && let Some(mutator) = &mut *mutator
-        {
-            return mutator.mutate(data, size, max_size);
-        }
+    // Temporarily clear the TLS slot during invocation so re-entrant calls cannot alias `&mut ActiveContext`.
+    let Some(active) = MUTATOR.with(Cell::take) else {
         unreachable!("Couldn't get mutator!");
-    })
-}
-
-/// A proxy which wraps a targeted mutator. This is used to provide dynamic access to a global
-/// mutator without knowing the concrete type, which is necessary for custom mutators.
-struct MutatorProxy<'a, M, S> {
-    /// Pointer to the state of the fuzzer
-    state: Rc<RefCell<*mut S>>, // refcell to prevent double-mutability over the pointer
-    /// A weak reference to the mutator to provide to the custom mutator
-    mutator: Weak<RefCell<M>>,
-    /// The result of mutation, to be propagated to the mutational stage
-    result: Rc<RefCell<Result<MutationResult, Error>>>,
-    /// Stage index, which is used by libafl mutator implementations
-    phantom: PhantomData<&'a mut ()>,
-}
-
-impl<'a, M, S> MutatorProxy<'a, M, S> {
-    /// Crate a new mutator proxy for the given state and mutator
-    fn new(
-        state: &'a mut S,
-        mutator: &Rc<RefCell<M>>,
-        result: &Rc<RefCell<Result<MutationResult, Error>>>,
-    ) -> Self {
-        Self {
-            state: Rc::new(RefCell::new(state)),
-            mutator: Rc::downgrade(mutator),
-            result: result.clone(),
-            phantom: PhantomData,
-        }
-    }
-
-    /// Create a weak version of the proxy, which will become unusable when the custom mutator
-    /// is no longer permitted to be executed.
-    #[allow(clippy::type_complexity)] // no longer a problem in nightly
-    fn weak(
-        &self,
-    ) -> WeakMutatorProxy<impl Fn(&mut dyn for<'b> FnMut(&'b mut S)) -> bool + use<M, S>, M, S>
-    {
-        let state = Rc::downgrade(&self.state);
-        WeakMutatorProxy {
-            accessor: move |f: &mut dyn for<'b> FnMut(&'b mut S)| {
-                if let Some(state) = state.upgrade()
-                    && let Ok(state) = state.try_borrow_mut()
-                {
-                    let state_ref = unsafe { state.as_mut().unwrap_unchecked() };
-                    f(state_ref);
-                    return true;
-                }
-                false
-            },
-            mutator: self.mutator.clone(),
-            result: self.result.clone(),
-            phantom: PhantomData,
-        }
-    }
-}
-
-/// A weak proxy to the mutators. In order to preserve Rust memory model semantics, we must ensure
-/// that once a libafl mutator exits scope (e.g., once the mutational stage is over) that the
-/// mutator is no longer accessible by the custom mutator.
-#[derive(Clone)]
-struct WeakMutatorProxy<F, M, S> {
-    /// Function which will perform the access to the state.
-    accessor: F,
-
-    /// A weak reference to the mutator
-    mutator: Weak<RefCell<M>>,
-
-    /// The result of mutation, to be propagated to the mutational stage
-    result: Rc<RefCell<Result<MutationResult, Error>>>,
-    phantom: PhantomData<S>,
-}
-
-impl<F, M, S> ErasedLLVMFuzzerMutator for WeakMutatorProxy<F, M, S>
-where
-    F: Fn(&mut dyn for<'b> FnMut(&'b mut S)) -> bool,
-    M: ScheduledMutator<BytesInput, S>,
-    M::Mutations: MutatorsTuple<BytesInput, S>,
-    S: HasMaxSize,
-{
-    fn mutate(&self, data: *mut u8, size: usize, max_size: usize) -> usize {
-        let clamped_size = size.min(max_size);
-        let mut new_size = 0; // if access fails, the new len is zero
-        (self.accessor)(&mut |state| {
-            if let Some(mutator) = self.mutator.upgrade()
-                && let Ok(mut mutator) = mutator.try_borrow_mut()
-            {
-                let mut intermediary =
-                    BytesInput::from(unsafe { core::slice::from_raw_parts(data, clamped_size) });
-                let old = state.max_size();
-                state.set_max_size(max_size);
-                let res = mutator.scheduled_mutate(state, &mut intermediary);
-                state.set_max_size(old);
-                let succeeded = res.is_ok();
-
-                *self.result.borrow_mut() = res;
-
-                if succeeded {
-                    let target = intermediary.mutator_bytes();
-                    if target.len() > max_size {
-                        *self.result.borrow_mut() =
-                            Err(Error::illegal_state("Mutation result was too long!"));
-                    } else {
-                        // `data[clamped_size..max_size]` may be uninitialized in C callers.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(target.as_ptr(), data, target.len());
-                        }
-                        new_size = target.len();
-                    }
-                }
-                return;
-            }
-            *self.result.borrow_mut() = Err(Error::illegal_state(
-                "Couldn't borrow mutator while mutating!",
-            ));
-        });
-        new_size
-    }
+    };
+    let _restore = ActiveMutatorGuard { prev: Some(active) };
+    unsafe { (active.mutate_fn)(active.ctx, data, size, max_size) }
 }
 
 /// A mutator which invokes a libFuzzer-like custom mutator or crossover.
@@ -208,8 +185,23 @@ where
 /// injection of some input portions to another in ways which violate structure.
 #[derive(Debug)]
 pub struct LLVMCustomMutator<S, SM, const CROSSOVER: bool> {
-    mutator: Rc<RefCell<SM>>,
+    mutator: SM,
+    intermediary: BytesInput,
+    scratch: Vec<u8>,
+    other_buf: Vec<u8>,
     phantom: PhantomData<S>,
+}
+
+impl<S, SM, const CROSSOVER: bool> LLVMCustomMutator<S, SM, CROSSOVER> {
+    fn from_inner(mutator: SM) -> Self {
+        Self {
+            mutator,
+            intermediary: BytesInput::new(Vec::new()),
+            scratch: Vec::new(),
+            other_buf: Vec::new(),
+            phantom: PhantomData,
+        }
+    }
 }
 
 impl<S, SM> LLVMCustomMutator<S, SM, false> {
@@ -234,10 +226,7 @@ impl<S, SM> LLVMCustomMutator<S, SM, false> {
     /// Will create the specified libfuzzer custom mutator and not check if it exists.
     /// Only safe if the custom mutator implementation is correct and exists.
     pub unsafe fn mutate_unchecked(mutator: SM) -> Self {
-        LLVMCustomMutator {
-            mutator: Rc::new(RefCell::new(mutator)),
-            phantom: PhantomData,
-        }
+        Self::from_inner(mutator)
     }
 }
 
@@ -263,10 +252,7 @@ impl<S, SM> LLVMCustomMutator<S, SM, true> {
     /// Will create the specified libfuzzer custom mutator crossover and not check if it exists.
     /// Only safe if the custom mutator crossover implementation is correct and exists.
     pub unsafe fn crossover_unchecked(mutator: SM) -> Self {
-        LLVMCustomMutator {
-            mutator: Rc::new(RefCell::new(mutator)),
-            phantom: PhantomData,
-        }
+        Self::from_inner(mutator)
     }
 }
 
@@ -277,19 +263,15 @@ where
 {
     type Mutations = SM::Mutations;
     fn mutations(&self) -> &Self::Mutations {
-        unimplemented!(
-            "It is unsafe to provide reference-based access to the mutators as they are behind a RefCell."
-        )
+        self.mutator.mutations()
     }
 
     fn mutations_mut(&mut self) -> &mut Self::Mutations {
-        unimplemented!(
-            "It is unsafe to provide reference-based access to the mutators as they are behind a RefCell."
-        )
+        self.mutator.mutations_mut()
     }
 }
 
-impl<S, SM> Named for LLVMCustomMutator<S, SM, false> {
+impl<S, SM, const CROSSOVER: bool> Named for LLVMCustomMutator<S, SM, CROSSOVER> {
     fn name(&self) -> &Cow<'static, str> {
         static NAME: Cow<'static, str> = Cow::Borrowed("LLVMCustomMutator");
         &NAME
@@ -298,37 +280,33 @@ impl<S, SM> Named for LLVMCustomMutator<S, SM, false> {
 
 impl<S, SM> Mutator<BytesInput, S> for LLVMCustomMutator<S, SM, false>
 where
-    S: HasRand + HasMaxSize + 'static,
-    SM: ScheduledMutator<BytesInput, S> + 'static,
+    S: HasRand + HasMaxSize,
+    SM: ScheduledMutator<BytesInput, S>,
     SM::Mutations: MutatorsTuple<BytesInput, S>,
 {
     #[inline]
     fn mutate(&mut self, state: &mut S, input: &mut BytesInput) -> Result<MutationResult, Error> {
         self.scheduled_mutate(state, input)
     }
+
     #[inline]
     fn post_exec(&mut self, state: &mut S, new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
-        self.mutator
-            .deref()
-            .borrow_mut()
-            .post_exec(state, new_corpus_id)
+        self.mutator.post_exec(state, new_corpus_id)
     }
 }
 
 impl<S, SM> ScheduledMutator<BytesInput, S> for LLVMCustomMutator<S, SM, false>
 where
-    SM: ScheduledMutator<BytesInput, S> + 'static,
-    S: HasRand + HasMaxSize + 'static,
+    SM: ScheduledMutator<BytesInput, S>,
+    S: HasRand + HasMaxSize,
     SM::Mutations: MutatorsTuple<BytesInput, S>,
 {
     fn iterations(&self, state: &mut S, input: &BytesInput) -> u64 {
-        let mutator = self.mutator.deref().borrow();
-        mutator.iterations(state, input)
+        self.mutator.iterations(state, input)
     }
 
     fn schedule(&self, state: &mut S, input: &BytesInput) -> MutationId {
-        let mutator = self.mutator.deref().borrow();
-        mutator.schedule(state, input)
+        self.mutator.schedule(state, input)
     }
 
     fn scheduled_mutate(
@@ -344,29 +322,19 @@ where
         let len_orig = input.mutator_bytes().len().min(max_len);
         input.resize(max_len, 0);
 
-        // we assume that the fuzzer did not use this mutator, but instead utilised their own
-        let result = Rc::new(RefCell::new(Ok(MutationResult::Mutated)));
-        let proxy = MutatorProxy::new(state, &self.mutator, &result);
-        let old = MUTATOR.with(|mutator| {
-            let mut mutator = mutator.borrow_mut();
-            mutator.replace(Box::new(proxy.weak()))
-        });
-        let new_len = unsafe {
-            libafl_targets_libfuzzer_custom_mutator(
-                input.mutator_bytes_mut().as_mut_ptr(),
-                len_orig,
-                max_len,
-                seed as u32,
-            )
-        };
-        drop(proxy);
-        MUTATOR.with(|mutator| {
-            let mut mutator = mutator.borrow_mut();
-            *mutator = old;
-        });
-        if result.deref().borrow().is_err() {
-            return result.replace(Ok(MutationResult::Skipped));
-        }
+        let new_len = with_active_mutator(
+            state,
+            &mut self.mutator,
+            &mut self.intermediary,
+            || unsafe {
+                libafl_targets_libfuzzer_custom_mutator(
+                    input.mutator_bytes_mut().as_mut_ptr(),
+                    len_orig,
+                    max_len,
+                    seed as u32,
+                )
+            },
+        )?;
 
         if new_len > max_len {
             return Err(Error::illegal_state(format!(
@@ -378,46 +346,35 @@ where
     }
 }
 
-impl<S, SM> Named for LLVMCustomMutator<S, SM, true> {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("LLVMCustomMutator");
-        &NAME
-    }
-}
-
 impl<S, SM> Mutator<BytesInput, S> for LLVMCustomMutator<S, SM, true>
 where
-    S: HasRand + HasMaxSize + HasCorpus<BytesInput> + 'static,
-    SM: ScheduledMutator<BytesInput, S> + 'static,
+    S: HasRand + HasMaxSize + HasCorpus<BytesInput>,
+    SM: ScheduledMutator<BytesInput, S>,
     SM::Mutations: MutatorsTuple<BytesInput, S>,
 {
     #[inline]
     fn mutate(&mut self, state: &mut S, input: &mut BytesInput) -> Result<MutationResult, Error> {
         self.scheduled_mutate(state, input)
     }
+
     #[inline]
     fn post_exec(&mut self, state: &mut S, new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
-        self.mutator
-            .deref()
-            .borrow_mut()
-            .post_exec(state, new_corpus_id)
+        self.mutator.post_exec(state, new_corpus_id)
     }
 }
 
 impl<S, SM> ScheduledMutator<BytesInput, S> for LLVMCustomMutator<S, SM, true>
 where
-    SM: ScheduledMutator<BytesInput, S> + 'static,
-    S: HasRand + HasMaxSize + HasCorpus<BytesInput> + 'static,
+    SM: ScheduledMutator<BytesInput, S>,
+    S: HasRand + HasMaxSize + HasCorpus<BytesInput>,
     SM::Mutations: MutatorsTuple<BytesInput, S>,
 {
     fn iterations(&self, state: &mut S, input: &BytesInput) -> u64 {
-        let mutator = self.mutator.deref().borrow();
-        mutator.iterations(state, input)
+        self.mutator.iterations(state, input)
     }
 
     fn schedule(&self, state: &mut S, input: &BytesInput) -> MutationId {
-        let mutator = self.mutator.deref().borrow();
-        mutator.schedule(state, input)
+        self.mutator.schedule(state, input)
     }
 
     fn scheduled_mutate(
@@ -439,39 +396,36 @@ where
 
         let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
         let other = other_testcase.load_input(state.corpus())?;
-        let data2 = Vec::from(other.mutator_bytes());
+        self.other_buf.clear();
+        self.other_buf.extend_from_slice(other.mutator_bytes());
         drop(other_testcase);
 
         let seed = state.rand_mut().next();
-        let mut out = vec![0u8; max_len];
+        // Reuse allocation while zero-initializing the output slice so custom crossovers never
+        // observe stale bytes from previous iterations.
+        self.scratch.clear();
+        self.scratch.resize(max_len, 0);
         let len_orig = input.mutator_bytes().len();
+        let out_ptr = self.scratch.as_mut_ptr();
+        let data2_ptr = self.other_buf.as_ptr();
+        let data2_len = self.other_buf.len();
 
-        // we assume that the fuzzer did not use this mutator, but instead utilised their own
-        let result = Rc::new(RefCell::new(Ok(MutationResult::Mutated)));
-        let proxy = MutatorProxy::new(state, &self.mutator, &result);
-        let old = MUTATOR.with(|mutator| {
-            let mut mutator = mutator.borrow_mut();
-            mutator.replace(Box::new(proxy.weak()))
-        });
-        let new_len = unsafe {
-            libafl_targets_libfuzzer_custom_crossover(
-                input.mutator_bytes().as_ptr(),
-                len_orig,
-                data2.as_ptr(),
-                data2.len(),
-                out.as_mut_ptr(),
-                max_len,
-                seed as u32,
-            )
-        };
-        drop(proxy);
-        MUTATOR.with(|mutator| {
-            let mut mutator = mutator.borrow_mut();
-            *mutator = old;
-        });
-        if result.deref().borrow().is_err() {
-            return result.replace(Ok(MutationResult::Skipped));
-        }
+        let new_len = with_active_mutator(
+            state,
+            &mut self.mutator,
+            &mut self.intermediary,
+            || unsafe {
+                libafl_targets_libfuzzer_custom_crossover(
+                    input.mutator_bytes().as_ptr(),
+                    len_orig,
+                    data2_ptr,
+                    data2_len,
+                    out_ptr,
+                    max_len,
+                    seed as u32,
+                )
+            },
+        )?;
 
         if new_len > max_len {
             return Err(Error::illegal_state(format!(
@@ -480,21 +434,54 @@ where
         }
 
         input.resize(new_len, 0);
-        input.mutator_bytes_mut().copy_from_slice(&out[..new_len]);
+        input
+            .mutator_bytes_mut()
+            .copy_from_slice(&self.scratch[..new_len]);
         Ok(MutationResult::Mutated)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use core::ptr;
 
-    use super::LLVMFuzzerMutate;
+    use fast_rands::StdRand;
+    use libafl::{
+        corpus::InMemoryCorpus,
+        inputs::BytesInput,
+        mutators::{HavocScheduledMutator, havoc_mutations},
+        state::StdState,
+    };
+
+    use super::{LLVMFuzzerMutate, MUTATOR, with_active_mutator};
 
     #[test]
     fn test_llvm_fuzzer_mutate_null_and_zero_max_size() {
         let mut buf = [1u8, 2, 3, 4];
         assert_eq!(unsafe { LLVMFuzzerMutate(ptr::null_mut(), 4, 4) }, 0);
         assert_eq!(unsafe { LLVMFuzzerMutate(buf.as_mut_ptr(), 4, 0) }, 0);
+    }
+
+    #[test]
+    fn test_active_mutator_roundtrip_and_restore() {
+        let mut state = StdState::new(
+            StdRand::with_seed(1),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let mut mutator = HavocScheduledMutator::new(havoc_mutations());
+        let mut intermediary = BytesInput::new(Vec::new());
+        let mut buf = [0x41u8; 16];
+
+        let new_len = with_active_mutator(&mut state, &mut mutator, &mut intermediary, || unsafe {
+            LLVMFuzzerMutate(buf.as_mut_ptr(), 8, buf.len())
+        })
+        .unwrap();
+        assert!(new_len <= buf.len());
+        assert!(MUTATOR.with(|slot| slot.get().is_none()));
     }
 }

@@ -37,7 +37,7 @@ use alloc::{
     sync::Arc,
 };
 use core::{fmt::Debug, net::SocketAddr, sync::atomic::AtomicU64, time::Duration};
-use std::net::ToSocketAddrs;
+use std::{net::ToSocketAddrs, sync::OnceLock};
 
 // using axum for the HTTP server library (fast, async, modular)
 use axum::{
@@ -81,14 +81,57 @@ impl PrometheusStats {
         self.runtime.get_or_create(&global).set(0);
         self.clients_count.get_or_create(&global).set(0);
     }
+    fn record_custom_stats<'a>(
+        &self,
+        client_label: &ClientLabels,
+        stats: impl Iterator<Item = (&'a Cow<'static, str>, &'a UserStatsValue)>,
+    ) {
+        let client = &client_label.client;
+        for (key, val) in stats {
+            #[expect(clippy::cast_precision_loss)]
+            let value: f64 = match val {
+                UserStatsValue::Number(n) => *n as f64,
+                UserStatsValue::Float(f) => *f,
+                UserStatsValue::String(_s) => 0.0,
+                UserStatsValue::Ratio(a, b) => {
+                    if key == "edges" {
+                        self.custom_stat
+                            .get_or_create(&CustomStatLabels {
+                                client: client.clone(),
+                                stat: Cow::Borrowed("edges_total"),
+                            })
+                            .set(*b as f64);
+                        self.custom_stat
+                            .get_or_create(&CustomStatLabels {
+                                client: client.clone(),
+                                stat: Cow::Borrowed("edges_hit"),
+                            })
+                            .set(*a as f64);
+                    }
+                    if *b == 0 {
+                        0.0
+                    } else {
+                        (*a as f64 / *b as f64) * 100.0
+                    }
+                }
+                UserStatsValue::Percent(p) => *p * 100.0,
+            };
+            self.custom_stat
+                .get_or_create(&CustomStatLabels {
+                    client: client.clone(),
+                    stat: key.clone(),
+                })
+                .set(value);
+        }
+    }
 }
 
 /// Tracking monitor during fuzzing.
 #[derive(Clone, Debug)]
 pub struct PrometheusMonitor {
-    stats: PrometheusStats, // unified prometheus metrics
-    listener: SocketAddr,   // server address
-    runtime: Arc<std::sync::Mutex<Option<tokio::runtime::Runtime>>>, // background tokio runtime
+    stats: PrometheusStats,                          // unified prometheus metrics
+    listener: SocketAddr,                            // server address
+    runtime: Arc<OnceLock<tokio::runtime::Runtime>>, // background tokio runtime
 }
 
 impl Monitor for PrometheusMonitor {
@@ -100,8 +143,7 @@ impl Monitor for PrometheusMonitor {
     ) -> Result<(), Error> {
         let _ = event_msg; // logging is handled by a paired monitor (e.g., MultiMonitor)
 
-        let mut runtime_lock = self.runtime.lock().unwrap();
-        if runtime_lock.is_none() {
+        let _ = self.runtime.get_or_init(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -114,13 +156,12 @@ impl Monitor for PrometheusMonitor {
                     .map_err(|err| log::error!("{err:?}"))
                     .ok();
             });
-            *runtime_lock = Some(runtime);
-        }
-        drop(runtime_lock);
+            runtime
+        });
 
         let global_stats = client_stats_manager.global_stats();
         let global = ClientLabels {
-            client: Cow::from("global"),
+            client: Cow::Borrowed("global"),
         };
 
         // Global (aggregated) metrics
@@ -128,22 +169,18 @@ impl Monitor for PrometheusMonitor {
             .corpus_count
             .get_or_create(&global)
             .set(global_stats.corpus_size.try_into().unwrap());
-
         self.stats
             .objective_count
             .get_or_create(&global)
             .set(global_stats.objective_size.try_into().unwrap());
-
         self.stats
             .executions
             .get_or_create(&global)
             .set(global_stats.total_execs.try_into().unwrap());
-
         self.stats
             .exec_rate
             .get_or_create(&global)
             .set(global_stats.execs_per_sec);
-
         self.stats
             .runtime
             .get_or_create(&global)
@@ -155,122 +192,46 @@ impl Monitor for PrometheusMonitor {
             .get_or_create(&global)
             .set(total_clients);
 
-        // Global aggregated custom stats
-        for (key, val) in client_stats_manager.aggregated() {
-            #[expect(clippy::cast_precision_loss)]
-            let value: f64 = match val {
-                UserStatsValue::Number(n) => *n as f64,
-                UserStatsValue::Float(f) => *f,
-                UserStatsValue::String(_s) => 0.0,
-                UserStatsValue::Ratio(a, b) => {
-                    if key == "edges" {
-                        self.stats
-                            .custom_stat
-                            .get_or_create(&CustomStatLabels {
-                                client: Cow::from("global"),
-                                stat: Cow::from("edges_total"),
-                            })
-                            .set(*b as f64);
-                        self.stats
-                            .custom_stat
-                            .get_or_create(&CustomStatLabels {
-                                client: Cow::from("global"),
-                                stat: Cow::from("edges_hit"),
-                            })
-                            .set(*a as f64);
-                    }
-                    (*a as f64 / *b as f64) * 100.0
-                }
-                UserStatsValue::Percent(p) => *p * 100.0,
-            };
-            self.stats
-                .custom_stat
-                .get_or_create(&CustomStatLabels {
-                    client: Cow::from("global"),
-                    stat: key.clone(),
-                })
-                .set(value);
-        }
+        self.stats
+            .record_custom_stats(&global, client_stats_manager.aggregated().iter());
 
-        // Client-specific metrics
-
-        client_stats_manager.client_stats_insert(sender_id)?;
-        let client = client_stats_manager.client_stats_for(sender_id)?;
-        let mut cur_client_clone = client.clone();
-
+        // Client-specific metrics (updated in place without cloning ClientStats)
         let client_label = ClientLabels {
-            client: Cow::from(sender_id.0.to_string()),
+            client: Cow::Owned(sender_id.0.to_string()),
         };
-
-        self.stats
-            .corpus_count
-            .get_or_create(&client_label)
-            .set(cur_client_clone.corpus_size().try_into().unwrap());
-
-        self.stats
-            .objective_count
-            .get_or_create(&client_label)
-            .set(cur_client_clone.objective_size().try_into().unwrap());
-
-        self.stats
-            .executions
-            .get_or_create(&client_label)
-            .set(cur_client_clone.executions().try_into().unwrap());
-
-        self.stats
-            .exec_rate
-            .get_or_create(&client_label)
-            .set(cur_client_clone.execs_per_sec(current_time()));
-
-        let client_run_time = current_time()
-            .saturating_sub(cur_client_clone.start_time())
-            .as_secs();
-        self.stats
-            .runtime
-            .get_or_create(&client_label)
-            .set(client_run_time.try_into().unwrap()); // run time in seconds per-client, which can be converted to a time format by Grafana or similar
-
-        self.stats
-            .clients_count
-            .get_or_create(&client_label)
-            .set(total_clients);
-
-        // Per-client custom stats
-        for (key, val) in cur_client_clone.user_stats() {
-            #[expect(clippy::cast_precision_loss)]
-            let value: f64 = match val.value() {
-                UserStatsValue::Number(n) => *n as f64,
-                UserStatsValue::Float(f) => *f,
-                UserStatsValue::String(_s) => 0.0,
-                UserStatsValue::Ratio(a, b) => {
-                    if key == "edges" {
-                        self.stats
-                            .custom_stat
-                            .get_or_create(&CustomStatLabels {
-                                client: Cow::from(sender_id.0.to_string()),
-                                stat: Cow::from("edges_total"),
-                            })
-                            .set(*b as f64);
-                        self.stats
-                            .custom_stat
-                            .get_or_create(&CustomStatLabels {
-                                client: Cow::from(sender_id.0.to_string()),
-                                stat: Cow::from("edges_hit"),
-                            })
-                            .set(*a as f64);
-                    }
-                    (*a as f64 / *b as f64) * 100.0
-                }
-                UserStatsValue::Percent(p) => *p * 100.0,
-            };
-            self.stats
-                .custom_stat
-                .get_or_create(&CustomStatLabels {
-                    client: Cow::from(sender_id.0.to_string()),
-                    stat: key.clone(),
-                })
-                .set(value);
-        }
+        let now = current_time();
+        let stats_ref = &self.stats;
+        client_stats_manager.update_or_insert_client_stats(sender_id, |client| {
+            stats_ref
+                .corpus_count
+                .get_or_create(&client_label)
+                .set(client.corpus_size().try_into().unwrap());
+            stats_ref
+                .objective_count
+                .get_or_create(&client_label)
+                .set(client.objective_size().try_into().unwrap());
+            stats_ref
+                .executions
+                .get_or_create(&client_label)
+                .set(client.executions().try_into().unwrap());
+            stats_ref
+                .exec_rate
+                .get_or_create(&client_label)
+                .set(client.execs_per_sec_cached(now));
+            let client_run_time = now.saturating_sub(client.start_time()).as_secs();
+            stats_ref
+                .runtime
+                .get_or_create(&client_label)
+                .set(client_run_time.try_into().unwrap());
+            stats_ref
+                .clients_count
+                .get_or_create(&client_label)
+                .set(total_clients);
+            stats_ref.record_custom_stats(
+                &client_label,
+                client.user_stats().iter().map(|(k, v)| (k, v.value())),
+            );
+        });
         Ok(())
     }
 }
@@ -294,7 +255,7 @@ impl PrometheusMonitor {
         Self {
             stats,
             listener: addr,
-            runtime: Arc::new(std::sync::Mutex::new(None)),
+            runtime: Arc::new(OnceLock::new()),
         }
     }
 

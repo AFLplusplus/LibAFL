@@ -139,59 +139,39 @@ pub(super) fn aggregate_user_stats(
 ) {
     let mut gather = client_stats_manager
         .client_stats()
-        .iter()
-        .filter_map(|(_, client)| client.user_stats.get(name.as_ref()));
+        .values()
+        .filter_map(|client| client.user_stats.get(name.as_ref()));
 
-    let gather_count = gather.clone().count();
-
-    let (mut init, op) = match gather.next() {
-        Some(x) => (x.value().clone(), *x.aggregator_op()),
-        _ => {
-            return;
-        }
+    let Some(first) = gather.next() else {
+        return;
     };
+    let op = *first.aggregator_op();
+    if op == AggregatorOps::None {
+        return;
+    }
+
+    let mut init = first.value().clone();
+    let mut gather_count = 1usize;
 
     for item in gather {
-        match op {
-            AggregatorOps::None => {
-                // Nothing
-                return;
-            }
-            AggregatorOps::Avg | AggregatorOps::Sum => {
-                init = match init.stats_add(item.value()) {
-                    Some(x) => x,
-                    _ => {
-                        return;
-                    }
-                };
-            }
-            AggregatorOps::Min => {
-                init = match init.stats_min(item.value()) {
-                    Some(x) => x,
-                    _ => {
-                        return;
-                    }
-                };
-            }
-            AggregatorOps::Max => {
-                init = match init.stats_max(item.value()) {
-                    Some(x) => x,
-                    _ => {
-                        return;
-                    }
-                };
-            }
-        }
+        gather_count += 1;
+        let next = match op {
+            AggregatorOps::None => return,
+            AggregatorOps::Avg | AggregatorOps::Sum => init.stats_add(item.value()),
+            AggregatorOps::Min => init.stats_min(item.value()),
+            AggregatorOps::Max => init.stats_max(item.value()),
+        };
+        let Some(x) = next else {
+            return;
+        };
+        init = x;
     }
 
     if let AggregatorOps::Avg = op {
-        // if avg then divide last.
-        init = match init.stats_div(gather_count) {
-            Some(x) => x,
-            _ => {
-                return;
-            }
-        }
+        let Some(x) = init.stats_div(gather_count) else {
+            return;
+        };
+        init = x;
     }
 
     client_stats_manager

@@ -72,12 +72,12 @@ use crate::{Error, observers::Observer};
 ///            STDOUT = observers.get(&self.stdout_observer).unwrap().output.clone();
 ///            STDERR = observers.get(&self.stderr_observer).unwrap().output.clone();
 ///        }
-///        Ok(true)
+///        Ok(false)
 ///    }
 ///
 ///    #[cfg(feature = "track_hit_feedbacks")]
 ///    fn last_result(&self) -> Result<bool, Error> {
-///        Ok(true)
+///        Ok(false)
 ///    }
 ///  }
 ///
@@ -137,19 +137,14 @@ use crate::{Error, observers::Observer};
 ///      .unwrap();
 ///
 ///  unsafe {
-///      assert!(
-///          input_text
-///              .as_bytes()
-///              .iter()
-///              .zip(
-///                  (&*(&raw const STDOUT))
-///                      .as_ref()
-///                      .unwrap()
-///                      .iter()
-///                      .filter(|e| **e != 10)
-///              ) // ignore newline chars
-///              .all(|(&a, &b)| a == b)
-///      );
+///      let stdout: Vec<u8> = (&*(&raw const STDOUT))
+///          .as_ref()
+///          .unwrap()
+///          .iter()
+///          .copied()
+///          .filter(|&e| e != b'\n')
+///          .collect();
+///      assert_eq!(stdout, input_text.as_bytes());
 ///      assert!((&*(&raw const STDERR)).as_ref().unwrap().is_empty());
 ///  }
 ///
@@ -166,8 +161,7 @@ use crate::{Error, observers::Observer};
 ///      .unwrap();
 ///
 ///  unsafe {
-///      let compare_vec: Vec<u8> = Vec::new();
-///      assert_eq!(compare_vec, *(&*(&raw const STDERR)).clone().unwrap());
+///      assert!(!(&*(&raw const STDERR)).as_ref().unwrap().is_empty());
 ///      // stdout will still contain data, we're just checking that there is an error message
 ///  }
 /// ```

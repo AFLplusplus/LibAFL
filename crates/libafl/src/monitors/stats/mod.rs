@@ -295,6 +295,28 @@ impl ClientStats {
         (self.executions as f64) / elapsed
     }
 
+    /// Returns the last computed executions per second without mutating the EWMA state.
+    #[cfg_attr(not(feature = "afl_exec_sec"), expect(clippy::cast_precision_loss))]
+    #[must_use]
+    pub fn execs_per_sec_cached(&self, cur_time: Duration) -> f64 {
+        if self.executions == 0 {
+            return 0.0;
+        }
+        #[cfg(feature = "afl_exec_sec")]
+        {
+            let _ = cur_time;
+            self.last_execs_per_sec
+        }
+        #[cfg(not(feature = "afl_exec_sec"))]
+        {
+            let elapsed = cur_time.saturating_sub(self.last_window_time);
+            if elapsed.as_secs() == 0 {
+                return 0.0;
+            }
+            (self.executions as f64) / elapsed.as_secs_f64()
+        }
+    }
+
     // This will not update stats status, since the value this function changed
     // does not affect global stats.
     /// Executions per second
@@ -396,52 +418,41 @@ impl ClientStats {
     /// This is using userstats set by [`crate::stages::AflStatsStage`].
     #[must_use]
     pub fn item_geometry(&self) -> Option<ItemGeometry> {
-        let pending = self
-            .user_stats_by_tag(TAG_AFL_STATS_PENDING)
-            .map(|s| s.value().as_u64().unwrap_or(0))
-            .sum();
-        let pend_fav = self
-            .user_stats_by_tag(TAG_AFL_STATS_PENDING_FAV)
-            .map(|s| s.value().as_u64().unwrap_or(0))
-            .sum();
-        let imported = self
-            .user_stats_by_tag(TAG_AFL_STATS_IMPORTED)
-            .map(|s| s.value().as_u64().unwrap_or(0))
-            .sum();
-        let own_finds = self
-            .user_stats_by_tag(TAG_AFL_STATS_OWN_FINDS)
-            .map(|s| s.value().as_u64().unwrap_or(0))
-            .sum();
+        let (mut pending, mut pend_fav, mut imported, mut own_finds) = (0, 0, 0, 0);
+        let (mut stability_sum, mut stability_count) = (0.0, 0_u32);
+        let mut has_pending = false;
 
-        let (stability_sum, stability_count) = self
-            .user_stats
-            .values()
-            .filter(|v| v.tag() == Some(TAG_CALIBRATE_STABILITY))
-            .fold((0.0, 0), |(sum, count), s| {
-                (
-                    sum + s.value().as_ratio().map_or(0.0, |(a, b)| {
+        for stat in self.user_stats.values() {
+            match stat.tag() {
+                Some(TAG_AFL_STATS_PENDING) => {
+                    pending += stat.value().as_u64().unwrap_or(0);
+                    has_pending = true;
+                }
+                Some(TAG_AFL_STATS_PENDING_FAV) => {
+                    pend_fav += stat.value().as_u64().unwrap_or(0);
+                }
+                Some(TAG_AFL_STATS_IMPORTED) => {
+                    imported += stat.value().as_u64().unwrap_or(0);
+                }
+                Some(TAG_AFL_STATS_OWN_FINDS) => {
+                    own_finds += stat.value().as_u64().unwrap_or(0);
+                }
+                Some(TAG_CALIBRATE_STABILITY) => {
+                    stability_sum += stat.value().as_ratio().map_or(0.0, |(a, b)| {
                         #[expect(clippy::cast_precision_loss)]
-                        let ret = a as f64 / b as f64;
+                        let ret = if b == 0 { 0.0 } else { a as f64 / b as f64 };
                         ret
-                    }),
-                    count + 1,
-                )
-            });
+                    });
+                    stability_count += 1;
+                }
+                _ => {}
+            }
+        }
 
-        let stability = if stability_count > 0 {
-            Some(stability_sum / f64::from(stability_count))
-        } else {
-            None
-        };
+        let stability = (stability_count > 0).then(|| stability_sum / f64::from(stability_count));
 
-        // We want to return None if we have NO relevant stats, to avoid showing empty charts/info
-        // "pending" is a good indicator if we have data.
-        if self
-            .user_stats_by_tag(TAG_AFL_STATS_PENDING)
-            .next()
-            .is_none()
-            && stability.is_none()
-        {
+        // Return None if we have no relevant stats to avoid showing empty charts/info.
+        if !has_pending && stability.is_none() {
             return None;
         }
 

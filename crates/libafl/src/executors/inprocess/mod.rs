@@ -82,6 +82,7 @@ where
     HB: BorrowMut<H>,
     H: FnMut(&I) -> ExitKind + Sized,
 {
+    #[inline]
     fn run_target(
         &mut self,
         fuzzer: &mut Z,
@@ -125,154 +126,8 @@ impl<EM, H, HB, HT, I, OT, S, Z> HasObservers
 }
 
 /// The builder for an [`InProcessExecutor`]
-#[derive(Debug, Clone)]
-pub struct InProcessExecutorBuilder<E, F, H, OT, St> {
-    timeout: Duration,
-    crashdump: bool,
-    harness_fn: H,
-    observers: OT,
-    fuzzer: F,
-    state: St,
-    event_mgr: E,
-}
-
-impl Default for InProcessExecutorBuilder<(), (), (), (), ()> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl InProcessExecutorBuilder<(), (), (), (), ()> {
-    /// Create a new builder with default timeout (5s) and crashdump enabled.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            timeout: Duration::from_secs(5),
-            crashdump: true,
-            harness_fn: (),
-            observers: tuple_list!(),
-            fuzzer: (),
-            state: (),
-            event_mgr: (),
-        }
-    }
-}
-
-impl<E, F, H, OT, S> InProcessExecutorBuilder<E, F, H, OT, S> {
-    /// Set the timeout for the executor.
-    #[must_use]
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Enable or disable minibsod crashdumps on crash.
-    #[must_use]
-    pub fn crashdump(mut self, crashdump: bool) -> Self {
-        self.crashdump = crashdump;
-        self
-    }
-
-    /// Set the harness function for the executor.
-    #[must_use]
-    pub fn harness<H2>(self, harness_fn: H2) -> InProcessExecutorBuilder<E, F, H2, OT, S> {
-        InProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            harness_fn,
-            observers: self.observers,
-            fuzzer: self.fuzzer,
-            state: self.state,
-            event_mgr: self.event_mgr,
-        }
-    }
-
-    /// Set the observers for the executor.
-    #[must_use]
-    pub fn observers<OT2>(self, observers: OT2) -> InProcessExecutorBuilder<E, F, H, OT2, S> {
-        InProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            harness_fn: self.harness_fn,
-            observers,
-            fuzzer: self.fuzzer,
-            state: self.state,
-            event_mgr: self.event_mgr,
-        }
-    }
-
-    /// Set the fuzzer for the executor.
-    #[must_use]
-    pub fn fuzzer<Z>(self, fuzzer: &mut Z) -> InProcessExecutorBuilder<E, &mut Z, H, OT, S> {
-        InProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            harness_fn: self.harness_fn,
-            observers: self.observers,
-            fuzzer,
-            state: self.state,
-            event_mgr: self.event_mgr,
-        }
-    }
-
-    /// Set the state for the executor.
-    #[must_use]
-    pub fn state<S2>(self, state: &mut S2) -> InProcessExecutorBuilder<E, F, H, OT, &mut S2> {
-        InProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            harness_fn: self.harness_fn,
-            observers: self.observers,
-            fuzzer: self.fuzzer,
-            state,
-            event_mgr: self.event_mgr,
-        }
-    }
-
-    /// Set the event manager for the executor.
-    #[must_use]
-    pub fn event_mgr<EM>(
-        self,
-        event_mgr: &mut EM,
-    ) -> InProcessExecutorBuilder<&mut EM, F, H, OT, S> {
-        InProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            harness_fn: self.harness_fn,
-            observers: self.observers,
-            fuzzer: self.fuzzer,
-            state: self.state,
-            event_mgr,
-        }
-    }
-}
-
-impl<'a, EM, H, OT, S, Z> InProcessExecutorBuilder<&'a mut EM, &'a mut Z, H, OT, &'a mut S> {
-    /// Build the [`InProcessExecutor`].
-    #[allow(clippy::type_complexity)]
-    pub fn build<I, OF>(self) -> Result<InProcessExecutor<EM, H, I, OT, S, Z>, Error>
-    where
-        H: FnMut(&I) -> ExitKind + Sized,
-        OT: ObserversTuple<I, S>,
-        S: HasCurrentTestcase<I> + HasExecutions + HasSolutions<I>,
-        I: Input,
-        EM: EventFirer<I, S> + EventRestarter<S>,
-        OF: Feedback<EM, I, OT, S>,
-        Z: HasObjective<Objective = OF>,
-    {
-        GenericInProcessExecutorBuilder {
-            timeout: self.timeout,
-            crashdump: self.crashdump,
-            user_hooks: tuple_list!(),
-            harness_fn: self.harness_fn,
-            observers: self.observers,
-            fuzzer: self.fuzzer,
-            state: self.state,
-            event_mgr: self.event_mgr,
-        }
-        .build::<I, OF>()
-    }
-}
+pub type InProcessExecutorBuilder<E, F, H, OT, St> =
+    GenericInProcessExecutorBuilder<E, F, H, (), OT, St>;
 
 /// The builder for a [`GenericInProcessExecutor`]
 #[derive(Debug, Clone)]

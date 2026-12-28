@@ -113,6 +113,28 @@ impl StdCommandCaptureMethod {
     }
 }
 
+fn configure_stdio(
+    cmd: &mut Command,
+    debug_child: bool,
+    stdout_cap: Option<&StdCommandCaptureMethod>,
+    stderr_cap: Option<&StdCommandCaptureMethod>,
+) {
+    if let Some(cap) = stdout_cap {
+        cap.pre_capture(cmd, true);
+    } else if debug_child {
+        cmd.stdout(Stdio::inherit());
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+    if let Some(cap) = stderr_cap {
+        cap.pre_capture(cmd, false);
+    } else if debug_child {
+        cmd.stderr(Stdio::inherit());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
+}
+
 /// A simple Configurator that takes the most common parameters
 /// Writes the input either to stdio or to a file
 /// Use [`CommandExecutor::builder()`] to use this configurator.
@@ -137,21 +159,12 @@ impl CommandConfigurator<Child> for StdCommandConfigurator {
                 let mut cmd = Command::new(self.command.get_program());
                 let args = self.command.get_args();
 
-                if self.debug_child {
-                    cmd.stdout(Stdio::inherit());
-                } else if let Some(cap) = &self.stdout_cap {
-                    cap.pre_capture(&mut cmd, true);
-                } else {
-                    cmd.stdout(Stdio::null());
-                }
-
-                if self.debug_child {
-                    cmd.stderr(Stdio::inherit());
-                } else if let Some(cap) = &self.stderr_cap {
-                    cap.pre_capture(&mut cmd, false);
-                } else {
-                    cmd.stderr(Stdio::null());
-                }
+                configure_stdio(
+                    &mut cmd,
+                    self.debug_child,
+                    self.stdout_cap.as_ref(),
+                    self.stderr_cap.as_ref(),
+                );
 
                 for (i, arg) in args.enumerate() {
                     if i == *argnum {
@@ -414,20 +427,20 @@ where
         // Reason of not putting into state and pass by post_exec_all is that
         // - Save extra at least two hashmap lookups since we already know the handle
         // - Doesn't pose HasNamedMetadata bound on S (note we might have many stdout/stderr observers)
-        if let Some(mut stderr) = child.stderr
-            && let Some(stderr_handle) = self.stderr_observer.clone()
-        {
+        if let (Some(mut stderr), Some(stderr_handle)) = (child.stderr, &self.stderr_observer) {
             let mut buf = vec![];
             stderr.read_to_end(&mut buf)?;
-            self.observers_mut().index_mut(&stderr_handle).observe(buf);
+            RefIndexable::from(&mut self.observers)
+                .index_mut(stderr_handle)
+                .observe(buf);
         }
 
-        if let Some(mut stdout) = child.stdout
-            && let Some(stdout_handle) = self.stdout_observer.clone()
-        {
+        if let (Some(mut stdout), Some(stdout_handle)) = (child.stdout, &self.stdout_observer) {
             let mut buf = vec![];
             stdout.read_to_end(&mut buf)?;
-            self.observers_mut().index_mut(&stdout_handle).observe(buf);
+            RefIndexable::from(&mut self.observers)
+                .index_mut(stdout_handle)
+                .observe(buf);
         }
 
         Ok(exit_kind)
@@ -686,30 +699,12 @@ impl CommandExecutorBuilder {
             None::<StdCommandCaptureMethod>,
         );
 
-        if self.child_env_inner.debug_child {
-            command.stdout(Stdio::piped());
-            command.stderr(Stdio::piped());
-        } else {
-            if let Some(cap) = &stdout_cap {
-                cap.pre_capture(&mut command, true);
-            } else {
-                command.stdout(Stdio::null());
-            }
-
-            if let Some(cap) = &stderr_cap {
-                cap.pre_capture(&mut command, false);
-            } else {
-                command.stderr(Stdio::null());
-            }
-        }
-
-        if self.child_env_inner.stdout_observer.is_some() {
-            command.stdout(Stdio::piped());
-        }
-
-        if self.child_env_inner.stderr_observer.is_some() {
-            command.stderr(Stdio::piped());
-        }
+        configure_stdio(
+            &mut command,
+            self.child_env_inner.debug_child,
+            stdout_cap.as_ref(),
+            stderr_cap.as_ref(),
+        );
 
         if let Some(core) = self.child_env_inner.core {
             #[cfg(all(unix, feature = "fork"))]
@@ -940,6 +935,7 @@ mod tests {
         let handle = stdout.handle();
         let executor = CommandExecutor::builder()
             .program("ls")
+            .debug_child(true)
             .stdout_observer(handle.clone())
             .input(InputLocation::Arg { argnum: 0 });
         let executor = executor.build(tuple_list!(stdout));
@@ -961,6 +957,13 @@ mod tests {
             .post_exec_all(&mut state, &input, &exit_kind)
             .unwrap();
 
-        assert!(executor.observers.0.output.is_some());
+        assert!(
+            executor
+                .observers
+                .0
+                .output
+                .as_ref()
+                .is_some_and(|out| !out.is_empty())
+        );
     }
 }
