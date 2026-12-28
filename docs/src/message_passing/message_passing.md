@@ -53,9 +53,8 @@ On `std` builds, the broker will sleep a few milliseconds after a loop, since we
 After the broker received a new message from clientN, (`clientN_out->current_id != last_message->message_id`) the broker copies the message content to its own broadcast shared memory.
 
 The clients periodically, for example after finishing `n` mutations, check for new incoming messages by checking if (`current_broadcast_map->current_id != last_message->message_id`).
-While the broker uses the same EOP mechanism to map new `ShMem`s for its outgoing map, it never unmaps old pages.
-This additional memory resources serve a good purpose: by keeping all broadcast pages around, we make sure that new clients can join in on a fuzzing campaign at a later point in time.
-They just need to re-read all broadcasted messages from start to finish.
+The broker uses the same EOP mechanism to map new `ShMem`s for its outgoing map, and by default retains sealed broadcast pages according to `DEFAULT_BROKER_PAGE_RETENTION` (`PageRetention::UnlinkAfter` with a 10-minute TTL and at least 1 retained sealed page) before unlinking them.
+Retaining recent broadcast pages lets restarting or late-joining clients catch up without unbounded memory growth; pass `PageRetention::KeepForever` explicitly (via `page_retention` or `centralized_page_retention`) to retain the full broadcast history indefinitely so new clients can re-read all broadcasted messages from start to finish.
 
 So the outgoing messages flow is like this over the outgoing broadcast `Shmem`:
 
@@ -72,10 +71,10 @@ So the outgoing messages flow is like this over the outgoing broadcast `Shmem`:
 [client0]        [client1]    ...    [clientN]
 ```
 
-To use `LLMP` in LibAFL, you usually want to use an `LlmpRestartingEventManager` or its restarting variant.
-They are the default if using LibAFL's `Launcher`.
+To use `LLMP` in LibAFL, you usually want to use an `LlmpEventManager` or its restarting variant, `LlmpRestartingEventManager`.
+LibAFL's `Launcher` is transport-agnostic; pass `LlmpEventManager::builder()` (optionally wrapped with `.restarting()`) to `Launcher::launch`.
 
-If you should want to use `LLMP` in its raw form, without any `LibAFL` abstractions, take a look at the `llmp_test` example in [./crates/libafl/examples](https://github.com/AFLplusplus/LibAFL/blob/main/crates/ll_mp/examples/llmp_test/main.rs).
+If you should want to use `LLMP` in its raw form, without any `LibAFL` abstractions, take a look at the `llmp_test` example in [./crates/ll_mp/examples](https://github.com/AFLplusplus/LibAFL/blob/main/crates/ll_mp/examples/llmp_test/main.rs).
 You can run the example using `cargo run --example llmp_test` with the appropriate modes, as indicated by its help output.
 First, you will have to create a broker using `LlmpBroker::new()`.
 Then, create some `LlmpClient`s in other threads and register them with the main thread using `LlmpBroker::register_client`.

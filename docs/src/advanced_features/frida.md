@@ -68,17 +68,17 @@ You can then link this observer to `FridaInProcessExecutor` as follows:
 ```rust,ignore
         let mut executor = FridaInProcessExecutor::new(
             &gum,
-            InProcessExecutor::new(
-                &mut frida_harness,
-                tuple_list!(
+            InProcessExecutor::builder()
+                .harness(&mut frida_harness)
+                .observers(tuple_list!(
                     edges_observer,
                     time_observer,
                     AsanErrorsObserver::from_static_asan_errors()
-                ),
-                &mut fuzzer,
-                &mut state,
-                &mut mgr,
-            )?,
+                ))
+                .fuzzer(&mut fuzzer)
+                .state(&mut state)
+                .event_mgr(&mut mgr)
+                .build()?,
             &mut frida_helper,
         );
 ```

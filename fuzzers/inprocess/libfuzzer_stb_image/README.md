@@ -15,7 +15,7 @@ Unlike the libpng example, in this example the harness (that entirely includes t
 The first time you run the binary (`target/release/libfuzzer_stb_image`), the broker will open a tcp port (currently on port `1337`), waiting for fuzzer clients to connect. This port is local and only used for the initial handshake. All further communication happens via shared map, to be independent of the kernel.
 
 Each following execution will run a fuzzer client.
-As this example uses in-process fuzzing, we added a Restarting Event Manager (`setup_restarting_mgr`).
+As this example uses in-process fuzzing, we added a Restarting Event Manager (`LlmpEventManager::builder()...restarting().launch()`).
 This means each client will start itself again to listen for crashes and timeouts.
 By restarting the actual fuzzer, it can recover from these exit conditions.
 

@@ -133,7 +133,7 @@ define_run_client!(state, mgr, fuzzer_dir, core_id, opt, is_main_node, {
     #[cfg(feature = "nyx")]
     let (nyx_helper, edges_observer) = {
         if opt.nyx_mode {
-            // main node is the first core id in CentralizedLauncher
+            // main node is the first core id when launching CentralizedEventManager
             let cores = opt.cores.clone().expect("invariant; should never occur");
             let main_node_core_id = match cores.ids.len() {
                 1 => None,
