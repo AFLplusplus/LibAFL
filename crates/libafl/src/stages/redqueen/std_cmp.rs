@@ -101,14 +101,19 @@ fn process_untainted_ints<T: RedQueenInt, K: Copy + Eq + Hash, S: RedQueenSink>(
     key_of: impl Fn(T, T) -> K,
     sink: &mut S,
 ) -> Result<(), Error> {
-    let mut visit = |pat: T, rep: T, const_tok: bool, sink: &mut S| -> Result<bool, Error> {
+    let visit = |seen: &mut HashMap<K, UntaintedOutcome>,
+                 pat: T,
+                 rep: T,
+                 const_tok: bool,
+                 sink: &mut S|
+     -> Result<(), Error> {
         let key = key_of(pat, rep);
         if let Some(o) = seen.get_mut(&key) {
             if *o == UntaintedOutcome::Unmatched && T::ADD_AUTOTOKENS && const_tok {
                 try_add_int_autotoken(sink, rep, T::WIDTH);
                 *o = UntaintedOutcome::UnmatchedTokenized;
             }
-            return Ok(false);
+            return Ok(());
         }
         let mut st = ScanState::default();
         scan_untainted_int_side(ctx, pat, rep, &mut st, sink)?;
@@ -121,18 +126,29 @@ fn process_untainted_ints<T: RedQueenInt, K: Copy + Eq + Hash, S: RedQueenSink>(
             UntaintedOutcome::Unmatched
         };
         seen.insert(key, outcome);
-        Ok(st.solved)
+        Ok(())
     };
     for &(v0, v1, v0_is_const) in entries {
         if sink.is_stopped() {
             break;
         }
         if v0 == v1 {
+            if v0_is_const && T::ADD_AUTOTOKENS {
+                let key = key_of(v0, v1);
+                if seen
+                    .insert(key, UntaintedOutcome::UnmatchedTokenized)
+                    .is_none()
+                {
+                    try_add_int_autotoken(sink, v0, T::WIDTH);
+                }
+            }
             continue;
         }
-        let solved = !v0_is_const && visit(v0, v1, false, sink)?;
-        if !ctx.cfg.should_stop(sink, solved) {
-            visit(v1, v0, v0_is_const, sink)?;
+        if !v0_is_const {
+            visit(seen, v0, v1, false, sink)?;
+        }
+        if !sink.is_stopped() {
+            visit(seen, v1, v0, v0_is_const, sink)?;
         }
     }
     Ok(())
@@ -184,7 +200,11 @@ fn run_cmp_values_pass<S: RedQueenSink>(
         if sink.is_stopped() {
             break;
         }
-        if v0 == v1 || !seen.insert_uncolorized_bytes(bytes_row, i, [v0, v1]) {
+        if !seen.insert_uncolorized_bytes(bytes_row, i, [v0, v1]) {
+            continue;
+        }
+        if v0 == v1 {
+            try_add_rtn_autotoken(sink, v0, is_text, true);
             continue;
         }
         if !scan_rtn_cmp_indexed(ctx, [v0, v1], [v0, v1], v0.len().max(v1.len()), 2, sink)? {

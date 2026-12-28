@@ -15,6 +15,7 @@ const MAX_RETAINED_DEDUP_ENTRIES: usize = 8 * 1024;
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub(super) struct SeenInt<T> {
     width: u8,
+    type_width: u8,
     attr: u8,
     orig: [T; 2],
     new: [T; 2],
@@ -57,6 +58,7 @@ fn canon_pair<'a>(orig: [&'a [u8]; 2], new: [&'a [u8]; 2]) -> ([&'a [u8]; 2], [&
 pub(super) fn insert_int<T: Ord + Copy + Eq + Hash>(
     set: &mut HashSet<SeenInt<T>>,
     width: u8,
+    type_width: u8,
     attr: CmpAttr,
     orig: [T; 2],
     new: [T; 2],
@@ -68,6 +70,7 @@ pub(super) fn insert_int<T: Ord + Copy + Eq + Hash>(
     };
     set.insert(SeenInt {
         width,
+        type_width,
         attr,
         orig,
         new,

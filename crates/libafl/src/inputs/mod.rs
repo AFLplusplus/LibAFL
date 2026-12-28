@@ -40,7 +40,7 @@ use core::{
     fmt::Debug,
     hash::Hash,
     marker::PhantomData,
-    ops::{DerefMut, RangeBounds},
+    ops::{DerefMut, Range, RangeBounds},
 };
 #[cfg(feature = "std")]
 use std::{fs::File, io::Read, path::Path};
@@ -347,6 +347,19 @@ pub trait ResizableMutator<T> {
     fn drain<R>(&mut self, range: R) -> Drain<'_, T>
     where
         R: RangeBounds<usize>;
+
+    /// Clones `self` with `range` replaced by `replacement` into a tightly sized buffer (no spare
+    /// capacity, so `ASan` continues to catch small over-reads).
+    #[must_use]
+    fn clone_spliced(&self, range: Range<usize>, replacement: &[T]) -> Self
+    where
+        Self: Clone,
+        T: Copy,
+    {
+        let mut spliced = self.clone();
+        spliced.splice(range, replacement.iter().copied());
+        spliced.clone()
+    }
 }
 
 impl<T> ResizableMutator<T> for Vec<T>
@@ -374,6 +387,12 @@ where
         R: RangeBounds<usize>,
     {
         <Vec<T>>::drain(self, range)
+    }
+
+    #[inline]
+    fn clone_spliced(&self, range: Range<usize>, replacement: &[T]) -> Self {
+        assert!(range.start <= range.end && range.end <= self.len());
+        [&self[..range.start], replacement, &self[range.end..]].concat()
     }
 }
 

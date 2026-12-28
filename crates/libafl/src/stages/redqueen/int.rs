@@ -4,9 +4,10 @@
 use core::ops::{BitAnd, BitXor, Not, Shl, Shr, Sub};
 
 use super::{
-    OffsetOutcome, PassContext, RedQueenSink, ScanState,
+    AnchorScan, OffsetOutcome, PassContext, RedQueenSink, ScanMode, ScanState,
     dedup::{SeenCmps, insert_int},
     index::{AsciiIntSpan, U16_DELTA_INDEX_MIN_WINDOWS},
+    is_printable_text,
     rtn::try_add_autotokens,
     scan_anchored_positions, taint_len_at,
 };
@@ -278,6 +279,7 @@ macro_rules! impl_rq_int {
                 insert_int(
                     &mut dedup.$seen,
                     w,
+                    Self::WIDTH as u8,
                     attr,
                     orig.map(<$wide>::from),
                     new.map(<$wide>::from),
@@ -482,7 +484,14 @@ fn invert_int_transforms<T: RedQueenInt>(
     ]
 }
 
-/// Direct BE/LE scan for one operand side, deduplicating palindromic replacements.
+const NATIVE_FIRST_ORDERS: [ByteOrder; 2] = if cfg!(target_endian = "little") {
+    [ByteOrder::Little, ByteOrder::Big]
+} else {
+    [ByteOrder::Big, ByteOrder::Little]
+};
+
+/// Direct BE/LE scan for one operand side (native host endianness first), deduplicating
+/// palindromic replacements.
 pub(super) fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: IntSide<T>,
@@ -499,24 +508,27 @@ pub(super) fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
             .flatten()
             .all(|r| r.swap_width_bytes(w) == r);
     let orders: &[ByteOrder] = if pat_pal && rep_pal {
-        &[ByteOrder::Big]
+        &NATIVE_FIRST_ORDERS[..1]
     } else {
-        &[ByteOrder::Big, ByteOrder::Little]
+        &NATIVE_FIRST_ORDERS
     };
     let mut matched = false;
-    for &order in orders {
-        if ctx.cfg.should_stop(sink, state.solved) {
+    for (order_idx, &order) in orders.iter().enumerate() {
+        if sink.is_stopped() {
             break;
         }
-        let skip_pal = order == ByteOrder::Little && pat_pal;
-        let has_distinct_le = order == ByteOrder::Big && pat_pal && !rep_pal;
+        let skip_pal = order_idx == 1 && pat_pal;
+        let has_distinct_other = order_idx == 0 && orders.len() == 2 && pat_pal && !rep_pal;
         let pat_buf = order.encode(side.pat);
         let (best_k, positions) = ctx.index.rarest_byte(order.slice(pat_buf.as_ref(), w));
         scan_anchored_positions(
             ctx,
-            positions,
-            best_k,
-            w,
+            AnchorScan {
+                positions,
+                anchor_k: best_k,
+                min_width: w,
+                mode: ScanMode::Primary,
+            },
             state,
             sink,
             |off, _taint_len, state, sink| {
@@ -537,17 +549,17 @@ pub(super) fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
                 .flatten()
                 .filter(|&r| !skip_pal || r.swap_width_bytes(w) != r)
                 {
-                    if outcome.should_stop(ctx.cfg, *state) {
+                    if outcome.truncated {
                         break;
                     }
                     let patch = order.encode(repl);
                     outcome.emit_overwrite(sink, off, order.slice(patch.as_ref(), w), state)?;
                 }
-                if has_distinct_le && !outcome.should_stop(ctx.cfg, *state) && sink.is_stopped() {
+                if has_distinct_other && !outcome.truncated && sink.is_stopped() {
                     outcome.truncated = true;
                 }
                 matched |= outcome.completed(1);
-                Ok(!outcome.should_stop(ctx.cfg, *state))
+                Ok(!outcome.truncated)
             },
         )?;
     }
@@ -651,10 +663,13 @@ pub(super) fn scan_int_transforms<T: RedQueenInt, S: RedQueenSink>(
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<(), Error> {
+    let mut sides = sides.map(|s| {
+        s.map(|s| s.with_case_flag(w))
+            .filter(|s| !s.has_direct_match || s.check_case)
+    });
     if sides.iter().all(Option::is_none) || ctx.index.changed_runs.is_empty() {
         return Ok(());
     }
-    let mut sides = sides.map(|s| s.map(|s| s.with_case_flag(w)));
 
     if w == T::WIDTH {
         if T::WIDTH == 2 && ctx.index.changed_u16_windows > U16_DELTA_INDEX_MIN_WINDOWS {
@@ -694,7 +709,7 @@ fn emit_ascii_value<T: RedQueenInt, S: RedQueenSink>(
     };
     let (start, slen) = (span.start as usize, usize::from(span.len));
     let mut emit = |v: u64, radix: u64, neg: bool| -> Result<(), Error> {
-        if outcome.should_stop(ctx.cfg, *state) {
+        if outcome.truncated {
             return Ok(());
         }
         let mut buf = [0u8; 24];
@@ -718,7 +733,8 @@ fn emit_ascii_value<T: RedQueenInt, S: RedQueenSink>(
     }
 }
 
-/// Matches pre-scanned decimal/signed/hex tokens against one integer side in `O(num_ascii_ints)`.
+/// Matches pre-scanned decimal/signed/hex tokens against one integer side using the 256-bucket
+/// low-byte index once `ascii_ints` grows past the linear scan threshold.
 pub(super) fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: IntSide<T>,
@@ -727,22 +743,25 @@ pub(super) fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<(), Error> {
+    let Some(pat_u64) = side.pat.as_u64() else {
+        return Ok(());
+    };
     let mask = T::width_mask(w);
     let mut ti = 0;
-    for &span in &ctx.index.ascii_ints {
+    ctx.index.for_each_ascii_int(pat_u64 as u8, |span| {
         if ctx.cfg.should_stop(sink, state.solved) {
-            break;
+            return Ok(false);
         }
         if (T::from_u64_masked(span.orig_val) & mask) != side.pat
             || (T::from_u64_masked(span.new_val) & mask) != side.o_pat
         {
-            continue;
+            return Ok(true);
         }
         let (start, slen) = (span.start as usize, usize::from(span.len));
         if start + slen > ctx.input_len
             || taint_len_at(ctx.taint, &mut ti, start, ctx.input_len) < slen
         {
-            continue;
+            return Ok(true);
         }
         let mut outcome = OffsetOutcome::default();
         for val in [Some(side.rep), arith_repls[0], arith_repls[1]]
@@ -751,11 +770,8 @@ pub(super) fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
         {
             emit_ascii_value(ctx, span, val, w, &mut outcome, state, sink)?;
         }
-        if outcome.finish(1, ctx.cfg, state) {
-            break;
-        }
-    }
-    Ok(())
+        Ok(!outcome.finish(1, ctx.cfg, state))
+    })
 }
 
 /// Unified integer comparison scanner for `u16`, `u32`, `u64`, and `u128`.
@@ -815,6 +831,13 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
 }
 
 #[inline]
+fn is_int_printable<T: RedQueenInt>(val: T, w: usize) -> bool {
+    let bytes = val.to_le_bytes();
+    let slice = &bytes.as_ref()[..w.min(T::WIDTH)];
+    !slice.is_empty() && is_printable_text(slice, false)
+}
+
+#[inline]
 pub(super) fn try_add_int_autotoken<T: RedQueenInt>(
     sink: &mut impl RedQueenSink,
     val: T,
@@ -822,7 +845,7 @@ pub(super) fn try_add_int_autotoken<T: RedQueenInt>(
 ) {
     let bytes = val.to_le_bytes();
     let slice = &bytes.as_ref()[..w.min(T::WIDTH)];
-    if !slice.is_empty() && slice.is_ascii() {
+    if !slice.is_empty() && is_printable_text(slice, false) {
         try_add_autotokens(&mut |t| sink.add_autotoken(t), slice, slice.len());
     }
 }
@@ -861,15 +884,18 @@ pub(super) fn process_int_row<T: RedQueenInt, S: RedQueenSink>(
         }
         let orig = [orig_s[i].0 & mask, orig_s[i].1 & mask];
         let new = [new_s[i].0 & mask, new_s[i].1 & mask];
-        if orig[0] == orig[1] {
+        if orig[0] == orig[1] || orig == new {
             if T::ADD_AUTOTOKENS {
-                add_int_autotokens(sink, orig, new, w);
+                let has_text = [(orig[0], new[0]), (orig[1], new[1])]
+                    .into_iter()
+                    .any(|(o, n)| o == n && is_int_printable(o, w));
+                if has_text && T::insert_seen(dedup, w as u8, CmpAttr::from_raw(0), orig, new) {
+                    add_int_autotokens(sink, orig, new, w);
+                }
             }
             continue;
         }
-        if (!T::ADD_AUTOTOKENS && orig == new)
-            || !T::insert_seen(dedup, w as u8, attribute, orig, new)
-        {
+        if !T::insert_seen(dedup, w as u8, attribute, orig, new) {
             continue;
         }
         let found = scan_int_indexed(ctx, orig, new, w, attribute, sink)?;

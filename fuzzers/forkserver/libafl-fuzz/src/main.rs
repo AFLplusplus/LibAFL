@@ -314,7 +314,7 @@ struct Opt {
     #[clap(skip)]
     crash_seed_as_new_crash: bool,
 
-    /// `CmpLog` config (e.g. `2AT`): `0`/`1` = 4 KiB, `2` = 64 KiB, `3` = all, `A` = arith, `T` = transform.
+    /// `CmpLog` config (e.g. `2AT`): `0`/`1` = 4 KiB, `2` = 64 KiB, `3` = all (plus `A` and `T`), `A` = arith, `T` = transform.
     #[arg(short='l', value_parser=parse_cmplog_args)]
     cmplog_opts: Option<CmplogOpts>,
 
@@ -412,7 +412,11 @@ fn parse_cmplog_args(s: &str) -> Result<CmplogOpts, String> {
         match c.to_ascii_uppercase() {
             '0' | '1' => opts.file_size = CmplogFileSize::Small,
             '2' => opts.file_size = CmplogFileSize::Larger,
-            '3' => opts.file_size = CmplogFileSize::All,
+            '3' => {
+                opts.file_size = CmplogFileSize::All;
+                opts.arith_solving = true;
+                opts.transform_solving = true;
+            }
             'A' => opts.arith_solving = true,
             'T' => opts.transform_solving = true,
             'S' | 'X' | 'R' | 'M' | 'Z' => {
@@ -445,10 +449,7 @@ mod tests {
             parse_cmplog_args("1").unwrap().file_size,
             CmplogFileSize::Small
         );
-        assert_eq!(
-            parse_cmplog_args("3").unwrap().file_size,
-            CmplogFileSize::All
-        );
+        assert_eq!(parse_cmplog_args("3").unwrap(), CmplogOpts::default());
         assert!(parse_cmplog_args("").is_err());
         assert!(parse_cmplog_args("2X")
             .unwrap_err()

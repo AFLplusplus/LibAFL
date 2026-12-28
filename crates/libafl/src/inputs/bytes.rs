@@ -56,6 +56,15 @@ impl ResizableMutator<u8> for BytesInput {
     {
         self.as_mut().drain(range)
     }
+
+    #[inline]
+    fn clone_spliced(&self, range: core::ops::Range<usize>, replacement: &[u8]) -> Self {
+        Self::new(<Vec<u8> as ResizableMutator<u8>>::clone_spliced(
+            self.as_ref(),
+            range,
+            replacement,
+        ))
+    }
 }
 
 impl HasTargetBytes for BytesInput {

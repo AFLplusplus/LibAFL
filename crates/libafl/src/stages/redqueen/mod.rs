@@ -100,8 +100,12 @@ impl Budget {
     #[inline]
     pub(crate) fn take(&mut self) -> bool {
         #[cfg(feature = "std")]
-        if self.deadline_expired() {
-            return false;
+        {
+            if self.deadline_expired() {
+                return false;
+            }
+            // Re-poll immediately on the next `is_exhausted()` after a target execution.
+            self.polls = 0;
         }
         match &mut self.remaining {
             Some(0) => false,
@@ -230,7 +234,7 @@ impl OffsetOutcome {
         Ok(())
     }
 
-    /// Emits an in-place overwrite unless stopped or `patch` is already identical to `ctx.orig`.
+    /// Emits an in-place overwrite unless the sink stopped or `patch` matches `ctx.orig`.
     #[inline]
     fn emit_overwrite_if_changed<S: RedQueenSink>(
         &mut self,
@@ -240,13 +244,13 @@ impl OffsetOutcome {
         patch: &[u8],
         state: &mut ScanState,
     ) -> Result<(), Error> {
-        if !self.should_stop(ctx.cfg, *state) && ctx.orig[offset..offset + patch.len()] != *patch {
+        if !self.truncated && ctx.orig[offset..offset + patch.len()] != *patch {
             self.emit_overwrite(sink, offset, patch, state)?;
         }
         Ok(())
     }
 
-    /// Emits a splice unless stopped or the resized input would exceed `ctx.max_size`.
+    /// Emits a splice unless the sink stopped or the resized input would exceed `ctx.max_size`.
     #[inline]
     fn emit_splice_if_fits<S: RedQueenSink>(
         &mut self,
@@ -257,7 +261,7 @@ impl OffsetOutcome {
         state: &mut ScanState,
     ) -> Result<(), Error> {
         let removed = range.end - range.start;
-        if !self.should_stop(ctx.cfg, *state)
+        if !self.truncated
             && (ctx.orig.len() - removed).saturating_add(replacement.len()) <= ctx.max_size
         {
             let act = sink.emit_splice(range, replacement)?;
@@ -302,31 +306,67 @@ fn taint_len_at(
     }
 }
 
-/// Scans indexed byte positions anchored at `anchor_k`, enforcing bounds, `min_width` taint
+/// Whether an anchored scan is a primary pass (stops only on sink budget exhaustion) or a
+/// fallback pass (also stops early once `early_exit_on_find` records a find).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ScanMode {
+    Primary,
+    Fallback,
+}
+
+/// Returns `true` when `bytes` consists solely of printable ASCII plus `\t`, `\n`, `\r`, or (when
+/// `allow_utf8` is set) valid UTF-8 without control characters other than those whitespace bytes.
+#[inline]
+fn is_printable_text(bytes: &[u8], allow_utf8: bool) -> bool {
+    if bytes
+        .iter()
+        .all(|&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+    {
+        return true;
+    }
+    allow_utf8
+        && core::str::from_utf8(bytes).is_ok_and(|s| {
+            s.chars()
+                .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        })
+}
+
+/// Parameters describing an anchored scan over a bucket of indexed byte positions.
+#[derive(Copy, Clone, Debug)]
+struct AnchorScan<'a> {
+    positions: &'a [u32],
+    anchor_k: usize,
+    min_width: usize,
+    mode: ScanMode,
+}
+
+/// Scans indexed byte positions anchored at `scan.anchor_k`, enforcing bounds, `min_width` taint
 /// coverage, and stop conditions before calling `visit(off, taint_len, state, sink)`.
 #[inline]
 fn scan_anchored_positions<S: RedQueenSink>(
     ctx: &PassContext<'_>,
-    positions: &[u32],
-    anchor_k: usize,
-    min_width: usize,
+    scan: AnchorScan<'_>,
     state: &mut ScanState,
     sink: &mut S,
     mut visit: impl FnMut(usize, usize, &mut ScanState, &mut S) -> Result<bool, Error>,
 ) -> Result<(), Error> {
     let mut ti = 0;
-    for &pos_u32 in positions {
-        if ctx.cfg.should_stop(sink, state.solved) {
+    for &pos_u32 in scan.positions {
+        let stop = match scan.mode {
+            ScanMode::Primary => sink.is_stopped(),
+            ScanMode::Fallback => ctx.cfg.should_stop(sink, state.solved),
+        };
+        if stop {
             break;
         }
-        let Some(off) = (pos_u32 as usize).checked_sub(anchor_k) else {
+        let Some(off) = (pos_u32 as usize).checked_sub(scan.anchor_k) else {
             continue;
         };
-        if off + min_width > ctx.input_len {
+        if off + scan.min_width > ctx.input_len {
             break;
         }
         let taint_len = taint_len_at(ctx.taint, &mut ti, off, ctx.input_len);
-        if taint_len >= min_width && !visit(off, taint_len, state, sink)? {
+        if taint_len >= scan.min_width && !visit(off, taint_len, state, sink)? {
             break;
         }
     }
@@ -642,10 +682,7 @@ where
         if !self.budget.take() {
             return Ok(CandidateAction::Stop);
         }
-        let mut spliced = self.scratch.clone();
-        spliced.splice(range, replacement.iter().copied());
-        // Drop any spare capacity left by `splice` so `ASan` still sees over-reads.
-        let spliced = spliced.clone();
+        let spliced = self.scratch.clone_spliced(range, replacement);
         let res = self.env.fuzzer.evaluate_filtered(
             self.env.state,
             self.env.executor,

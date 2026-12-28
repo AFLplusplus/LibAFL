@@ -1,14 +1,56 @@
 //! Routine (`Bytes`) comparison scanning and autotoken extraction.
 
 use super::{
-    OffsetOutcome, PassContext, RedQueenSink, ScanState, dedup::SeenCmps, scan_anchored_positions,
-    taint_len_at,
+    AnchorScan, OffsetOutcome, PassContext, RedQueenSink, ScanMode, ScanState, dedup::SeenCmps,
+    is_printable_text, scan_anchored_positions, taint_len_at,
 };
 use crate::{
     Error,
     mutators::token_mutations::{cstr_prefix_len, strip_unmatched_cstr_nul},
     observers::cmp::{AflppCmpValuesMetadata, CmpBytesRow, CmplogBytes},
 };
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+struct HexAnchor {
+    nib_pos: usize,
+    chars: [u8; 2],
+    len: usize,
+    count: usize,
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Also overwrites into trailing NUL padding for fixed-width C-string fields.
+#[inline]
+fn emit_resize_with_nul_pad<S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    outcome: &mut OffsetOutcome,
+    sink: &mut S,
+    off: usize,
+    removed: usize,
+    resize_repl: &[u8],
+    state: &mut ScanState,
+) -> Result<(), Error> {
+    outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl, state)?;
+    if resize_repl.len() > removed
+        && let Some(end) = off.checked_add(resize_repl.len())
+        && end <= ctx.orig.len()
+        && ctx.orig[off + removed..end].iter().all(|&b| b == 0)
+    {
+        outcome.emit_overwrite_if_changed(ctx, sink, off, resize_repl, state)?;
+    }
+    Ok(())
+}
 
 /// One direction of a routine comparison: find `pat` (colorized into `o_pat`) and replace with `repl`.
 #[derive(Copy, Clone)]
@@ -85,18 +127,15 @@ fn emit_rtn_at<S: RedQueenSink>(
 
     let mut outcome = OffsetOutcome::default();
     if let Some((removed, resize_repl)) = side.resize(matched_len) {
-        outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl, state)?;
-        // Also overwrite into trailing NUL padding for fixed-width C-string fields.
-        if resize_repl.len() > removed
-            && let Some(end) = off.checked_add(resize_repl.len())
-            && end <= ctx.orig.len()
-            && ctx.orig[off + removed..end].iter().all(|&b| b == 0)
-        {
-            outcome.emit_overwrite_if_changed(ctx, sink, off, resize_repl, state)?;
-        }
+        emit_resize_with_nul_pad(ctx, &mut outcome, sink, off, removed, resize_repl, state)?;
     }
     for len in (1..=matched_len.min(repl.len())).rev() {
-        if outcome.should_stop(ctx.cfg, *state) {
+        let stop = if len < matched_len {
+            outcome.should_stop(ctx.cfg, *state)
+        } else {
+            outcome.truncated
+        };
+        if stop {
             break;
         }
         outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..len], state)?;
@@ -115,7 +154,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
     sink: &mut S,
 ) -> Result<(), Error> {
     for side in sides {
-        if ctx.cfg.should_stop(sink, state.solved) || side.repl.is_empty() {
+        if sink.is_stopped() || side.repl.is_empty() {
             continue;
         }
         let eff_len = side.pat.len() - usize::from(side.pat.len() > 1 && side.pat.ends_with(b"\0"));
@@ -132,9 +171,12 @@ fn scan_rtn_forward<S: RedQueenSink>(
             };
             scan_anchored_positions(
                 ctx,
-                positions,
-                anchor_k,
-                min_len,
+                AnchorScan {
+                    positions,
+                    anchor_k,
+                    min_width: min_len,
+                    mode: ScanMode::Primary,
+                },
                 state,
                 sink,
                 |off, taint_len, state, sink| {
@@ -145,7 +187,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
         } else if !side.o_pat.is_empty() {
             let mut ti = 0;
             for off in 0..ctx.input_len {
-                if ctx.cfg.should_stop(sink, state.solved) {
+                if sink.is_stopped() {
                     break;
                 }
                 let max_len = taint_len_at(ctx.taint, &mut ti, off, ctx.input_len).min(hshape);
@@ -164,19 +206,23 @@ fn scan_rtn_match_before<S: RedQueenSink>(
     state: &mut ScanState,
     sink: &mut S,
 ) -> Result<(), Error> {
-    for RtnSide { pat, repl, o_pat } in sides {
+    for side in sides {
         if ctx.cfg.should_stop(sink, state.solved) {
             break;
         }
+        let RtnSide { pat, repl, o_pat } = side;
         if pat.len() < 3 || repl.len() < 2 || o_pat.len() < 3 || hshape < 3 {
             continue;
         }
         let (rel_k, positions) = ctx.index.rarest_byte(&pat[1..3]);
         scan_anchored_positions(
             ctx,
-            positions,
-            1 + rel_k,
-            3,
+            AnchorScan {
+                positions,
+                anchor_k: 1 + rel_k,
+                min_width: 3,
+                mode: ScanMode::Fallback,
+            },
             state,
             sink,
             |start, taint_len, state, sink| {
@@ -193,6 +239,9 @@ fn scan_rtn_match_before<S: RedQueenSink>(
                     return Ok(true);
                 }
                 let mut outcome = OffsetOutcome::default();
+                if let Some((rem, rrepl)) = side.resize(1 + suffix) {
+                    emit_resize_with_nul_pad(ctx, &mut outcome, sink, start, rem, rrepl, state)?;
+                }
                 let patch = &repl[..(1 + suffix).min(repl.len())];
                 outcome.emit_overwrite_if_changed(ctx, sink, start, patch, state)?;
                 Ok(!outcome.finish(2, ctx.cfg, state))
@@ -200,6 +249,22 @@ fn scan_rtn_match_before<S: RedQueenSink>(
         )?;
     }
     Ok(())
+}
+
+#[inline]
+fn fold_case_into<'a>(
+    src: &[u8],
+    upper: bool,
+    buf: &'a mut [u8; CmplogBytes::MAX_LEN],
+) -> &'a [u8] {
+    let dst = &mut buf[..src.len()];
+    dst.copy_from_slice(src);
+    if upper {
+        dst.make_ascii_uppercase();
+    } else {
+        dst.make_ascii_lowercase();
+    }
+    dst
 }
 
 /// Pass 3: ASCII case-insensitive routine match (only emits when at least one byte differed in case).
@@ -214,10 +279,23 @@ fn scan_rtn_case_insensitive<S: RedQueenSink>(
     if hshape < 2 || !pat.iter().any(u8::is_ascii_alphabetic) {
         return Ok(());
     }
-    let firsts: &[u8] = if pat[0].is_ascii_alphabetic() {
-        &[pat[0] ^ 0x20, pat[0]]
+    let ci_count = |b: u8| {
+        ctx.index.positions(b).len()
+            + if b.is_ascii_alphabetic() {
+                ctx.index.positions(b ^ 0x20).len()
+            } else {
+                0
+            }
+    };
+    let (anchor_k, anchor_b) = if ci_count(pat[1]) < ci_count(pat[0]) {
+        (1, pat[1])
     } else {
-        &[pat[0]]
+        (0, pat[0])
+    };
+    let firsts: &[u8] = if anchor_b.is_ascii_alphabetic() {
+        &[anchor_b ^ 0x20, anchor_b]
+    } else {
+        &[anchor_b]
     };
 
     for &fc in firsts {
@@ -226,9 +304,12 @@ fn scan_rtn_case_insensitive<S: RedQueenSink>(
         }
         scan_anchored_positions(
             ctx,
-            ctx.index.positions(fc),
-            0,
-            2,
+            AnchorScan {
+                positions: ctx.index.positions(fc),
+                anchor_k,
+                min_width: 2,
+                mode: ScanMode::Fallback,
+            },
             state,
             sink,
             |off, taint_len, state, sink| {
@@ -250,24 +331,32 @@ fn scan_rtn_case_insensitive<S: RedQueenSink>(
                 }
 
                 let emit_len = mlen.min(repl.len());
+                let upper = ctx.orig[off..off + emit_len]
+                    .iter()
+                    .find(|b| b.is_ascii_alphabetic())
+                    .is_some_and(u8::is_ascii_uppercase);
                 let mut outcome = OffsetOutcome::default();
+                let mut cased = [0u8; CmplogBytes::MAX_LEN];
                 if let Some((rem, rrepl)) = side.resize(mlen) {
-                    outcome.emit_splice_if_fits(ctx, sink, off..off + rem, rrepl, state)?;
+                    emit_resize_with_nul_pad(ctx, &mut outcome, sink, off, rem, rrepl, state)?;
+                    if !outcome.truncated && rrepl.len() <= CmplogBytes::MAX_LEN {
+                        let dst = fold_case_into(rrepl, upper, &mut cased);
+                        if dst != rrepl {
+                            emit_resize_with_nul_pad(
+                                ctx,
+                                &mut outcome,
+                                sink,
+                                off,
+                                rem,
+                                dst,
+                                state,
+                            )?;
+                        }
+                    }
                 }
                 outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..emit_len], state)?;
-                if !outcome.should_stop(ctx.cfg, *state) && emit_len <= CmplogBytes::MAX_LEN {
-                    let upper = ctx.orig[off..off + emit_len]
-                        .iter()
-                        .find(|b| b.is_ascii_alphabetic())
-                        .is_some_and(u8::is_ascii_uppercase);
-                    let mut cased = [0u8; CmplogBytes::MAX_LEN];
-                    let dst = &mut cased[..emit_len];
-                    dst.copy_from_slice(&repl[..emit_len]);
-                    if upper {
-                        dst.make_ascii_uppercase();
-                    } else {
-                        dst.make_ascii_lowercase();
-                    }
+                if !outcome.truncated && emit_len <= CmplogBytes::MAX_LEN {
+                    let dst = fold_case_into(&repl[..emit_len], upper, &mut cased);
                     if dst != &repl[..emit_len] {
                         outcome.emit_overwrite_if_changed(ctx, sink, off, dst, state)?;
                     }
@@ -279,7 +368,114 @@ fn scan_rtn_case_insensitive<S: RedQueenSink>(
     Ok(())
 }
 
-/// Scans routine (`Bytes`) comparison `orig` vs `new`: forward, match-before, and case-insensitive.
+/// Pass 3b: hex-encoded routine match (`orig[off..]` holds 2 ASCII hex chars per byte of `pat`).
+fn scan_rtn_hex<S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    side: RtnSide<'_>,
+    hshape: usize,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    let RtnSide { pat, repl, o_pat } = side;
+    if hshape < 2
+        || pat.len() > CmplogBytes::MAX_LEN
+        || repl.len() > CmplogBytes::MAX_LEN
+        || o_pat.len() < 2
+    {
+        return Ok(());
+    }
+    let nibs = [pat[0] >> 4, pat[0] & 0xf, pat[1] >> 4, pat[1] & 0xf];
+    let anchor = nibs
+        .into_iter()
+        .enumerate()
+        .map(|(nib_pos, nib)| {
+            let n = usize::from(nib);
+            let (chars, len) = if n >= 10 {
+                ([HEX_LOWER[n], HEX_UPPER[n]], 2)
+            } else {
+                ([HEX_LOWER[n], 0], 1)
+            };
+            let count = chars[..len]
+                .iter()
+                .map(|&c| ctx.index.positions(c).len())
+                .sum();
+            HexAnchor {
+                nib_pos,
+                chars,
+                len,
+                count,
+            }
+        })
+        .min_by_key(|a| a.count)
+        .unwrap();
+    if anchor.count == 0 {
+        return Ok(());
+    }
+
+    for &fc in &anchor.chars[..anchor.len] {
+        if ctx.cfg.should_stop(sink, state.solved) {
+            break;
+        }
+        scan_anchored_positions(
+            ctx,
+            AnchorScan {
+                positions: ctx.index.positions(fc),
+                anchor_k: anchor.nib_pos,
+                min_width: 4,
+                mode: ScanMode::Fallback,
+            },
+            state,
+            sink,
+            |off, taint_len, state, sink| {
+                let max_pairs = (taint_len / 2).min(pat.len()).min(o_pat.len()).min(hshape);
+                let (mut matched_pairs, mut upper) = (0usize, false);
+                for k in 0..max_pairs {
+                    let p = off + 2 * k;
+                    let (Some(oh), Some(ol), Some(nh), Some(nl)) = (
+                        hex_nibble(ctx.orig[p]),
+                        hex_nibble(ctx.orig[p + 1]),
+                        hex_nibble(ctx.new[p]),
+                        hex_nibble(ctx.new[p + 1]),
+                    ) else {
+                        break;
+                    };
+                    if ((oh << 4) | ol) != pat[k] || ((nh << 4) | nl) != o_pat[k] {
+                        break;
+                    }
+                    upper |=
+                        ctx.orig[p].is_ascii_uppercase() || ctx.orig[p + 1].is_ascii_uppercase();
+                    matched_pairs += 1;
+                }
+                if matched_pairs < 2 {
+                    return Ok(true);
+                }
+
+                let table = if upper { HEX_UPPER } else { HEX_LOWER };
+                let mut hex_buf = [0u8; CmplogBytes::MAX_LEN * 2];
+                for (k, &b) in repl.iter().enumerate() {
+                    hex_buf[2 * k] = table[usize::from(b >> 4)];
+                    hex_buf[2 * k + 1] = table[usize::from(b & 0xf)];
+                }
+                let mut outcome = OffsetOutcome::default();
+                if let Some((rem, rrepl)) = side.resize(matched_pairs) {
+                    outcome.emit_splice_if_fits(
+                        ctx,
+                        sink,
+                        off..off + rem * 2,
+                        &hex_buf[..rrepl.len() * 2],
+                        state,
+                    )?;
+                }
+                let patch = &hex_buf[..matched_pairs.min(repl.len()) * 2];
+                outcome.emit_overwrite_if_changed(ctx, sink, off, patch, state)?;
+                Ok(!outcome.finish(2, ctx.cfg, state))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Scans routine (`Bytes`) comparison `orig` vs `new`: forward, match-before, case, and hex.
 pub(super) fn scan_rtn_cmp_indexed<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     orig: [&[u8]; 2],
@@ -305,6 +501,9 @@ pub(super) fn scan_rtn_cmp_indexed<S: RedQueenSink>(
             }
             if side.pat.len() >= 2 && !side.repl.is_empty() {
                 scan_rtn_case_insensitive(ctx, side, hshape, &mut state, sink)?;
+                if !ctx.cfg.should_stop(sink, state.solved) {
+                    scan_rtn_hex(ctx, side, hshape, &mut state, sink)?;
+                }
             }
         }
     }
@@ -344,14 +543,16 @@ pub(super) fn try_add_rtn_autotoken(
     if tok.is_empty() {
         return;
     }
-    let mut v_len = tok.len();
-    if is_ascii_or_utf8 || tok[..v_len].is_ascii() {
-        let v = cstr_prefix_len(tok);
-        if v > 0 {
-            v_len = v;
-        }
-    }
-    if !require_text || tok[..v_len].is_ascii() {
+    let v = cstr_prefix_len(tok);
+    let v_len = if v > 0
+        && is_printable_text(&tok[..v], true)
+        && (is_ascii_or_utf8 || tok[v..].iter().all(|&b| b == 0))
+    {
+        v
+    } else {
+        tok.len()
+    };
+    if !require_text || is_printable_text(&tok[..v_len], true) {
         try_add_autotokens(&mut |t| sink.add_autotoken(t), tok, v_len);
     }
 }
@@ -365,7 +566,6 @@ pub(super) struct RtnRow<'a> {
     pub(super) hshape: usize,
     pub(super) is_text: bool,
 }
-
 pub(super) fn process_rtn_row<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     row: RtnRow<'_>,

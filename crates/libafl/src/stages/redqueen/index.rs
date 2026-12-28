@@ -4,8 +4,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::{MAX_RETAINED_SCRATCH_BYTES, int::RedQueenInt};
+use crate::Error;
 
 const MAX_ASCII_INT_LEN: usize = 32;
+/// Above this many ASCII integers, build a 256-bucket CSR index keyed by `orig_val as u8` so
+/// `ascii2num` lookups avoid scanning every number in large text inputs.
+const ASCII_INT_INDEX_THRESHOLD: usize = 32;
 const BLOOM_BITS_PER_WINDOW: usize = 64;
 const MIN_BLOOM_BITS: usize = 1 << 13;
 const MAX_BLOOM_BITS: usize = 1 << 24;
@@ -138,7 +142,7 @@ struct DeltaEntry {
 /// Exact lazy 65,536-bucket index mapping 16-bit transform deltas to window offsets.
 #[derive(Debug, Default)]
 pub(super) struct U16DeltaIndex {
-    built: bool,
+    pub(super) built: bool,
     head: Vec<u32>,
     entries: Vec<DeltaEntry>,
     pub(super) hits: Vec<u32>,
@@ -186,6 +190,39 @@ pub(super) struct AsciiIntSpan {
     pub(super) new_val: u64,
 }
 
+/// Populates a stable 256-bucket CSR index `(starts, order)` mapping `0..items.len()` by
+/// `key(item)`. Every slot in `order[..items.len()]` is overwritten, so existing elements are
+/// reused without zero-filling.
+#[inline]
+fn fill_u8_csr<T>(
+    items: &[T],
+    key: impl Fn(&T) -> u8,
+    starts: &mut [u32; 257],
+    order: &mut Vec<u32>,
+) {
+    let mut counts = [0u32; 256];
+    for item in items {
+        counts[usize::from(key(item))] += 1;
+    }
+    let mut sum = 0u32;
+    for (dst, &c) in starts.iter_mut().zip(&counts) {
+        *dst = sum;
+        sum += c;
+    }
+    starts[256] = sum;
+    if order.len() < items.len() {
+        order.resize(items.len(), 0);
+    } else {
+        order.truncate(items.len());
+    }
+    let mut write_pos: [u32; 256] = starts[..256].try_into().unwrap();
+    for (idx, item) in items.iter().enumerate() {
+        let slot = &mut write_pos[usize::from(key(item))];
+        order[*slot as usize] = idx as u32;
+        *slot += 1;
+    }
+}
+
 /// Reusable 256-bucket CSR index over `orig_bytes`, plus tainted change runs, lazy transform
 /// delta filters, and ASCII integers.
 #[derive(Debug)]
@@ -194,6 +231,9 @@ pub(crate) struct FirstByteIndex {
     pub(super) offsets: Vec<u32>,
     pub(super) changed_runs: Vec<Range<usize>>,
     pub(super) ascii_ints: Vec<AsciiIntSpan>,
+    ascii_starts: [u32; 257],
+    ascii_order: Vec<u32>,
+    ascii_indexed: bool,
     /// Lazy delta Bloom filters for `width` in `{2, 4, 8, 16}` (slots `0..4`).
     xform_filters: [TransformFilter; 4],
     pub(super) u16_delta_index: U16DeltaIndex,
@@ -208,6 +248,9 @@ impl Default for FirstByteIndex {
             offsets: Vec::new(),
             changed_runs: Vec::new(),
             ascii_ints: Vec::new(),
+            ascii_starts: [0; 257],
+            ascii_order: Vec::new(),
+            ascii_indexed: false,
             xform_filters: core::array::from_fn(|_| TransformFilter::default()),
             u16_delta_index: U16DeltaIndex::default(),
             indexed_len: 0,
@@ -226,30 +269,13 @@ impl FirstByteIndex {
         self.changed_runs.clear();
         self.changed_u16_windows = 0;
         self.ascii_ints.clear();
+        self.ascii_indexed = false;
         for f in &mut self.xform_filters {
             f.bits.clear();
         }
         self.u16_delta_index.built = false;
 
-        let mut counts = [0u32; 256];
-        for &b in &orig[..len] {
-            counts[usize::from(b)] += 1;
-        }
-        let mut sum = 0u32;
-        for (i, &c) in counts.iter().enumerate() {
-            self.starts[i] = sum;
-            sum += c;
-        }
-        self.starts[256] = sum;
-
-        self.offsets.clear();
-        self.offsets.resize(len, 0);
-        let mut write_pos: [u32; 256] = self.starts[..256].try_into().unwrap();
-        for (idx, &b) in orig[..len].iter().enumerate() {
-            let slot = &mut write_pos[usize::from(b)];
-            self.offsets[*slot as usize] = idx as u32;
-            *slot += 1;
-        }
+        fill_u8_csr(&orig[..len], |&b| b, &mut self.starts, &mut self.offsets);
     }
 
     /// Rebuilds the index in `O(min(orig.len(), new.len()))` while reusing heap allocations.
@@ -283,6 +309,11 @@ impl FirstByteIndex {
         if scan_ascii {
             self.scan_ascii_ints(&orig[..len], &orig[..len], false);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_transform_filter<T: RedQueenInt>(&self) -> bool {
+        !self.xform_filters[T::FILTER_SLOT].bits.is_empty()
     }
 
     #[inline]
@@ -378,6 +409,76 @@ impl FirstByteIndex {
         self.u16_delta_index = idx;
     }
 
+    /// Visits pre-scanned ASCII integers matching `low_byte` (i.e. `orig_val as u8`) in
+    /// non-decreasing start-offset order, stopping early when `visit` returns `Ok(false)`.
+    #[inline]
+    pub(super) fn for_each_ascii_int(
+        &self,
+        low_byte: u8,
+        mut visit: impl FnMut(AsciiIntSpan) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        if self.ascii_indexed {
+            let s = self.ascii_starts[usize::from(low_byte)] as usize;
+            let e = self.ascii_starts[usize::from(low_byte) + 1] as usize;
+            for &idx in &self.ascii_order[s..e] {
+                if !visit(self.ascii_ints[idx as usize])? {
+                    break;
+                }
+            }
+        } else {
+            for &span in &self.ascii_ints {
+                if !visit(span)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_ascii_int_index(&mut self) {
+        if self.ascii_ints.len() <= ASCII_INT_INDEX_THRESHOLD {
+            return;
+        }
+        fill_u8_csr(
+            &self.ascii_ints,
+            |span| span.orig_val as u8,
+            &mut self.ascii_starts,
+            &mut self.ascii_order,
+        );
+        self.ascii_indexed = true;
+    }
+
+    fn push_unsigned_ascii_int(
+        &mut self,
+        orig: &[u8],
+        new: &[u8],
+        range: Range<usize>,
+        radix: u32,
+        require_changed: bool,
+    ) {
+        let os = &orig[range.clone()];
+        let vals = if require_changed {
+            let ns = &new[range.clone()];
+            (os != ns)
+                .then(|| parse_radix_u64(os, radix).zip(parse_radix_u64(ns, radix)))
+                .flatten()
+                .filter(|(o, n)| o != n)
+        } else {
+            parse_radix_u64(os, radix).map(|v| (v, v))
+        };
+        if let Some((orig_val, new_val)) = vals {
+            self.ascii_ints.push(AsciiIntSpan {
+                start: range.start as u32,
+                len: (range.end - range.start) as u16,
+                is_hex: radix == 16,
+                is_neg: false,
+                upper_hex: radix == 16 && os.iter().any(u8::is_ascii_uppercase),
+                orig_val,
+                new_val,
+            });
+        }
+    }
+
     fn scan_ascii_ints(&mut self, orig: &[u8], new: &[u8], require_changed: bool) {
         let len = orig.len();
         let mut i = 0;
@@ -389,7 +490,7 @@ impl FirstByteIndex {
                     .position(|b| !pred(b))
                     .map_or(cap, |k| s + k)
             };
-            let span = if i + 2 < len
+            if i + 2 < len
                 && orig[i] == b'0'
                 && orig[i + 1].eq_ignore_ascii_case(&b'x')
                 && orig[i + 2].is_ascii_hexdigit()
@@ -408,15 +509,19 @@ impl FirstByteIndex {
                     ov
                 };
                 i = end;
-                ov.zip(nv).map(|(orig_val, new_val)| AsciiIntSpan {
-                    start: ds as u32,
-                    len: (end - ds) as u16,
-                    is_hex: true,
-                    is_neg: false,
-                    upper_hex: os.iter().any(u8::is_ascii_uppercase),
-                    orig_val,
-                    new_val,
-                })
+                if let Some((orig_val, new_val)) =
+                    ov.zip(nv).filter(|(o, n)| !require_changed || o != n)
+                {
+                    self.ascii_ints.push(AsciiIntSpan {
+                        start: ds as u32,
+                        len: (end - ds) as u16,
+                        is_hex: true,
+                        is_neg: false,
+                        upper_hex: os.iter().any(u8::is_ascii_uppercase),
+                        orig_val,
+                        new_val,
+                    });
+                }
             } else if orig[i] == b'-' && i + 1 < len && orig[i + 1].is_ascii_digit() {
                 let (start, end) = (i, span_end(i + 2, u8::is_ascii_digit));
                 i = end;
@@ -430,45 +535,67 @@ impl FirstByteIndex {
                 } else {
                     parse_radix_u64(&new[start..end], 10)
                 };
-                ov.zip(nv).map(|(orig_val, new_val)| AsciiIntSpan {
-                    start: start as u32,
-                    len: (end - start) as u16,
-                    is_hex: false,
-                    is_neg: true,
-                    upper_hex: false,
-                    orig_val,
-                    new_val,
-                })
+                if let Some((orig_val, new_val)) =
+                    ov.zip(nv).filter(|(o, n)| !require_changed || o != n)
+                {
+                    self.ascii_ints.push(AsciiIntSpan {
+                        start: start as u32,
+                        len: (end - start) as u16,
+                        is_hex: false,
+                        is_neg: true,
+                        upper_hex: false,
+                        orig_val,
+                        new_val,
+                    });
+                }
+                // Also record the unsigned digits so hyphen-delimited values (`2026-04-12`, `id-42`)
+                // still match unsigned comparisons while preserving ascending `start` order.
+                self.push_unsigned_ascii_int(orig, new, start + 1..end, 10, require_changed);
             } else if orig[i].is_ascii_digit() {
-                let (start, end) = (i, span_end(i + 1, u8::is_ascii_digit));
-                i = end;
-                let vals = if require_changed {
-                    (orig[start..end] != new[start..end])
-                        .then(|| {
-                            parse_radix_u64(&orig[start..end], 10)
-                                .zip(parse_radix_u64(&new[start..end], 10))
-                        })
-                        .flatten()
-                } else {
-                    parse_radix_u64(&orig[start..end], 10).map(|v| (v, v))
-                };
-                vals.map(|(orig_val, new_val)| AsciiIntSpan {
-                    start: start as u32,
-                    len: (end - start) as u16,
-                    is_hex: false,
-                    is_neg: false,
-                    upper_hex: false,
-                    orig_val,
-                    new_val,
-                })
+                let start = i;
+                let dec_end = span_end(start + 1, u8::is_ascii_digit);
+                self.push_unsigned_ascii_int(orig, new, start..dec_end, 10, require_changed);
+                let prev_alnum = start > 0 && orig[start - 1].is_ascii_alphanumeric();
+                if !prev_alnum {
+                    let hex_end = span_end(dec_end, u8::is_ascii_hexdigit);
+                    let next_alnum = hex_end < len && orig[hex_end].is_ascii_alphanumeric();
+                    if hex_end > dec_end && !next_alnum {
+                        self.push_unsigned_ascii_int(
+                            orig,
+                            new,
+                            start..hex_end,
+                            16,
+                            require_changed,
+                        );
+                    }
+                }
+                // Advance only past the decimal digits so trailing decimal runs or `0x` literals
+                // (e.g. `12a34`, `1e5`) remain visible; `prev_alnum` blocks duplicate hex spans.
+                i = dec_end;
+            } else if orig[i].is_ascii_hexdigit() {
+                let start = i;
+                let prev_alnum = start > 0 && orig[start - 1].is_ascii_alphanumeric();
+                if !prev_alnum {
+                    let hex_end = span_end(start + 1, u8::is_ascii_hexdigit);
+                    let next_alnum = hex_end < len && orig[hex_end].is_ascii_alphanumeric();
+                    if !next_alnum {
+                        self.push_unsigned_ascii_int(
+                            orig,
+                            new,
+                            start..hex_end,
+                            16,
+                            require_changed,
+                        );
+                    }
+                }
+                // Advance only past hex letters so following decimal digits or `0x` literals
+                // (e.g. `id123`, `size64`, `f42px`, `size0x10`, `a0x10`) are never swallowed.
+                i = span_end(start + 1, |b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
             } else {
                 i += 1;
-                continue;
-            };
-            if let Some(span) = span.filter(|s| !require_changed || s.orig_val != s.new_val) {
-                self.ascii_ints.push(span);
             }
         }
+        self.build_ascii_int_index();
     }
 }
 
