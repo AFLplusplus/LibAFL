@@ -452,19 +452,21 @@ where
         page: *const LlmpPage,
         pageinfo: &LlmpPageLink,
     ) -> Result<(), Error> {
+        // # Safety
+        // `page` is owned by `self.current_recv_shmem` and `page_seq` is atomic.
+        let cur_seq = unsafe { (*page).page_seq.load_relaxed() };
+        if pageinfo.page_seq <= cur_seq {
+            return Err(Error::illegal_state(format!(
+                "Non-monotonic EOP page_seq ({} <= {cur_seq}) in LLMP map",
+                pageinfo.page_seq
+            )));
+        }
         let (next_recv_shmem, old_reuse) = match &mut self.mode {
             #[cfg(feature = "std")]
             ReceiverMode::Anchored {
                 anchor,
                 skipped_pages,
             } => {
-                let cur_seq = unsafe { (*page).page_seq.load_relaxed() };
-                if pageinfo.page_seq <= cur_seq {
-                    return Err(Error::illegal_state(format!(
-                        "Non-monotonic EOP page_seq ({} <= {cur_seq}) in anchored LLMP map",
-                        pageinfo.page_seq
-                    )));
-                }
                 let attached = attach_anchored_page(&mut self.shmem_provider, anchor, *pageinfo)?;
                 *skipped_pages = skipped_pages.saturating_add(attached.skipped);
                 (attached.map, PageReuse::OneShot)
@@ -515,8 +517,11 @@ where
                     let next_shm = self
                         .shmem_provider
                         .shmem_from_id_and_size(next_id, pageinfo.map.map_size)?;
-                    LlmpSharedMap::try_existing_matching(next_shm, ExpectedPage::Unanchored)
-                        .map_err(|rejected| rejected.release_into(&mut self.shmem_provider))?
+                    LlmpSharedMap::try_existing_matching(
+                        next_shm,
+                        ExpectedPage::UnanchoredSeq(pageinfo.page_seq),
+                    )
+                    .map_err(|rejected| rejected.release_into(&mut self.shmem_provider))?
                 };
 
                 // Read `recyclable` before `receiver_left(page)` because the sender may recycle

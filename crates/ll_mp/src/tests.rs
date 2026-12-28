@@ -1999,12 +1999,16 @@ fn test_eop_cache_page_seq_and_keep_forever_skip() {
     ));
 
     // 5. Same-ID / different-size cached entry is evicted and reopened even if `page_seq` matches.
-    let resized_shm = sp.replace_with_unanchored_page(p1_id, ClientId(2), 4, 8192);
+    let ReceiverMode::Refcounted { cached_maps, .. } = &rx.mode else {
+        panic!("expected Refcounted");
+    };
+    unsafe { (*cached_maps[0].page).page_seq.store_relaxed(6) };
+    let resized_shm = sp.replace_with_unanchored_page(p1_id, ClientId(2), 6, 8192);
     let mut resized_sender = LlmpSender::on_existing_shmem(sp.clone(), resized_shm, None).unwrap();
     resized_sender.send_buf(Tag(5), b"resized-seg").unwrap();
     write_eop(
         &mut fresh_sender,
-        4,
+        6,
         ShMemDescription {
             id: p1_id,
             size: 8192,
@@ -2063,6 +2067,50 @@ fn test_eop_cache_page_seq_and_keep_forever_skip() {
         assert_eq!(
             unsafe { (*entry.page()).magic.load_acquire() },
             PAGE_DEINITIALIZED_MAGIC
+        );
+    }
+}
+
+#[test]
+fn test_llmp_refcounted_rejects_non_monotonic_eop_and_cycle() {
+    use core::sync::atomic::Ordering;
+
+    use shmem_providers::ShMemDescription;
+
+    use crate::{LlmpPageLink, PageRetention, llmp_msg_buf_mut_ptr};
+
+    let map_size = os_page_size();
+    for forged_seq in [1_u64, 2_u64, 3_u64] {
+        let (_sp, mut sender, mut rx) =
+            in_mem_pair(ClientId(1), PageRetention::KeepForever, map_size);
+        let p0_id = sender.out_shmems[0].id;
+        unsafe { sender.handle_out_eop(64).unwrap() };
+        sender.send_buf(Tag(1), b"on-p1").unwrap();
+        assert_eq!(rx.recv_buf().unwrap().unwrap().2, b"on-p1");
+
+        // Link p1 (seq 2) back to p0 (seq 1): seq 1/2 fail monotonicity, seq 3 fails seq match.
+        unsafe {
+            let eop = sender.alloc_eop();
+            llmp_msg_buf_mut_ptr(eop)
+                .cast::<LlmpPageLink>()
+                .write_unaligned(LlmpPageLink::from_description(
+                    forged_seq,
+                    ShMemDescription {
+                        id: p0_id,
+                        size: map_size,
+                    },
+                ));
+            let mid = sender.current_msg_id + 1;
+            (*eop).sender = sender.id;
+            (*sender.active_page).size_used = sender.size_used_bytes();
+            (*sender.active_page)
+                .current_msg_id
+                .store(mid, Ordering::Release);
+            sender.current_msg_id = mid;
+        }
+        assert!(
+            rx.recv_buf().is_err(),
+            "expected error for seq {forged_seq}"
         );
     }
 }
