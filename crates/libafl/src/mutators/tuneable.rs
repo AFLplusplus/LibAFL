@@ -128,11 +128,19 @@ impl<MT> Named for TuneableScheduledMutator<MT> {
 
 #[inline]
 fn sample_cumulative(cumulative: &[f32], coin: f32) -> usize {
+    const LINEAR_SCAN_MAX_LEN: usize = 64;
     let last = *cumulative.last().expect("empty cumulative distribution");
     let coin = coin.min(last);
-    cumulative
-        .partition_point(|&p| p <= 0.0 || p < coin)
-        .min(cumulative.len() - 1)
+    if cumulative.len() <= LINEAR_SCAN_MAX_LEN {
+        cumulative
+            .iter()
+            .position(|&p| p > 0.0 && p >= coin)
+            .unwrap_or(cumulative.len() - 1)
+    } else {
+        cumulative
+            .partition_point(|&p| p <= 0.0 || p < coin)
+            .min(cumulative.len() - 1)
+    }
 }
 
 impl<I, MT, S> ScheduledMutator<I, S> for TuneableScheduledMutator<MT>
@@ -478,6 +486,30 @@ mod test {
             assert_eq!(super::sample_cumulative(&[1.0], coin), 0);
         }
         assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], 1.0) < 3);
+        assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], f32::NAN) < 3);
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 0.0], 0.5), 2);
+
+        // Cover both the linear-scan boundary (64) and the `partition_point` fallback (> 64).
+        for len in [64usize, 65, 100] {
+            let mut large = vec![0.0_f32; len];
+            assert_eq!(super::sample_cumulative(&large, 0.0), len - 1);
+            assert_eq!(super::sample_cumulative(&large, 1.0), len - 1);
+
+            // Leading zeros [0..2], interior plateau at 0.5 [2..len-3], trailing plateau [len-3..].
+            large[2..len - 3].fill(0.5);
+            large[len - 3..].fill(0.9999);
+            assert_eq!(super::sample_cumulative(&large, -0.5), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.0), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.5), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.5001), len - 3);
+            assert_eq!(super::sample_cumulative(&large, 1.0), len - 3);
+            assert_eq!(super::sample_cumulative(&large, f32::INFINITY), len - 3);
+            assert_eq!(super::sample_cumulative(&large, f32::NAN), len - 3);
+
+            large[len - 1] = f32::NAN;
+            assert!(super::sample_cumulative(&large, 1.0) < len);
+            assert!(super::sample_cumulative(&large, f32::NAN) < len);
+        }
 
         tuneable
             .set_mutation_probabilities(&mut state, vec![0.3, 0.69995, 0.0])

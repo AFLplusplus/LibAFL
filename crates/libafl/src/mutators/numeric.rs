@@ -154,7 +154,7 @@ pub trait Numeric {
 }
 
 macro_rules! impl_numeric {
-    (|$rand:ident| $rand_expr:expr; $($t:ty)+) => ($(
+    (|$rand:ident| { $($t:ty => $rand_expr:expr),+ $(,)? }) => ($(
         impl Numeric for $t {
             #[inline]
             fn flip_all_bits(&mut self) {
@@ -183,10 +183,7 @@ macro_rules! impl_numeric {
 
             #[inline]
             fn randomize<R: Rand>(&mut self, $rand: &mut R) {
-                let bytes = ($rand_expr).to_le_bytes();
-                let mut out = [0u8; size_of::<$t>()];
-                out.copy_from_slice(&bytes[..size_of::<$t>()]);
-                *self = <$t>::from_le_bytes(out);
+                *self = $rand_expr;
             }
 
             #[inline]
@@ -197,8 +194,20 @@ macro_rules! impl_numeric {
     )+)
 }
 
-impl_numeric!(|rand| rand.next(); u8 u16 u32 u64 usize i8 i16 i32 i64 isize);
-impl_numeric!(|rand| (u128::from(rand.next()) << 64) | u128::from(rand.next()); u128 i128);
+impl_numeric!(|rand| {
+    u8 => rand.next() as u8,
+    u16 => rand.next() as u16,
+    u32 => rand.next() as u32,
+    u64 => rand.next(),
+    usize => rand.next() as usize,
+    i8 => (rand.next() as u8).cast_signed(),
+    i16 => (rand.next() as u16).cast_signed(),
+    i32 => (rand.next() as u32).cast_signed(),
+    i64 => rand.next().cast_signed(),
+    isize => (rand.next() as usize).cast_signed(),
+    u128 => (u128::from(rand.next()) << 64) | u128::from(rand.next()),
+    i128 => ((u128::from(rand.next()) << 64) | u128::from(rand.next())).cast_signed(),
+});
 
 impl<I: Numeric> Numeric for &mut I {
     fn flip_all_bits(&mut self) {
