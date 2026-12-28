@@ -109,8 +109,9 @@ impl Debug for MOpt {
             .field("\nfinds_until_last_swarm", &self.finds_until_last_swarm)
             .field("\nw_init", &self.w_init)
             .field("\nw_end", &self.w_end)
-            .field("\nw_now", &self.g_now)
-            .field("\ng_now", &self.g_max)
+            .field("\nw_now", &self.w_now)
+            .field("\ng_now", &self.g_now)
+            .field("\ng_max", &self.g_max)
             .field("\npilot_time", &self.pilot_time)
             .field("\ncore_time", &self.core_time)
             .field("\n\nx_now", &self.x_now)
@@ -317,6 +318,16 @@ pub struct StdMOptMutator<MT> {
     max_stack_pow: usize,
 }
 
+const MOPT_BATCH_SIZE: usize = 128;
+
+fn credit_finds(cycles_v2: &[u64], cycles_v3: &[u64], finds_v2: &mut [u64], diff: u64) {
+    for ((&c2, &c3), f2) in cycles_v2.iter().zip(cycles_v3).zip(finds_v2) {
+        if c2 > c3 {
+            *f2 += diff;
+        }
+    }
+}
+
 impl<I, MT, S> Mutator<I, S> for StdMOptMutator<MT>
 where
     MT: MutatorsTuple<I, S>,
@@ -334,31 +345,32 @@ where
 
         let before = self.finds_before;
         let after = state.corpus().count() + state.solutions().count();
+        let diff = after.saturating_sub(before);
 
         let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-        let key_module = self.mode;
-        match key_module {
+        if diff > 0 {
+            mopt.total_finds += diff;
+        }
+        match self.mode {
             MOptMode::Corefuzzing => {
                 mopt.core_time += 1;
 
-                if after > before {
-                    let diff = after - before;
-                    mopt.total_finds += diff;
-                    for i in 0..mopt.operator_num {
-                        if mopt.core_operator_cycles_v2[i] > mopt.core_operator_cycles_v3[i] {
-                            mopt.core_operator_finds_v2[i] += diff as u64;
-                        }
-                    }
+                if diff > 0 {
+                    credit_finds(
+                        &mopt.core_operator_cycles_v2[..mopt.operator_num],
+                        &mopt.core_operator_cycles_v3[..mopt.operator_num],
+                        &mut mopt.core_operator_finds_v2[..mopt.operator_num],
+                        diff as u64,
+                    );
                 }
 
                 if mopt.core_time > mopt.period_core {
                     mopt.core_time = 0;
-                    let total_finds = mopt.total_finds;
-                    mopt.finds_until_last_swarm = total_finds;
-                    for i in 0..mopt.operator_num {
-                        mopt.core_operator_finds[i] = mopt.core_operator_finds_v2[i];
-                        mopt.core_operator_cycles[i] = mopt.core_operator_cycles_v2[i];
-                    }
+                    mopt.finds_until_last_swarm = mopt.total_finds;
+                    mopt.core_operator_finds[..mopt.operator_num]
+                        .copy_from_slice(&mopt.core_operator_finds_v2[..mopt.operator_num]);
+                    mopt.core_operator_cycles[..mopt.operator_num]
+                        .copy_from_slice(&mopt.core_operator_cycles_v2[..mopt.operator_num]);
                     mopt.pso_update()?;
                     self.mode = MOptMode::Pilotfuzzing;
                 }
@@ -367,38 +379,33 @@ where
                 mopt.pilot_time += 1;
                 let swarm_now = mopt.swarm_now;
 
-                if after > before {
-                    let diff = after - before;
-                    mopt.total_finds += diff;
-                    for i in 0..mopt.operator_num {
-                        if mopt.pilot_operator_cycles_v2[swarm_now][i]
-                            > mopt.pilot_operator_cycles_v3[swarm_now][i]
-                        {
-                            mopt.pilot_operator_finds_v2[swarm_now][i] += diff as u64;
-                        }
-                    }
+                if diff > 0 {
+                    credit_finds(
+                        &mopt.pilot_operator_cycles_v2[swarm_now][..mopt.operator_num],
+                        &mopt.pilot_operator_cycles_v3[swarm_now][..mopt.operator_num],
+                        &mut mopt.pilot_operator_finds_v2[swarm_now][..mopt.operator_num],
+                        diff as u64,
+                    );
                 }
 
                 if mopt.pilot_time > mopt.period_pilot {
                     let new_finds = mopt.total_finds - mopt.finds_until_last_swarm;
-                    let f = (new_finds as f64) / ((mopt.pilot_time as f64) / (PERIOD_PILOT_COEF));
-                    mopt.swarm_fitness[swarm_now] = f;
+                    mopt.swarm_fitness[swarm_now] =
+                        (new_finds as f64) / ((mopt.pilot_time as f64) / PERIOD_PILOT_COEF);
                     mopt.pilot_time = 0;
-                    let total_finds = mopt.total_finds;
-                    mopt.finds_until_last_swarm = total_finds;
+                    mopt.finds_until_last_swarm = mopt.total_finds;
 
                     for i in 0..mopt.operator_num {
-                        let mut eff = 0.0;
-                        if mopt.pilot_operator_cycles_v2[swarm_now][i]
-                            > mopt.pilot_operator_cycles[swarm_now][i]
-                        {
-                            eff = ((mopt.pilot_operator_finds_v2[swarm_now][i]
+                        let c2 = mopt.pilot_operator_cycles_v2[swarm_now][i];
+                        let c = mopt.pilot_operator_cycles[swarm_now][i];
+                        let eff = if c2 > c {
+                            ((mopt.pilot_operator_finds_v2[swarm_now][i]
                                 - mopt.pilot_operator_finds[swarm_now][i])
                                 as f64)
-                                / ((mopt.pilot_operator_cycles_v2[swarm_now][i]
-                                    - mopt.pilot_operator_cycles[swarm_now][i])
-                                    as f64);
-                        }
+                                / ((c2 - c) as f64)
+                        } else {
+                            0.0
+                        };
 
                         if mopt.eff_best[swarm_now][i] < eff {
                             mopt.eff_best[swarm_now][i] = eff;
@@ -407,8 +414,7 @@ where
 
                         mopt.pilot_operator_finds[swarm_now][i] =
                             mopt.pilot_operator_finds_v2[swarm_now][i];
-                        mopt.pilot_operator_cycles[swarm_now][i] =
-                            mopt.pilot_operator_cycles_v2[swarm_now][i];
+                        mopt.pilot_operator_cycles[swarm_now][i] = c2;
                     }
 
                     mopt.swarm_now += 1;
@@ -418,12 +424,12 @@ where
                         mopt.pso_update()?;
                     } else if mopt.swarm_now == mopt.swarm_num {
                         self.mode = MOptMode::Corefuzzing;
-
-                        for i in 0..mopt.operator_num {
-                            mopt.core_operator_cycles_v2[i] = mopt.core_operator_cycles[i];
-                            mopt.core_operator_cycles_v3[i] = mopt.core_operator_cycles[i];
-                            mopt.core_operator_finds_v2[i] = mopt.core_operator_finds[i];
-                        }
+                        mopt.core_operator_cycles_v2[..mopt.operator_num]
+                            .copy_from_slice(&mopt.core_operator_cycles[..mopt.operator_num]);
+                        mopt.core_operator_cycles_v3[..mopt.operator_num]
+                            .copy_from_slice(&mopt.core_operator_cycles[..mopt.operator_num]);
+                        mopt.core_operator_finds_v2[..mopt.operator_num]
+                            .copy_from_slice(&mopt.core_operator_finds[..mopt.operator_num]);
 
                         let mut swarm_eff = 0.0;
                         let mut best_swarm = 0;
@@ -516,29 +522,47 @@ where
 
     fn scheduled_mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let mode = self.mode;
-        let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-        let swarm_now = mopt.swarm_now;
-        match mode {
-            MOptMode::Corefuzzing => mopt
-                .core_operator_cycles_v3
-                .clone_from(&mopt.core_operator_cycles_v2),
-            MOptMode::Pilotfuzzing => mopt.pilot_operator_cycles_v3[swarm_now]
-                .clone_from(&mopt.pilot_operator_cycles_v2[swarm_now]),
-        }
-
+        let mut remaining = self.iterations(state, input);
         let mut r = MutationResult::Skipped;
-        for _ in 0..self.iterations(state, input) {
-            // Select and count the mutation in one go, to look up the metadata only once.
-            let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
-            let idx = mopt.select_algorithm()?;
-            let cycles = match mode {
-                MOptMode::Corefuzzing => &mut mopt.core_operator_cycles_v2,
-                MOptMode::Pilotfuzzing => &mut mopt.pilot_operator_cycles_v2[swarm_now],
-            };
-            cycles[idx.0] += 1;
-            if self.mutations_mut().get_and_mutate(idx, state, input)? == MutationResult::Mutated {
-                r = MutationResult::Mutated;
+        let mut batch = [MutationId::from(0); MOPT_BATCH_SIZE];
+        let mut first_batch = true;
+
+        while remaining > 0 || first_batch {
+            let chunk = usize::try_from(remaining.min(MOPT_BATCH_SIZE as u64)).unwrap();
+            {
+                // Snapshot cycle counts on the first batch and sample up to MOPT_BATCH_SIZE IDs
+                // in a single metadata lookup (MOpt uses its own RNG independent of state.rand_mut()).
+                let mopt = state.metadata_map_mut().get_mut::<MOpt>().unwrap();
+                let swarm_now = mopt.swarm_now;
+                if first_batch {
+                    match mode {
+                        MOptMode::Corefuzzing => mopt
+                            .core_operator_cycles_v3
+                            .clone_from(&mopt.core_operator_cycles_v2),
+                        MOptMode::Pilotfuzzing => mopt.pilot_operator_cycles_v3[swarm_now]
+                            .clone_from(&mopt.pilot_operator_cycles_v2[swarm_now]),
+                    }
+                    first_batch = false;
+                }
+                for slot in &mut batch[..chunk] {
+                    let idx = mopt.select_algorithm()?;
+                    let cycles = match mode {
+                        MOptMode::Corefuzzing => &mut mopt.core_operator_cycles_v2,
+                        MOptMode::Pilotfuzzing => &mut mopt.pilot_operator_cycles_v2[swarm_now],
+                    };
+                    cycles[idx.0] += 1;
+                    *slot = idx;
+                }
             }
+
+            for &idx in &batch[..chunk] {
+                if self.mutations_mut().get_and_mutate(idx, state, input)?
+                    == MutationResult::Mutated
+                {
+                    r = MutationResult::Mutated;
+                }
+            }
+            remaining -= chunk as u64;
         }
         Ok(r)
     }

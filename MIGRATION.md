@@ -130,6 +130,10 @@
 - `Mutator::mut_random_recursion` no longer calls its `tester`, and `NautilusRecursionMutator` returns `MutationResult::Skipped`, when the chosen recursion is too long to be repeated and the tree would stay unchanged.
 - `Context::get_rules_for_nt` returns an empty list instead of panicking for a nonterminal without rules.
 
+### libafl (mutators)
+
+- `BytesInsertCopyMutator` and `EncodedInsertCopyMutator` are now zero-sized unit structs (their internal scratch buffers were removed).
+
 ## 0.15.0 -> 0.16.0
 
 ### LibAFL

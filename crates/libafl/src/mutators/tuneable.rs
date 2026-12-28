@@ -126,6 +126,23 @@ impl<MT> Named for TuneableScheduledMutator<MT> {
     }
 }
 
+#[inline]
+fn sample_cumulative(cumulative: &[f32], coin: f32) -> usize {
+    const LINEAR_SCAN_MAX_LEN: usize = 64;
+    let last = *cumulative.last().expect("empty cumulative distribution");
+    let coin = coin.min(last);
+    if cumulative.len() <= LINEAR_SCAN_MAX_LEN {
+        cumulative
+            .iter()
+            .position(|&p| p > 0.0 && p >= coin)
+            .unwrap_or(cumulative.len() - 1)
+    } else {
+        cumulative
+            .partition_point(|&p| p <= 0.0 || p < coin)
+            .min(cumulative.len() - 1)
+    }
+}
+
 impl<I, MT, S> ScheduledMutator<I, S> for TuneableScheduledMutator<MT>
 where
     MT: MutatorsTuple<I, S>,
@@ -133,7 +150,7 @@ where
 {
     /// Compute the number of iterations used to apply stacked mutations
     fn iterations(&self, state: &mut S, _: &I) -> u64 {
-        let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
+        let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
 
         if metadata.iter_probabilities_pow_cumulative.is_empty() {
             if let Some(iters) = metadata.iters {
@@ -143,17 +160,9 @@ where
                 1 << (1 + state.rand_mut().below_or_zero(self.max_stack_pow))
             }
         } else {
-            // We will sample using the mutation probabilities.
-            // Doing this outside of the original if branch to make the borrow checker happy.
             let coin = state.rand_mut().next_float() as f32;
-
-            let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
-            let power = metadata
-                .iter_probabilities_pow_cumulative
-                .iter()
-                .position(|i| *i >= coin)
-                .unwrap();
-
+            let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
+            let power = sample_cumulative(&metadata.iter_probabilities_pow_cumulative, coin);
             1 << (1 + power)
         }
     }
@@ -178,25 +187,14 @@ where
         }
 
         if !metadata.mutation_probabilities_cumulative.is_empty() {
-            // We will sample using the mutation probabilities.
-            // Doing this outside of the original if branch to make the borrow checker happy.
             let coin = state.rand_mut().next_float() as f32;
-
-            let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
+            let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
             debug_assert_eq!(
                 self.mutations.len(),
                 metadata.mutation_probabilities_cumulative.len(),
                 "TuneableScheduler: mutation probabilities do not match with number of mutations"
             );
-
-            let mutation_id = metadata
-                .mutation_probabilities_cumulative
-                .iter()
-                .position(|i| *i >= coin)
-                .unwrap()
-                .into();
-
-            return mutation_id;
+            return sample_cumulative(&metadata.mutation_probabilities_cumulative, coin).into();
         }
 
         // fall back to random if no entries in either vec, the scheduling is not tuned.
@@ -214,9 +212,7 @@ impl<MT> TuneableScheduledMutator<MT> {
         MT: NamedTuple,
         S: HasRand + HasMetadata,
     {
-        if !state.has_metadata::<TuneableScheduledMutatorMetadata>() {
-            state.add_metadata(TuneableScheduledMutatorMetadata::default());
-        }
+        let _ = state.metadata_or_insert_with(TuneableScheduledMutatorMetadata::default);
         TuneableScheduledMutator {
             name: Cow::from(format!("TuneableMutator[{}]", mutations.names().join(", "))),
             mutations,
@@ -459,5 +455,78 @@ mod test {
                 .is_ok()
         );
         assert_ne!(tuneable.schedule(&mut state, &input), 1.into());
+
+        // Boundary coins (0.0 and 1.0) must never pick a zero-probability bucket or panic.
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 1.0], 0.0), 2);
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 1.0], 1.0), 2);
+        assert_eq!(super::sample_cumulative(&[1.0, 1.0, 1.0], 0.0), 0);
+        assert_eq!(super::sample_cumulative(&[1.0, 1.0, 1.0], 1.0), 0);
+        assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5), 0);
+        assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5001), 2);
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999], 1.0), 1);
+
+        // Trailing zero-probability buckets must never be chosen, including for user-supplied CDFs
+        // whose final plateau is slightly below 1.0, as well as negative or NaN coins.
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999, 0.9999], 1.0), 1);
+        assert_eq!(
+            super::sample_cumulative(&[0.3, 0.9999, 0.9999], f32::INFINITY),
+            1
+        );
+        assert_eq!(
+            super::sample_cumulative(&[0.3, 0.9999, 0.9999], f32::NAN),
+            1
+        );
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999, 0.9999], -0.5), 0);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], 0.0), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], -0.5), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], 1.0), 1);
+        assert_eq!(super::sample_cumulative(&[0.0, 1.0, 1.0], f32::NAN), 1);
+        assert_eq!(super::sample_cumulative(&[-0.1, 0.5, 1.0], -1.0), 1);
+        for coin in [0.0, 1.0, -1.0, f32::NAN] {
+            assert_eq!(super::sample_cumulative(&[1.0], coin), 0);
+        }
+        assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], 1.0) < 3);
+        assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], f32::NAN) < 3);
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 0.0], 0.5), 2);
+
+        // Cover both the linear-scan boundary (64) and the `partition_point` fallback (> 64).
+        for len in [64usize, 65, 100] {
+            let mut large = vec![0.0_f32; len];
+            assert_eq!(super::sample_cumulative(&large, 0.0), len - 1);
+            assert_eq!(super::sample_cumulative(&large, 1.0), len - 1);
+
+            // Leading zeros [0..2], interior plateau at 0.5 [2..len-3], trailing plateau [len-3..].
+            large[2..len - 3].fill(0.5);
+            large[len - 3..].fill(0.9999);
+            assert_eq!(super::sample_cumulative(&large, -0.5), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.0), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.5), 2);
+            assert_eq!(super::sample_cumulative(&large, 0.5001), len - 3);
+            assert_eq!(super::sample_cumulative(&large, 1.0), len - 3);
+            assert_eq!(super::sample_cumulative(&large, f32::INFINITY), len - 3);
+            assert_eq!(super::sample_cumulative(&large, f32::NAN), len - 3);
+
+            large[len - 1] = f32::NAN;
+            assert!(super::sample_cumulative(&large, 1.0) < len);
+            assert!(super::sample_cumulative(&large, f32::NAN) < len);
+        }
+
+        tuneable
+            .set_mutation_probabilities(&mut state, vec![0.3, 0.69995, 0.0])
+            .unwrap();
+        let cdf = &TuneableScheduledMutatorMetadata::get(&state)
+            .unwrap()
+            .mutation_probabilities_cumulative;
+        assert_eq!(cdf.as_slice(), &[0.3, f32::INFINITY, f32::INFINITY]);
+        assert_eq!(super::sample_cumulative(cdf, 0.0), 0);
+        assert_eq!(super::sample_cumulative(cdf, 0.99999), 1);
+        assert_eq!(super::sample_cumulative(cdf, 1.0), 1);
+        assert_eq!(super::sample_cumulative(cdf, f32::NAN), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "empty cumulative distribution")]
+    fn test_sample_cumulative_empty_panics() {
+        let _ = super::sample_cumulative(&[], 0.5);
     }
 }

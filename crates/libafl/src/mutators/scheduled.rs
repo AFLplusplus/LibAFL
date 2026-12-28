@@ -96,6 +96,69 @@ where
     }
 }
 
+macro_rules! impl_basic_scheduled_mutator {
+    ($name:ident, |$self_ident:ident, $state:ident| $iters:expr) => {
+        impl<MT> Named for $name<MT> {
+            fn name(&self) -> &Cow<'static, str> {
+                &self.name
+            }
+        }
+
+        impl<I, MT, S> Mutator<I, S> for $name<MT>
+        where
+            MT: MutatorsTuple<I, S>,
+            S: HasRand,
+        {
+            #[inline]
+            fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+                self.scheduled_mutate(state, input)
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                state: &mut S,
+                new_corpus_id: Option<CorpusId>,
+            ) -> Result<(), Error> {
+                self.mutations.post_exec_all(state, new_corpus_id)
+            }
+        }
+
+        impl<MT> ComposedByMutations for $name<MT> {
+            type Mutations = MT;
+
+            #[inline]
+            fn mutations(&self) -> &MT {
+                &self.mutations
+            }
+
+            #[inline]
+            fn mutations_mut(&mut self) -> &mut MT {
+                &mut self.mutations
+            }
+        }
+
+        impl<I, MT, S> ScheduledMutator<I, S> for $name<MT>
+        where
+            MT: MutatorsTuple<I, S>,
+            S: HasRand,
+        {
+            fn iterations(&$self_ident, $state: &mut S, _: &I) -> u64 {
+                $iters
+            }
+
+            fn schedule(&self, state: &mut S, _: &I) -> MutationId {
+                debug_assert_ne!(self.mutations.len(), 0);
+                // # Safety
+                // We check for empty mutations
+                state
+                    .rand_mut()
+                    .below(unsafe { NonZero::new_unchecked(self.mutations.len()) })
+                    .into()
+            }
+        }
+    };
+}
+
 /// A [`Mutator`] that schedules one of the embedded mutations on each call.
 #[derive(Debug)]
 pub struct SingleChoiceScheduledMutator<MT> {
@@ -103,63 +166,7 @@ pub struct SingleChoiceScheduledMutator<MT> {
     mutations: MT,
 }
 
-impl<MT> Named for SingleChoiceScheduledMutator<MT> {
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
-impl<I, MT, S> Mutator<I, S> for SingleChoiceScheduledMutator<MT>
-where
-    MT: MutatorsTuple<I, S>,
-    S: HasRand,
-{
-    #[inline]
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        self.scheduled_mutate(state, input)
-    }
-    #[inline]
-    fn post_exec(&mut self, state: &mut S, new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
-        self.mutations.post_exec_all(state, new_corpus_id)
-    }
-}
-
-impl<MT> ComposedByMutations for SingleChoiceScheduledMutator<MT> {
-    type Mutations = MT;
-    /// Get the mutations
-    #[inline]
-    fn mutations(&self) -> &MT {
-        &self.mutations
-    }
-
-    // Get the mutations (mutable)
-    #[inline]
-    fn mutations_mut(&mut self) -> &mut MT {
-        &mut self.mutations
-    }
-}
-
-impl<I, MT, S> ScheduledMutator<I, S> for SingleChoiceScheduledMutator<MT>
-where
-    MT: MutatorsTuple<I, S>,
-    S: HasRand,
-{
-    /// Compute the number of iterations used to apply stacked mutations
-    fn iterations(&self, _state: &mut S, _: &I) -> u64 {
-        1
-    }
-
-    /// Get the next mutation to apply
-    fn schedule(&self, state: &mut S, _: &I) -> MutationId {
-        debug_assert_ne!(self.mutations.len(), 0);
-        // # Safety
-        // We check for empty mutations
-        state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(self.mutations.len()) })
-            .into()
-    }
-}
+impl_basic_scheduled_mutator!(SingleChoiceScheduledMutator, |self, _state| 1);
 
 impl<MT> SingleChoiceScheduledMutator<MT>
 where
@@ -167,7 +174,7 @@ where
 {
     /// Create a new [`SingleChoiceScheduledMutator`] instance specifying mutations
     pub fn new(mutations: MT) -> Self {
-        SingleChoiceScheduledMutator {
+        Self {
             name: Cow::from(format!(
                 "SingleChoiceScheduledMutator[{}]",
                 mutations.names().join(", ")
@@ -185,63 +192,8 @@ pub struct HavocScheduledMutator<MT> {
     max_stack_pow: usize,
 }
 
-impl<MT> Named for HavocScheduledMutator<MT> {
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
-impl<I, MT, S> Mutator<I, S> for HavocScheduledMutator<MT>
-where
-    MT: MutatorsTuple<I, S>,
-    S: HasRand,
-{
-    #[inline]
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        self.scheduled_mutate(state, input)
-    }
-    #[inline]
-    fn post_exec(&mut self, state: &mut S, new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
-        self.mutations.post_exec_all(state, new_corpus_id)
-    }
-}
-
-impl<MT> ComposedByMutations for HavocScheduledMutator<MT> {
-    type Mutations = MT;
-    /// Get the mutations
-    #[inline]
-    fn mutations(&self) -> &MT {
-        &self.mutations
-    }
-
-    // Get the mutations (mutable)
-    #[inline]
-    fn mutations_mut(&mut self) -> &mut MT {
-        &mut self.mutations
-    }
-}
-
-impl<I, MT, S> ScheduledMutator<I, S> for HavocScheduledMutator<MT>
-where
-    MT: MutatorsTuple<I, S>,
-    S: HasRand,
-{
-    /// Compute the number of iterations used to apply stacked mutations
-    fn iterations(&self, state: &mut S, _: &I) -> u64 {
-        1 << (1 + state.rand_mut().below_or_zero(self.max_stack_pow))
-    }
-
-    /// Get the next mutation to apply
-    fn schedule(&self, state: &mut S, _: &I) -> MutationId {
-        debug_assert_ne!(self.mutations.len(), 0);
-        // # Safety
-        // We check for empty mutations
-        state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(self.mutations.len()) })
-            .into()
-    }
-}
+impl_basic_scheduled_mutator!(HavocScheduledMutator, |self, state| 1
+    << (1 + state.rand_mut().below_or_zero(self.max_stack_pow)));
 
 impl<MT> HavocScheduledMutator<MT>
 where
@@ -249,14 +201,7 @@ where
 {
     /// Create a new [`HavocScheduledMutator`] instance specifying mutations
     pub fn new(mutations: MT) -> Self {
-        HavocScheduledMutator {
-            name: Cow::from(format!(
-                "HavocScheduledMutator[{}]",
-                mutations.names().join(", ")
-            )),
-            mutations,
-            max_stack_pow: 7,
-        }
+        Self::with_max_stack_pow(mutations, 7)
     }
 
     /// Create a new [`HavocScheduledMutator`] instance specifying mutations and the maximun number of iterations

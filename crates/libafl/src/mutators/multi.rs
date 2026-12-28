@@ -5,7 +5,10 @@ use core::{
     num::NonZero,
 };
 
-use libafl_bolts::{Error, rands::Rand};
+use libafl_bolts::{
+    Error,
+    rands::{Rand, fast_bound},
+};
 
 use crate::{
     corpus::{Corpus, CorpusId},
@@ -21,7 +24,7 @@ use crate::{
             CrossoverInsertMutator as BytesInputCrossoverInsertMutator,
             CrossoverReplaceMutator as BytesInputCrossoverReplaceMutator, DwordAddMutator,
             DwordInterestingMutator, QwordAddMutator, WordAddMutator, WordInterestingMutator,
-            rand_range,
+            range_from_raw,
         },
         token_mutations::{I2SRandReplace, TokenInsert, TokenReplace},
     },
@@ -120,6 +123,133 @@ impl_default_multipart!(
     I2SRandReplace,
 );
 
+fn multipart_crossover<const INSERT: bool, I, K, S>(
+    state: &mut S,
+    input: &mut MultipartInput<I, K>,
+) -> Result<MutationResult, Error>
+where
+    S: HasCorpus<MultipartInput<I, K>> + HasMaxSize + HasRand,
+    I: Input + ResizableMutator<u8> + HasMutatorBytes,
+    K: Clone + PartialEq,
+{
+    let apply = |part: &mut I,
+                 size: usize,
+                 other_bytes: &[u8],
+                 max_size: usize,
+                 target_raw: u64,
+                 range_raw: [u64; 2]|
+     -> MutationResult {
+        let Some(nz) = NonZero::new(size) else {
+            return MutationResult::Skipped;
+        };
+        let target = fast_bound(target_raw, nz);
+        let max_len = if INSERT {
+            min(other_bytes.len(), max_size.saturating_sub(size))
+        } else {
+            min(other_bytes.len(), size - target)
+        };
+        let Some(max_len) = NonZero::new(max_len) else {
+            return MutationResult::Skipped;
+        };
+        let range = range_from_raw(range_raw, other_bytes.len(), max_len);
+        if INSERT {
+            BytesInputCrossoverInsertMutator::crossover_insert(
+                part,
+                size,
+                target,
+                range,
+                other_bytes,
+            )
+        } else {
+            BytesInputCrossoverReplaceMutator::crossover_replace(part, target, range, other_bytes)
+        }
+    };
+
+    // Slight modulo bias is acceptable; number of parts is small.
+    let key_choice = state.rand_mut().next() as usize;
+    let part_choice = state.rand_mut().next() as usize;
+    let id = random_corpus_id!(state.corpus(), state.rand_mut());
+    let max_size = state.max_size();
+
+    if let Some(cur) = state.corpus().current()
+        && id == *cur
+    {
+        let len = input.len();
+        if len == 0 {
+            return Ok(MutationResult::Skipped);
+        }
+        let choice = key_choice % len;
+        let (key, part) = &input.parts()[choice];
+        if part.mutator_bytes().len() < 2 {
+            return Ok(MutationResult::Skipped);
+        }
+        let parts = input.with_key(key).count() - 1;
+        if parts == 0 {
+            return Ok(MutationResult::Skipped);
+        }
+        let Some((part_idx, size)) = input
+            .with_key(key)
+            .filter(|&(p, _)| p != choice)
+            .nth(part_choice % parts)
+            .map(|(id, part)| (id, part.mutator_bytes().len()))
+        else {
+            return Ok(MutationResult::Skipped);
+        };
+        let target_raw = state.rand_mut().next();
+        let range_raw = [state.rand_mut().next(), state.rand_mut().next()];
+        let [part, chosen] = match part_idx.cmp(&choice) {
+            Ordering::Less => input.parts_at_indices_mut([part_idx, choice]),
+            Ordering::Equal => unreachable!("choice should never equal the part idx!"),
+            Ordering::Greater => {
+                let [chosen, part] = input.parts_at_indices_mut([choice, part_idx]);
+                [part, chosen]
+            }
+        };
+        return Ok(apply(
+            &mut part.1,
+            size,
+            chosen.1.mutator_bytes(),
+            max_size,
+            target_raw,
+            range_raw,
+        ));
+    }
+
+    // Draw before borrowing `other_testcase` so the corpus entry is borrowed only once.
+    let target_raw = state.rand_mut().next();
+    let range_raw = [state.rand_mut().next(), state.rand_mut().next()];
+    let mut other_testcase = state.corpus().get(id)?.borrow_mut();
+    let other = other_testcase.load_input(state.corpus())?;
+    let other_len = other.len();
+    if other_len == 0 {
+        return Ok(MutationResult::Skipped);
+    }
+
+    let choice = key_choice % other_len;
+    let (key, other_part) = &other.parts()[choice];
+    let other_bytes = other_part.mutator_bytes();
+    if other_bytes.len() < 2 {
+        return Ok(MutationResult::Skipped);
+    }
+
+    let parts = input.with_key(key).count();
+    if parts > 0 {
+        let (_, part) = input.with_key_mut(key).nth(part_choice % parts).unwrap();
+        let size = part.mutator_bytes().len();
+        Ok(apply(
+            part,
+            size,
+            other_bytes,
+            max_size,
+            target_raw,
+            range_raw,
+        ))
+    } else {
+        input.append_part(other.part_at_index(choice).unwrap().clone());
+        Ok(MutationResult::Mutated)
+    }
+}
+
 impl<I, K, S> Mutator<MultipartInput<I, K>, S> for BytesInputCrossoverInsertMutator
 where
     S: HasCorpus<MultipartInput<I, K>> + HasMaxSize + HasRand,
@@ -131,129 +261,7 @@ where
         state: &mut S,
         input: &mut MultipartInput<I, K>,
     ) -> Result<MutationResult, Error> {
-        // we can eat the slight bias; number of parts will be small
-        let key_choice = state.rand_mut().next() as usize;
-        let part_choice = state.rand_mut().next() as usize;
-
-        // We special-case crossover with self
-        let id = random_corpus_id!(state.corpus(), state.rand_mut());
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            let len = input.len();
-            if len == 0 {
-                return Ok(MutationResult::Skipped);
-            }
-            let choice = key_choice % len;
-            // Safety: len is checked above
-            let (key, part) = &input.parts()[choice];
-
-            let other_size = part.mutator_bytes().len();
-
-            if other_size < 2 {
-                return Ok(MutationResult::Skipped);
-            }
-
-            let parts = input.with_key(key).count() - 1;
-
-            if parts == 0 {
-                return Ok(MutationResult::Skipped);
-            }
-
-            let maybe_size = input
-                .with_key(key)
-                .filter(|&(p, _)| p != choice)
-                .nth(part_choice % parts)
-                .map(|(id, part)| (id, part.mutator_bytes().len()));
-
-            if let Some((part_idx, size)) = maybe_size {
-                let Some(nz) = NonZero::new(size) else {
-                    return Ok(MutationResult::Skipped);
-                };
-                let target = state.rand_mut().below(nz);
-                // # Safety
-                // size is nonzero here (checked above), target is smaller than size
-                // -> the subtraction result is greater than 0.
-                // other_size is checked above to be larger than zero.
-                let range = rand_range(state, other_size, unsafe {
-                    NonZero::new_unchecked(min(other_size, size - target))
-                });
-
-                let [part, chosen] = match part_idx.cmp(&choice) {
-                    Ordering::Less => input.parts_at_indices_mut([part_idx, choice]),
-                    Ordering::Equal => {
-                        unreachable!("choice should never equal the part idx!")
-                    }
-                    Ordering::Greater => {
-                        let [chosen, part] = input.parts_at_indices_mut([choice, part_idx]);
-                        [part, chosen]
-                    }
-                };
-
-                return Ok(Self::crossover_insert(
-                    &mut part.1,
-                    size,
-                    target,
-                    range,
-                    chosen.1.mutator_bytes(),
-                ));
-            }
-
-            return Ok(MutationResult::Skipped);
-        }
-
-        let mut other_testcase = state.corpus().get(id)?.borrow_mut();
-        let other = other_testcase.load_input(state.corpus())?;
-        let other_len = other.len();
-        if other_len == 0 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let choice = key_choice % other_len;
-        // Safety: choice is checked above
-        let (key, part) = &other.parts()[choice];
-
-        let other_size = part.mutator_bytes().len();
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let parts = input.with_key(key).count();
-
-        if parts > 0 {
-            let (_, part) = input.with_key_mut(key).nth(part_choice % parts).unwrap();
-            drop(other_testcase);
-            let size = part.mutator_bytes().len();
-            let Some(nz) = NonZero::new(size) else {
-                return Ok(MutationResult::Skipped);
-            };
-
-            let target = state.rand_mut().below(nz);
-            // # Safety
-            // other_size is larger than 0, checked above.
-            // size is larger than 0.
-            // target is smaller than size -> the subtraction is larger than 0.
-            let range = rand_range(state, other_size, unsafe {
-                NonZero::new_unchecked(min(other_size, size - target))
-            });
-
-            let other_testcase = state.corpus().get(id)?.borrow_mut();
-            // No need to load the input again, it'll still be cached.
-            let other = other_testcase.input().as_ref().unwrap();
-
-            Ok(Self::crossover_insert(
-                part,
-                size,
-                target,
-                range,
-                other.part_at_index(choice).unwrap().1.mutator_bytes(),
-            ))
-        } else {
-            // just add it!
-            input.append_part(other.part_at_index(choice).unwrap().clone());
-
-            Ok(MutationResult::Mutated)
-        }
+        multipart_crossover::<true, _, _, _>(state, input)
     }
     #[inline]
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
@@ -272,126 +280,7 @@ where
         state: &mut S,
         input: &mut MultipartInput<I, K>,
     ) -> Result<MutationResult, Error> {
-        // we can eat the slight bias; number of parts will be small
-        let key_choice = state.rand_mut().next() as usize;
-        let part_choice = state.rand_mut().next() as usize;
-
-        // We special-case crossover with self
-        let id = random_corpus_id!(state.corpus(), state.rand_mut());
-        if let Some(cur) = state.corpus().current()
-            && id == *cur
-        {
-            let len = input.len();
-            if len == 0 {
-                return Ok(MutationResult::Skipped);
-            }
-            let choice = key_choice % len;
-            // Safety: len is checked above
-            let (key, part) = &input.parts()[choice];
-
-            let other_size = part.mutator_bytes().len();
-            if other_size < 2 {
-                return Ok(MutationResult::Skipped);
-            }
-
-            let parts = input.with_key(key).count() - 1;
-
-            if parts == 0 {
-                return Ok(MutationResult::Skipped);
-            }
-
-            let maybe_size = input
-                .with_key(key)
-                .filter(|&(p, _)| p != choice)
-                .nth(part_choice % parts)
-                .map(|(id, part)| (id, part.mutator_bytes().len()));
-
-            if let Some((part_idx, size)) = maybe_size {
-                let Some(nz) = NonZero::new(size) else {
-                    return Ok(MutationResult::Skipped);
-                };
-
-                let target = state.rand_mut().below(nz);
-                // # Safety
-                // other_size is checked above.
-                // size is larger than than target and larger than 1. The subtraction result will always be positive.
-                let range = rand_range(state, other_size, unsafe {
-                    NonZero::new_unchecked(min(other_size, size - target))
-                });
-
-                let [part, chosen] = match part_idx.cmp(&choice) {
-                    Ordering::Less => input.parts_at_indices_mut([part_idx, choice]),
-                    Ordering::Equal => {
-                        unreachable!("choice should never equal the part idx!")
-                    }
-                    Ordering::Greater => {
-                        let [chosen, part] = input.parts_at_indices_mut([choice, part_idx]);
-                        [part, chosen]
-                    }
-                };
-
-                return Ok(Self::crossover_replace(
-                    &mut part.1,
-                    target,
-                    range,
-                    chosen.1.mutator_bytes(),
-                ));
-            }
-
-            return Ok(MutationResult::Skipped);
-        }
-
-        let mut other_testcase = state.corpus().get(id)?.borrow_mut();
-        let other = other_testcase.load_input(state.corpus())?;
-
-        let other_len = other.len();
-        if other_len == 0 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let choice = key_choice % other_len;
-        // Safety: choice is checked above
-        let (key, part) = &other.parts()[choice];
-
-        let other_size = part.mutator_bytes().len();
-        if other_size < 2 {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let parts = input.with_key(key).count();
-
-        if parts > 0 {
-            let (_, part) = input.with_key_mut(key).nth(part_choice % parts).unwrap();
-            drop(other_testcase);
-            let size = part.mutator_bytes().len();
-            let Some(nz) = NonZero::new(size) else {
-                return Ok(MutationResult::Skipped);
-            };
-
-            let target = state.rand_mut().below(nz);
-            // # Safety
-            // other_size is checked above.
-            // size is larger than than target and larger than 1. The subtraction result will always be positive.
-            let range = rand_range(state, other_size, unsafe {
-                NonZero::new_unchecked(min(other_size, size - target))
-            });
-
-            let other_testcase = state.corpus().get(id)?.borrow_mut();
-            // No need to load the input again, it'll still be cached.
-            let other = other_testcase.input().as_ref().unwrap();
-
-            Ok(Self::crossover_replace(
-                part,
-                target,
-                range,
-                other.part_at_index(choice).unwrap().1.mutator_bytes(),
-            ))
-        } else {
-            // just add it!
-            input.append_part(other.part_at_index(choice).unwrap().clone());
-
-            Ok(MutationResult::Mutated)
-        }
+        multipart_crossover::<false, _, _, _>(state, input)
     }
     #[inline]
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {

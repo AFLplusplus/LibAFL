@@ -137,9 +137,10 @@ where
         let rand_num = state.rand_mut().next();
 
         let mut other_testcase = state.corpus().get(id)?.borrow_mut();
+        other_testcase.load_input(state.corpus())?;
 
         if !other_testcase.has_metadata::<GramatronIdxMapMetadata>() {
-            let meta = GramatronIdxMapMetadata::new(other_testcase.load_input(state.corpus())?);
+            let meta = GramatronIdxMapMetadata::new(other_testcase.input().as_ref().unwrap());
             other_testcase.add_metadata(meta);
         }
         let meta = other_testcase
@@ -396,5 +397,103 @@ mod tests {
                 assert_eq!(mutator.suffix.capacity(), 0);
             }
         }
+    }
+
+    #[cfg(all(feature = "std", not(miri)))]
+    #[test]
+    fn gramatron_splice_reloads_evicted_input() {
+        use std::{fs, io::ErrorKind, path::PathBuf};
+
+        use super::{GramatronIdxMapMetadata, GramatronSpliceMutator};
+        use crate::{
+            HasMetadata,
+            corpus::{CachedOnDiskCorpus, Corpus, Testcase},
+            state::{HasCorpus, HasRand},
+        };
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != ErrorKind::NotFound
+                {
+                    assert!(
+                        std::thread::panicking(),
+                        "failed to remove temp dir {}: {err}",
+                        self.0.display()
+                    );
+                    log::warn!("failed to remove temp dir {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        // # Safety
+        // `no_std` / non-autoreg tests run single-threaded.
+        unsafe {
+            libafl_bolts::serdeany::RegistryBuilder::register::<GramatronIdxMapMetadata>();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "libafl_gramatron_splice_evict_{}",
+            std::process::id()
+        ));
+        if let Err(err) = fs::remove_dir_all(&dir) {
+            assert_eq!(
+                err.kind(),
+                ErrorKind::NotFound,
+                "clean stale temp dir: {err}"
+            );
+        }
+        let guard = TempDirGuard(dir);
+
+        let mut corpus = CachedOnDiskCorpus::no_meta(&guard.0, 1).unwrap();
+        let id0 = corpus.add(Testcase::new(sample_input())).unwrap();
+        let other = GramatronInput::new(vec![Terminal::new(0, 0, "q".to_string())]);
+        let id1 = corpus.add(Testcase::new(other)).unwrap();
+
+        let mut state: StdState<_, GramatronInput, SeqRand, InMemoryCorpus<GramatronInput>> =
+            StdState::new(
+                SeqRand {
+                    values: [0; 4],
+                    pos: 0,
+                },
+                corpus,
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+
+        let mut mutator = GramatronSpliceMutator::new();
+        let mut input = GramatronInput::new(vec![Terminal::new(0, 0, "x".to_string())]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Mutated
+        );
+
+        // Loading `id1` into a capacity-1 cache evicts `id0`'s input while keeping its metadata.
+        state
+            .corpus()
+            .get(id1)
+            .unwrap()
+            .borrow_mut()
+            .load_input(state.corpus())
+            .unwrap();
+        {
+            let tc0 = state.corpus().get(id0).unwrap().borrow();
+            assert!(tc0.input().is_none());
+            assert!(tc0.has_metadata::<GramatronIdxMapMetadata>());
+        }
+
+        state.rand_mut().pos = 0;
+        let mut input = GramatronInput::new(vec![Terminal::new(0, 0, "x".to_string())]);
+        assert_eq!(
+            mutator.mutate(&mut state, &mut input).unwrap(),
+            MutationResult::Mutated
+        );
+        let mut out = Vec::new();
+        input.unparse(&mut out);
+        assert_eq!(out, b"pabcs");
     }
 }

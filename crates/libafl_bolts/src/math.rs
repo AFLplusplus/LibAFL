@@ -20,16 +20,22 @@ pub fn calculate_cumulative_distribution_in_place(probabilities: &mut [f32]) -> 
     calculate_cumulative_sum_in_place(cumulative);
 
     // The cumulative sum should be roughly equal to 1.
-    let last = cumulative.last_mut().unwrap();
-    let offset_to_1 = *last - 1.0_f32;
+    let total = *cumulative.last().unwrap();
+    let offset_to_1 = total - 1.0_f32;
     if offset_to_1.is_nan() || offset_to_1 > 1.0e-4 || -offset_to_1 > 1.0e-4 {
         return Err(Error::illegal_argument(format!(
-            "sum of probabilities ({last}) is not 1"
+            "sum of probabilities ({total}) is not 1"
         )));
     }
 
-    // Clamp the end of the vector to account for floating point errors.
-    *last = f32::INFINITY;
+    // Clamp the entire trailing plateau equal to `total` so floating-point rounding
+    // never promotes a trailing zero-probability bucket.
+    for entry in cumulative.iter_mut().rev() {
+        if *entry < total {
+            break;
+        }
+        *entry = f32::INFINITY;
+    }
 
     Ok(())
 }
@@ -118,11 +124,40 @@ mod test {
 
         // Elements have to be between 0 and 1
         assert!(calculate_cumulative_distribution_in_place(&mut [-0.5, 0.5, 0.5]).is_err());
+        assert!(calculate_cumulative_distribution_in_place(&mut [-0.0001, 1.0]).is_err());
+        assert!(calculate_cumulative_distribution_in_place(&mut [0.5, f32::NAN, 0.5]).is_err());
 
         assert!(calculate_cumulative_distribution_in_place(&mut [1.0]).is_ok());
         assert!(calculate_cumulative_distribution_in_place(&mut [0.0, 1.0]).is_ok());
         assert!(calculate_cumulative_distribution_in_place(&mut [0.0, 1.0, 0.0]).is_ok());
         assert!(calculate_cumulative_distribution_in_place(&mut [0.5, 0.5]).is_ok());
         assert!(calculate_cumulative_distribution_in_place(&mut [0.2; 5]).is_ok());
+    }
+
+    #[test]
+    fn cdf_clamps_trailing_zero_plateau() {
+        let mut probs = [0.3, 0.69995, 0.0];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [0.3, f32::INFINITY, f32::INFINITY]);
+
+        let mut probs = [0.3, 0.69995, 0.0, 0.0];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [0.3, f32::INFINITY, f32::INFINITY, f32::INFINITY]);
+
+        let mut probs = [0.0, 1.0, 0.0];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [0.0, f32::INFINITY, f32::INFINITY]);
+
+        let mut probs = [1.0, 0.0];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [f32::INFINITY, f32::INFINITY]);
+
+        let mut probs = [1.0];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [f32::INFINITY]);
+
+        let mut probs = [0.5, 0.0, 0.5];
+        calculate_cumulative_distribution_in_place(&mut probs).unwrap();
+        assert_eq!(probs, [0.5, 0.5, f32::INFINITY]);
     }
 }

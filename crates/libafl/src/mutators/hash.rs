@@ -33,8 +33,9 @@ where
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
         let before = generic_hash_std(input);
-        self.inner.mutate(state, input)?;
-        if before == generic_hash_std(input) {
+        if self.inner.mutate(state, input)? == MutationResult::Skipped
+            || before == generic_hash_std(input)
+        {
             Ok(MutationResult::Skipped)
         } else {
             Ok(MutationResult::Mutated)
