@@ -50,7 +50,6 @@ libafl = { path = "../libafl", default-features = false, features = [
 libafl_bolts = { path = "../libafl_bolts", default-features = false, features = [
   "std",
   "derive",
-  "llmp_compression",
   "rand_trait",
   "serdeany_autoreg",
   "errors_backtrace",

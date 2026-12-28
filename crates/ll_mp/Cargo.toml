@@ -20,7 +20,7 @@ features = ["document-features"]
 all-features = true
 
 [features]
-default = ["std", "alloc", "gzip", "llmp_compression", "llmp_small_maps"]
+default = ["std", "alloc", "llmp_small_maps"]
 document-features = ["dep:document-features"]
 
 #! # Feature Flags
@@ -48,16 +48,10 @@ alloc = [
   "shmem_providers/alloc",
 ]
 
-## Compatibility feature flag (compression is handled at higher layers)
-gzip = ["alloc"]
-
 #! ### LLMP features
 
 ## If set, llmp will bind to 0.0.0.0, allowing cross-device communication. Binds to localhost by default.
 llmp_bind_public = ["alloc"]
-
-## Compatibility feature flag (compression is handled at higher layers)
-llmp_compression = ["alloc", "gzip"]
 
 ## Enables debug output for LLMP (also needs a `logger` installed)
 llmp_debug = ["alloc", "std"]
