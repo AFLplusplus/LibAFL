@@ -6,6 +6,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
+/// Delegates common read-only and traversal [`Corpus`] methods to `self.$field`.
+#[cfg(feature = "std")]
+macro_rules! delegate_corpus_common {
+    ($field:ident) => {
+        #[inline]
+        fn count(&self) -> usize {
+            self.$field.count()
+        }
+        #[inline]
+        fn count_disabled(&self) -> usize {
+            self.$field.count_disabled()
+        }
+        #[inline]
+        fn count_all(&self) -> usize {
+            self.$field.count_all()
+        }
+        #[inline]
+        fn current(&self) -> &Option<CorpusId> {
+            self.$field.current()
+        }
+        #[inline]
+        fn current_mut(&mut self) -> &mut Option<CorpusId> {
+            self.$field.current_mut()
+        }
+        #[inline]
+        fn next(&self, id: CorpusId) -> Option<CorpusId> {
+            self.$field.next(id)
+        }
+        #[inline]
+        fn peek_free_id(&self) -> CorpusId {
+            self.$field.peek_free_id()
+        }
+        #[inline]
+        fn prev(&self, id: CorpusId) -> Option<CorpusId> {
+            self.$field.prev(id)
+        }
+        #[inline]
+        fn first(&self) -> Option<CorpusId> {
+            self.$field.first()
+        }
+        #[inline]
+        fn last(&self) -> Option<CorpusId> {
+            self.$field.last()
+        }
+        #[inline]
+        fn nth(&self, nth: usize) -> CorpusId {
+            self.$field.nth(nth)
+        }
+        #[inline]
+        fn nth_from_all(&self, nth: usize) -> CorpusId {
+            self.$field.nth_from_all(nth)
+        }
+        #[inline]
+        fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
+            self.$field.store_input_from(testcase)
+        }
+    };
+}
+
+#[cfg(feature = "std")]
+pub(crate) use delegate_corpus_common;
+
 pub mod testcase;
 pub use testcase::{HasTestcase, SchedulerTestcaseMetadata, Testcase};
 

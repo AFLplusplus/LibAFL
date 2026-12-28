@@ -23,6 +23,7 @@ use crate::{
     events::EventFirer,
     executors::{ExitKind, HasObservers},
     feedbacks::{Feedback, FeedbackFactory, HasObserverHandle, StateInitializer},
+    fuzzer::ExecuteInputResult,
     inputs::Input,
     mark_feature_time,
     mutators::{MutationResult, Mutator},
@@ -190,8 +191,7 @@ where
         }
 
         start_timer!(state);
-        let transformed = I::try_transform_from(state.current_testcase_mut()?.borrow_mut(), state)?;
-        let mut base = state.current_input_cloned()?;
+        let mut base = I::try_transform_from(state.current_testcase_mut()?.borrow_mut(), state)?;
         // potential post operation if base is replaced by a shorter input
         let mut base_post = None;
         mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
@@ -201,103 +201,108 @@ where
 
         let mut feedback = self.create_feedback(&*observers);
 
-        let mut i = 0;
-        loop {
-            if i >= num {
-                break;
-            }
-
-            let mut next_i = i + 1;
-            let mut input_transformed = transformed.clone();
-
-            let before_len = base.len();
-
+        let res = (|| -> Result<(), Error> {
+            let mut before_len = base.len();
             state.set_max_size(before_len);
+            let mut i = 0;
+            while i < num && before_len > 0 {
+                let mut next_i = i + 1;
+                let mut input_transformed = base.clone();
 
-            start_timer!(state);
-            let mutated = self.mutator_mut().mutate(state, &mut input_transformed)?;
-            mark_feature_time!(state, PerfFeature::Mutate);
+                start_timer!(state);
+                let mutated = self.mutator_mut().mutate(state, &mut input_transformed)?;
+                mark_feature_time!(state, PerfFeature::Mutate);
 
-            if mutated == MutationResult::Skipped {
-                continue;
-            }
+                if mutated == MutationResult::Skipped {
+                    i = next_i;
+                    continue;
+                }
 
-            let (input, post) = input_transformed.try_transform_into(state)?;
-            let corpus_id = if input.len() < before_len {
-                // run the input
-                let exit_kind = fuzzer.execute_input(state, executor, manager, &input)?;
-                let observers = executor.observers();
+                let (input, post) = input_transformed.try_transform_into(state)?;
+                let corpus_id = if input.len() < before_len {
+                    // run the input
+                    let exit_kind = fuzzer.execute_input(state, executor, manager, &input)?;
+                    let observers = executor.observers();
 
-                // let the fuzzer process this execution -- it's possible that we find something
-                // interesting, or even a solution
+                    // let the fuzzer process this execution -- it's possible that we find something
+                    // interesting, or even a solution
+                    let (exec_res, corpus_id) = fuzzer.evaluate_execution(
+                        state,
+                        manager,
+                        &input,
+                        &*observers,
+                        &exit_kind,
+                        false,
+                    )?;
 
-                // TODO replace if process_execution adds a return value for solution index
-                let solution_count = state.solutions().count();
-                let corpus_count = state.corpus().count();
-                let (_, corpus_id) = fuzzer.evaluate_execution(
-                    state,
-                    manager,
-                    &input,
-                    &*observers,
-                    &exit_kind,
-                    false,
-                )?;
-
-                if state.corpus().count() == corpus_count
-                    && state.solutions().count() == solution_count
-                {
-                    // we do not care about interesting inputs!
-                    if feedback.is_interesting(state, manager, &input, &*observers, &exit_kind)? {
+                    if exec_res == ExecuteInputResult::None
+                        && feedback.is_interesting(
+                            state,
+                            manager,
+                            &input,
+                            &*observers,
+                            &exit_kind,
+                        )?
+                    {
                         // we found a reduced corpus entry! use the smaller base
+                        before_len = input.len();
+                        state.set_max_size(before_len);
                         base = input;
                         base_post = Some(post);
 
                         // do more runs! maybe we can minify further
                         next_i = 0;
                     }
-                }
 
-                corpus_id
-            } else {
-                // we can't guarantee that the mutators provided will necessarily reduce size, so
-                // skip any mutations that actually increase size so we don't waste eval time
-                None
-            };
+                    corpus_id
+                } else {
+                    // we can't guarantee that the mutators provided will necessarily reduce size, so
+                    // skip any mutations that actually increase size so we don't waste eval time
+                    None
+                };
 
-            start_timer!(state);
-            self.mutator_mut().post_exec(state, corpus_id)?;
-            post.post_exec(state, corpus_id)?;
-            mark_feature_time!(state, PerfFeature::MutatePostExec);
+                start_timer!(state);
+                self.mutator_mut().post_exec(state, corpus_id)?;
+                post.post_exec(state, corpus_id)?;
+                mark_feature_time!(state, PerfFeature::MutatePostExec);
 
-            i = next_i;
-        }
+                i = next_i;
+            }
 
-        if let Some(base_post) = base_post {
-            let exit_kind = fuzzer.execute_input(state, executor, manager, &base)?;
-            let observers = executor.observers();
-            // assumption: this input should not be marked interesting because it was not
-            // marked as interesting above; similarly, it should not trigger objectives
-            fuzzer
-                .feedback_mut()
-                .is_interesting(state, manager, &base, &*observers, &exit_kind)?;
-            let mut testcase = Testcase::from(base);
-            testcase.set_executions(*state.executions());
-            testcase.set_parent_id(base_corpus_id);
+            if let Some(base_post) = base_post {
+                let exit_kind = fuzzer.execute_input(state, executor, manager, &base)?;
+                let observers = executor.observers();
+                // assumption: this input should not be marked interesting because it was not
+                // marked as interesting above; similarly, it should not trigger objectives
+                fuzzer.feedback_mut().is_interesting(
+                    state,
+                    manager,
+                    &base,
+                    &*observers,
+                    &exit_kind,
+                )?;
+                let mut testcase = Testcase::from(base);
+                testcase.set_executions(*state.executions());
+                testcase.set_parent_id(base_corpus_id);
 
-            fuzzer
-                .feedback_mut()
-                .append_metadata(state, manager, &*observers, &mut testcase)?;
-            let prev = state.corpus_mut().replace(base_corpus_id, testcase)?;
-            fuzzer
-                .scheduler_mut()
-                .on_replace(state, base_corpus_id, &prev)?;
-            // perform the post operation for the new testcase, e.g. to update metadata.
-            base_post.post_exec(state, Some(base_corpus_id))?;
-        }
+                fuzzer.feedback_mut().append_metadata(
+                    state,
+                    manager,
+                    &*observers,
+                    &mut testcase,
+                )?;
+                let prev = state.corpus_mut().replace(base_corpus_id, testcase)?;
+                fuzzer
+                    .scheduler_mut()
+                    .on_replace(state, base_corpus_id, &prev)?;
+                // perform the post operation for the new testcase, e.g. to update metadata.
+                base_post.post_exec(state, Some(base_corpus_id))?;
+            }
+            Ok(())
+        })();
 
         state.set_max_size(orig_max_size);
-
-        Ok(())
+        res
     }
 
     fn execs_since_progress_start(&mut self, state: &mut S) -> Result<u64, Error> {
@@ -429,5 +434,100 @@ where
             last_result: None,
             phantom: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{borrow::Cow, vec};
+
+    use libafl_bolts::{Named, rands::StdRand};
+
+    use super::StdTMinMutationalStage;
+    use crate::{
+        Error, StdFuzzer,
+        corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        feedbacks::ConstFeedback,
+        inputs::{BytesInput, HasMutatorBytes},
+        mutators::{MutationResult, Mutator},
+        schedulers::QueueScheduler,
+        stages::{Restartable, Stage},
+        state::{HasCorpus, StdState},
+    };
+
+    struct PopByteMutator;
+
+    impl Named for PopByteMutator {
+        fn name(&self) -> &Cow<'static, str> {
+            static NAME: Cow<'static, str> = Cow::Borrowed("PopByteMutator");
+            &NAME
+        }
+    }
+
+    impl<S> Mutator<BytesInput, S> for PopByteMutator {
+        fn mutate(
+            &mut self,
+            _state: &mut S,
+            input: &mut BytesInput,
+        ) -> Result<MutationResult, Error> {
+            if input.mutator_bytes().len() <= 2 {
+                return Ok(MutationResult::Skipped);
+            }
+            input.as_mut().pop();
+            Ok(MutationResult::Mutated)
+        }
+
+        fn post_exec(
+            &mut self,
+            _state: &mut S,
+            _new_corpus_id: Option<crate::corpus::CorpusId>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tmin_shrinks_iteratively_and_terminates_on_skipped() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        unsafe {
+            crate::stages::ExecutionCountRestartHelperMetadata::register();
+        }
+
+        struct AlwaysInterestingFactory;
+
+        impl super::FeedbackFactory<ConstFeedback, ()> for AlwaysInterestingFactory {
+            fn create_feedback(&self, _ctx: &()) -> ConstFeedback {
+                ConstFeedback::new(true)
+            }
+        }
+
+        let mut corpus = InMemoryCorpus::new();
+        let id = corpus
+            .add(Testcase::new(BytesInput::new(vec![1, 2, 3, 4, 5])))
+            .unwrap();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            corpus,
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), ());
+        let (mut executor, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
+        let mut stage = StdTMinMutationalStage::new(PopByteMutator, AlwaysInterestingFactory, 4);
+        assert!(stage.should_restart(&mut state).unwrap());
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        stage.clear_progress(&mut state).unwrap();
+
+        // Must shrink iteratively all the way from 5 -> 4 -> 3 -> 2, then terminate when Skipped.
+        let minimized = state.corpus().cloned_input_for_id(id).unwrap();
+        assert_eq!(minimized.mutator_bytes(), &[1, 2]);
     }
 }

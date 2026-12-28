@@ -50,38 +50,32 @@ use crate::{
 /// AFL++'s default stats update interval
 pub const AFL_FUZZER_STATS_UPDATE_INTERVAL_SECS: u64 = 60;
 
-/// `CalibrationTime` - Use in conjunction with `TimeTrackingFeedback`
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CalibrationTime(pub Duration);
-impl From<Duration> for CalibrationTime {
-    fn from(value: Duration) -> Self {
-        Self(value)
-    }
+macro_rules! duration_metadata {
+    ($doc:literal, $name:ident) => {
+        #[doc = $doc]
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct $name(pub Duration);
+        impl From<Duration> for $name {
+            fn from(value: Duration) -> Self {
+                Self(value)
+            }
+        }
+        libafl_bolts::impl_serdeany!($name);
+    };
 }
 
-libafl_bolts::impl_serdeany!(CalibrationTime);
-
-/// `SyncTime` - Use in conjunction with `TimeTrackingFeedback`
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SyncTime(pub Duration);
-impl From<Duration> for SyncTime {
-    fn from(value: Duration) -> Self {
-        Self(value)
-    }
-}
-
-libafl_bolts::impl_serdeany!(SyncTime);
-
-/// `FuzzTime` - Use in conjunction with `TimeTrackingFeedback`
-#[derive(Debug, Serialize, Deserialize)]
-pub struct FuzzTime(pub Duration);
-impl From<Duration> for FuzzTime {
-    fn from(value: Duration) -> Self {
-        Self(value)
-    }
-}
-
-libafl_bolts::impl_serdeany!(FuzzTime);
+duration_metadata!(
+    "`CalibrationTime` - Use in conjunction with `TimeTrackingFeedback`",
+    CalibrationTime
+);
+duration_metadata!(
+    "`SyncTime` - Use in conjunction with `TimeTrackingFeedback`",
+    SyncTime
+);
+duration_metadata!(
+    "`FuzzTime` - Use in conjunction with `TimeTrackingFeedback`",
+    FuzzTime
+);
 
 /// The [`AflStatsStage`] is a Stage that calculates and writes
 /// AFL++'s `fuzzer_stats` and `plot_data` information.
@@ -299,9 +293,9 @@ where
             }
             self.update_has_fuzzed_size();
             self.maybe_update_is_favored_size(&testcase);
+            self.maybe_update_max_depth(&testcase)?;
         }
         self.maybe_update_slowest_exec(&testcase);
-        self.maybe_update_max_depth(&testcase)?;
 
         // See if we actually need to run the stage, if not, avoid dynamic value computation.
         if !self.check_interval() {
@@ -314,8 +308,7 @@ where
 
         let scheduler = fuzzer.scheduler();
         let queue_cycles = scheduler.queue_cycles();
-        self.maybe_update_cycles(queue_cycles);
-        self.maybe_update_cycles_wo_finds(queue_cycles);
+        self.update_cycles(queue_cycles);
 
         let map_feedback = state
             .named_metadata_map()
@@ -374,7 +367,7 @@ where
             pending_favs: 0, // TODO
             time_wo_finds: current_time().saturating_sub(self.last_find).as_secs(),
             corpus_variable: 0,
-            stability: self.calculate_stability(unstable_entries_in_map, filled_entries_in_map),
+            stability: Self::calculate_stability(unstable_entries_in_map, filled_entries_in_map),
             #[expect(clippy::cast_precision_loss)]
             bitmap_cvg: (filled_entries_in_map as f64 / map_size as f64) * 100.0,
             saved_crashes: self.saved_crashes,
@@ -644,22 +637,21 @@ where
         }
         false
     }
-    fn maybe_update_cycles(&mut self, queue_cycles: u64) {
+    fn update_cycles(&mut self, queue_cycles: u64) {
         if queue_cycles > self.cycles_done {
-            self.cycles_done += 1;
-        }
-    }
-
-    fn maybe_update_cycles_wo_finds(&mut self, queue_cycles: u64) {
-        if queue_cycles > self.cycles_done && self.last_find < current_time() {
-            self.cycles_wo_finds += 1;
+            if self.last_find < current_time() {
+                self.cycles_wo_finds += queue_cycles - self.cycles_done;
+            }
+            self.cycles_done = queue_cycles;
         }
     }
 
     #[expect(clippy::cast_precision_loss)]
-    #[expect(clippy::unused_self)]
-    fn calculate_stability(&self, unstable_entries: usize, filled_entries: usize) -> f64 {
-        ((filled_entries as f64 - unstable_entries as f64) / filled_entries as f64) * 100.0
+    fn calculate_stability(unstable_entries: usize, filled_entries: usize) -> f64 {
+        if filled_entries == 0 {
+            return 100.0;
+        }
+        ((filled_entries.saturating_sub(unstable_entries) as f64) / (filled_entries as f64)) * 100.0
     }
 }
 
@@ -688,7 +680,6 @@ impl AFLPlotData<'_> {
 }
 impl Display for AflFuzzerStats<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        writeln!(f, "start_time        : {}", self.start_time)?;
         writeln!(f, "start_time        : {}", self.start_time)?;
         writeln!(f, "last_update       : {}", self.last_update)?;
         writeln!(f, "run_time          : {}", self.run_time)?;

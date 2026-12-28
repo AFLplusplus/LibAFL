@@ -164,45 +164,24 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        match state.current_stage_id()? {
-            Some(idx) if idx < StageId(Self::LEN) => {
-                // do nothing; we are resuming
-            }
-            Some(idx) if idx == StageId(Self::LEN) => {
-                // perform the stage, but don't set it
-
-                let stage = &mut self.0;
-
-                match stage.perform_restartable(fuzzer, executor, state, manager) {
-                    Ok(()) => {}
-                    Err(Error::SkipRemainingStages) => {
-                        state.clear_stage_id()?;
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                state.clear_stage_id()?;
-            }
-            Some(idx) if idx > StageId(Self::LEN) => {
-                unreachable!("We should clear the stage index before we get here...");
-            }
-            // this is None, but the match can't deduce that
-            _ => {
+        let current = state.current_stage_id()?;
+        let should_run = match current {
+            Some(idx) if idx < StageId(Self::LEN) => false, // resuming a later stage
+            Some(idx) if idx == StageId(Self::LEN) => true,
+            Some(_) => unreachable!("We should clear the stage index before we get here..."),
+            None => {
                 state.set_current_stage_id(StageId(Self::LEN))?;
-
-                let stage = &mut self.0;
-
-                match stage.perform_restartable(fuzzer, executor, state, manager) {
-                    Ok(()) => {}
-                    Err(Error::SkipRemainingStages) => {
-                        state.clear_stage_id()?;
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
+                true
+            }
+        };
+        if should_run {
+            match self.0.perform_restartable(fuzzer, executor, state, manager) {
+                Ok(()) => state.clear_stage_id()?,
+                Err(Error::SkipRemainingStages) => {
+                    state.clear_stage_id()?;
+                    return Ok(());
                 }
-
-                state.clear_stage_id()?;
+                Err(e) => return Err(e),
             }
         }
 

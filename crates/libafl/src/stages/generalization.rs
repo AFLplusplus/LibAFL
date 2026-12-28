@@ -95,7 +95,6 @@ where
     Z: ExecutionProcessor<EM, BytesInput, E::Observers, S>,
 {
     #[inline]
-    #[expect(clippy::too_many_lines)]
     fn perform(
         &mut self,
         fuzzer: &mut Z,
@@ -111,225 +110,91 @@ where
 
         let (mut payload, original, novelties) = {
             start_timer!(state);
-            {
-                let corpus = state.corpus();
-                let mut testcase = corpus.get(corpus_id)?.borrow_mut();
-                if testcase.scheduled_count() > 0 {
-                    return Ok(());
-                }
-
-                corpus.load_input_into(&mut testcase)?;
+            let corpus = state.corpus();
+            let mut testcase = corpus.get(corpus_id)?.borrow_mut();
+            if testcase.scheduled_count() > 0 {
+                return Ok(());
             }
-            mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
-            let entry = state.corpus().get(corpus_id)?.borrow();
-            let input = entry.input().as_ref().unwrap();
 
+            let input = testcase.load_input(corpus)?;
             let bytes = input.mutator_bytes();
             if bytes.len() > MAX_GENERALIZED_LEN {
                 return Ok(());
             }
 
             let payload: Vec<_> = bytes.iter().map(|&x| Some(x)).collect();
-
             let original = input.clone();
-            let meta = entry.metadata_map().get::<MapNoveltiesMetadata>().ok_or_else(|| {
-                Error::key_not_found(format!(
-                    "MapNoveltiesMetadata needed for GeneralizationStage not found in testcase #{corpus_id} (check the arguments of MapFeedback::new(...))"
-                ))
-            })?;
+            let meta = testcase
+                .metadata_map()
+                .get::<MapNoveltiesMetadata>()
+                .ok_or_else(|| {
+                    Error::key_not_found(format!(
+                        "MapNoveltiesMetadata needed for GeneralizationStage not found in testcase #{corpus_id} (check the arguments of MapFeedback::new(...))"
+                    ))
+                })?;
             if meta.is_empty() {
                 return Ok(()); // don't generalise inputs which don't have novelties
             }
-            (payload, original, meta.to_vec())
+            let novelties = meta.to_vec();
+            drop(testcase);
+            mark_feature_time!(state, PerfFeature::GetInputFromCorpus);
+            (payload, original, novelties)
         };
 
-        // Do not generalized unstable inputs
+        // Do not generalise unstable inputs
         if !self.verify_input(fuzzer, executor, state, manager, &novelties, &original)? {
             return Ok(());
         }
 
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            increment_by_offset,
-            255,
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            increment_by_offset,
-            127,
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            increment_by_offset,
-            63,
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            increment_by_offset,
-            31,
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            increment_by_offset,
-            0,
-        )?;
+        let mut tested_empty = false;
+        for offset in [255, 127, 63, 31, 0] {
+            self.find_gaps(
+                fuzzer,
+                executor,
+                state,
+                manager,
+                &mut payload,
+                &novelties,
+                increment_by_offset,
+                offset,
+                &mut tested_empty,
+            )?;
+        }
 
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b'.',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b';',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b',',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b'\n',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b'\r',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b'#',
-        )?;
-        self.find_gaps(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            find_next_char,
-            b' ',
-        )?;
+        for delim in *b".;,\n\r# " {
+            self.find_gaps(
+                fuzzer,
+                executor,
+                state,
+                manager,
+                &mut payload,
+                &novelties,
+                find_next_char,
+                delim,
+                &mut tested_empty,
+            )?;
+        }
 
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'(',
-            b')',
-        )?;
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'[',
-            b']',
-        )?;
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'{',
-            b'}',
-        )?;
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'<',
-            b'>',
-        )?;
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'\'',
-            b'\'',
-        )?;
-        self.find_gaps_in_closures(
-            fuzzer,
-            executor,
-            state,
-            manager,
-            &mut payload,
-            &novelties,
-            b'"',
-            b'"',
-        )?;
+        for (open, close) in [
+            (b'(', b')'),
+            (b'[', b']'),
+            (b'{', b'}'),
+            (b'<', b'>'),
+            (b'\'', b'\''),
+            (b'"', b'"'),
+        ] {
+            self.find_gaps_in_closures(
+                fuzzer,
+                executor,
+                state,
+                manager,
+                &mut payload,
+                &novelties,
+                open,
+                close,
+                &mut tested_empty,
+            )?;
+        }
 
         // Save the modified input in the corpus
         {
@@ -414,6 +279,42 @@ where
     }
 
     #[expect(clippy::too_many_arguments)]
+    fn try_drop_range<E>(
+        &self,
+        fuzzer: &mut Z,
+        executor: &mut E,
+        state: &mut S,
+        manager: &mut EM,
+        payload: &mut [Option<u8>],
+        novelties: &[usize],
+        candidate: &mut BytesInput,
+        start: usize,
+        end: usize,
+        tested_empty: &mut bool,
+    ) -> Result<(), Error>
+    where
+        E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
+        Z: ExecutionProcessor<EM, BytesInput, OT, S>,
+    {
+        if !payload[start..end].iter().any(Option::is_some) {
+            return Ok(());
+        }
+        candidate.as_mut().clear();
+        candidate.extend(payload[..start].iter().flatten());
+        candidate.extend(payload[end..].iter().flatten());
+        if candidate.as_ref().is_empty() {
+            if *tested_empty {
+                return Ok(());
+            }
+            *tested_empty = true;
+        }
+        if self.verify_input(fuzzer, executor, state, manager, novelties, candidate)? {
+            payload[start..end].fill(None);
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn find_gaps<E>(
         &self,
         fuzzer: &mut Z,
@@ -424,6 +325,7 @@ where
         novelties: &[usize],
         find_next_index: fn(&[Option<u8>], usize, u8) -> usize,
         split_char: u8,
+        tested_empty: &mut bool,
     ) -> Result<(), Error>
     where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
@@ -432,20 +334,19 @@ where
         let mut candidate = BytesInput::new(Vec::with_capacity(payload.len()));
         let mut start = 0;
         while start < payload.len() {
-            let mut end = find_next_index(payload, start, split_char);
-            if end > payload.len() {
-                end = payload.len();
-            }
-            candidate.as_mut().clear();
-            candidate.extend(payload[..start].iter().flatten());
-            candidate.extend(payload[end..].iter().flatten());
-
-            if self.verify_input(fuzzer, executor, state, manager, novelties, &candidate)? {
-                for item in &mut payload[start..end] {
-                    *item = None;
-                }
-            }
-
+            let end = find_next_index(payload, start, split_char).min(payload.len());
+            self.try_drop_range(
+                fuzzer,
+                executor,
+                state,
+                manager,
+                payload,
+                novelties,
+                &mut candidate,
+                start,
+                end,
+                tested_empty,
+            )?;
             start = end;
         }
 
@@ -464,12 +365,16 @@ where
         novelties: &[usize],
         opening_char: u8,
         closing_char: u8,
+        tested_empty: &mut bool,
     ) -> Result<(), Error>
     where
         E: Executor<EM, BytesInput, S, Z> + HasObservers<Observers = OT>,
         Z: ExecutionProcessor<EM, BytesInput, OT, S>,
     {
-        let mut candidate = BytesInput::new(Vec::new());
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = BytesInput::new(Vec::with_capacity(payload.len()));
         let mut index = 0;
         while index < payload.len() {
             // Find start index
@@ -486,17 +391,18 @@ where
             while end > start {
                 if payload[end] == Some(closing_char) {
                     endings += 1;
-                    let buf = candidate.as_mut();
-                    buf.clear();
-                    buf.reserve(payload.len());
-                    candidate.extend(payload[..start].iter().flatten());
-                    candidate.extend(payload[end..].iter().flatten());
-
-                    if self.verify_input(fuzzer, executor, state, manager, novelties, &candidate)? {
-                        for item in &mut payload[start..end] {
-                            *item = None;
-                        }
-                    }
+                    self.try_drop_range(
+                        fuzzer,
+                        executor,
+                        state,
+                        manager,
+                        payload,
+                        novelties,
+                        &mut candidate,
+                        start,
+                        end,
+                        tested_empty,
+                    )?;
                     start = end;
                 }
                 end -= 1;

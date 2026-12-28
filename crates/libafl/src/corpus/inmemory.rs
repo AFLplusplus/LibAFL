@@ -75,7 +75,9 @@ pub struct TestcaseStorageMap<I> {
 impl<I> TestcaseStorageMap<I> {
     /// Insert a key in the keys set
     fn insert_key(&mut self, id: CorpusId) {
-        if let Err(idx) = self.keys.binary_search(&id) {
+        if self.keys.last().is_none_or(|&last| last < id) {
+            self.keys.push(id);
+        } else if let Err(idx) = self.keys.binary_search(&id) {
             self.keys.insert(idx, id);
         }
     }
@@ -169,20 +171,10 @@ impl<I> TestcaseStorageMap<I> {
     #[cfg(feature = "corpus_btreemap")]
     #[must_use]
     pub fn next(&self, id: CorpusId) -> Option<CorpusId> {
-        // TODO see if using self.keys is faster
-        let mut range = self
-            .map
-            .range((core::ops::Bound::Included(id), core::ops::Bound::Unbounded));
-        if let Some((this_id, _)) = range.next()
-            && id != *this_id
-        {
-            return None;
-        }
-        if let Some((next_id, _)) = range.next() {
-            Some(*next_id)
-        } else {
-            None
-        }
+        self.keys
+            .binary_search(&id)
+            .ok()
+            .and_then(|idx| self.keys.get(idx + 1).copied())
     }
 
     /// Get the previous id given a `CorpusId` (creation order)
@@ -199,20 +191,10 @@ impl<I> TestcaseStorageMap<I> {
     #[cfg(feature = "corpus_btreemap")]
     #[must_use]
     pub fn prev(&self, id: CorpusId) -> Option<CorpusId> {
-        // TODO see if using self.keys is faster
-        let mut range = self
-            .map
-            .range((core::ops::Bound::Unbounded, core::ops::Bound::Included(id)));
-        if let Some((this_id, _)) = range.next_back()
-            && id != *this_id
-        {
-            return None;
-        }
-        if let Some((prev_id, _)) = range.next_back() {
-            Some(*prev_id)
-        } else {
-            None
-        }
+        self.keys
+            .binary_search(&id)
+            .ok()
+            .and_then(|idx| idx.checked_sub(1).map(|p| self.keys[p]))
     }
 
     /// Get the first created id
@@ -226,7 +208,7 @@ impl<I> TestcaseStorageMap<I> {
     #[cfg(feature = "corpus_btreemap")]
     #[must_use]
     pub fn first(&self) -> Option<CorpusId> {
-        self.map.iter().next().map(|x| *x.0)
+        self.keys.first().copied()
     }
 
     /// Get the last created id
@@ -240,7 +222,7 @@ impl<I> TestcaseStorageMap<I> {
     #[cfg(feature = "corpus_btreemap")]
     #[must_use]
     pub fn last(&self) -> Option<CorpusId> {
-        self.map.iter().next_back().map(|x| *x.0)
+        self.keys.last().copied()
     }
 
     fn new() -> Self {
@@ -286,41 +268,17 @@ impl<I> TestcaseStorage<I> {
     }
 
     /// Insert a testcase assigning a `CorpusId` to it
-    #[cfg(not(feature = "corpus_btreemap"))]
     fn insert_inner(&mut self, testcase: RefCell<Testcase<I>>, is_disabled: bool) -> CorpusId {
         let id = CorpusId::from(self.progressive_id);
         testcase.borrow().detach_from_disk();
         testcase.borrow_mut().set_corpus_id(Some(id));
         self.progressive_id += 1;
-        let corpus = if is_disabled {
-            &mut self.disabled
-        } else {
-            &mut self.enabled
-        };
-        let prev = if let Some(last_id) = corpus.last_id {
-            corpus.map.get_mut(&last_id).unwrap().next = Some(id);
-            Some(last_id)
-        } else {
-            None
-        };
-        if corpus.first_id.is_none() {
-            corpus.first_id = Some(id);
-        }
-        corpus.last_id = Some(id);
-        corpus.insert_key(id);
-        corpus.map.insert(
-            id,
-            TestcaseStorageItem {
-                testcase,
-                prev,
-                next: None,
-            },
-        );
+        self.insert_inner_with_id(testcase, is_disabled, id)
+            .unwrap();
         id
     }
 
     /// Insert a testcase with a specific `CorpusId`. Handle with care!
-    #[cfg(not(feature = "corpus_btreemap"))]
     pub fn insert_inner_with_id(
         &mut self,
         testcase: RefCell<Testcase<I>>,
@@ -337,67 +295,35 @@ impl<I> TestcaseStorage<I> {
         } else {
             &mut self.enabled
         };
-        let prev = if let Some(last_id) = corpus.last_id {
-            corpus.map.get_mut(&last_id).unwrap().next = Some(id);
-            Some(last_id)
-        } else {
-            None
-        };
-        if corpus.first_id.is_none() {
-            corpus.first_id = Some(id);
+        #[cfg(not(feature = "corpus_btreemap"))]
+        {
+            let prev = if let Some(last_id) = corpus.last_id {
+                corpus.map.get_mut(&last_id).unwrap().next = Some(id);
+                Some(last_id)
+            } else {
+                None
+            };
+            if corpus.first_id.is_none() {
+                corpus.first_id = Some(id);
+            }
+            corpus.last_id = Some(id);
+            corpus.insert_key(id);
+            corpus.map.insert(
+                id,
+                TestcaseStorageItem {
+                    testcase,
+                    prev,
+                    next: None,
+                },
+            );
         }
-        corpus.last_id = Some(id);
-        corpus.insert_key(id);
-        corpus.map.insert(
-            id,
-            TestcaseStorageItem {
-                testcase,
-                prev,
-                next: None,
-            },
-        );
-        Ok(())
-    }
-
-    /// Insert a testcase with a specific `CorpusId`. Handle with care!
-    #[cfg(feature = "corpus_btreemap")]
-    pub fn insert_inner_with_id(
-        &mut self,
-        testcase: RefCell<Testcase<I>>,
-        is_disabled: bool,
-        id: CorpusId,
-    ) -> Result<(), Error> {
-        if self.progressive_id < id.into() {
-            return Err(Error::illegal_state(
-                "trying to insert a testcase with an id bigger than the internal Id counter",
-            ));
+        #[cfg(feature = "corpus_btreemap")]
+        {
+            testcase.borrow_mut().set_corpus_id(Some(id));
+            corpus.insert_key(id);
+            corpus.map.insert(id, testcase);
         }
-        testcase.borrow_mut().set_corpus_id(Some(id));
-        let corpus = if is_disabled {
-            &mut self.disabled
-        } else {
-            &mut self.enabled
-        };
-        corpus.insert_key(id);
-        corpus.map.insert(id, testcase);
         Ok(())
-    }
-
-    /// Insert a testcase assigning a `CorpusId` to it
-    #[cfg(feature = "corpus_btreemap")]
-    fn insert_inner(&mut self, testcase: RefCell<Testcase<I>>, is_disabled: bool) -> CorpusId {
-        let id = CorpusId::from(self.progressive_id);
-        testcase.borrow().detach_from_disk();
-        testcase.borrow_mut().set_corpus_id(Some(id));
-        self.progressive_id += 1;
-        let corpus = if is_disabled {
-            &mut self.disabled
-        } else {
-            &mut self.enabled
-        };
-        corpus.insert_key(id);
-        corpus.map.insert(id, testcase);
-        id
     }
 
     /// Create new `TestcaseStorage`

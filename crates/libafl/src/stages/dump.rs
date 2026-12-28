@@ -68,14 +68,30 @@ where
     Ok((corpus_dir, solutions_dir))
 }
 
-/// The default function to dump a corpus to disk
+/// Returns the next entry after `last`, or `corpus.first()` if nothing has been dumped yet.
+/// Returns `None` when `last` is still the final entry so idle runs do not rewrite the corpus,
+/// while resuming after `last` if that entry was later removed or disabled.
+fn next_to_dump<C: Corpus<I>, I>(corpus: &C, last: Option<CorpusId>) -> Option<CorpusId> {
+    let Some(id) = last else {
+        return corpus.first();
+    };
+    if let Some(next) = corpus.next(id) {
+        return Some(next);
+    }
+    if corpus.last() == Some(id) {
+        return None;
+    }
+    corpus.ids().find(|&cid| cid > id)
+}
+
+/// Dump all entries starting from `start_id` to `dir`, returning the last dumped id (if any).
 fn dump_from_corpus<C, F, G, I, P>(
     corpus: &C,
     dir: &Path,
     generate_filename: &mut G,
     get_bytes: &mut F,
     start_id: Option<CorpusId>,
-) -> Result<(), Error>
+) -> Result<Option<CorpusId>, Error>
 where
     C: Corpus<I>,
     I: Input,
@@ -83,21 +99,21 @@ where
     G: FnMut(&Testcase<I>, &CorpusId) -> P,
     P: AsRef<Path>,
 {
-    let mut id = start_id.or_else(|| corpus.first());
+    let mut id = start_id;
+    let mut last_dumped = None;
     while let Some(i) = id {
-        let testcase = corpus.get(i)?;
-        let fname = dir.join(generate_filename(&testcase.borrow(), &i));
-
-        let mut testcase = testcase.borrow_mut();
+        let mut testcase = corpus.get(i)?.borrow_mut();
         corpus.load_input_into(&mut testcase)?;
+        let fname = dir.join(generate_filename(&testcase, &i));
         let bytes = get_bytes(&mut testcase)?;
 
         let mut f = File::create(fname)?;
         f.write_all(&bytes)?;
 
+        last_dumped = Some(i);
         id = corpus.next(i);
     }
-    Ok(())
+    Ok(last_dumped)
 }
 
 /// Metadata used to store information about disk dump indexes for names
@@ -139,37 +155,35 @@ where
         state: &mut S,
         _manager: &mut EM,
     ) -> Result<(), Error> {
-        let (last_corpus, last_solution) =
-            if let Some(meta) = state.metadata_map().get::<DumpToDiskMetadata>() {
-                (
-                    meta.last_corpus.and_then(|x| state.corpus().next(x)),
-                    meta.last_solution.and_then(|x| state.solutions().next(x)),
-                )
-            } else {
-                (state.corpus().first(), state.solutions().first())
-            };
+        let (prev_corpus, prev_solution) = state
+            .metadata_map()
+            .get::<DumpToDiskMetadata>()
+            .map_or((None, None), |m| (m.last_corpus, m.last_solution));
+        let start_corpus = next_to_dump(state.corpus(), prev_corpus);
+        let start_solution = next_to_dump(state.solutions(), prev_solution);
+        if start_corpus.is_none() && start_solution.is_none() {
+            return Ok(());
+        }
 
         let mut get_bytes = |tc: &mut Testcase<I>| Ok((self.to_bytes)(tc, state));
-
-        dump_from_corpus(
+        let dumped_corpus = dump_from_corpus(
             state.corpus(),
             &self.corpus_dir,
             &mut self.generate_filename,
             &mut get_bytes,
-            last_corpus,
+            start_corpus,
         )?;
-
-        dump_from_corpus(
+        let dumped_solution = dump_from_corpus(
             state.solutions(),
             &self.solutions_dir,
             &mut self.generate_filename,
             &mut get_bytes,
-            last_solution,
+            start_solution,
         )?;
 
         state.add_metadata(DumpToDiskMetadata {
-            last_corpus: state.corpus().last(),
-            last_solution: state.solutions().last(),
+            last_corpus: dumped_corpus.or(prev_corpus),
+            last_solution: dumped_solution.or(prev_solution),
         });
 
         Ok(())
@@ -251,6 +265,44 @@ pub struct DumpTargetBytesToDiskStage<CB, EM, I, S, Z> {
     phantom: PhantomData<(EM, I, S, Z)>,
 }
 
+fn dump_target_bytes_from<C, CB, I, P, S, Z>(
+    fuzzer: &mut Z,
+    state: &mut S,
+    get_corpus: fn(&S) -> &C,
+    dir: &Path,
+    generate_filename: &mut CB,
+    start_id: Option<CorpusId>,
+) -> Result<Option<CorpusId>, Error>
+where
+    C: Corpus<I>,
+    CB: FnMut(&Testcase<I>, &CorpusId) -> P,
+    P: AsRef<Path>,
+    Z: HasToTargetBytesConverter,
+    Z::Converter: ToTargetBytesConverter<I, S>,
+    I: Input,
+{
+    let mut id = start_id;
+    let mut last_dumped = None;
+    while let Some(i) = id {
+        let (fname, input) = {
+            let corpus = get_corpus(state);
+            let mut testcase = corpus.get(i)?.borrow_mut();
+            corpus.load_input_into(&mut testcase)?;
+            let fname = dir.join(generate_filename(&testcase, &i));
+            let input = testcase.input().as_ref().unwrap().clone();
+            (fname, input)
+        };
+
+        let bytes = fuzzer.convert_to_target_bytes(state, &input);
+        let mut f = File::create(fname)?;
+        f.write_all(&bytes)?;
+
+        last_dumped = Some(i);
+        id = get_corpus(state).next(i);
+    }
+    Ok(last_dumped)
+}
+
 impl<CB, E, EM, I, S, P, Z> Stage<E, EM, S, Z> for DumpTargetBytesToDiskStage<CB, EM, I, S, Z>
 where
     CB: FnMut(&Testcase<I>, &CorpusId) -> P,
@@ -268,63 +320,36 @@ where
         state: &mut S,
         _manager: &mut EM,
     ) -> Result<(), Error> {
-        let (last_corpus, last_solution) =
-            if let Some(meta) = state.metadata_map().get::<DumpToDiskMetadata>() {
-                (
-                    meta.last_corpus.and_then(|x| state.corpus().next(x)),
-                    meta.last_solution.and_then(|x| state.solutions().next(x)),
-                )
-            } else {
-                (state.corpus().first(), state.solutions().first())
-            };
-
-        let mut id = last_corpus.or_else(|| state.corpus().first());
-        while let Some(i) = id {
-            let (fname, input) = {
-                let corpus = state.corpus();
-                let testcase_entry = corpus.get(i)?;
-                let mut testcase = testcase_entry.borrow_mut();
-                corpus.load_input_into(&mut testcase)?;
-                let fname = self
-                    .corpus_dir
-                    .join((self.generate_filename)(&testcase, &i));
-                let input = testcase.input().as_ref().unwrap().clone();
-                (fname, input)
-            };
-
-            let bytes = fuzzer.convert_to_target_bytes(state, &input);
-
-            let mut f = File::create(fname)?;
-            Write::write_all(&mut f, &bytes)?;
-
-            id = state.corpus().next(i);
+        let (prev_corpus, prev_solution) = state
+            .metadata_map()
+            .get::<DumpToDiskMetadata>()
+            .map_or((None, None), |m| (m.last_corpus, m.last_solution));
+        let start_corpus = next_to_dump(state.corpus(), prev_corpus);
+        let start_solution = next_to_dump(state.solutions(), prev_solution);
+        if start_corpus.is_none() && start_solution.is_none() {
+            return Ok(());
         }
 
-        let mut id = last_solution.or_else(|| state.solutions().first());
-        while let Some(i) = id {
-            let (fname, input) = {
-                let solutions = state.solutions();
-                let testcase_entry = solutions.get(i)?;
-                let mut testcase = testcase_entry.borrow_mut();
-                solutions.load_input_into(&mut testcase)?;
-                let fname = self
-                    .solutions_dir
-                    .join((self.generate_filename)(&testcase, &i));
-                let input = testcase.input().as_ref().unwrap().clone();
-                (fname, input)
-            };
-
-            let bytes = fuzzer.convert_to_target_bytes(state, &input);
-
-            let mut f = File::create(fname)?;
-            Write::write_all(&mut f, &bytes)?;
-
-            id = state.solutions().next(i);
-        }
+        let dumped_corpus = dump_target_bytes_from(
+            fuzzer,
+            state,
+            S::corpus,
+            &self.corpus_dir,
+            &mut self.generate_filename,
+            start_corpus,
+        )?;
+        let dumped_solution = dump_target_bytes_from(
+            fuzzer,
+            state,
+            S::solutions,
+            &self.solutions_dir,
+            &mut self.generate_filename,
+            start_solution,
+        )?;
 
         state.add_metadata(DumpToDiskMetadata {
-            last_corpus: state.corpus().last(),
-            last_solution: state.solutions().last(),
+            last_corpus: dumped_corpus.or(prev_corpus),
+            last_solution: dumped_solution.or(prev_solution),
         });
 
         Ok(())
@@ -385,5 +410,99 @@ where
             corpus_dir,
             phantom: PhantomData,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use std::fs;
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::DumpToDiskStage;
+    use crate::{
+        corpus::{Corpus, InMemoryCorpus, Testcase},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        fuzzer::NopFuzzer,
+        inputs::{BytesInput, HasMutatorBytes},
+        stages::Stage,
+        state::{HasCorpus, StdState},
+    };
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn dump_to_disk_does_not_rewrite_on_idle() {
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        unsafe {
+            super::DumpToDiskMetadata::register();
+        }
+
+        let root = std::env::temp_dir().join(format!("libafl_dump_idle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let corpus_dir = root.join("corpus");
+        let solutions_dir = root.join("solutions");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::<BytesInput>::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        state
+            .corpus_mut()
+            .add(Testcase::new(BytesInput::new(b"seed0".to_vec())))
+            .unwrap();
+
+        let dump_calls = Cell::new(0usize);
+        let mut stage = DumpToDiskStage::new(
+            |tc: &Testcase<BytesInput>, _: &_| {
+                dump_calls.set(dump_calls.get() + 1);
+                tc.input().as_ref().unwrap().mutator_bytes().to_vec()
+            },
+            &corpus_dir,
+            &solutions_dir,
+        )
+        .unwrap();
+        let (mut fuzzer, mut executor, mut mgr) =
+            (NopFuzzer::new(), NopExecutor::ok(), NopEventManager::new());
+
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(dump_calls.get(), 1);
+
+        // Idle second call must not rewrite already-dumped corpus entries.
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(dump_calls.get(), 1);
+
+        // Adding a new entry dumps only the new entry.
+        let id1 = state
+            .corpus_mut()
+            .add(Testcase::new(BytesInput::new(b"seed1".to_vec())))
+            .unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(dump_calls.get(), 2);
+
+        // Removing the last-dumped entry must not stall dumping of subsequent entries.
+        state.corpus_mut().remove(id1).unwrap();
+        state
+            .corpus_mut()
+            .add(Testcase::new(BytesInput::new(b"seed2".to_vec())))
+            .unwrap();
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        assert_eq!(dump_calls.get(), 3);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -35,18 +35,33 @@ impl_serdeany!(TuneableMutationalStageMetadata);
 /// The default name of the tunenable mutational stage.
 pub const STD_TUNEABLE_MUTATIONAL_STAGE_NAME: &str = "TuneableMutationalStage";
 
+fn stage_metadata<'a, S: HasNamedMetadata>(
+    state: &'a S,
+    name: &str,
+) -> Result<&'a TuneableMutationalStageMetadata, Error> {
+    state
+        .named_metadata_map()
+        .get::<TuneableMutationalStageMetadata>(name)
+        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"))
+}
+
+fn stage_metadata_mut<'a, S: HasNamedMetadata>(
+    state: &'a mut S,
+    name: &str,
+) -> Result<&'a mut TuneableMutationalStageMetadata, Error> {
+    state
+        .named_metadata_map_mut()
+        .get_mut::<TuneableMutationalStageMetadata>(name)
+        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"))
+}
+
 /// Set the number of iterations to be used by this mutational stage by name
 pub fn set_iters_by_name<S>(state: &mut S, iters: u64, name: &str) -> Result<(), Error>
 where
     S: HasNamedMetadata,
 {
-    let metadata = state
-        .named_metadata_map_mut()
-        .get_mut::<TuneableMutationalStageMetadata>(name)
-        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"));
-    metadata.map(|metadata| {
-        metadata.iters = Some(iters);
-    })
+    stage_metadata_mut(state, name)?.iters = Some(iters);
+    Ok(())
 }
 
 /// Set the number of iterations to be used by this mutational stage with a default name
@@ -62,11 +77,7 @@ pub fn get_iters_by_name<S>(state: &S, name: &str) -> Result<Option<u64>, Error>
 where
     S: HasNamedMetadata,
 {
-    state
-        .named_metadata_map()
-        .get::<TuneableMutationalStageMetadata>(name)
-        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"))
-        .map(|metadata| metadata.iters)
+    Ok(stage_metadata(state, name)?.iters)
 }
 
 /// Get the set iterations with a default name
@@ -86,13 +97,8 @@ pub fn set_seed_fuzz_time_by_name<S>(
 where
     S: HasNamedMetadata,
 {
-    let metadata = state
-        .named_metadata_map_mut()
-        .get_mut::<TuneableMutationalStageMetadata>(name)
-        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"));
-    metadata.map(|metadata| {
-        metadata.fuzz_time = Some(fuzz_time);
-    })
+    stage_metadata_mut(state, name)?.fuzz_time = Some(fuzz_time);
+    Ok(())
 }
 
 /// Set the time for a single seed to be used by this mutational stage with a default name
@@ -108,11 +114,7 @@ pub fn get_seed_fuzz_time_by_name<S>(state: &S, name: &str) -> Result<Option<Dur
 where
     S: HasNamedMetadata,
 {
-    state
-        .named_metadata_map()
-        .get::<TuneableMutationalStageMetadata>(name)
-        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"))
-        .map(|metadata| metadata.fuzz_time)
+    Ok(stage_metadata(state, name)?.fuzz_time)
 }
 
 /// Get the time for a single seed to be used by this mutational stage with a default name
@@ -128,14 +130,10 @@ pub fn reset_by_name<S>(state: &mut S, name: &str) -> Result<(), Error>
 where
     S: HasNamedMetadata,
 {
-    state
-        .named_metadata_map_mut()
-        .get_mut::<TuneableMutationalStageMetadata>(name)
-        .ok_or_else(|| Error::illegal_state("TuneableMutationalStage not in use"))
-        .map(|metadata| {
-            metadata.iters = None;
-            metadata.fuzz_time = None;
-        })
+    let metadata = stage_metadata_mut(state, name)?;
+    metadata.iters = None;
+    metadata.fuzz_time = None;
+    Ok(())
 }
 
 /// Reset this to a normal, randomized, stage with a default name
@@ -247,8 +245,8 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let fuzz_time = self.seed_fuzz_time(state)?;
-        let iters = self.fixed_iters(state)?;
+        let TuneableMutationalStageMetadata { iters, fuzz_time } =
+            *stage_metadata(state, &self.name)?;
 
         start_timer!(state);
         let mut testcase = state.current_testcase_mut()?;

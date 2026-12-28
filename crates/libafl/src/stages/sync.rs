@@ -107,6 +107,14 @@ where
                 new_files.extend(find_new_files_rec(dir, &last)?);
             }
             log::debug!("Number of files to sync: {:?}", new_files.len());
+            if new_files.is_empty() {
+                if let Some(meta) = state.metadata_map_mut().get_mut::<SyncFromDiskMetadata>() {
+                    meta.last_time = new_max_time;
+                } else {
+                    state.add_metadata(SyncFromDiskMetadata::new(new_max_time, new_files));
+                }
+                return Ok(());
+            }
             new_files.reverse();
             state.add_metadata(SyncFromDiskMetadata::new(new_max_time, new_files));
         }

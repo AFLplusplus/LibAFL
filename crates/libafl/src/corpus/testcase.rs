@@ -582,62 +582,17 @@ impl<I> Testcase<I> {
     pub fn new(input: I) -> Self {
         Self {
             input: Some(input),
-            filename: None,
-            #[cfg(feature = "std")]
-            file_path: None,
-            #[cfg(feature = "std")]
-            input_on_disk: Cell::new(false),
-            metadata: SerdeAnyMap::default(),
-            #[cfg(feature = "std")]
-            metadata_path: None,
-            #[cfg(feature = "std")]
-            metadata_state: MetadataState::Clean,
-            #[cfg(feature = "std")]
-            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
-            exec_time: None,
-            cached_len: None,
-            executions: 0,
-            scheduled_count: 0,
-            corpus_id: None,
-            parent_id: None,
-            disabled: false,
-            objectives_found: 0,
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_feedbacks: Vec::new(),
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_objectives: Vec::new(),
+            ..Self::default()
         }
     }
 
     /// Creates a testcase, attaching the id of the parent
     /// that this [`Testcase`] was derived from on creation
     pub fn with_parent_id(input: I, parent_id: CorpusId) -> Self {
-        Testcase {
+        Self {
             input: Some(input),
-            filename: None,
-            #[cfg(feature = "std")]
-            file_path: None,
-            #[cfg(feature = "std")]
-            input_on_disk: Cell::new(false),
-            metadata: SerdeAnyMap::default(),
-            #[cfg(feature = "std")]
-            metadata_path: None,
-            #[cfg(feature = "std")]
-            metadata_state: MetadataState::Clean,
-            #[cfg(feature = "std")]
-            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
-            exec_time: None,
-            cached_len: None,
-            executions: 0,
-            scheduled_count: 0,
-            corpus_id: None,
             parent_id: Some(parent_id),
-            disabled: false,
-            objectives_found: 0,
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_feedbacks: Vec::new(),
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_objectives: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -649,29 +604,7 @@ impl<I> Testcase<I> {
         Self {
             input: Some(input),
             filename: Some(filename),
-            #[cfg(feature = "std")]
-            file_path: None,
-            #[cfg(feature = "std")]
-            input_on_disk: Cell::new(false),
-            metadata: SerdeAnyMap::default(),
-            #[cfg(feature = "std")]
-            metadata_path: None,
-            #[cfg(feature = "std")]
-            metadata_state: MetadataState::Clean,
-            #[cfg(feature = "std")]
-            metadata_cache_flag: Cell::new(MetadataCacheFlag::Untracked),
-            exec_time: None,
-            cached_len: None,
-            executions: 0,
-            scheduled_count: 0,
-            corpus_id: None,
-            parent_id: None,
-            disabled: false,
-            objectives_found: 0,
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_feedbacks: Vec::new(),
-            #[cfg(feature = "track_hit_feedbacks")]
-            hit_objectives: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -885,27 +818,6 @@ impl SchedulerTestcaseMetadata {
 }
 
 libafl_bolts::impl_serdeany!(SchedulerTestcaseMetadata);
-
-#[cfg(feature = "std")]
-impl<I> Drop for Testcase<I> {
-    fn drop(&mut self) {
-        if let Some(filename) = &self.filename {
-            let mut path = PathBuf::from(filename);
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let lockname = format!(".{name}.lafl_lock");
-                path.set_file_name(lockname);
-                if let Err(err) = std::fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    log::warn!(
-                        "Failed to remove testcase lockfile {}: {err}",
-                        path.display()
-                    );
-                }
-            }
-        }
-    }
-}
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
