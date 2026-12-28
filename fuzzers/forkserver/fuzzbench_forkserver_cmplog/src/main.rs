@@ -20,16 +20,14 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::BytesInput,
     monitors::SimpleMonitor,
-    mutators::{
-        havoc_mutations, token_mutations::AflppRedQueen, tokens_mutations, StdMOptMutator, Tokens,
-    },
+    mutators::{havoc_mutations, tokens_mutations, StdMOptMutator, Tokens},
     observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
     schedulers::{
         powersched::PowerSchedule, IndexesLenTimeMinimizerScheduler, StdWeightedScheduler,
     },
     stages::{
-        calibrate::CalibrationStage, mutational::MultiMutationalStage,
-        power::StdPowerMutationalStage, ColorizationStage, IfStage,
+        calibrate::CalibrationStage, power::StdPowerMutationalStage, AflppRedQueenStage,
+        ColorizationStage, IfStage,
     },
     state::{HasCorpus, HasCurrentTestcase, StdState},
     Error, HasMetadata,
@@ -383,9 +381,8 @@ fn fuzz(
 
         let tracing = AflppCmplogTracingStage::new(cmplog_executor, cmplog_ref);
 
-        // Setup a randomic Input2State stage
-        let rq: MultiMutationalStage<_, _, BytesInput, _, _, _> =
-            MultiMutationalStage::new(AflppRedQueen::with_cmplog_options(true, true));
+        // Setup a streaming RedQueen stage
+        let rq = AflppRedQueenStage::<_, _, BytesInput, _, _>::with_cmplog_options(true, true);
 
         let cb = |_fuzzer: &mut _,
                   _executor: &mut _,

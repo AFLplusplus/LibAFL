@@ -28,6 +28,7 @@ use libafl_bolts::{
 pub use logics::*;
 pub use mutational::{MutationalStage, StdMutationalStage};
 pub use power::{PowerMutationalStage, StdPowerMutationalStage};
+pub use redqueen::{AflppRedQueenStage, REDQUEEN_STAGE_NAME};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 pub use sync::*;
@@ -72,7 +73,7 @@ pub mod generation;
 pub mod logics;
 pub mod nop;
 pub mod power;
-pub(crate) mod redqueen;
+pub mod redqueen;
 #[cfg(feature = "std")]
 pub mod sync;
 #[cfg(feature = "std")]

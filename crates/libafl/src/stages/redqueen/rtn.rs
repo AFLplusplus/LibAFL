@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Error,
-    mutators::token_mutations::{check_if_text, cstr_prefix_len, strip_unmatched_cstr_nul},
+    mutators::token_mutations::{cstr_prefix_len, strip_unmatched_cstr_nul},
     observers::cmp::{CmpBytesRow, CmplogBytes},
 };
 
@@ -53,17 +53,14 @@ impl<'a> RtnSide<'a> {
             .zip(self.repl)
             .take_while(|(a, b)| a == b)
             .count();
-        let min_full = if self.pat.ends_with(b"\0") {
-            self.pat.len() - 1
-        } else {
-            self.pat.len()
-        };
+        let min_full = self.pat.len() - usize::from(self.pat.ends_with(b"\0"));
         (common + 1).min(min_full).max(1)
     }
 }
 
 /// Matches `side` at `off` and emits the full replacement first (including any unequal-length
-/// resize), followed by progressively shorter changing prefixes.
+/// resize), followed by progressively shorter changing prefixes so `early_exit_on_find` tries
+/// the full keyword before shorter prefixes.
 fn emit_rtn_at<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: RtnSide<'_>,
@@ -73,8 +70,8 @@ fn emit_rtn_at<S: RedQueenSink>(
     sink: &mut S,
 ) -> Result<(), Error> {
     let RtnSide { pat, repl, o_pat } = side;
-    let max_len = max_len.min(pat.len().max(o_pat.len()));
-    let matched_len = (0..max_len)
+    let limit = max_len.min(pat.len().max(o_pat.len()));
+    let matched_len = (0..limit)
         .take_while(|&i| {
             pat.get(i).is_none_or(|&b| b == ctx.orig[off + i])
                 && o_pat.get(i).is_none_or(|&b| b == ctx.new[off + i])
@@ -86,21 +83,27 @@ fn emit_rtn_at<S: RedQueenSink>(
 
     let mut outcome = OffsetOutcome::default();
     if let Some((removed, resize_repl)) = side.resize(matched_len) {
-        outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl)?;
+        outcome.emit_splice_if_fits(ctx, sink, off..off + removed, resize_repl, state)?;
+        // Also overwrite into trailing NUL padding for fixed-width C-string fields.
+        if resize_repl.len() > removed
+            && let Some(end) = off.checked_add(resize_repl.len())
+            && end <= ctx.orig.len()
+            && ctx.orig[off + removed..end].iter().all(|&b| b == 0)
+        {
+            outcome.emit_overwrite_if_changed(ctx, sink, off, resize_repl, state)?;
+        }
     }
     for len in (1..=matched_len.min(repl.len())).rev() {
-        if outcome.truncated {
+        if outcome.should_stop(ctx.cfg, *state) {
             break;
         }
-        outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..len])?;
+        outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..len], state)?;
     }
-    // A single byte is too weak a match to suppress autotokens.
-    outcome.finish(2, state);
+    outcome.finish(2, ctx.cfg, state);
     Ok(())
 }
 
-/// Direct forward routine matches (including unequal-length splices and C-string NUL strip).
-/// Anchors on `rarest_byte` over the mandatory shared prefix whenever `min_emitting_len >= 2`.
+/// Direct forward routine matches anchored on the rarest byte of the mandatory prefix.
 fn scan_rtn_forward<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     sides: [RtnSide<'_>; 2],
@@ -109,7 +112,7 @@ fn scan_rtn_forward<S: RedQueenSink>(
     sink: &mut S,
 ) -> Result<(), Error> {
     for side in sides {
-        if sink.is_stopped() || side.repl.is_empty() {
+        if ctx.cfg.should_stop(sink, state.solved) || side.repl.is_empty() {
             continue;
         }
         if !side.pat.is_empty() {
@@ -135,13 +138,12 @@ fn scan_rtn_forward<S: RedQueenSink>(
                 },
             )?;
         } else if !side.o_pat.is_empty() {
-            let mut taint_idx = 0usize;
+            let mut ti = 0;
             for off in 0..ctx.input_len {
-                if sink.is_stopped() {
+                if ctx.cfg.should_stop(sink, state.solved) {
                     break;
                 }
-                let max_len =
-                    taint_len_at(ctx.taint, &mut taint_idx, off, ctx.input_len).min(hshape);
+                let max_len = taint_len_at(ctx.taint, &mut ti, off, ctx.input_len).min(hshape);
                 emit_rtn_at(ctx, side, max_len, off, state, sink)?;
             }
         }
@@ -149,7 +151,130 @@ fn scan_rtn_forward<S: RedQueenSink>(
     Ok(())
 }
 
-/// Scans routine (`Bytes`) comparison `orig` vs `new` using [`FirstByteIndex`](super::FirstByteIndex).
+/// Pass 2: match-before (byte 0 differed, match `pat[1..]` and patch starting at `off - 1`).
+fn scan_rtn_match_before<S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    sides: [RtnSide<'_>; 2],
+    hshape: usize,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    for RtnSide { pat, repl, o_pat } in sides {
+        if ctx.cfg.should_stop(sink, state.solved) {
+            break;
+        }
+        if pat.len() < 3 || repl.len() < 2 || o_pat.len() < 3 || hshape < 3 {
+            continue;
+        }
+        let (rel_k, positions) = ctx.index.rarest_byte(&pat[1..3]);
+        scan_anchored_positions(
+            ctx,
+            positions,
+            1 + rel_k,
+            3,
+            state,
+            sink,
+            |start, taint_len, state, sink| {
+                if ctx.orig[start] == pat[0] && ctx.new[start] == o_pat[0] {
+                    return Ok(true);
+                }
+                let max_copy = taint_len.min(pat.len()).min(o_pat.len()).min(hshape);
+                let suffix = (1..max_copy)
+                    .take_while(|&i| {
+                        ctx.orig[start + i] == pat[i] && ctx.new[start + i] == o_pat[i]
+                    })
+                    .count();
+                if suffix < 2 {
+                    return Ok(true);
+                }
+                let mut outcome = OffsetOutcome::default();
+                let patch = &repl[..(1 + suffix).min(repl.len())];
+                outcome.emit_overwrite_if_changed(ctx, sink, start, patch, state)?;
+                Ok(!outcome.finish(2, ctx.cfg, state))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Pass 3: ASCII case-insensitive routine match (only emits when at least one byte differed in case).
+fn scan_rtn_case_insensitive<S: RedQueenSink>(
+    ctx: &PassContext<'_>,
+    side: RtnSide<'_>,
+    hshape: usize,
+    state: &mut ScanState,
+    sink: &mut S,
+) -> Result<(), Error> {
+    let RtnSide { pat, repl, o_pat } = side;
+    if hshape < 2 || !pat.iter().any(u8::is_ascii_alphabetic) {
+        return Ok(());
+    }
+    let firsts: &[u8] = if pat[0].is_ascii_alphabetic() {
+        &[pat[0] ^ 0x20, pat[0]]
+    } else {
+        &[pat[0]]
+    };
+
+    for &fc in firsts {
+        if ctx.cfg.should_stop(sink, state.solved) {
+            break;
+        }
+        scan_anchored_positions(
+            ctx,
+            ctx.index.positions(fc),
+            0,
+            2,
+            state,
+            sink,
+            |off, taint_len, state, sink| {
+                let limit = taint_len.min(pat.len().max(o_pat.len())).min(hshape);
+                let (mut case_diff, mut mlen) = (false, 0);
+                for i in 0..limit {
+                    let (o_b, n_b) = (ctx.orig[off + i], ctx.new[off + i]);
+                    let (p, op) = (pat.get(i), o_pat.get(i));
+                    if p.is_some_and(|b| !b.eq_ignore_ascii_case(&o_b))
+                        || op.is_some_and(|b| !b.eq_ignore_ascii_case(&n_b))
+                    {
+                        break;
+                    }
+                    case_diff |= p.is_some_and(|&b| b != o_b) || op.is_some_and(|&b| b != n_b);
+                    mlen += 1;
+                }
+                if mlen < 2 || !case_diff {
+                    return Ok(true);
+                }
+
+                let emit_len = mlen.min(repl.len());
+                let mut outcome = OffsetOutcome::default();
+                if let Some((rem, rrepl)) = side.resize(mlen) {
+                    outcome.emit_splice_if_fits(ctx, sink, off..off + rem, rrepl, state)?;
+                }
+                outcome.emit_overwrite_if_changed(ctx, sink, off, &repl[..emit_len], state)?;
+                if !outcome.should_stop(ctx.cfg, *state) && emit_len <= CmplogBytes::MAX_LEN {
+                    let upper = ctx.orig[off..off + emit_len]
+                        .iter()
+                        .find(|b| b.is_ascii_alphabetic())
+                        .is_some_and(u8::is_ascii_uppercase);
+                    let mut cased = [0u8; CmplogBytes::MAX_LEN];
+                    let dst = &mut cased[..emit_len];
+                    dst.copy_from_slice(&repl[..emit_len]);
+                    if upper {
+                        dst.make_ascii_uppercase();
+                    } else {
+                        dst.make_ascii_lowercase();
+                    }
+                    if dst != &repl[..emit_len] {
+                        outcome.emit_overwrite_if_changed(ctx, sink, off, dst, state)?;
+                    }
+                }
+                Ok(!outcome.finish(2, ctx.cfg, state))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Scans routine (`Bytes`) comparison `orig` vs `new`: forward, match-before, and case-insensitive.
 fn scan_rtn_cmp_indexed<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     orig: [&[u8]; 2],
@@ -163,6 +288,21 @@ fn scan_rtn_cmp_indexed<S: RedQueenSink>(
     let sides = RtnSide::pair(orig, new);
     let mut state = ScanState::default();
     scan_rtn_forward(ctx, sides, hshape, &mut state, sink)?;
+
+    if !ctx.cfg.should_stop(sink, state.solved) {
+        scan_rtn_match_before(ctx, sides, hshape, &mut state, sink)?;
+    }
+    if ctx.cfg.enable_transform {
+        for side in sides {
+            if ctx.cfg.should_stop(sink, state.solved) {
+                break;
+            }
+            if side.pat.len() >= 2 && !side.repl.is_empty() {
+                scan_rtn_case_insensitive(ctx, side, hshape, &mut state, sink)?;
+            }
+        }
+    }
+
     Ok(state.found)
 }
 
@@ -214,13 +354,13 @@ pub(super) fn process_rtn_row<S: RedQueenSink>(
                 continue;
             }
             let mut v_len = o.len();
-            if is_ascii_or_utf8 || check_if_text(o, v_len).size() == v_len {
+            if is_ascii_or_utf8 || o[..v_len].is_ascii() {
                 let v = cstr_prefix_len(o);
                 if v > 0 {
                     v_len = v;
                 }
             }
-            if !rtn_found || check_if_text(o, v_len).size() == v_len {
+            if !rtn_found || o[..v_len].is_ascii() {
                 try_add_autotokens(&mut |t| sink.add_autotoken(t), o, v_len);
             }
         }

@@ -1,15 +1,204 @@
-//! Reusable byte-position index and tainted-change runs over the active testcase.
+//! Reusable byte-position, transform-delta, and ASCII-integer indices over the active testcase.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
-/// Reusable 256-bucket CSR index over `orig_bytes`, plus tainted change runs.
+use super::{MAX_RETAINED_SCRATCH_BYTES, int::RedQueenInt};
+
+const MAX_ASCII_INT_LEN: usize = 32;
+const BLOOM_BITS_PER_WINDOW: usize = 64;
+const MIN_BLOOM_BITS: usize = 1 << 13;
+const MAX_BLOOM_BITS: usize = 1 << 24;
+const U16_BUCKETS: usize = 1 << 16;
+/// Above this many changed 2-byte windows, the 16-bit delta space saturates a Bloom filter;
+/// switch lazily to an exact 65,536-bucket offset index instead.
+pub(super) const U16_DELTA_INDEX_MIN_WINDOWS: usize = 4096;
+
+/// Shrinks a reusable `Vec` back to `max_cap` once a smaller target arrives.
+#[inline]
+pub(super) fn cap_retained_vec<T>(vec: &mut Vec<T>, target_len: usize, max_cap: usize) {
+    if vec.capacity() > max_cap && target_len <= max_cap {
+        vec.shrink_to(max_cap);
+    }
+}
+
+struct DeltaList<T, const N: usize> {
+    vals: [T; N],
+    len: usize,
+}
+
+impl<T, const N: usize> DeltaList<T, N> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        &self.vals[..self.len]
+    }
+}
+
+#[inline]
+fn window_deltas<T: RedQueenInt>(b: T, o: T) -> DeltaList<T, 4> {
+    let xor = o ^ b;
+    DeltaList {
+        vals: [
+            o.wrapping_sub(b),
+            o.swap_bytes().wrapping_sub(b.swap_bytes()),
+            xor,
+            xor.clear_case_bits(),
+        ],
+        len: if b.all_ascii_alpha() && o.all_ascii_alpha() {
+            4
+        } else {
+            3
+        },
+    }
+}
+
+#[inline]
+fn query_deltas<T: RedQueenInt>(pat: T, o_pat: T, check_case: bool) -> DeltaList<T, 5> {
+    let (xor, folded) = (pat ^ o_pat, (pat ^ o_pat).clear_case_bits());
+    DeltaList {
+        vals: [
+            o_pat.wrapping_sub(pat),
+            xor,
+            xor.swap_bytes(),
+            folded,
+            folded.swap_bytes(),
+        ],
+        len: if check_case { 5 } else { 3 },
+    }
+}
+
+struct BloomSlot {
+    word: usize,
+    mask: u64,
+}
+
+/// Register-blocked Bloom filter (all 3 bits in one 64-bit word) over changed window deltas.
+#[derive(Debug, Default)]
+pub(super) struct TransformFilter {
+    pub(super) bits: Vec<u64>,
+}
+
+impl TransformFilter {
+    fn reset(&mut self, windows: usize) {
+        let words = windows
+            .saturating_mul(BLOOM_BITS_PER_WINDOW)
+            .clamp(MIN_BLOOM_BITS, MAX_BLOOM_BITS)
+            .next_power_of_two()
+            / 64;
+        self.bits.clear();
+        self.bits.resize(words, 0);
+    }
+
+    #[inline]
+    fn slot(&self, x: u64) -> BloomSlot {
+        let h = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let h = h ^ (h >> 27);
+        BloomSlot {
+            word: (h as usize) & (self.bits.len() - 1),
+            mask: (1u64 << ((h >> 32) & 63))
+                | (1u64 << ((h >> 38) & 63))
+                | (1u64 << ((h >> 44) & 63)),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, x: u64) {
+        let s = self.slot(x);
+        self.bits[s.word] |= s.mask;
+    }
+
+    #[inline]
+    pub(super) fn may_match<T: RedQueenInt>(&self, pat: T, o_pat: T, check_case: bool) -> bool {
+        query_deltas(pat, o_pat, check_case)
+            .as_slice()
+            .iter()
+            .any(|&d| {
+                let s = self.slot(d.filter_key());
+                (self.bits[s.word] & s.mask) == s.mask
+            })
+    }
+}
+
+#[inline]
+fn for_each_unique_u16(vals: &[u16], mut f: impl FnMut(u16)) {
+    for (i, &v) in vals.iter().enumerate() {
+        if !vals[..i].contains(&v) {
+            f(v);
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+struct DeltaEntry {
+    off: u32,
+    next: u32,
+}
+
+/// Exact lazy 65,536-bucket index mapping 16-bit transform deltas to window offsets.
+#[derive(Debug, Default)]
+pub(super) struct U16DeltaIndex {
+    built: bool,
+    head: Vec<u32>,
+    entries: Vec<DeltaEntry>,
+    pub(super) hits: Vec<u32>,
+}
+
+impl U16DeltaIndex {
+    fn reset(&mut self, windows: usize) {
+        self.head.clear();
+        self.head.resize(U16_BUCKETS, u32::MAX);
+        self.entries.clear();
+        self.entries.reserve(windows.saturating_mul(4));
+        self.built = true;
+    }
+
+    #[inline]
+    fn insert(&mut self, delta: u16, off: u32) {
+        let slot = &mut self.head[usize::from(delta)];
+        let idx = self.entries.len() as u32;
+        self.entries.push(DeltaEntry { off, next: *slot });
+        *slot = idx;
+    }
+
+    pub(super) fn collect_side(&self, pat: u16, o_pat: u16, check_case: bool, out: &mut Vec<u32>) {
+        for_each_unique_u16(query_deltas(pat, o_pat, check_case).as_slice(), |d| {
+            let mut cur = self.head[usize::from(d)];
+            while cur != u32::MAX {
+                let e = self.entries[cur as usize];
+                out.push(e.off);
+                cur = e.next;
+            }
+        });
+    }
+}
+
+/// Pre-parsed tainted ASCII decimal or hexadecimal integer in the original input.
+#[derive(Debug, Copy, Clone)]
+pub(super) struct AsciiIntSpan {
+    /// Start offset of the replaceable span (for `0x...` hex, points past `"0x"` to the digits).
+    pub(super) start: u32,
+    pub(super) len: u16,
+    pub(super) is_hex: bool,
+    pub(super) is_neg: bool,
+    pub(super) upper_hex: bool,
+    pub(super) orig_val: u64,
+    pub(super) new_val: u64,
+}
+
+/// Reusable 256-bucket CSR index over `orig_bytes`, plus tainted change runs, lazy transform
+/// delta filters, and ASCII integers.
 #[derive(Debug)]
 pub(crate) struct FirstByteIndex {
     starts: [u32; 257],
     pub(super) offsets: Vec<u32>,
     pub(super) changed_runs: Vec<Range<usize>>,
+    pub(super) ascii_ints: Vec<AsciiIntSpan>,
+    /// Lazy delta Bloom filters for `width` in `{2, 4, 8, 16}` (slots `0..4`).
+    xform_filters: [TransformFilter; 4],
+    pub(super) u16_delta_index: U16DeltaIndex,
     pub(super) indexed_len: usize,
+    pub(super) changed_u16_windows: usize,
 }
 
 impl Default for FirstByteIndex {
@@ -18,7 +207,11 @@ impl Default for FirstByteIndex {
             starts: [0; 257],
             offsets: Vec::new(),
             changed_runs: Vec::new(),
+            ascii_ints: Vec::new(),
+            xform_filters: core::array::from_fn(|_| TransformFilter::default()),
+            u16_delta_index: U16DeltaIndex::default(),
             indexed_len: 0,
+            changed_u16_windows: 0,
         }
     }
 }
@@ -27,8 +220,17 @@ impl FirstByteIndex {
     /// Rebuilds the index in `O(min(orig.len(), new.len()))` while reusing heap allocations.
     pub(super) fn build(&mut self, orig: &[u8], new: &[u8], build_transforms: bool) {
         let len = orig.len().min(new.len()).min(u32::MAX as usize);
+        if self.indexed_len > MAX_RETAINED_SCRATCH_BYTES && len <= MAX_RETAINED_SCRATCH_BYTES {
+            // One outlier must not pin its index, which takes many times the input size.
+            *self = Self::default();
+        }
         self.indexed_len = len;
         self.changed_runs.clear();
+        self.ascii_ints.clear();
+        for f in &mut self.xform_filters {
+            f.bits.clear();
+        }
+        self.u16_delta_index.built = false;
 
         let mut counts = [0u32; 256];
         for &b in &orig[..len] {
@@ -64,7 +266,9 @@ impl FirstByteIndex {
                     self.changed_runs.push(start..i);
                 }
             }
+            self.scan_ascii_ints(&orig[..len], &new[..len]);
         }
+        self.changed_u16_windows = self.count_changed_windows(2, len);
     }
 
     #[inline]
@@ -112,4 +316,149 @@ impl FirstByteIndex {
                 })
             })
     }
+
+    fn count_changed_windows(&self, width: usize, max_len: usize) -> usize {
+        self.changed_window_ranges(width, max_len)
+            .map(|r| r.len())
+            .sum()
+    }
+
+    /// Returns the delta filter for `T`-sized windows, building it on first use per input.
+    pub(super) fn transform_filter<T: RedQueenInt>(
+        &mut self,
+        orig: &[u8],
+        new: &[u8],
+    ) -> &TransformFilter {
+        let slot = T::FILTER_SLOT;
+        if self.xform_filters[slot].bits.is_empty() {
+            let len = self.indexed_len;
+            let mut filter = core::mem::take(&mut self.xform_filters[slot]);
+            filter.reset(self.count_changed_windows(T::WIDTH, len));
+            for range in self.changed_window_ranges(T::WIDTH, len) {
+                for off in range {
+                    for &d in window_deltas(T::read_be(orig, off), T::read_be(new, off)).as_slice()
+                    {
+                        filter.insert(d.filter_key());
+                    }
+                }
+            }
+            self.xform_filters[slot] = filter;
+        }
+        &self.xform_filters[slot]
+    }
+
+    /// Lazily builds the exact 16-bit delta bucket index once per large input.
+    pub(super) fn ensure_u16_delta_index(&mut self, orig: &[u8], new: &[u8]) {
+        if self.u16_delta_index.built {
+            return;
+        }
+        let len = self.indexed_len;
+        let mut idx = core::mem::take(&mut self.u16_delta_index);
+        idx.reset(self.changed_u16_windows);
+        for range in self.changed_window_ranges(2, len) {
+            for off in range {
+                let deltas = window_deltas(u16::read_be(orig, off), u16::read_be(new, off));
+                for_each_unique_u16(deltas.as_slice(), |d| idx.insert(d, off as u32));
+            }
+        }
+        self.u16_delta_index = idx;
+    }
+
+    fn scan_ascii_ints(&mut self, orig: &[u8], new: &[u8]) {
+        let len = orig.len();
+        let mut i = 0;
+        while i < len {
+            let cap = (i + MAX_ASCII_INT_LEN).min(len);
+            let span_end = |s: usize, pred: fn(&u8) -> bool| {
+                orig[s..cap]
+                    .iter()
+                    .position(|b| !pred(b))
+                    .map_or(cap, |k| s + k)
+            };
+            let span = if i + 2 < len
+                && orig[i] == b'0'
+                && orig[i + 1].eq_ignore_ascii_case(&b'x')
+                && orig[i + 2].is_ascii_hexdigit()
+            {
+                let (ds, end) = (i + 2, span_end(i + 3, u8::is_ascii_hexdigit));
+                let os = &orig[ds..end];
+                let n_ds = if new[i] == b'0' && new[i + 1].eq_ignore_ascii_case(&b'x') {
+                    ds
+                } else {
+                    i
+                };
+                i = end;
+                parse_radix_u64(os, 16)
+                    .zip(parse_radix_u64(&new[n_ds..end], 16))
+                    .map(|(orig_val, new_val)| AsciiIntSpan {
+                        start: ds as u32,
+                        len: (end - ds) as u16,
+                        is_hex: true,
+                        is_neg: false,
+                        upper_hex: os.iter().any(u8::is_ascii_uppercase),
+                        orig_val,
+                        new_val,
+                    })
+            } else if orig[i] == b'-' && i + 1 < len && orig[i + 1].is_ascii_digit() {
+                let (start, end) = (i, span_end(i + 2, u8::is_ascii_digit));
+                i = end;
+                let ov = parse_radix_u64(&orig[start + 1..end], 10)
+                    .filter(|&m| m <= (i64::MAX as u64) + 1)
+                    .map(u64::wrapping_neg);
+                let nv = if new[start] == b'-' {
+                    parse_radix_u64(&new[start + 1..end], 10).map(u64::wrapping_neg)
+                } else {
+                    parse_radix_u64(&new[start..end], 10)
+                };
+                ov.zip(nv).map(|(orig_val, new_val)| AsciiIntSpan {
+                    start: start as u32,
+                    len: (end - start) as u16,
+                    is_hex: false,
+                    is_neg: true,
+                    upper_hex: false,
+                    orig_val,
+                    new_val,
+                })
+            } else if orig[i].is_ascii_digit() {
+                let (start, end) = (i, span_end(i + 1, u8::is_ascii_digit));
+                i = end;
+                (orig[start..end] != new[start..end])
+                    .then(|| {
+                        parse_radix_u64(&orig[start..end], 10)
+                            .zip(parse_radix_u64(&new[start..end], 10))
+                    })
+                    .flatten()
+                    .map(|(orig_val, new_val)| AsciiIntSpan {
+                        start: start as u32,
+                        len: (end - start) as u16,
+                        is_hex: false,
+                        is_neg: false,
+                        upper_hex: false,
+                        orig_val,
+                        new_val,
+                    })
+            } else {
+                i += 1;
+                continue;
+            };
+            if let Some(span) = span.filter(|s| s.orig_val != s.new_val) {
+                self.ascii_ints.push(span);
+            }
+        }
+    }
+}
+
+/// Parses leading decimal or hex digits like C `strtoull` (`None` only on overflow).
+#[inline]
+fn parse_radix_u64(bytes: &[u8], radix: u32) -> Option<u64> {
+    let mut val = 0u64;
+    for &b in bytes {
+        let Some(d) = char::from(b).to_digit(radix) else {
+            break;
+        };
+        val = val
+            .checked_mul(u64::from(radix))?
+            .checked_add(u64::from(d))?;
+    }
+    Some(val)
 }

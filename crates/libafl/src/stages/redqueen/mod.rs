@@ -1,4 +1,9 @@
-//! Shared indexed `RedQueen` comparison-solving engine.
+//! Streaming AFL++ `RedQueen` stage and shared comparison-solving engine.
+//!
+//! [`AflppRedQueenStage`] clones the active testcase once per pass, evaluates overwrite candidates
+//! in place with restoration (and exact-size clones for splices) via
+//! [`Evaluator::evaluate_filtered`] instead of materializing a `Vec<I>` up front, and uses
+//! feedback from each evaluation to short-circuit redundant fallback passes.
 
 mod index;
 mod int;
@@ -6,18 +11,36 @@ mod rtn;
 #[cfg(test)]
 mod tests;
 
-use core::ops::Range;
+use alloc::{borrow::Cow, format, vec::Vec};
+use core::{
+    fmt::{self, Debug},
+    marker::PhantomData,
+    ops::Range,
+};
 
 pub(crate) use index::FirstByteIndex;
+use index::cap_retained_vec;
 use int::{CmpAttr, process_int_row};
+use libafl_bolts::Named;
 use rtn::process_rtn_row;
 
 use crate::{
-    Error,
-    mutators::token_mutations::check_if_text,
+    Error, HasMetadata, HasNamedMetadata,
+    corpus::HasCurrentCorpusId,
+    fuzzer::{Evaluator, ExecuteInputResult},
+    inputs::{HasMutatorBytes, ResizableMutator},
+    mutators::token_mutations::{Tokens, is_mostly_text},
     observers::cmp::{AflppCmpValuesMetadata, CmpRowRef},
-    stages::TaintMetadata,
+    stages::{Restartable, RetryCountRestartHelper, Stage, StageIdCounter, TaintMetadata},
+    state::{HasCorpus, HasCurrentTestcase, HasMaxSize},
 };
+
+/// Default stage name prefix for [`AflppRedQueenStage`].
+pub const REDQUEEN_STAGE_NAME: &str = "redqueen";
+/// Retained scratch above this size is shrunk once a smaller testcase arrives so a single large
+/// input does not pin megabytes of idle buffers.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
+static REDQUEEN_STAGE_ID: StageIdCounter = StageIdCounter::new();
 
 /// Number of candidates a sink may still emit (`None` for unlimited).
 #[derive(Debug, Copy, Clone)]
@@ -46,7 +69,19 @@ impl Budget {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum CandidateAction {
     Continue,
+    FoundInteresting,
     Stop,
+}
+
+impl From<ExecuteInputResult> for CandidateAction {
+    #[inline]
+    fn from(res: ExecuteInputResult) -> Self {
+        if res == ExecuteInputResult::None {
+            Self::Continue
+        } else {
+            Self::FoundInteresting
+        }
+    }
 }
 
 /// Sink receiving `RedQueen` candidates without forcing up-front `Vec<Vec<u8>>` allocation.
@@ -57,7 +92,7 @@ pub(crate) trait RedQueenSink {
         range: Range<usize>,
         replacement: &[u8],
     ) -> Result<CandidateAction, Error>;
-    fn is_stopped(&self) -> bool;
+    fn is_stopped(&mut self) -> bool;
     fn add_autotoken(&mut self, token: &[u8]);
 }
 
@@ -66,6 +101,19 @@ pub(crate) trait RedQueenSink {
 pub(crate) struct RedQueenConfig {
     pub(crate) enable_transform: bool,
     pub(crate) enable_arith: bool,
+    pub(crate) early_exit_on_find: bool,
+}
+
+impl RedQueenConfig {
+    #[inline]
+    fn site_done(self, site_solved: bool) -> bool {
+        self.early_exit_on_find && site_solved
+    }
+
+    #[inline]
+    fn should_stop(self, sink: &mut impl RedQueenSink, site_solved: bool) -> bool {
+        self.site_done(site_solved) || sink.is_stopped()
+    }
 }
 
 /// Shared inputs for a `RedQueen` pass across all comparison sites of one testcase.
@@ -83,6 +131,7 @@ struct PassContext<'a> {
 #[derive(Copy, Clone, Debug, Default)]
 struct ScanState {
     found: bool,
+    solved: bool,
 }
 
 /// Tracks candidate emission and `max_count` truncation within a single input offset.
@@ -94,11 +143,12 @@ struct OffsetOutcome {
 
 impl OffsetOutcome {
     #[inline]
-    fn record_action(&mut self, act: CandidateAction, len: usize) {
+    fn record_action(&mut self, act: CandidateAction, len: usize, state: &mut ScanState) {
         if act == CandidateAction::Stop {
             self.truncated = true;
         } else {
             self.emitted_len = self.emitted_len.max(len);
+            state.solved |= act == CandidateAction::FoundInteresting;
         }
     }
 
@@ -108,9 +158,10 @@ impl OffsetOutcome {
         sink: &mut S,
         offset: usize,
         patch: &[u8],
+        state: &mut ScanState,
     ) -> Result<(), Error> {
         let act = sink.emit_overwrite(offset, patch)?;
-        self.record_action(act, patch.len());
+        self.record_action(act, patch.len(), state);
         Ok(())
     }
 
@@ -122,9 +173,10 @@ impl OffsetOutcome {
         sink: &mut S,
         offset: usize,
         patch: &[u8],
+        state: &mut ScanState,
     ) -> Result<(), Error> {
-        if !self.truncated && ctx.orig[offset..offset + patch.len()] != *patch {
-            self.emit_overwrite(sink, offset, patch)?;
+        if !self.should_stop(ctx.cfg, *state) && ctx.orig[offset..offset + patch.len()] != *patch {
+            self.emit_overwrite(sink, offset, patch, state)?;
         }
         Ok(())
     }
@@ -137,13 +189,14 @@ impl OffsetOutcome {
         sink: &mut S,
         range: Range<usize>,
         replacement: &[u8],
+        state: &mut ScanState,
     ) -> Result<(), Error> {
         let removed = range.end - range.start;
-        if !self.truncated
+        if !self.should_stop(ctx.cfg, *state)
             && (ctx.orig.len() - removed).saturating_add(replacement.len()) <= ctx.max_size
         {
             let act = sink.emit_splice(range, replacement)?;
-            self.record_action(act, replacement.len());
+            self.record_action(act, replacement.len(), state);
         }
         Ok(())
     }
@@ -153,13 +206,18 @@ impl OffsetOutcome {
         !self.truncated && self.emitted_len >= min_len
     }
 
+    #[inline]
+    fn should_stop(self, cfg: RedQueenConfig, state: ScanState) -> bool {
+        self.truncated || cfg.site_done(state.solved)
+    }
+
     /// Commits completion to `state.found` and reports whether scanning should stop.
     #[inline]
-    fn finish(self, min_len: usize, state: &mut ScanState) -> bool {
+    fn finish(self, min_len: usize, cfg: RedQueenConfig, state: &mut ScanState) -> bool {
         if self.completed(min_len) {
             state.found = true;
         }
-        self.truncated
+        self.should_stop(cfg, *state)
     }
 }
 
@@ -181,6 +239,7 @@ fn taint_len_at(
 
 /// Scans indexed byte positions anchored at `anchor_k`, enforcing bounds, `min_width` taint
 /// coverage, and stop conditions before calling `visit(off, taint_len, state, sink)`.
+#[inline]
 fn scan_anchored_positions<S: RedQueenSink>(
     ctx: &PassContext<'_>,
     positions: &[u32],
@@ -190,24 +249,19 @@ fn scan_anchored_positions<S: RedQueenSink>(
     sink: &mut S,
     mut visit: impl FnMut(usize, usize, &mut ScanState, &mut S) -> Result<bool, Error>,
 ) -> Result<(), Error> {
-    let mut taint_idx = 0usize;
+    let mut ti = 0;
     for &pos_u32 in positions {
-        if sink.is_stopped() {
+        if ctx.cfg.should_stop(sink, state.solved) {
             break;
         }
-        let pos = pos_u32 as usize;
-        if pos < anchor_k {
+        let Some(off) = (pos_u32 as usize).checked_sub(anchor_k) else {
             continue;
-        }
-        let off = pos - anchor_k;
+        };
         if off + min_width > ctx.input_len {
             break;
         }
-        let taint_len = taint_len_at(ctx.taint, &mut taint_idx, off, ctx.input_len);
-        if taint_len < min_width {
-            continue;
-        }
-        if !visit(off, taint_len, state, sink)? {
+        let taint_len = taint_len_at(ctx.taint, &mut ti, off, ctx.input_len);
+        if taint_len >= min_width && !visit(off, taint_len, state, sink)? {
             break;
         }
     }
@@ -239,7 +293,7 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
         return Ok(());
     }
     index.build(pass.orig_bytes, new_bytes, pass.cfg.enable_transform);
-    let is_text = check_if_text(pass.orig_bytes, pass.orig_bytes.len()).is_ascii_or_utf8();
+    let is_text = is_mostly_text(pass.orig_bytes);
     let mut ctx = PassContext {
         cfg: pass.cfg,
         orig: pass.orig_bytes,
@@ -276,4 +330,245 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
         }
     }
     Ok(())
+}
+
+/// Streaming AFL++ `RedQueen` [`Stage`].
+///
+/// Unlike `MultiMutationalStage<AflppRedQueen>`, this stage never allocates a `Vec<I>` of cloned
+/// inputs: it patches and restores an exact-size testcase clone in place for overwrites, evaluates
+/// each candidate immediately via [`Evaluator::evaluate_filtered`], and short-circuits redundant
+/// fallback passes when a candidate yields new coverage or a solution.
+pub struct AflppRedQueenStage<E, EM, I, S, Z> {
+    name: Cow<'static, str>,
+    config: RedQueenConfig,
+    max_count: Option<usize>,
+    orig_buf: Vec<u8>,
+    index: FirstByteIndex,
+    phantom: PhantomData<(E, EM, I, S, Z)>,
+}
+
+impl<E, EM, I, S, Z> Debug for AflppRedQueenStage<E, EM, I, S, Z> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AflppRedQueenStage")
+            .field("name", &self.name)
+            .field("config", &self.config)
+            .field("max_count", &self.max_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E, EM, I, S, Z> Default for AflppRedQueenStage<E, EM, I, S, Z> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E, EM, I, S, Z> Named for AflppRedQueenStage<E, EM, I, S, Z> {
+    fn name(&self) -> &Cow<'static, str> {
+        &self.name
+    }
+}
+
+impl<E, EM, I, S, Z> AflppRedQueenStage<E, EM, I, S, Z> {
+    /// Creates a new [`AflppRedQueenStage`] with transform and arithmetic passes disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_cmplog_options(false, false)
+    }
+
+    /// Creates a new [`AflppRedQueenStage`] with the given transform and arithmetic options.
+    #[must_use]
+    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
+        Self {
+            name: Cow::Owned(format!(
+                "{REDQUEEN_STAGE_NAME}:{}",
+                REDQUEEN_STAGE_ID.next()
+            )),
+            config: RedQueenConfig {
+                enable_transform: transform,
+                enable_arith: arith,
+                early_exit_on_find: true,
+            },
+            max_count: None,
+            orig_buf: Vec::new(),
+            index: FirstByteIndex::default(),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Sets an optional maximum number of candidate evaluations per testcase.
+    #[must_use]
+    pub fn with_max_count(mut self, max_count: Option<usize>) -> Self {
+        self.max_count = max_count;
+        self
+    }
+
+    /// Controls whether finding new coverage/solutions short-circuits fallback passes on the same
+    /// comparison entry (enabled by default).
+    #[must_use]
+    pub fn with_early_exit_on_find(mut self, enabled: bool) -> Self {
+        self.config.early_exit_on_find = enabled;
+        self
+    }
+
+    /// Sets a custom stage name.
+    #[must_use]
+    pub fn with_name(mut self, name: Cow<'static, str>) -> Self {
+        self.name = name;
+        self
+    }
+}
+
+struct EvalSink<'a, E, EM, I, S, Z> {
+    fuzzer: &'a mut Z,
+    executor: &'a mut E,
+    state: &'a mut S,
+    manager: &'a mut EM,
+    orig: &'a [u8],
+    /// Exact-size clone (`capacity == len`) so `ASan` still catches small over-reads.
+    scratch: I,
+    budget: Budget,
+}
+
+impl<E, EM, I, S, Z> RedQueenSink for EvalSink<'_, E, EM, I, S, Z>
+where
+    I: ResizableMutator<u8> + HasMutatorBytes + Clone,
+    S: HasMetadata,
+    Z: Evaluator<E, EM, I, S>,
+{
+    #[inline]
+    fn emit_overwrite(&mut self, offset: usize, patch: &[u8]) -> Result<CandidateAction, Error> {
+        if !self.budget.take() {
+            return Ok(CandidateAction::Stop);
+        }
+        let end = offset + patch.len();
+        self.scratch.mutator_bytes_mut()[offset..end].copy_from_slice(patch);
+        let res =
+            self.fuzzer
+                .evaluate_filtered(self.state, self.executor, self.manager, &self.scratch);
+        self.scratch.mutator_bytes_mut()[offset..end].copy_from_slice(&self.orig[offset..end]);
+        Ok(res?.0.into())
+    }
+
+    #[inline]
+    fn emit_splice(
+        &mut self,
+        range: Range<usize>,
+        replacement: &[u8],
+    ) -> Result<CandidateAction, Error> {
+        if !self.budget.take() {
+            return Ok(CandidateAction::Stop);
+        }
+        let mut spliced = self.scratch.clone();
+        spliced.splice(range, replacement.iter().copied());
+        // Drop any spare capacity left by `splice` so `ASan` still sees over-reads.
+        let spliced = spliced.clone();
+        let res =
+            self.fuzzer
+                .evaluate_filtered(self.state, self.executor, self.manager, &spliced)?;
+        Ok(res.0.into())
+    }
+
+    #[inline]
+    fn is_stopped(&mut self) -> bool {
+        self.budget.is_exhausted()
+    }
+
+    fn add_autotoken(&mut self, token: &[u8]) {
+        // Written straight to the state so a crashing target cannot lose the dictionary.
+        self.state
+            .metadata_or_insert_with(Tokens::new)
+            .add_token(token);
+    }
+}
+
+impl<E, EM, I, S, Z> Stage<E, EM, S, Z> for AflppRedQueenStage<E, EM, I, S, Z>
+where
+    S: HasMetadata + HasMaxSize + HasCorpus<I> + HasCurrentTestcase<I> + HasCurrentCorpusId,
+    I: ResizableMutator<u8> + HasMutatorBytes + Clone,
+    Z: Evaluator<E, EM, I, S>,
+{
+    fn perform(
+        &mut self,
+        fuzzer: &mut Z,
+        executor: &mut E,
+        state: &mut S,
+        manager: &mut EM,
+    ) -> Result<(), Error> {
+        let meta = state.metadata_map();
+        if self.max_count == Some(0)
+            || meta
+                .get::<TaintMetadata>()
+                .is_none_or(|m| m.input_vec().is_empty())
+            || meta
+                .get::<AflppCmpValuesMetadata>()
+                .is_none_or(|m| m.headers().is_empty())
+        {
+            return Ok(());
+        }
+
+        let scratch = {
+            let mut tc = state.current_testcase_mut()?;
+            let input = tc.load_input(state.corpus())?;
+            let bytes = input.mutator_bytes();
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.orig_buf.clear();
+            cap_retained_vec(&mut self.orig_buf, bytes.len(), MAX_RETAINED_SCRATCH_BYTES);
+            self.orig_buf.extend_from_slice(bytes);
+            input.clone()
+        };
+
+        // Move metadata out in O(1) so `evaluate_filtered` can borrow `state` mutably.
+        let cmp_meta = core::mem::take(state.metadata_mut::<AflppCmpValuesMetadata>().unwrap());
+        let taint_meta = core::mem::replace(
+            state.metadata_mut::<TaintMetadata>().unwrap(),
+            TaintMetadata::new(Vec::new(), Vec::new()),
+        );
+        let max_size = state.max_size();
+
+        let pass_res = run_redqueen_pass(
+            &RedQueenPass {
+                cfg: self.config,
+                cmp_meta: &cmp_meta,
+                taint_meta: &taint_meta,
+                orig_bytes: &self.orig_buf,
+                max_size,
+            },
+            &mut self.index,
+            &mut EvalSink {
+                fuzzer,
+                executor,
+                state,
+                manager,
+                orig: &self.orig_buf,
+                scratch,
+                budget: Budget(self.max_count),
+            },
+        );
+
+        if let Some(slot) = state.metadata_map_mut().get_mut::<AflppCmpValuesMetadata>() {
+            *slot = cmp_meta;
+        }
+        if let Some(slot) = state.metadata_map_mut().get_mut::<TaintMetadata>() {
+            *slot = taint_meta;
+        }
+        pass_res
+    }
+}
+
+impl<E, EM, I, S, Z> Restartable<S> for AflppRedQueenStage<E, EM, I, S, Z>
+where
+    S: HasMetadata + HasNamedMetadata + HasCurrentCorpusId,
+{
+    #[inline]
+    fn should_restart(&mut self, state: &mut S) -> Result<bool, Error> {
+        RetryCountRestartHelper::should_restart(state, &self.name, 3)
+    }
+
+    #[inline]
+    fn clear_progress(&mut self, state: &mut S) -> Result<(), Error> {
+        RetryCountRestartHelper::clear_progress(state, &self.name)
+    }
 }
