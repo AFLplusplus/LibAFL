@@ -5,6 +5,7 @@ use core::ops::{BitAnd, BitXor, Not, Shl, Shr, Sub};
 
 use super::{
     OffsetOutcome, PassContext, RedQueenSink, ScanState,
+    dedup::{SeenCmps, insert_int},
     index::{AsciiIntSpan, U16_DELTA_INDEX_MIN_WINDOWS},
     rtn::try_add_autotokens,
     scan_anchored_positions, taint_len_at,
@@ -52,7 +53,6 @@ impl CmpAttr {
     pub(super) const fn from_raw(raw: u8) -> Self {
         Self(raw)
     }
-    #[cfg(test)]
     #[inline]
     pub(super) const fn raw(self) -> u8 {
         self.0
@@ -133,6 +133,13 @@ pub(super) trait RedQueenInt:
     fn float_arith(self, dir: ArithDir) -> Option<Self>;
     fn as_u64(self) -> Option<u64>;
     fn from_u64_masked(v: u64) -> Self;
+    fn insert_seen(
+        dedup: &mut SeenCmps,
+        w: u8,
+        attr: CmpAttr,
+        orig: [Self; 2],
+        new: [Self; 2],
+    ) -> bool;
 
     #[inline]
     fn read_be(buf: &[u8], off: usize) -> Self {
@@ -203,7 +210,7 @@ pub(super) trait RedQueenInt:
 }
 
 macro_rules! impl_rq_int {
-    ($ty:ty, $fk:expr, $flt:expr, $u64:expr, $from:expr) => {
+    ($ty:ty, $fk:expr, $flt:expr, $u64:expr, $from:expr, $seen:ident, $wide:ty) => {
         impl RedQueenInt for $ty {
             const ZERO: Self = 0;
             const ONE: Self = 1;
@@ -260,6 +267,22 @@ macro_rules! impl_rq_int {
             fn from_u64_masked(v: u64) -> Self {
                 ($from as fn(u64) -> $ty)(v)
             }
+            #[inline]
+            fn insert_seen(
+                dedup: &mut SeenCmps,
+                w: u8,
+                attr: CmpAttr,
+                orig: [Self; 2],
+                new: [Self; 2],
+            ) -> bool {
+                insert_int(
+                    &mut dedup.$seen,
+                    w,
+                    attr,
+                    orig.map(<$wide>::from),
+                    new.map(<$wide>::from),
+                )
+            }
         }
     };
 }
@@ -274,17 +297,42 @@ fn mix_u128(v: u128) -> u64 {
     (v as u64) ^ ((v >> 64) as u64).rotate_left(17)
 }
 
-impl_rq_int!(u16, u64::from, |_, _| None, |v| Some(u64::from(v)), |v| v
-    as u16);
+impl_rq_int!(
+    u16,
+    u64::from,
+    |_, _| None,
+    |v| Some(u64::from(v)),
+    |v| v as u16,
+    ints64,
+    u64
+);
 impl_rq_int!(
     u32,
     u64::from,
     |b, d| Some(step_f32(b, d)),
     |v| Some(u64::from(v)),
-    |v| v as u32
+    |v| v as u32,
+    ints64,
+    u64
 );
-impl_rq_int!(u64, |v| v, |b, d| Some(step_f64(b, d)), Some, |v| v);
-impl_rq_int!(u128, mix_u128, |_, _| None, |_| None, u128::from);
+impl_rq_int!(
+    u64,
+    |v| v,
+    |b, d| Some(step_f64(b, d)),
+    Some,
+    |v| v,
+    ints64,
+    u64
+);
+impl_rq_int!(
+    u128,
+    mix_u128,
+    |_, _| None,
+    |_| None,
+    u128::from,
+    ints128,
+    u128
+);
 
 /// Formats `val` in base `radix` (10 or 16) into `buf` without `core::fmt` overhead.
 #[inline]
@@ -355,6 +403,19 @@ pub(super) struct IntSide<T> {
 
 impl<T: RedQueenInt> IntSide<T> {
     #[inline]
+    pub(super) fn untainted(pat: T, rep: T) -> Self {
+        Self {
+            pat,
+            o_pat: pat,
+            rep,
+            rep_is_stable: true,
+            attr: CmpAttr::from_raw(0),
+            check_case: false,
+            has_direct_match: false,
+        }
+    }
+
+    #[inline]
     fn pair(orig: [T; 2], new: [T; 2], attr: CmpAttr) -> [Self; 2] {
         let mk = |pat, o_pat, rep, o_rep, attr| Self {
             pat,
@@ -422,10 +483,10 @@ fn invert_int_transforms<T: RedQueenInt>(
 }
 
 /// Direct BE/LE scan for one operand side, deduplicating palindromic replacements.
-fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
+pub(super) fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: IntSide<T>,
-    arith_repl: Option<T>,
+    arith_repls: [Option<T>; 2],
     w: usize,
     state: &mut ScanState,
     sink: &mut S,
@@ -433,7 +494,10 @@ fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
     let pat_pal =
         side.pat.swap_width_bytes(w) == side.pat && side.o_pat.swap_width_bytes(w) == side.o_pat;
     let rep_pal = side.rep.swap_width_bytes(w) == side.rep
-        && arith_repl.is_none_or(|r| r.swap_width_bytes(w) == r);
+        && arith_repls
+            .into_iter()
+            .flatten()
+            .all(|r| r.swap_width_bytes(w) == r);
     let orders: &[ByteOrder] = if pat_pal && rep_pal {
         &[ByteOrder::Big]
     } else {
@@ -464,10 +528,14 @@ fn scan_int_side_direct<T: RedQueenInt, S: RedQueenSink>(
                     return Ok(true);
                 }
                 let mut outcome = OffsetOutcome::default();
-                for repl in [Some(side.rep).filter(|&r| r != b_val), arith_repl]
-                    .into_iter()
-                    .flatten()
-                    .filter(|&r| !skip_pal || r.swap_width_bytes(w) != r)
+                for repl in [
+                    Some(side.rep).filter(|&r| r != b_val),
+                    arith_repls[0],
+                    arith_repls[1],
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|&r| !skip_pal || r.swap_width_bytes(w) != r)
                 {
                     if outcome.should_stop(ctx.cfg, *state) {
                         break;
@@ -651,10 +719,10 @@ fn emit_ascii_value<T: RedQueenInt, S: RedQueenSink>(
 }
 
 /// Matches pre-scanned decimal/signed/hex tokens against one integer side in `O(num_ascii_ints)`.
-fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
+pub(super) fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
     ctx: &PassContext<'_>,
     side: IntSide<T>,
-    arith_repl: Option<T>,
+    arith_repls: [Option<T>; 2],
     w: usize,
     state: &mut ScanState,
     sink: &mut S,
@@ -677,7 +745,10 @@ fn scan_int_ascii_side<T: RedQueenInt, S: RedQueenSink>(
             continue;
         }
         let mut outcome = OffsetOutcome::default();
-        for val in [Some(side.rep), arith_repl].into_iter().flatten() {
+        for val in [Some(side.rep), arith_repls[0], arith_repls[1]]
+            .into_iter()
+            .flatten()
+        {
             emit_ascii_value(ctx, span, val, w, &mut outcome, state, sink)?;
         }
         if outcome.finish(1, ctx.cfg, state) {
@@ -696,8 +767,6 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
     attribute: CmpAttr,
     sink: &mut S,
 ) -> Result<bool, Error> {
-    let mask = T::width_mask(w);
-    let (orig, new) = (orig.map(|v| v & mask), new.map(|v| v & mask));
     let sides = IntSide::pair(orig, new, attribute);
     if orig[0] == orig[1] || !sides.iter().any(IntSide::is_tainted) || ctx.input_len == 0 {
         return Ok(false);
@@ -712,7 +781,7 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
                 let arith = side
                     .arith_repl(ctx.cfg.enable_arith, w)
                     .filter(|&r| r != side.pat);
-                *matched = scan_int_side_direct(ctx, *side, arith, w, &mut state, sink)?;
+                *matched = scan_int_side_direct(ctx, *side, [arith, None], w, &mut state, sink)?;
             }
         }
     }
@@ -736,7 +805,7 @@ fn scan_int_indexed<T: RedQueenInt, S: RedQueenSink>(
                     && !ctx.cfg.should_stop(sink, state.solved)
                 {
                     let arith = side.arith_repl(ctx.cfg.enable_arith, w);
-                    scan_int_ascii_side(ctx, side, arith, w, &mut state, sink)?;
+                    scan_int_ascii_side(ctx, side, [arith, None], w, &mut state, sink)?;
                 }
             }
         }
@@ -778,9 +847,11 @@ pub(super) fn process_int_row<T: RedQueenInt, S: RedQueenSink>(
     new_s: &[(T, T)],
     hshape: usize,
     attribute: CmpAttr,
+    dedup: &mut SeenCmps,
     sink: &mut S,
 ) -> Result<(), Error> {
     let w = hshape.clamp(1, T::WIDTH);
+    let mask = T::width_mask(w);
     for i in 0..orig_s.len().min(new_s.len()) {
         if sink.is_stopped() {
             break;
@@ -788,7 +859,19 @@ pub(super) fn process_int_row<T: RedQueenInt, S: RedQueenSink>(
         if new_s[..i].contains(&new_s[i]) {
             continue;
         }
-        let (orig, new) = ([orig_s[i].0, orig_s[i].1], [new_s[i].0, new_s[i].1]);
+        let orig = [orig_s[i].0 & mask, orig_s[i].1 & mask];
+        let new = [new_s[i].0 & mask, new_s[i].1 & mask];
+        if orig[0] == orig[1] {
+            if T::ADD_AUTOTOKENS {
+                add_int_autotokens(sink, orig, new, w);
+            }
+            continue;
+        }
+        if (!T::ADD_AUTOTOKENS && orig == new)
+            || !T::insert_seen(dedup, w as u8, attribute, orig, new)
+        {
+            continue;
+        }
         let found = scan_int_indexed(ctx, orig, new, w, attribute, sink)?;
         if T::ADD_AUTOTOKENS && !found {
             add_int_autotokens(sink, orig, new, w);
