@@ -84,11 +84,15 @@ pub struct BsodInfo {
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     target_arch = "x86_64"
 ))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -122,8 +126,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "x86"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -148,11 +156,15 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     target_arch = "aarch64"
 ))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -172,8 +184,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -200,8 +216,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "freebsd", target_arch = "aarch64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -304,11 +324,15 @@ pub unsafe fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(
     any(target_os = "freebsd", target_os = "dragonfly"),
     target_arch = "x86_64"
 ))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -336,8 +360,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "netbsd", target_arch = "x86_64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -445,8 +473,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "openbsd", target_arch = "x86_64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -472,8 +504,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "openbsd", target_arch = "aarch64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -492,11 +528,15 @@ pub fn dump_registers<W: Write>(
 
 ///
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(
     any(target_os = "solaris", target_os = "illumos"),
     target_arch = "x86_64"
 ))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -530,8 +570,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `context` must be a valid, initialized `CONTEXT` record for the duration of this call (marked
+/// `unsafe` uniformly with Unix targets, where Apple dereferences `ucontext.uc_mcontext`).
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     context: &CONTEXT,
 ) -> Result<(), std::io::Error> {
@@ -558,8 +602,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `context` must be a valid, initialized `CONTEXT` record for the duration of this call (marked
+/// `unsafe` uniformly with Unix targets, where Apple dereferences `ucontext.uc_mcontext`).
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     context: &CONTEXT,
 ) -> Result<(), std::io::Error> {
@@ -577,8 +625,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `context` must be a valid, initialized `CONTEXT` record for the duration of this call (marked
+/// `unsafe` uniformly with Unix targets, where Apple dereferences `ucontext.uc_mcontext`).
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     context: &CONTEXT,
 ) -> Result<(), std::io::Error> {
@@ -603,8 +655,12 @@ pub fn dump_registers<W: Write>(
 }
 
 /// Write the content of all important registers
+///
+/// # Safety
+/// `ucontext` must be valid and initialized; any non-null, aligned raw pointer inside it (such as
+/// `uc_mcontext` on Apple platforms) must point to a valid machine context for this call.
 #[cfg(all(target_os = "haiku", target_arch = "x86_64"))]
-pub fn dump_registers<W: Write>(
+pub unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -630,6 +686,9 @@ pub fn dump_registers<W: Write>(
     Ok(())
 }
 
+/// # Safety
+/// `_ucontext` must be valid and initialized; marked `unsafe` uniformly with other targets (where
+/// Apple dereferences `ucontext.uc_mcontext`).
 #[expect(clippy::unnecessary_wraps)]
 #[cfg(not(any(
     target_vendor = "apple",
@@ -643,7 +702,7 @@ pub fn dump_registers<W: Write>(
     target_os = "haiku",
     any(target_os = "solaris", target_os = "illumos"),
 )))]
-fn dump_registers<W: Write>(
+unsafe fn dump_registers<W: Write>(
     writer: &mut BufWriter<W>,
     _ucontext: &ucontext_t,
 ) -> Result<(), std::io::Error> {
@@ -1327,7 +1386,12 @@ pub unsafe fn generate_minibsod<W: Write>(
                 }
             }
             #[cfg(not(target_vendor = "apple"))]
-            dump_registers(writer, uctx)?;
+            // # Safety
+            // Caller of `generate_minibsod` guarantees `uctx` and any raw pointers it holds are
+            // valid for this call.
+            unsafe {
+                dump_registers(writer, uctx)?;
+            }
         }
     } else {
         writeln!(writer, "Received signal {signal}")?;
@@ -1392,7 +1456,10 @@ pub unsafe fn generate_minibsod<W: Write>(
         // any non-null `ContextRecord` points to a valid `CONTEXT` for this call.
         && let Some(ctx) = unsafe { ctx_ptr.as_ref() }
     {
-        dump_registers(writer, ctx)?;
+        // # Safety
+        // Caller guarantees any non-null `ContextRecord` points to a valid, initialized `CONTEXT`
+        // for this call.
+        unsafe { dump_registers(writer, ctx)? };
     } else {
         writeln!(writer, "ContextRecord is null or unaligned")?;
     }
@@ -1449,7 +1516,9 @@ mod tests {
             // The returned `ucontext_t` is only inspected to dump registers, never passed to
             // `setcontext`/`swapcontext`, and no self-referential pointers are dereferenced.
             let ucontext = unsafe { ucontext() }.unwrap();
-            dump_registers(&mut writer, &ucontext).unwrap();
+            // # Safety
+            // `ucontext` was returned by `exceptional::unix_signals::ucontext()` and is valid here.
+            unsafe { dump_registers(&mut writer, &ucontext) }.unwrap();
         }
     }
 
@@ -1557,7 +1626,9 @@ mod tests {
         unsafe { GetThreadContext(thread, &raw mut (c.ctx)).unwrap() };
 
         let mut writer = BufWriter::new(stdout());
-        dump_registers(&mut writer, &c.ctx).unwrap();
+        // # Safety
+        // `c.ctx` is a valid, initialized `CONTEXT` populated by `GetThreadContext` above.
+        unsafe { dump_registers(&mut writer, &c.ctx) }.unwrap();
 
         unsafe { ResumeThread(thread) };
         unsafe { CloseHandle(thread).unwrap() };

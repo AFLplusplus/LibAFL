@@ -135,6 +135,7 @@ pub struct TcpMultiMachineState<A> {
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct NodeDescriptor<A> {
     /// The parent address, if there is one.
+    #[builder(default)]
     pub parent_addr: Option<A>,
 
     /// The node listening port. Defaults to 50000
@@ -148,6 +149,21 @@ pub struct NodeDescriptor<A> {
     /// Node flags
     #[builder(default_code = "BitFlags::default()")]
     pub flags: BitFlags<NodePolicy>, // The policy for shared messages between nodes.
+}
+
+impl<A> NodeDescriptor<A> {
+    /// Create a descriptor for a root node (no parent) with the default listening port, timeout,
+    /// and policy flags.
+    #[must_use]
+    pub fn root() -> Self {
+        Self::builder().build()
+    }
+}
+
+impl<A> Default for NodeDescriptor<A> {
+    fn default() -> Self {
+        Self::root()
+    }
 }
 
 /// A set of multi-machine `broker_hooks`.
@@ -617,6 +633,25 @@ where
 mod tests {
     use super::*;
     use crate::inputs::BytesInput;
+
+    #[test]
+    fn test_node_descriptor_root_defaults() {
+        // `SocketAddr` does not implement `Default`, confirming `A: Default` is not required.
+        let descriptors = [
+            NodeDescriptor::<core::net::SocketAddr>::builder().build(),
+            NodeDescriptor::<core::net::SocketAddr>::builder()
+                .parent_addr(None)
+                .build(),
+            NodeDescriptor::<core::net::SocketAddr>::root(),
+            NodeDescriptor::<core::net::SocketAddr>::default(),
+        ];
+        for desc in descriptors {
+            assert!(desc.parent_addr.is_none());
+            assert_eq!(desc.node_listening_port, Some(50000));
+            assert_eq!(desc.timeout, Duration::from_mins(1));
+            assert_eq!(desc.flags, BitFlags::default());
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]

@@ -456,14 +456,14 @@ impl<I> CachedOnDiskCorpus<I> {
     /// [`Corpus::get_from_all`] before issuing another `get` or `get_from_all` call;
     /// accessing metadata on an offloaded [`Testcase`] (including via [`Self::inner`]) panics.
     ///
-    /// Returns an error if `max_len` is `Some` while metadata persistence is disabled (`no_meta`),
-    /// while `locking` is `false` (duplicate filenames would share one metadata file), or if the
-    /// corpus already contains entries.
+    /// Returns an error if `max_len` is `Some` while metadata persistence is disabled (`no_meta`)
+    /// or `locking` is `false` (duplicate filenames would share one metadata file), or if
+    /// `max_len` differs from the current setting while the corpus already contains entries.
     pub fn with_metadata_cache_max_len(
         mut self,
         max_len: Option<NonZeroUsize>,
     ) -> Result<Self, Error> {
-        if self.inner.has_entries() {
+        if self.metadata_cache_max_len != max_len && self.inner.has_entries() {
             return Err(Error::illegal_argument(
                 "Cannot change metadata_cache_max_len on a non-empty CachedOnDiskCorpus",
             ));
@@ -955,7 +955,10 @@ mod tests {
         assert_eq!(depth(&restored.testcase(id_a).unwrap()), 7);
         assert!(is_offloaded(&restored, id_e));
 
-        // Non-empty corpus rejects changing `metadata_cache_max_len`.
+        // Non-empty corpus allows keeping `metadata_cache_max_len` unchanged and rejects changes.
+        let restored = restored
+            .with_metadata_cache_max_len(NonZeroUsize::new(2))
+            .unwrap();
         assert!(restored.with_metadata_cache_max_len(None).is_err());
 
         // `no_meta` rejects enabling metadata offloading; `OnDiskCorpus::no_meta` works.
@@ -966,8 +969,12 @@ mod tests {
                 .with_metadata_cache_max_len(Some(NonZeroUsize::MIN))
                 .is_err()
         );
-        let od_no_meta = OnDiskCorpus::<BytesInput>::no_meta(&no_meta_dir).unwrap();
+        let mut od_no_meta = OnDiskCorpus::<BytesInput>::no_meta(&no_meta_dir).unwrap();
         assert_eq!(od_no_meta.count(), 0);
+        // Passing `None` on a non-empty corpus is a no-op when offloading is already disabled.
+        od_no_meta.add(make_tc(0, 0, vec![0])).unwrap();
+        let od_no_meta = od_no_meta.with_metadata_cache_max_len(None).unwrap();
+        assert!(od_no_meta.metadata_cache_max_len().is_none());
 
         // `OnDiskCorpus` can offload metadata, too.
         let od_dir = fresh_temp_dir("meta_ondisk");
