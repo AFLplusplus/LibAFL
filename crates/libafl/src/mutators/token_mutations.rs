@@ -4,9 +4,8 @@ use alloc::{borrow::Cow, vec::Vec};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use core::slice::from_raw_parts;
 use core::{
-    fmt::{self, Debug},
+    fmt::Debug,
     hash::BuildHasher,
-    marker::PhantomData,
     mem::size_of,
     num::NonZero,
     ops::{Add, AddAssign, Deref, Range},
@@ -21,10 +20,7 @@ use std::{
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 use libafl_bolts::rands::Rand;
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{SeqAccess, Visitor},
-};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(feature = "std")]
 use crate::mutators::str_decode;
@@ -49,85 +45,21 @@ use crate::{
 /// A state metadata holding a deduplicated, insertion-ordered list of non-empty tokens.
 ///
 /// Tokens are arbitrary bytes (not necessarily UTF-8 or NUL-free).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Tokens {
     // Invariant: `tokens_vec` holds no empty and no duplicate tokens, and `index` holds exactly
     // the indices `0..tokens_vec.len()`, hashed by token bytes with `hasher`.
     tokens_vec: Vec<Vec<u8>>,
+    #[serde(skip)]
     index: HashTable<usize>,
+    #[serde(skip)]
     hasher: DefaultHashBuilder,
-}
-
-/// Human-readable snapshots omit the redundant dedup set.
-#[derive(Serialize)]
-#[serde(rename = "Tokens")]
-struct TokensHumanSer<'a> {
-    tokens_vec: &'a [Vec<u8>],
-}
-
-/// Non-human-readable formats keep the legacy two-field struct layout so restart snapshots stay
-/// compatible with older versions across positional and named binary encoders without cloning.
-#[derive(Serialize)]
-#[serde(rename = "Tokens")]
-struct TokensBinarySer<'a> {
-    tokens_vec: &'a [Vec<u8>],
-    tokens_set: &'a [Vec<u8>],
-}
-
-/// Deserializes and discards a sequence of `T` without allocating (used to skip legacy `tokens_set`).
-struct SkipSeq<T>(PhantomData<T>);
-
-impl<T> Default for SkipSeq<T> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for SkipSeq<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
-            type Value = SkipSeq<T>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a sequence")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<T>()?.is_some() {}
-                Ok(SkipSeq::default())
-            }
-        }
-        deserializer.deserialize_seq(V(PhantomData))
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename = "Tokens")]
 struct TokensDe {
     tokens_vec: Vec<Vec<u8>>,
-    // Omitted in newer human-readable snapshots; still parsed in full (without allocating) by
-    // positional binary formats like postcard so following fields remain aligned.
-    #[serde(default)]
-    tokens_set: SkipSeq<SkipSeq<u8>>,
-}
-
-impl Serialize for Tokens {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        if serializer.is_human_readable() {
-            TokensHumanSer {
-                tokens_vec: &self.tokens_vec,
-            }
-            .serialize(serializer)
-        } else {
-            TokensBinarySer {
-                tokens_vec: &self.tokens_vec,
-                tokens_set: &self.tokens_vec,
-            }
-            .serialize(serializer)
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for Tokens {
@@ -135,10 +67,7 @@ impl<'de> Deserialize<'de> for Tokens {
     where
         D: Deserializer<'de>,
     {
-        let TokensDe {
-            tokens_vec,
-            tokens_set: SkipSeq(_),
-        } = TokensDe::deserialize(deserializer)?;
+        let TokensDe { tokens_vec } = TokensDe::deserialize(deserializer)?;
         let mut ret = Self {
             tokens_vec: Vec::with_capacity(tokens_vec.len()),
             index: HashTable::with_capacity(tokens_vec.len()),
@@ -1274,10 +1203,9 @@ mod tests {
 
     #[test]
     fn test_tokens_dedup_and_serde() {
-        #[derive(serde::Deserialize)]
-        struct LegacyTokens {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct TokensWire {
             tokens_vec: Vec<Vec<u8>>,
-            tokens_set: hashbrown::HashSet<Vec<u8>>,
         }
 
         let mut tokens = Tokens::new();
@@ -1291,38 +1219,36 @@ mod tests {
         sum += &[b"C".to_vec(), b"".to_vec()][..];
         assert_eq!(sum.tokens(), [b"A", b"B", b"C"]);
 
-        // Postcard round-trip + legacy `(tokens_vec, tokens_set)` wire compatibility.
+        // Postcard writes only `tokens_vec` (single-field struct) and keeps trailing fields aligned.
         let pc = postcard::to_allocvec(&tokens).unwrap();
-        assert_eq!(
-            pc,
-            postcard::to_allocvec(&(tokens.tokens(), tokens.tokens())).unwrap()
-        );
+        let wire = TokensWire {
+            tokens_vec: tokens.tokens().to_vec(),
+        };
+        assert_eq!(pc, postcard::to_allocvec(&wire).unwrap());
+        assert_eq!(pc, postcard::to_allocvec(tokens.tokens()).unwrap());
         let mut back: Tokens = postcard::from_bytes(&pc).unwrap();
         assert_eq!(back.tokens(), exp);
         assert!(!back.add_token(b"IEND") && back.add_token(b"PLTE"));
 
-        let legacy = [2, 1, b'A', 1, b'B', 2, 1, b'B', 1, b'A', 42];
-        let ((mut tok, m), r) = postcard::take_from_bytes::<(Tokens, u8)>(&legacy).unwrap();
+        // Deserializing filters empty and duplicate entries and rebuilds the dedup index.
+        let dirty = TokensWire {
+            tokens_vec: vec![b"A".to_vec(), Vec::new(), b"A".to_vec(), b"B".to_vec()],
+        };
+        let raw = postcard::to_allocvec(&(dirty, 42_u8)).unwrap();
+        let ((mut rebuilt, m), r) = postcard::take_from_bytes::<(Tokens, u8)>(&raw).unwrap();
         assert_eq!((r, m), (&[][..], 42));
-        assert_eq!(tok.tokens(), [b"A", b"B"]);
-        assert!(!tok.add_token(b"B"));
-        assert!(postcard::from_bytes::<Tokens>(&legacy[..5]).is_err());
-        assert!(postcard::from_bytes::<Tokens>(&legacy[..9]).is_err());
-
-        let desync = [2, 1, b'A', 1, b'B', 0, 99];
-        let ((mut rebuilt, m), r) = postcard::take_from_bytes::<(Tokens, u8)>(&desync).unwrap();
-        assert_eq!((r, m), (&[][..], 99));
+        assert_eq!(rebuilt.tokens(), [b"A", b"B"]);
         assert!(!rebuilt.add_token(b"A") && !rebuilt.add_token(b"B"));
-        let bytes = postcard::to_allocvec(&(tok, 42_u8)).unwrap();
-        let ((old, m), r) = postcard::take_from_bytes::<(LegacyTokens, u8)>(&bytes).unwrap();
-        assert_eq!((r, m), (&[][..], 42));
-        assert_eq!(old.tokens_vec, [b"A", b"B"]);
-        assert_eq!(old.tokens_set, old.tokens_vec.into_iter().collect());
+        assert!(postcard::from_bytes::<Tokens>(&raw[..raw.len() - 2]).is_err());
 
         let json = serde_json::to_string(&rebuilt).unwrap();
-        assert!(!json.contains("tokens_set"));
+        assert_eq!(json, r#"{"tokens_vec":[[65],[66]]}"#);
         let from_js = |s| serde_json::from_str::<Tokens>(s).unwrap();
-        assert_eq!(from_js(&json).tokens(), [b"A", b"B"]);
+        let mut js_back = from_js(&json);
+        assert_eq!(js_back.tokens(), [b"A", b"B"]);
+        assert!(!js_back.add_token(b"B") && js_back.add_token(b"C"));
+        let dirty_js = r#"{"tokens_vec":[[65],[],[65],[66]]}"#;
+        assert_eq!(from_js(dirty_js).tokens(), [b"A", b"B"]);
         let old_js = r#"{"tokens_vec":[[65],[],[65],[66]],"tokens_set":[[65],[66]]}"#;
         assert_eq!(from_js(old_js).tokens(), [b"A", b"B"]);
     }
