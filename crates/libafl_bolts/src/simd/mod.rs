@@ -55,21 +55,21 @@ pub use covmap::covmap_is_interesting_simd;
 #[cfg(all(feature = "alloc", feature = "wide"))]
 pub use covmap::{covmap_is_interesting_simd_into, covmap_update_history_simd};
 
-/// Built-in bytewise reducer operations with dedicated runtime-dispatched SIMD kernels.
 #[cfg(feature = "wide")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimdReducerOp {
-    /// Unsigned lane-wise maximum (`SimdMaxReducer`).
+enum BuiltinReducerOp {
     Max,
-    /// Unsigned lane-wise minimum (`SimdMinReducer`).
     Min,
-    /// Bitwise OR (`OrReducer`).
     Or,
-    /// Bitwise AND (`AndReducer`).
     And,
-    /// Replace with new value (`NopReducer`).
     Nop,
 }
+
+/// Opaque tag identifying a built-in bytewise reducer for runtime-dispatched SIMD kernels.
+#[cfg(feature = "wide")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimdReducerOp(BuiltinReducerOp);
 
 /// Re-export our vector types
 #[cfg(feature = "wide")]
@@ -88,6 +88,7 @@ pub trait SimdReducer<T>: Reducer<T> {
     const IDENTITY_INITIAL: Option<u8> = None;
 
     /// Built-in bytewise operation corresponding to this reducer, if any.
+    #[doc(hidden)]
     const BUILTIN_OP: Option<SimdReducerOp> = None;
 }
 
@@ -140,7 +141,7 @@ where
 {
     type PrimitiveReducer = MaxReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(0);
-    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp::Max);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Max));
 }
 
 /// A [`NopReducer`] does nothing, and just "reduces" to the second/`new` value.
@@ -157,7 +158,7 @@ impl<T> Reducer<T> for NopReducer {
 #[cfg(feature = "wide")]
 impl<T> SimdReducer<T> for NopReducer {
     type PrimitiveReducer = NopReducer;
-    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp::Nop);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Nop));
 }
 
 /// A [`MinReducer`] reduces int values and returns their minimum.
@@ -197,7 +198,7 @@ where
 {
     type PrimitiveReducer = MinReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(u8::MAX);
-    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp::Min);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Min));
 }
 
 /// A [`OrReducer`] reduces the values returning the bitwise OR with the old value
@@ -221,7 +222,7 @@ where
 {
     type PrimitiveReducer = OrReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(0);
-    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp::Or);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Or));
 }
 
 /// SIMD based [`OrReducer`], alias for consistency
@@ -249,7 +250,7 @@ where
 {
     type PrimitiveReducer = AndReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(u8::MAX);
-    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp::And);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::And));
 }
 
 /// SIMD based [`AndReducer`], alias for consistency
@@ -697,33 +698,26 @@ unsafe fn simplify_map_x86_avx2(map: &mut [u8]) {
 
 /// The std implementation of `simplify_map`. Use the fastest implementation by benchmark by default.
 pub fn std_simplify_map(map: &mut [u8]) {
+    #[cfg(all(
+        feature = "wide",
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2"),
+    ))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime check above confirmed `avx2` support.
+        unsafe { simplify_map_x86_avx2(map) };
+        return;
+    }
     if_hw_simd!({
         #[cfg(any(
             target_feature = "avx2",
             all(target_arch = "aarch64", target_feature = "neon"),
         ))]
         simplify_map_simd::<wide::u8x32>(map);
-        #[cfg(all(
-            feature = "std",
-            any(target_arch = "x86", target_arch = "x86_64"),
-            not(target_feature = "avx2"),
-        ))]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: Runtime check above confirmed `avx2` support.
-                unsafe { simplify_map_x86_avx2(map) };
-                return;
-            }
-            simplify_map_simd::<wide::u8x16>(map);
-        }
         #[cfg(not(any(
             target_feature = "avx2",
             all(target_arch = "aarch64", target_feature = "neon"),
-            all(
-                feature = "std",
-                any(target_arch = "x86", target_arch = "x86_64"),
-                not(target_feature = "avx2"),
-            ),
         )))]
         simplify_map_simd::<wide::u8x16>(map);
     } else {

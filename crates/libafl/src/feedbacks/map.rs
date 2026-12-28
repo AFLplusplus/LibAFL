@@ -277,9 +277,11 @@ where
     /// `initial_elem_value` is used to calculate `Self.num_covered_map_indexes`
     #[must_use]
     pub fn with_history_map(history_map: Vec<T>, initial_elem_value: T) -> Self {
-        #[expect(clippy::cast_possible_truncation)]
-        let num_covered_map_indexes =
-            libafl_bolts::simd::count_non_initial(&history_map, initial_elem_value) as usize;
+        let num_covered_map_indexes = usize::try_from(libafl_bolts::simd::count_non_initial(
+            &history_map,
+            initial_elem_value,
+        ))
+        .expect("slice element count fits in usize");
         Self {
             history_map,
             num_covered_map_indexes,

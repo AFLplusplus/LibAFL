@@ -130,6 +130,7 @@ where
     }
 
     fn next(&mut self, state: &mut S) -> Result<CorpusId, Error> {
+        self.inner.cull(state)?;
         if state
             .metadata_map()
             .get::<TopAccountingMetadata>()
@@ -139,8 +140,6 @@ where
             if let Some(meta) = state.metadata_map_mut().get_mut::<TopAccountingMetadata>() {
                 meta.changed = false;
             }
-        } else {
-            self.inner.cull(state)?;
         }
         let mut id = self.inner.base_mut().next(state)?;
         while {
@@ -324,6 +323,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
+
     use libafl_bolts::rands::StdRand;
 
     use super::{CoverageAccountingScheduler, TopAccountingMetadata};
@@ -333,12 +334,14 @@ mod tests {
         feedbacks::MapIndexesMetadata,
         inputs::BytesInput,
         observers::{CanTrack, StdMapObserver},
-        schedulers::{QueueScheduler, Scheduler, minimizer::IsFavoredMetadata},
+        schedulers::{
+            QueueScheduler, Scheduler,
+            minimizer::{IsFavoredMetadata, TopRatedsMetadata},
+        },
         state::{HasCorpus, StdState},
     };
 
-    #[test]
-    fn test_accounting_scheduler_resets_changed_flag() {
+    fn register_test_types() {
         #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
         {
             #[cfg(not(feature = "std"))]
@@ -346,7 +349,6 @@ mod tests {
             use libafl_bolts::serdeany::RegistryBuilder as Reg;
 
             use super::AccountingIndexesMetadata;
-            use crate::schedulers::minimizer::TopRatedsMetadata;
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| unsafe {
                 Reg::register::<TopAccountingMetadata>();
@@ -356,6 +358,11 @@ mod tests {
                 Reg::register::<IsFavoredMetadata>();
             });
         }
+    }
+
+    #[test]
+    fn test_accounting_scheduler_resets_changed_flag() {
+        register_test_types();
 
         let obs = StdMapObserver::owned("map", vec![0u8; 8]).track_indices();
         let mut state = StdState::new(
@@ -387,5 +394,64 @@ mod tests {
                 .borrow()
                 .has_metadata::<IsFavoredMetadata>()
         );
+    }
+
+    #[test]
+    fn test_accounting_scheduler_culls_inner_when_changed() {
+        register_test_types();
+
+        let obs = StdMapObserver::owned("map", vec![0u8; 8]).track_indices();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+
+        // `id1` wins edge 0 in `MinimizerScheduler` only (zero accounting counts).
+        let zero_acc = [0u32; 4];
+        let mut sched =
+            CoverageAccountingScheduler::new(&obs, &mut state, QueueScheduler::new(), &zero_acc);
+        let mut tc1 = Testcase::new(BytesInput::new(vec![1]));
+        *tc1.exec_time_mut() = Some(Duration::from_millis(1));
+        tc1.add_metadata(MapIndexesMetadata::new(vec![0]));
+        let id1 = state.corpus_mut().add(tc1).unwrap();
+        sched.on_add(&mut state, id1).unwrap();
+
+        // `id2` loses edge 0 in `MinimizerScheduler` (larger and slower) but wins accounting
+        // index 1, leaving `TopAccountingMetadata::changed == true`.
+        let nonzero_acc = [0u32, 5, 0, 0];
+        let mut sched =
+            CoverageAccountingScheduler::new(&obs, &mut state, QueueScheduler::new(), &nonzero_acc);
+        let mut tc2 = Testcase::new(BytesInput::new(vec![1, 2, 3, 4]));
+        *tc2.exec_time_mut() = Some(Duration::from_millis(10));
+        tc2.add_metadata(MapIndexesMetadata::new(vec![0]));
+        let id2 = state.corpus_mut().add(tc2).unwrap();
+        sched.on_add(&mut state, id2).unwrap();
+
+        assert_eq!(
+            state.metadata::<TopRatedsMetadata>().unwrap().map().get(&0),
+            Some(&id1)
+        );
+        let top_acc = state.metadata::<TopAccountingMetadata>().unwrap();
+        assert!(top_acc.changed);
+        assert_eq!(top_acc.map.get(&1), Some(&id2));
+        assert!(!top_acc.map.values().any(|&id| id == id1));
+
+        let _ = sched.next(&mut state).unwrap();
+        assert!(!state.metadata::<TopAccountingMetadata>().unwrap().changed);
+        for id in [id1, id2] {
+            assert!(
+                state
+                    .corpus()
+                    .get(id)
+                    .unwrap()
+                    .borrow()
+                    .has_metadata::<IsFavoredMetadata>(),
+                "expected {id} to be favored"
+            );
+        }
     }
 }

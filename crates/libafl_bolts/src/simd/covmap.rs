@@ -72,7 +72,21 @@ where
     newly_covered
 }
 
-#[cfg(feature = "wide")]
+// Matches `with_hw_simd_pred!` plus `std` x86/x86_64 runtime AVX2 dispatch (`x86_avx2`).
+#[cfg(all(
+    feature = "wide",
+    any(
+        target_feature = "avx2",
+        target_feature = "sse2",
+        target_feature = "simd128",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+        ),
+        all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")),
+    )
+))]
 macro_rules! define_covmap_kernels {
     (
         attrs = [$($tf:meta)*],
@@ -355,8 +369,8 @@ mod x86_avx2 {
 
     use super::{
         super::{
-            AndReducer, Avx2Vec, MaxReducer, MinReducer, NopReducer, OrReducer, SimdReducerOp,
-            push_novelties_from_mask,
+            AndReducer, Avx2Vec, BuiltinReducerOp, MaxReducer, MinReducer, NopReducer, OrReducer,
+            SimdReducerOp, push_novelties_from_mask,
         },
         Reducer, covmap_update_history_scalar,
     };
@@ -420,12 +434,12 @@ mod x86_avx2 {
 
     macro_rules! dispatch_op {
         ($op:expr, $fn:ident($($arg:expr),+)) => {
-            match $op {
-                SimdReducerOp::Max => $fn::<MaxReducer, OP_MAX>($($arg),+),
-                SimdReducerOp::Min => $fn::<MinReducer, OP_MIN>($($arg),+),
-                SimdReducerOp::Or => $fn::<OrReducer, OP_OR>($($arg),+),
-                SimdReducerOp::And => $fn::<AndReducer, OP_AND>($($arg),+),
-                SimdReducerOp::Nop => $fn::<NopReducer, OP_NOP>($($arg),+),
+            match $op.0 {
+                BuiltinReducerOp::Max => $fn::<MaxReducer, OP_MAX>($($arg),+),
+                BuiltinReducerOp::Min => $fn::<MinReducer, OP_MIN>($($arg),+),
+                BuiltinReducerOp::Or => $fn::<OrReducer, OP_OR>($($arg),+),
+                BuiltinReducerOp::And => $fn::<AndReducer, OP_AND>($($arg),+),
+                BuiltinReducerOp::Nop => $fn::<NopReducer, OP_NOP>($($arg),+),
             }
         };
     }
@@ -548,7 +562,6 @@ where
     if let Some(idxs) = indices.as_deref_mut() {
         idxs.clear();
     }
-    let is_identity = R::IDENTITY_INITIAL == Some(initial);
     #[cfg(all(
         feature = "std",
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -559,10 +572,25 @@ where
         && std::arch::is_x86_feature_detected!("avx2")
     {
         // SAFETY: Runtime check above confirmed `avx2` support.
-        return unsafe { x86_avx2::update_history(op, hist, map, initial, is_identity, indices) };
+        return unsafe {
+            x86_avx2::update_history(
+                op,
+                hist,
+                map,
+                initial,
+                R::IDENTITY_INITIAL == Some(initial),
+                indices,
+            )
+        };
     }
     if_hw_simd!({
-        hw_simd::covmap_update_history::<R, V>(hist, map, initial, is_identity, indices)
+        hw_simd::covmap_update_history::<R, V>(
+            hist,
+            map,
+            initial,
+            R::IDENTITY_INITIAL == Some(initial),
+            indices,
+        )
     } else {
         covmap_update_history_scalar::<R::PrimitiveReducer>(hist, map, initial, 0, indices)
     })
