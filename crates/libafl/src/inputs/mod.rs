@@ -349,7 +349,11 @@ pub trait ResizableMutator<T> {
         R: RangeBounds<usize>;
 
     /// Clones `self` with `range` replaced by `replacement` into a tightly sized buffer (no spare
-    /// capacity, so `ASan` continues to catch small over-reads).
+    /// capacity for `Vec` and `BytesInput`, so `ASan` continues to catch small over-reads).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range.start > range.end` or `range.end` exceeds the buffer length.
     #[must_use]
     fn clone_spliced(&self, range: Range<usize>, replacement: &[T]) -> Self
     where

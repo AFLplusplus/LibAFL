@@ -438,28 +438,28 @@ pub struct AflppRedQueenMode;
 ///
 /// Evaluates overwrite candidates in place on an exact-size testcase clone (and exact-size clones
 /// for splices) via [`Evaluator::evaluate_filtered`] instead of materializing a `Vec<I>` up front.
-pub struct RedQueenStage<M, E, EM, I, S, Z> {
+pub struct RedQueenStage<E, EM, I, M, S, Z> {
     debug_label: &'static str,
     name: Cow<'static, str>,
     pub(super) config: RedQueenConfig,
-    max_count: Option<usize>,
+    max_execs: Option<usize>,
     #[cfg(feature = "std")]
     max_duration: Option<Duration>,
     pub(super) dedup: SeenCmps,
     pub(super) orig_buf: Vec<u8>,
     pub(super) index: FirstByteIndex,
-    phantom: PhantomData<(M, E, EM, I, S, Z)>,
+    phantom: PhantomData<(E, EM, I, M, S, Z)>,
 }
 
 /// Streaming AFL++ `RedQueen` [`Stage`] backed by [`AflppCmpValuesMetadata`] and [`TaintMetadata`].
-pub type AflppRedQueenStage<E, EM, I, S, Z> = RedQueenStage<AflppRedQueenMode, E, EM, I, S, Z>;
+pub type AflppRedQueenStage<E, EM, I, S, Z> = RedQueenStage<E, EM, I, AflppRedQueenMode, S, Z>;
 
-impl<M, E, EM, I, S, Z> Debug for RedQueenStage<M, E, EM, I, S, Z> {
+impl<E, EM, I, M, S, Z> Debug for RedQueenStage<E, EM, I, M, S, Z> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct(self.debug_label);
         s.field("name", &self.name)
             .field("config", &self.config)
-            .field("max_count", &self.max_count);
+            .field("max_execs", &self.max_execs);
         #[cfg(feature = "std")]
         s.field("max_duration", &self.max_duration);
         s.finish_non_exhaustive()
@@ -472,13 +472,13 @@ impl<E, EM, I, S, Z> Default for AflppRedQueenStage<E, EM, I, S, Z> {
     }
 }
 
-impl<M, E, EM, I, S, Z> Named for RedQueenStage<M, E, EM, I, S, Z> {
+impl<E, EM, I, M, S, Z> Named for RedQueenStage<E, EM, I, M, S, Z> {
     fn name(&self) -> &Cow<'static, str> {
         &self.name
     }
 }
 
-impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
+impl<E, EM, I, M, S, Z> RedQueenStage<E, EM, I, M, S, Z> {
     pub(super) fn init(
         debug_label: &'static str,
         prefix: &'static str,
@@ -494,7 +494,7 @@ impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
                 enable_arith: arith,
                 early_exit_on_find: true,
             },
-            max_count: None,
+            max_execs: None,
             #[cfg(feature = "std")]
             max_duration: None,
             dedup: SeenCmps::default(),
@@ -504,10 +504,10 @@ impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
         }
     }
 
-    /// Sets an optional maximum number of candidate evaluations per testcase.
+    /// Sets an optional cap on candidate evaluations per testcase (default: `None`).
     #[must_use]
-    pub fn with_max_count(mut self, max_count: Option<usize>) -> Self {
-        self.max_count = max_count;
+    pub fn with_max_execs(mut self, max_execs: Option<usize>) -> Self {
+        self.max_execs = max_execs;
         self
     }
 
@@ -555,7 +555,7 @@ impl<M, E, EM, I, S, Z> RedQueenStage<M, E, EM, I, S, Z> {
         S: HasMetadata + HasMaxSize + HasCorpus<I> + HasCurrentTestcase<I>,
         Z: Evaluator<E, EM, I, S>,
     {
-        let mut budget = Budget::new(self.max_count);
+        let mut budget = Budget::new(self.max_execs);
         #[cfg(feature = "std")]
         {
             budget = budget.with_max_duration(self.max_duration);
@@ -752,7 +752,7 @@ where
     }
 }
 
-impl<M, E, EM, I, S, Z> Restartable<S> for RedQueenStage<M, E, EM, I, S, Z>
+impl<E, EM, I, M, S, Z> Restartable<S> for RedQueenStage<E, EM, I, M, S, Z>
 where
     S: HasMetadata + HasNamedMetadata + HasCurrentCorpusId,
 {

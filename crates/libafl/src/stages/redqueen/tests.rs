@@ -173,7 +173,7 @@ fn run_tok(
     });
     AflppRedQueenStage::with_cmplog_options(true, true)
         .with_early_exit_on_find(false)
-        .with_max_count(cap)
+        .with_max_execs(cap)
         .perform(&mut ev, &mut (), &mut st, &mut ())
         .unwrap();
     let toks = st
@@ -483,7 +483,7 @@ fn test_stage_lifecycle_and_custom_input() {
         });
         AflppRedQueenStage::new()
             .with_early_exit_on_find(early)
-            .with_max_count(cap)
+            .with_max_execs(cap)
             .perform(&mut ev, &mut (), st, &mut ())
             .map(|()| seen)
     };
@@ -784,7 +784,7 @@ fn dedup_budget_and_cmp_values_stage() {
         seen.push(b.clone());
         Ok(ExecuteInputResult::None)
     });
-    CmpValuesRedQueenStage::with_options(true, true)
+    CmpValuesRedQueenStage::with_cmplog_options(true, true)
         .with_early_exit_on_find(false)
         .perform(&mut ev, &mut (), &mut state, &mut ())
         .unwrap();
@@ -816,7 +816,7 @@ fn dedup_budget_and_cmp_values_stage() {
         u8_evals += 1;
         Ok(ExecuteInputResult::None)
     });
-    CmpValuesRedQueenStage::with_options(true, true)
+    CmpValuesRedQueenStage::with_cmplog_options(true, true)
         .perform(&mut u8_ev, &mut (), &mut state, &mut ())
         .unwrap();
     assert_eq!(u8_evals, 0);
@@ -1219,7 +1219,7 @@ fn test_early_exit_heuristics_and_ascii_index() {
             seen.push(i.as_ref().clone());
             Ok(ExecuteInputResult::None)
         });
-        CmpValuesRedQueenStage::with_options(true, true)
+        CmpValuesRedQueenStage::with_cmplog_options(true, true)
             .with_early_exit_on_find(false)
             .perform(&mut ev, &mut (), &mut st, &mut ())
             .unwrap();

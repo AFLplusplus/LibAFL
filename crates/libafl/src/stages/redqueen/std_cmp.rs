@@ -34,9 +34,9 @@ pub struct CmpValuesRedQueenMode;
 /// Supports in-process `CmpLogObserver`, QEMU, and Frida fuzzers without requiring
 /// `ColorizationStage` or dual-run tracing. Like [`super::AflppRedQueenStage`], 8-bit comparisons
 /// are skipped, so pair this stage with `I2SRandReplace` and havoc; on large or slow targets, set
-/// [`RedQueenStage::with_max_count`] or a duration budget.
+/// [`RedQueenStage::with_max_execs`] or a duration budget.
 pub type CmpValuesRedQueenStage<E, EM, I, S, Z> =
-    RedQueenStage<CmpValuesRedQueenMode, E, EM, I, S, Z>;
+    RedQueenStage<E, EM, I, CmpValuesRedQueenMode, S, Z>;
 
 impl<E, EM, I, S, Z> Default for CmpValuesRedQueenStage<E, EM, I, S, Z> {
     fn default() -> Self {
@@ -48,12 +48,12 @@ impl<E, EM, I, S, Z> CmpValuesRedQueenStage<E, EM, I, S, Z> {
     /// Creates a new [`CmpValuesRedQueenStage`] with transform and arithmetic passes disabled.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_options(false, false)
+        Self::with_cmplog_options(false, false)
     }
 
     /// Creates a new [`CmpValuesRedQueenStage`] with transform (ASCII int, case) and `±1` options.
     #[must_use]
-    pub fn with_options(transform: bool, arith: bool) -> Self {
+    pub fn with_cmplog_options(transform: bool, arith: bool) -> Self {
         Self::init(
             "CmpValuesRedQueenStage",
             CMP_VALUES_REDQUEEN_STAGE_NAME,
