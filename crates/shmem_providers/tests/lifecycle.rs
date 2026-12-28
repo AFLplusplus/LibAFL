@@ -8,42 +8,6 @@ fn nop_shmem_as_mut_ptr_of_and_metadata_preserve_provenance() {
     use shmem_providers::{NopShMemProvider, ShMem, ShMemId, ShMemProvider};
 
     #[derive(Debug)]
-    struct DefaultMethodsShMem(Vec<u64>);
-
-    impl Deref for DefaultMethodsShMem {
-        type Target = [u8];
-
-        fn deref(&self) -> &[u8] {
-            // # Safety
-            // `self.0` holds initialized `u64` elements.
-            unsafe {
-                core::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * size_of::<u64>())
-            }
-        }
-    }
-
-    impl DerefMut for DefaultMethodsShMem {
-        fn deref_mut(&mut self) -> &mut [u8] {
-            // # Safety
-            // `self.0` holds initialized `u64` elements.
-            unsafe {
-                core::slice::from_raw_parts_mut(
-                    self.0.as_mut_ptr().cast(),
-                    self.0.len() * size_of::<u64>(),
-                )
-            }
-        }
-    }
-
-    // # Safety
-    // `Vec<u64>` is 8-byte aligned and `id()` does not dereference the buffer.
-    unsafe impl ShMem for DefaultMethodsShMem {
-        fn id(&self) -> ShMemId {
-            ShMemId::default()
-        }
-    }
-
-    #[derive(Debug)]
     struct NoDerefShMem {
         buf: Vec<u64>,
         size: usize,
@@ -143,17 +107,6 @@ fn nop_shmem_as_mut_ptr_of_and_metadata_preserve_provenance() {
     unsafe {
         slice_ptr.write(0xAB);
         assert_eq!(slice_ptr.read(), 0xAB);
-    }
-
-    // Also verify a default-`as_raw_mut_ptr` / default-`map_size` `ShMem` does not
-    // invalidate the pointer returned by `as_mut_ptr_of` (size checked before `as_mut_ptr`).
-    let mut default_shm = DefaultMethodsShMem(vec![0_u64; 2]);
-    let default_ptr = default_shm.as_mut_ptr_of::<u64>().unwrap();
-    // # Safety
-    // `default_ptr` is aligned and valid for `u64` and `as_mut_ptr_of` checked size first.
-    unsafe {
-        default_ptr.write(0xFEED_FACE_DEAD_C0DE);
-        assert_eq!(default_ptr.read(), 0xFEED_FACE_DEAD_C0DE);
     }
 
     assert!(shmem.as_mut_ptr_of::<[u64; 4]>().is_none());

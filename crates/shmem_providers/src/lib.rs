@@ -400,43 +400,31 @@ impl Display for ShMemId {
 /// Moving `Self` or calling [`ShMem::id`] must not change `as_ptr()`/`len()` or invalidate
 /// pointers derived from `as_mut_ptr()` / [`ShMem::as_raw_mut_ptr`].
 ///
-/// The default implementations of [`ShMem::map_size`], [`ShMem::as_raw_ptr`], and
-/// [`ShMem::as_raw_mut_ptr`] delegate to [`Deref`]/[`DerefMut`] for backwards compatibility,
-/// which creates a slice reference over the whole mapping and can invalidate previously
-/// derived raw pointers or alias concurrent writes. Custom implementations should override
-/// all three to return their stored length and pointer directly whenever callers may hold
-/// raw pointers or share the mapping concurrently (all in-tree implementations do).
+/// Implementations of [`ShMem::map_size`], [`ShMem::as_raw_ptr`], and [`ShMem::as_raw_mut_ptr`]
+/// must return the stored length and pointer directly rather than delegating to
+/// [`Deref`]/[`DerefMut`], so callers do not create a slice reference over the whole mapping,
+/// invalidate previously derived raw pointers, or alias concurrent writes.
 pub unsafe trait ShMem: Sized + Debug + DerefMut<Target = [u8]> {
     /// Get the id of this shared memory mapping
     fn id(&self) -> ShMemId;
 
     /// Get the size of this shared memory mapping in bytes without dereferencing it.
     ///
-    /// The default calls `self.len()` through [`Deref`] for backwards compatibility;
-    /// implementors should override this to return their stored size directly so calling
-    /// [`Self::description`], `write_to_env`, or [`ShMemProvider::clone_ref`] does not
-    /// create a shared `&[u8]` over a live mapping.
-    fn map_size(&self) -> usize {
-        self.len()
-    }
+    /// Must return the stored size directly so calling [`Self::description`], `write_to_env`, or
+    /// [`ShMemProvider::clone_ref`] does not create a shared `&[u8]` over a live mapping.
+    fn map_size(&self) -> usize;
 
     /// Get a raw const pointer to the start of the mapping without forming a `&[u8]` slice.
     ///
-    /// The default calls `self.as_ptr()` through [`Deref`] for backwards compatibility;
-    /// implementors should override this to return their stored pointer directly when the
-    /// mapping may be accessed concurrently or via previously derived mutable pointers.
-    fn as_raw_ptr(&self) -> *const u8 {
-        self.as_ptr()
-    }
+    /// Must return the stored pointer directly so it does not alias concurrent writes or
+    /// invalidate previously derived mutable pointers.
+    fn as_raw_ptr(&self) -> *const u8;
 
     /// Get a raw mutable pointer to the start of the mapping without forming a `&mut [u8]` slice.
     ///
-    /// The default calls `self.as_mut_ptr()` through [`DerefMut`] for backwards compatibility;
-    /// implementors should override this to return their stored pointer directly when the
-    /// mapping may be accessed concurrently by another thread or process.
-    fn as_raw_mut_ptr(&mut self) -> *mut u8 {
-        self.as_mut_ptr()
-    }
+    /// Must return the stored pointer directly so it does not alias concurrent accesses by another
+    /// thread or process.
+    fn as_raw_mut_ptr(&mut self) -> *mut u8;
 
     /// Returns `true` when this handle created the underlying segment and no other mapping or
     /// handle currently references it.
