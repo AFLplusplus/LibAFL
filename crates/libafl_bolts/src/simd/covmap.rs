@@ -376,40 +376,6 @@ where
     })
 }
 
-/// Legacy unmasked SIMD novelty check; prefer [`covmap_is_interesting_simd_into`].
-///
-/// # Panics
-///
-/// Panics if `hist.len() < map.len()`.
-///
-/// # Safety
-///
-/// Kept `unsafe` for backwards compatibility; now bounds-checks `hist.len() >= map.len()` upfront.
-#[cfg(feature = "wide")]
-#[deprecated(note = "Use covmap_is_interesting_simd_into instead")]
-#[inline]
-#[must_use]
-pub unsafe fn covmap_is_interesting_simd<R, V>(
-    hist: &[u8],
-    map: &[u8],
-    collect_novelties: bool,
-) -> (bool, Vec<usize>)
-where
-    R: SimdReducer<V>,
-    V: VectorType + Eq + Copy,
-{
-    const { assert_valid_vector_lanes::<V>() };
-    let hist = &hist[..map.len()];
-    let mut novelties = vec![];
-    let nov_arg = collect_novelties.then_some(&mut novelties);
-    let interesting = if_hw_simd!({
-        hw_simd::covmap_is_interesting_simd_dispatch::<R, V, false>(hist, map, 0, nov_arg)
-    } else {
-        covmap_is_interesting_scalar::<R::PrimitiveReducer>(hist, map, None, nov_arg)
-    });
-    (interesting, novelties)
-}
-
 /// Coverage map interesting naive implementation. Do not use it unless you have strong reasons to do.
 ///
 /// # Safety
