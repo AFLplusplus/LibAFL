@@ -872,29 +872,22 @@ fn waitpid_filtered(pid: Pid, options: Option<WaitPidFlag>) -> Result<WaitStatus
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use libafl_bolts::StdTargetArgs;
-    #[cfg(unix)]
-    use libafl_bolts::tuples::Handled;
-    #[cfg(unix)]
+    use libafl_bolts::{StdTargetArgs, tuples::Handled};
     use tuple_list::tuple_list;
 
     use crate::{
         events::SimpleEventManager,
         executors::{
-            Executor,
+            Executor, HasObservers, StdChildArgs,
             command::{CommandExecutor, InputLocation},
         },
         fuzzer::NopFuzzer,
         inputs::{BytesInput, NopInput},
         monitors::SimpleMonitor,
-        state::NopState,
-    };
-    #[cfg(unix)]
-    use crate::{
-        executors::{HasObservers, StdChildArgs},
         observers::{ObserversTuple, StdOutObserver},
+        state::NopState,
     };
 
     #[test]
@@ -924,7 +917,6 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(unix)]
     fn test_capture() {
         let mut mgr: SimpleEventManager<NopInput, _, NopState<NopInput>> =
             SimpleEventManager::new(SimpleMonitor::new(|status| {
