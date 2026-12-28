@@ -927,6 +927,31 @@ where
         Ok(written)
     }
 
+    /// Returns `true` if a payload of `len` bytes fits in the active page without an EOP rollover.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn can_fit_without_eop(&self, len: usize) -> bool {
+        self.try_fit_alloc(self.next_msg_ptr, len).is_some()
+    }
+
+    /// Returns `true` if `out_shmems` has fewer than `max_unjoined` old pages that no receiver has
+    /// joined yet (excluding the active page).
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn has_rollover_headroom(&self, max_unjoined: usize) -> bool {
+        let Some((_, old_pages)) = self.out_shmems.split_last() else {
+            return true;
+        };
+        // SAFETY: `out_shmems` holds live, initialized `LlmpPage` mappings owned by `self`.
+        unsafe {
+            old_pages
+                .iter()
+                .filter(|map| (*map.page()).receivers_joined_count.load(Ordering::Acquire) == 0)
+                .count()
+                < max_unjoined
+        }
+    }
+
     /// Prune old pages that all receivers have left under [`PageRetention::PruneWhenDrained`].
     pub(crate) unsafe fn prune_old_pages(&mut self) {
         unsafe {

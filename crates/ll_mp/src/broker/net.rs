@@ -20,10 +20,11 @@ use shmem_providers::{ShMem, ShMemDescription, ShMemProvider};
 
 use super::{LlmpBrokerInner, LlmpClientExitInfo, LlmpNewClientInfo};
 use crate::{
-    Backoff, BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_CFG_INITIAL_MAP_SIZE, LLMP_FLAG_FROM_B2B,
-    LLMP_TAG_CLIENT_EXIT, LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream,
-    LlmpPayloadSharedMapInfo, LlmpReceiver, LlmpSender, LlmpSharedMap, MIN_PAGE_SIZE,
-    PageRetention, PageReuse, PublishMode, RetentionState, TcpRequest, TcpResponse,
+    Backoff, BrokerId, ExpectedPage, FIRST_PAGE_SEQ, LLMP_CFG_INITIAL_MAP_SIZE,
+    LLMP_CFG_MAX_PENDING_UNREAD_PAGES, LLMP_FLAG_FROM_B2B, LLMP_TAG_CLIENT_EXIT,
+    LLMP_TAG_NEW_SHM_CLIENT, Listener, ListenerStream, LlmpPayloadSharedMapInfo, LlmpReceiver,
+    LlmpSender, LlmpSharedMap, MIN_PAGE_SIZE, PageRetention, PageReuse, PublishMode,
+    RetentionState, TcpRequest, TcpResponse,
     transport::{
         LLMP_TCP_MAX_HANDSHAKE_LEN, LLMP_TCP_MAX_MSG_LEN, ListenerTracker, RecvOutcome,
         SendOutcome, TcpRemoteNewMessageRef, TrackedStreamGuard, recv_stream_msg,
@@ -600,8 +601,16 @@ where
         // Wait for the caller to finish attaching/announcing (or abort) before dropping
         // `new_sender` and unlinking its shared-memory pages.
         if attach_rx.recv().is_ok() {
-            if let Err(err) = new_sender.send_exiting() {
-                log::warn!("B2B RX: failed to send exiting notice to local broker: {err}");
+            if new_sender.can_fit_without_eop(0)
+                || new_sender.has_rollover_headroom(LLMP_CFG_MAX_PENDING_UNREAD_PAGES)
+            {
+                if let Err(err) = new_sender.send_exiting() {
+                    log::warn!("B2B RX: failed to send exiting notice to local broker: {err}");
+                }
+            } else {
+                log::warn!(
+                    "B2B RX: skipping exiting notice because local broker has not drained pending pages"
+                );
             }
             // Even when the caller joined page 0 synchronously (`connect_b2b`), an incoming frame
             // or `send_exiting()` above may have rolled over to a newer page the broker has not
@@ -618,6 +627,31 @@ where
                 }
             }
         }
+    }
+
+    /// Waits until `sender` can forward `payload_len` bytes without rolling over past
+    /// `max_unjoined` unjoined old pages, returning `false` on shutdown or peer disconnect.
+    ///
+    /// This applies natural TCP receive-window backpressure instead of letting
+    /// [`LlmpSender::prune_old_pages`] emit `LLMP_SLOW_RECEIVER_PANIC` and crash the local broker.
+    fn wait_for_b2b_rollover_headroom(
+        sender: &LlmpSender<SHM, SP>,
+        payload_len: usize,
+        max_unjoined: usize,
+        tracker: &ListenerTracker,
+        peer_disconnected: &AtomicBool,
+    ) -> bool {
+        if sender.can_fit_without_eop(payload_len) || sender.has_rollover_headroom(max_unjoined) {
+            return true;
+        }
+        let mut backoff = Backoff::new();
+        while !sender.has_rollover_headroom(max_unjoined) {
+            if tracker.is_shutting_down() || peer_disconnected.load(Ordering::Acquire) {
+                return false;
+            }
+            backoff.snooze_with_sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Full-duplex B2B reader thread (remote TCP -> local sender shmem).
@@ -695,6 +729,18 @@ where
                         "Forwarding incoming message ({} bytes) from broker2broker connection",
                         msg.payload.len()
                     );
+
+                    // Keep one slot of rollover headroom reserved for `send_exiting()` so neither
+                    // data bursts nor teardown can trigger `LLMP_SLOW_RECEIVER_PANIC`.
+                    if !Self::wait_for_b2b_rollover_headroom(
+                        &new_sender,
+                        msg.payload.len(),
+                        LLMP_CFG_MAX_PENDING_UNREAD_PAGES.saturating_sub(1),
+                        tracker,
+                        peer_disconnected,
+                    ) {
+                        break;
+                    }
 
                     if let Err(err) = new_sender.forward_buf_inner(
                         link.b2b_client_id,

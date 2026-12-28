@@ -3197,6 +3197,97 @@ fn test_b2b_connect_eop_rollover_before_broker_once() {
 #[test]
 #[serial]
 #[cfg_attr(miri, ignore)]
+fn test_b2b_rx_burst_backpressure_does_not_crash_broker() {
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use std::{io::Read, net::Shutdown, time::Instant};
+
+    use tuple_list::tuple_list;
+
+    use crate::{
+        BrokerId, Flags, LLMP_FLAG_FROM_B2B, LlmpBroker, LlmpReceiver, PageRetention, send_tcp_msg,
+        transport::TcpRemoteNewMessageRef,
+    };
+
+    const MAP_SIZE: usize = 4096;
+    // Larger than both 4 KiB and a 16 KiB OS page so every frame forces an EOP rollover.
+    const PAYLOAD_LEN: usize = 20 * 1024;
+    const FRAME_COUNT: usize = 12;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let mut sp = StdShMemProvider::new().unwrap();
+    let mut broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        tuple_list!(),
+        PageRetention::KeepForever,
+        MAP_SIZE,
+    )
+    .unwrap();
+    let bcast_desc = broker.inner().initial_shmem_description();
+    let mut rx = LlmpReceiver::on_existing_shmem(
+        sp.clone(),
+        sp.shmem_from_description(bcast_desc).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let (addr, server) = spawn_mock_b2b_server(bcast_desc, BrokerId(4), TIMEOUT, move |mut s| {
+        for i in 0..FRAME_COUNT {
+            let payload = vec![i as u8; PAYLOAD_LEN];
+            send_tcp_msg(
+                &mut s,
+                &TcpRemoteNewMessageRef {
+                    client_id: ClientId(7),
+                    tag: Tag(0xE1),
+                    flags: Flags(0),
+                    payload: &payload,
+                },
+            )
+            .unwrap();
+        }
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut probe = [0_u8; 1];
+        let _ = s.read(&mut probe);
+    });
+
+    broker.inner_mut().connect_b2b(addr).unwrap();
+    // Give the B2B RX thread time to fill up past `LLMP_CFG_MAX_PENDING_UNREAD_PAGES` without
+    // polling the broker. Without backpressure this panics `llmp_b2b_rx` and crashes the broker.
+    sleep(Duration::from_millis(200));
+
+    let mut received = Vec::with_capacity(FRAME_COUNT);
+    let start = Instant::now();
+    while (received.len() < FRAME_COUNT || broker.inner().has_clients())
+        && start.elapsed() < TIMEOUT
+    {
+        broker
+            .broker_once()
+            .expect("broker must not fail under B2B RX burst");
+        while let Some((_, tag, flags, buf)) = rx.recv_buf_with_flags().unwrap() {
+            if tag == Tag(0xE1) {
+                assert_eq!(flags & LLMP_FLAG_FROM_B2B, LLMP_FLAG_FROM_B2B);
+                assert_eq!(buf.len(), PAYLOAD_LEN);
+                received.push(buf[0]);
+            }
+        }
+        sleep(Duration::from_millis(1));
+    }
+    server.join().unwrap();
+
+    let expected: Vec<u8> = (0..FRAME_COUNT).map(|i| i as u8).collect();
+    assert_eq!(received, expected, "all burst frames must arrive in order");
+    assert!(!broker.inner().has_clients());
+
+    let tracker = Arc::clone(&broker.inner().listener_tracker);
+    let start = Instant::now();
+    while tracker.lock_state().active > 0 && start.elapsed() < TIMEOUT {
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tracker.lock_state().active, 0);
+}
+
+#[test]
+#[serial]
+#[cfg_attr(miri, ignore)]
 fn test_b2b_assigns_unique_nonzero_broker_ids() {
     use std::time::Instant;
 
