@@ -3,97 +3,50 @@
 use alloc::ffi::CString;
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec::Vec};
+use core::fmt::{self, Display, Formatter};
+#[cfg(any(
+    feature = "alloc",
+    not(target_vendor = "apple"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
+use core::mem;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 use core::mem::size_of;
-#[cfg(all(unix, target_vendor = "apple", not(feature = "alloc")))]
+#[cfg(all(
+    not(feature = "alloc"),
+    any(
+        all(
+            target_vendor = "apple",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        )
+    )
+))]
 use core::ptr;
-use core::{
-    fmt::{self, Display, Formatter},
-    mem,
-};
 #[cfg(feature = "alloc")]
 use core::{
-    ptr::{self, NonNull},
+    ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
 use libafl_core::format;
-/// armv7 `libc` does not feature a `uncontext_t` implementation
-#[cfg(target_arch = "arm")]
-pub use libc::c_ulong;
-#[cfg(feature = "std")]
+#[cfg(all(
+    feature = "std",
+    any(
+        not(target_vendor = "apple"),
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )
+))]
 use nix::errno::Errno;
 
 /// The special exit code when the target exited through ctrl-c
 pub const CTRL_C_EXIT: i32 = 100;
-
-/// ARMv7-specific representation of a saved context
-#[cfg(target_arch = "arm")]
-#[derive(Debug)]
-#[allow(non_camel_case_types)]
-#[repr(C)]
-pub struct mcontext_t {
-    /// Signal Number
-    pub trap_no: c_ulong,
-    /// Error Code
-    pub error_code: c_ulong,
-    /// Old signal mask
-    pub oldmask: c_ulong,
-    /// GPR R0
-    pub arm_r0: c_ulong,
-    /// GPR R1
-    pub arm_r1: c_ulong,
-    /// GPR R2
-    pub arm_r2: c_ulong,
-    /// GPR R3
-    pub arm_r3: c_ulong,
-    /// GPR R4
-    pub arm_r4: c_ulong,
-    /// GPR R5
-    pub arm_r5: c_ulong,
-    /// GPR R6
-    pub arm_r6: c_ulong,
-    /// GPR R7
-    pub arm_r7: c_ulong,
-    /// GPR R8
-    pub arm_r8: c_ulong,
-    /// GPR R9
-    pub arm_r9: c_ulong,
-    /// GPR R10
-    pub arm_r10: c_ulong,
-    /// Frame Pointer
-    pub arm_fp: c_ulong,
-    /// Intra-Procedure Scratch Register
-    pub arm_ip: c_ulong,
-    /// Stack Pointer
-    pub arm_sp: c_ulong,
-    /// Link Register
-    pub arm_lr: c_ulong,
-    /// Program Counter
-    pub arm_pc: c_ulong,
-    /// Current Program Status Register
-    pub arm_cpsr: c_ulong,
-    /// Fault Address
-    pub fault_address: c_ulong,
-}
-
-/// User Context Struct on `arm` `linux`
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
-#[derive(Debug)]
-#[allow(non_camel_case_types)]
-#[repr(C)]
-pub struct ucontext_t {
-    /// Flags
-    pub uc_flags: u32,
-    /// Pointer to the context that will be resumed when this context returns
-    pub uc_link: *mut ucontext_t,
-    /// Stack used by this context
-    pub uc_stack: stack_t,
-    /// Machine-specific representation of the saved context
-    pub uc_mcontext: mcontext_t,
-    /// Set of signals that are blocked when this context is active
-    pub uc_sigmask: libc::sigset_t,
-}
 
 /// # Internal representation
 ///
@@ -251,10 +204,7 @@ pub struct ucontext_t {
 use libafl_core::Error;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 use libc::ssize_t;
-#[cfg(not(any(
-    all(target_os = "linux", target_arch = "arm"),
-    all(target_vendor = "apple", target_arch = "aarch64")
-)))]
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub use libc::ucontext_t;
 #[cfg(feature = "alloc")]
 use libc::{
@@ -268,6 +218,11 @@ use libc::{
 pub use libc::{c_void, siginfo_t};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 
+#[cfg(any(
+    not(target_vendor = "apple"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
 unsafe extern "C" {
     /// The `libc` `getcontext`
     /// For some reason, it's not available on `MacOS`.
@@ -396,14 +351,14 @@ impl Display for Signal {
 
 /// A trait for `LibAFL` signal handling
 #[cfg(feature = "alloc")]
-pub trait SignalHandler {
+pub trait SignalHandler: Sync {
     /// Handle a signal
     ///
     /// # Safety
     /// This is generally not safe to call. It should only be called through the signal it was registered for.
     /// Signal handling is hard, don't mess with it :).
     unsafe fn handle(
-        &mut self,
+        &self,
         signal: Signal,
         info: &mut siginfo_t,
         _context: Option<&mut ucontext_t>,
@@ -413,7 +368,7 @@ pub trait SignalHandler {
 }
 
 #[cfg(feature = "alloc")]
-struct HandlerHolder(NonNull<dyn SignalHandler>);
+struct HandlerHolder(*const dyn SignalHandler);
 
 /// Let's get 8 mb for now.
 #[cfg(feature = "alloc")]
@@ -457,9 +412,11 @@ unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut 
     let unwind_guard = ExitOnUnwind;
     // # Safety
     // `SIGNAL_HANDLERS` stores `Box`-allocated `HandlerHolder` pointers with `Release` ordering
-    // whose inner handler satisfies `setup_signal_handler`'s validity and non-aliasing contract.
-    // `info` and `void` are checked for null and alignment before dereferencing (falling back to
-    // zeroed `siginfo_t`, `read_unaligned`, or `None`), and non-null OS/caller pointers are valid.
+    // whose inner `SignalHandler: Sync` pointer satisfies `setup_signal_handler`'s validity and
+    // shared-reference contract, so forming `&dyn SignalHandler` concurrently or reentrantly is
+    // sound. `info` and `void` are checked for null and alignment before dereferencing (falling
+    // back to zeroed `siginfo_t`, `read_unaligned`, or `None`), and non-null OS/caller pointers
+    // are valid.
     unsafe {
         if let Ok(signal) = Signal::try_from(sig)
             && (signal as usize) < MAX_SIGNALS
@@ -467,8 +424,7 @@ unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut 
                 .load(Ordering::Acquire)
                 .as_ref()
         {
-            let mut handler_ptr = holder.0;
-            let handler = handler_ptr.as_mut();
+            let handler = &*holder.0;
             let mut fallback_info: siginfo_t;
             let info_ref = if info.is_null() {
                 fallback_info = mem::zeroed();
@@ -498,20 +454,18 @@ unsafe extern "C" fn handle_signal(sig: c_int, info: *mut siginfo_t, void: *mut 
 /// or to handle `SIGINT` in the broker process.
 ///
 /// # Safety
-/// `handler` must be non-null, aligned, and point to a valid `T` at a stable address for as long
-/// as the signal handlers stay installed, without concurrent `&T`/`&mut T` aliasing. Because
-/// `SA_NODEFER` permits reentrant delivery (and `siglongjmp`), `T` must be zero-sized or guarantee
-/// `SignalHandler::handle` is never entered reentrantly or concurrently across threads.
+/// `handler` must be non-null, properly aligned, and point to a valid, initialized `T` at a
+/// stable address for as long as the signal handlers remain installed and until any in-flight
+/// handler invocation has returned, with no concurrent `&mut T` or non-atomic mutation while
+/// installed. Because signals are delivered with `SA_NODEFER` and may run on any thread,
+/// `SignalHandler::handle` may be invoked concurrently and reentrantly (including across multiple
+/// signals registered to the same handler) and must be async-signal-safe; any interior mutability
+/// must tolerate reentrancy without deadlocking (for example, atomics rather than locks).
 #[cfg(feature = "alloc")]
 pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
-    handler: *mut T,
+    handler: *const T,
 ) -> Result<(), Error> {
-    let Some(handler_nn) = NonNull::new(handler) else {
-        return Err(Error::illegal_argument(
-            "Signal handler pointer must be non-null and properly aligned",
-        ));
-    };
-    if !handler.is_aligned() {
+    if handler.is_null() || !handler.is_aligned() {
         return Err(Error::illegal_argument(
             "Signal handler pointer must be non-null and properly aligned",
         ));
@@ -541,7 +495,9 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
 
         let mut current_ss: stack_t = mem::zeroed();
         let needs_altstack = if sigaltstack(ptr::null(), &raw mut current_ss) == 0 {
-            (current_ss.ss_flags & libc::SS_DISABLE) != 0 || current_ss.ss_size < SIGNAL_STACK_SIZE
+            (current_ss.ss_flags & libc::SS_ONSTACK) == 0
+                && ((current_ss.ss_flags & libc::SS_DISABLE) != 0
+                    || current_ss.ss_size < SIGNAL_STACK_SIZE)
         } else {
             true
         };
@@ -565,9 +521,8 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
         sa.sa_flags = SA_NODEFER | SA_SIGINFO | SA_ONSTACK;
         sa.sa_sigaction = handle_signal as *const () as usize;
 
-        let shared_holder = Box::into_raw(Box::new(HandlerHolder(
-            handler_nn as NonNull<dyn SignalHandler>,
-        )));
+        let shared_holder =
+            Box::into_raw(Box::new(HandlerHolder(handler as *const dyn SignalHandler)));
         let mut installed: Vec<(Signal, *mut HandlerHolder, sigaction)> =
             Vec::with_capacity(signals.len());
         for sig in signals {
@@ -600,10 +555,22 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
 /// Note that calling this method may, of course, alter the state.
 /// We wrap it here, as it seems to be (currently)
 /// not available on `MacOS` in the `libc` crate.
+///
+/// # Safety
+/// Capturing the current execution context via `getcontext` records live stack and register state,
+/// and Rust's `extern "C"` declaration has no `returns_twice` attribute. The returned
+/// [`ucontext_t`] is only valid for inspecting saved register values: it must never be passed to
+/// `setcontext` or `swapcontext` (even before the calling frame returns), and because it is
+/// returned by value, any platform-specific self-referential raw pointers inside it must not be
+/// dereferenced (`uc_mcontext` on Apple and `uc_mcontext.fpregs` on glibc `x86`/`x86_64` are
+/// cleared to null before returning).
 #[cfg(unix)]
-#[expect(clippy::inline_always)] // we assume that inlining will destroy less state
+#[cfg_attr(
+    any(not(target_vendor = "apple"), target_arch = "aarch64"),
+    expect(clippy::inline_always)
+)] // we assume that inlining will destroy less state
 #[inline(always)]
-pub fn ucontext() -> Result<ucontext_t, Error> {
+pub unsafe fn ucontext() -> Result<ucontext_t, Error> {
     #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
     {
         // `libc::ucontext_t` on `x86_64` Apple omits trailing `__mcontext_data` (712 B) that
@@ -626,7 +593,19 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
         }
     }
 
-    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+    #[cfg(all(
+        target_vendor = "apple",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    {
+        // `libc::ucontext_t` on Apple omits the trailing `_XOPEN_SOURCE` `__mcontext_data` field
+        // that `getcontext` writes into, and `libc` does not expose a 32-bit `__darwin_mcontext32`.
+        Err(Error::unsupported(
+            "ucontext() is not supported on this Apple architecture",
+        ))
+    }
+
+    #[cfg(any(not(target_vendor = "apple"), target_arch = "aarch64"))]
     {
         // # Safety
         // `ucontext_t` is a plain `#[repr(C)]` struct of integers, arrays, and raw pointers, so
@@ -640,6 +619,16 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
                 {
                     ucontext.uc_mcontext = ptr::null_mut();
                 }
+                #[cfg(all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
+                {
+                    // glibc `getcontext` points `fpregs` at `__fpregs_mem` inside this stack slot,
+                    // which would dangle once `ucontext` is moved on return.
+                    ucontext.uc_mcontext.fpregs = ptr::null_mut();
+                }
                 Ok(ucontext)
             } else {
                 ucontext_err()
@@ -650,7 +639,11 @@ pub fn ucontext() -> Result<ucontext_t, Error> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    not(target_vendor = "apple"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
 #[cold]
 fn ucontext_err() -> Result<ucontext_t, Error> {
     #[cfg(not(feature = "std"))]
@@ -670,37 +663,48 @@ fn ucontext_err() -> Result<ucontext_t, Error> {
 #[cfg(all(test, unix, feature = "std"))]
 mod tests {
     use core::{
-        ptr::{self, NonNull},
+        ptr,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
     use super::{
-        Signal, SignalHandler, handle_signal, setup_signal_handler, siginfo_t, ucontext_t,
+        SIGNAL_HANDLERS, Signal, SignalHandler, handle_signal, setup_signal_handler, siginfo_t,
+        ucontext_t,
     };
 
-    static TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    const _: () = {
+        assert!(align_of::<ucontext_t>() >= align_of::<u64>());
+        assert!(core::mem::offset_of!(ucontext_t, uc_regspace).is_multiple_of(align_of::<u64>()));
+    };
 
-    struct ZstSignalHandler;
+    struct CountingSignalHandler {
+        calls: AtomicUsize,
+    }
 
-    impl SignalHandler for ZstSignalHandler {
+    static TEST_HANDLER: CountingSignalHandler = CountingSignalHandler {
+        calls: AtomicUsize::new(0),
+    };
+
+    impl SignalHandler for CountingSignalHandler {
         /// # Safety
-        /// Must only be called in signal-trampoline tests; `ZstSignalHandler` is a ZST using only
-        /// atomics and a single non-recursive `SigAlarm` dispatch.
+        /// Must only be called in signal-trampoline tests; `CountingSignalHandler` is `Sync` and
+        /// uses only atomics with a single non-recursive `SigAlarm` dispatch.
         unsafe fn handle(
-            &mut self,
+            &self,
             signal: Signal,
             _info: &mut siginfo_t,
             _context: Option<&mut ucontext_t>,
         ) {
-            if signal == Signal::SigUser2 && TEST_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+            if signal == Signal::SigUser2 && self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 // # Safety
                 // `handle_signal` handles null `siginfo_t` and `ucontext_t` pointers gracefully,
-                // and `ZstSignalHandler` is a ZST safe under reentrant test invocation.
+                // and `CountingSignalHandler` is shared by `&self` and `Sync` across nested calls.
                 unsafe {
                     handle_signal(Signal::SigAlarm as i32, ptr::null_mut(), ptr::null_mut());
                 }
             } else {
-                TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
             }
         }
 
@@ -714,50 +718,76 @@ mod tests {
         #[repr(C)]
         struct AlignedSiginfo(siginfo_t, u8);
 
-        TEST_CALLS.store(0, Ordering::SeqCst);
+        TEST_HANDLER.calls.store(0, Ordering::SeqCst);
         // # Safety
-        // `setup_signal_handler` checks for null pointers upfront before dereferencing `handler`.
-        assert!(unsafe { setup_signal_handler(ptr::null_mut::<ZstSignalHandler>()) }.is_err());
+        // `setup_signal_handler` rejects null and misaligned pointers before dereferencing.
+        unsafe {
+            assert!(setup_signal_handler(ptr::null::<CountingSignalHandler>()).is_err());
+            let misaligned = ptr::from_ref(&TEST_HANDLER).wrapping_byte_add(1);
+            assert!(setup_signal_handler(misaligned).is_err());
+        }
 
         // # Safety
         // `handle_signal` safely ignores unknown/unregistered signals and null context pointers.
-        // `ZstSignalHandler` is a `'static` ZST so `NonNull::dangling()` is non-null, aligned, and
-        // valid without aliasing; `unaligned.as_mut_ptr().add(1)` stays in-bounds of `unaligned`
+        // `TEST_HANDLER` is a `'static` `Sync` non-ZST with no `&mut` aliases;
+        // `(&raw mut unaligned).cast::<siginfo_t>().byte_add(1)` stays in-bounds of `unaligned`
         // (`size_of::<siginfo_t>() + 1` initialized bytes); and under Miri `holder` is cleared
         // from `SIGNAL_HANDLERS` before dropping via `Box::from_raw` once.
         unsafe {
             handle_signal(9999, ptr::null_mut(), ptr::null_mut());
             handle_signal(Signal::SigUser2 as i32, ptr::null_mut(), ptr::null_mut());
 
-            let handler_nn = NonNull::<ZstSignalHandler>::dangling();
+            let handler_ptr = ptr::from_ref(&TEST_HANDLER);
             #[cfg(not(miri))]
-            setup_signal_handler(handler_nn.as_ptr()).unwrap();
+            setup_signal_handler(handler_ptr).unwrap();
             #[cfg(miri)]
             {
                 let holder = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
-                    super::HandlerHolder(handler_nn as NonNull<dyn SignalHandler>),
+                    super::HandlerHolder(handler_ptr as *const dyn SignalHandler),
                 ));
                 for sig in [Signal::SigUser2, Signal::SigAlarm] {
-                    super::SIGNAL_HANDLERS[sig as usize].store(holder, Ordering::Release);
+                    SIGNAL_HANDLERS[sig as usize].store(holder, Ordering::Release);
                 }
             }
+            let usr2_holder = SIGNAL_HANDLERS[Signal::SigUser2 as usize].load(Ordering::Acquire);
+            let alrm_holder = SIGNAL_HANDLERS[Signal::SigAlarm as usize].load(Ordering::Acquire);
+            assert!(!usr2_holder.is_null());
+            assert_eq!(usr2_holder, alrm_holder);
+
             let mut unaligned: AlignedSiginfo = core::mem::zeroed();
             handle_signal(
                 Signal::SigUser2 as i32,
-                (&raw mut unaligned).cast::<u8>().add(1).cast::<siginfo_t>(),
+                (&raw mut unaligned).cast::<siginfo_t>().byte_add(1),
                 ptr::null_mut(),
             );
             #[cfg(miri)]
             {
-                let holder = super::SIGNAL_HANDLERS[Signal::SigUser2 as usize]
+                let holder = SIGNAL_HANDLERS[Signal::SigUser2 as usize]
                     .swap(ptr::null_mut(), Ordering::AcqRel);
-                super::SIGNAL_HANDLERS[Signal::SigAlarm as usize]
+                SIGNAL_HANDLERS[Signal::SigAlarm as usize]
                     .store(ptr::null_mut(), Ordering::Release);
                 drop(alloc::boxed::Box::from_raw(holder));
             }
         }
-        assert_eq!(TEST_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(TEST_HANDLER.calls.load(Ordering::SeqCst), 2);
         #[cfg(not(miri))]
-        let _uctx = super::ucontext().unwrap();
+        {
+            // # Safety
+            // The returned `ucontext_t` is only inspected (never passed to `setcontext` or
+            // `swapcontext`, and no internal raw pointers are dereferenced).
+            let uctx = unsafe { super::ucontext() }.unwrap();
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86", target_arch = "x86_64")
+            ))]
+            assert!(uctx.uc_mcontext.fpregs.is_null());
+            #[cfg(not(all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86", target_arch = "x86_64")
+            )))]
+            let _ = uctx;
+        }
     }
 }

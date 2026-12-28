@@ -420,7 +420,7 @@ pub static EXCEPTION_CODES_MAPPING: [ExceptionCode; 79] = [
 ];
 
 #[cfg(feature = "alloc")]
-pub trait ExceptionHandler {
+pub trait ExceptionHandler: Sync {
     /// Handle an exception
     ///
     /// # Safety
@@ -428,7 +428,7 @@ pub trait ExceptionHandler {
     /// `exception_pointers` may be null or synthetic on C runtime signal paths (e.g. `SIGABRT`), so implementations
     /// must validate pointer fields defensively before dereferencing.
     unsafe fn handle(
-        &mut self,
+        &self,
         exception_code: ExceptionCode,
         exception_pointers: *mut EXCEPTION_POINTERS,
     );
@@ -436,7 +436,7 @@ pub trait ExceptionHandler {
     fn exceptions(&self) -> Vec<ExceptionCode>;
 }
 
-struct HandlerHolder(NonNull<dyn ExceptionHandler>);
+struct HandlerHolder(*const dyn ExceptionHandler);
 
 pub const EXCEPTION_HANDLERS_SIZE: usize = 96;
 
@@ -446,7 +446,7 @@ static VEH_INSTALLED: Mutex<bool> = Mutex::new(false);
 
 std::thread_local! {
     /// Prevents same-thread VEH re-entrancy (e.g. MSVC `CPP_EH_EXCEPTION` from a panic inside a
-    /// handler) from aliasing `&mut dyn ExceptionHandler`.
+    /// handler) from recursively re-entering the handler.
     static IN_EXCEPTION_HANDLER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -486,11 +486,11 @@ unsafe fn internal_handle_exception(
             "{:?}: Handling exception {exception_code}",
             std::process::id()
         );
-        let mut handler_ptr = holder.0;
         // # Safety
-        // `holder.0` was validated non-null and aligned in `setup_exception_handler`, whose caller
-        // guarantees the pointee remains valid and unaliased during exception dispatch.
-        let handler = unsafe { handler_ptr.as_mut() };
+        // `holder.0` was validated non-null and aligned in `setup_exception_handler`, points to a
+        // `Sync` handler, and the caller guarantees it remains valid without concurrent `&mut`
+        // aliasing during exception dispatch.
+        let handler = unsafe { &*holder.0 };
         // # Safety
         // Invokes the registered handler for `exception_code` while forwarding
         // `internal_handle_exception`'s `exception_pointers` invariant.
@@ -506,11 +506,11 @@ unsafe fn internal_handle_exception(
     // Non-null `default_ptr` was allocated via `Box::into_raw` and published with `Release`
     // ordering in `setup_exception_handler`, remaining valid for `'static`.
     if let Some(holder) = unsafe { default_ptr.as_ref() } {
-        let mut handler_ptr = holder.0;
         // # Safety
-        // `holder.0` was checked for alignment in `setup_exception_handler`, whose caller
-        // guarantees exclusive, valid access for the duration of handler invocation.
-        let handler = unsafe { handler_ptr.as_mut() };
+        // `holder.0` was validated non-null and aligned in `setup_exception_handler`, points to a
+        // `Sync` handler, and the caller guarantees it remains valid without concurrent `&mut`
+        // aliasing for the duration of handler invocation.
+        let handler = unsafe { &*holder.0 };
         // # Safety
         // Calls the fallback `ExceptionHandler::handle` with the active exception code and the
         // caller-supplied `exception_pointers`.
@@ -526,7 +526,7 @@ unsafe fn internal_handle_exception(
 pub unsafe extern "system" fn handle_exception(
     exception_pointers: *mut EXCEPTION_POINTERS,
 ) -> c_long {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         if exception_pointers.is_null() || !exception_pointers.is_aligned() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -596,18 +596,15 @@ unsafe extern "C" fn handle_signal(_signum: i32) {
 /// Setup Win32 exception handlers in a somewhat rusty way.
 ///
 /// # Safety
-/// `handler` must be non-null, aligned, and remain valid without concurrent `&T`/`&mut T` aliasing
-/// while installed; `T` must be zero-sized or ensure `handle` is never entered concurrently.
+/// `handler` must be non-null, properly aligned, and point to a valid, initialized `T` at a
+/// stable address for as long as the handler remains installed and until any in-flight invocation
+/// has returned, with no concurrent `&mut T` or non-atomic mutation while installed.
+/// `ExceptionHandler::handle` may be invoked concurrently from any thread.
 #[cfg(feature = "alloc")]
 pub unsafe fn setup_exception_handler<T: 'static + ExceptionHandler>(
-    handler: *mut T,
+    handler: *const T,
 ) -> Result<(), Error> {
-    let Some(handler_nn) = NonNull::new(handler) else {
-        return Err(Error::illegal_argument(
-            "Exception handler pointer must be non-null and properly aligned",
-        ));
-    };
-    if !handler.is_aligned() {
+    if handler.is_null() || !handler.is_aligned() {
         return Err(Error::illegal_argument(
             "Exception handler pointer must be non-null and properly aligned",
         ));
@@ -629,7 +626,7 @@ pub unsafe fn setup_exception_handler<T: 'static + ExceptionHandler>(
     }
 
     let shared_holder = Box::into_raw(Box::new(HandlerHolder(
-        handler_nn as NonNull<dyn ExceptionHandler>,
+        handler as *const dyn ExceptionHandler,
     )));
     for exception_code in exceptions {
         let index = EXCEPTION_CODES_MAPPING
@@ -668,7 +665,7 @@ pub unsafe fn setup_exception_handler<T: 'static + ExceptionHandler>(
 }
 
 #[cfg(feature = "std")]
-pub trait CtrlHandler {
+pub trait CtrlHandler: Send {
     /// Handle an exception
     fn handle(&mut self, ctrl_type: u32) -> bool;
 }
@@ -678,8 +675,9 @@ struct CtrlHandlerPtr(NonNull<dyn CtrlHandler>);
 
 #[cfg(feature = "std")]
 // # Safety
-// Access to `CtrlHandlerPtr` is serialized by `CTRL_HANDLER`'s `Mutex`, and `setup_ctrl_handler`
-// requires the `'static` pointee to remain valid and unaliased across threads while installed.
+// `CtrlHandler: Send`, access to `CtrlHandlerPtr` is serialized by `CTRL_HANDLER`'s `Mutex`, and
+// `setup_ctrl_handler` requires the `'static` pointee to remain valid and unaliased while
+// installed.
 unsafe impl Send for CtrlHandlerPtr {}
 
 /// Keep track of which handler is registered for Ctrl-C events.
@@ -689,7 +687,10 @@ static CTRL_HANDLER: Mutex<Option<CtrlHandlerPtr>> = Mutex::new(None);
 /// Set `ConsoleCtrlHandler` to catch Ctrl-C
 ///
 /// # Safety
-/// Same safety considerations as in `setup_exception_handler`
+/// `handler` must be non-null, properly aligned, and point to a valid, initialized `T` at a
+/// stable address for as long as the handler remains installed and until any in-flight invocation
+/// has returned, with no concurrent `&T` or `&mut T` aliasing while installed. Windows invokes
+/// `SetConsoleCtrlHandler` callbacks on a newly created OS thread (serialized here by a mutex).
 #[cfg(feature = "std")]
 pub unsafe fn setup_ctrl_handler<T: 'static + CtrlHandler>(handler: *mut T) -> Result<(), Error> {
     let Some(handler_nn) = NonNull::new(handler) else {
@@ -768,7 +769,7 @@ mod tests {
             /// # Safety
             /// Safe for test dispatch because `TestHandler` is a ZST that only increments an
             /// atomic counter without dereferencing `_ptrs`.
-            unsafe fn handle(&mut self, _code: ExceptionCode, _ptrs: *mut EXCEPTION_POINTERS) {
+            unsafe fn handle(&self, _code: ExceptionCode, _ptrs: *mut EXCEPTION_POINTERS) {
                 HITS.fetch_add(1, Ordering::Relaxed);
             }
             fn exceptions(&self) -> alloc::vec::Vec<ExceptionCode> {
@@ -787,7 +788,7 @@ mod tests {
         assert_eq!(unsafe { sig_ign() } as usize, 1);
         // # Safety
         // `setup_exception_handler` rejects null pointers upfront before dereferencing `handler`.
-        assert!(unsafe { setup_exception_handler::<TestHandler>(ptr::null_mut()) }.is_err());
+        assert!(unsafe { setup_exception_handler::<TestHandler>(ptr::null()) }.is_err());
         // # Safety
         // `setup_ctrl_handler` checks for null pointers upfront before dereferencing `handler`.
         assert!(unsafe { setup_ctrl_handler::<DummyCtrl>(ptr::null_mut()) }.is_err());
