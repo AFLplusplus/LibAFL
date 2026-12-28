@@ -1,14 +1,14 @@
 //! Map observer with a shrinkable size
 
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::borrow::Cow;
 use core::{
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::Hash,
     ops::{Deref, DerefMut},
 };
 
 use libafl_bolts::{
-    HasLen, Named, ToSlice,
+    HasLen,
     ownedref::{OwnedMutPtr, OwnedMutSlice},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -38,13 +38,6 @@ where
     }
 }
 
-impl<T> Named for VariableMapObserver<'_, T> {
-    #[inline]
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
 impl<T> HasLen for VariableMapObserver<'_, T> {
     #[inline]
     fn len(&self) -> usize {
@@ -52,95 +45,10 @@ impl<T> HasLen for VariableMapObserver<'_, T> {
     }
 }
 
-impl<T> Hash for VariableMapObserver<'_, T>
-where
-    T: Hash,
-{
-    #[inline]
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        (**self).hash(hasher);
-    }
-}
-
-impl<T> AsRef<Self> for VariableMapObserver<'_, T> {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl<T> AsMut<Self> for VariableMapObserver<'_, T> {
-    fn as_mut(&mut self) -> &mut Self {
-        self
-    }
-}
-
-impl<T> MapObserver for VariableMapObserver<'_, T>
-where
-    T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug,
-{
-    type Entry = T;
-
-    #[inline]
-    fn initial(&self) -> T {
-        self.initial
-    }
-
-    #[inline]
-    fn usable_count(&self) -> usize {
-        *self.size.as_ref()
-    }
-
-    fn get(&self, idx: usize) -> T {
-        self[idx]
-    }
-
-    fn set(&mut self, idx: usize, val: T) {
-        self[idx] = val;
-    }
-
-    /// Count the set bytes in the map
-    fn count_bytes(&self) -> u64 {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &**self;
-        libafl_bolts::simd::count_non_initial(&map[0..cnt], initial)
-    }
-
-    /// Reset the map
-    #[inline]
-    fn reset_map(&mut self) -> Result<(), Error> {
-        // Normal memset, see https://rust.godbolt.org/z/Trs5hv
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &mut **self;
-        for x in &mut map[0..cnt] {
-            *x = initial;
-        }
-        Ok(())
-    }
-
-    fn to_vec(&self) -> Vec<T> {
-        self.to_slice().to_vec()
-    }
-
-    fn how_many_set(&self, indexes: &[usize]) -> usize {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &**self;
-        let mut res = 0;
-        for i in indexes {
-            if *i < cnt && map[*i] != initial {
-                res += 1;
-            }
-        }
-        res
-    }
-
-    #[inline]
-    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
-        Some(&**self)
-    }
-}
+impl_slice_map_observer!(
+    impl [T] for VariableMapObserver<'_, T>
+    where T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug
+);
 
 impl<T> VarLenMapObserver for VariableMapObserver<'_, T>
 where

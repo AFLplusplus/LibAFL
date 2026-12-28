@@ -25,6 +25,152 @@ pub(crate) fn classify_counts(map: &mut [u8]) {
     libafl_bolts::simd::std_classify_counts(map);
 }
 
+macro_rules! impl_hitcounts_common {
+    ($name:ident, $($diff_bound:tt)+) => {
+        impl<M> Deref for $name<M> {
+            type Target = M;
+
+            fn deref(&self) -> &Self::Target {
+                &self.base
+            }
+        }
+
+        impl<M> DerefMut for $name<M> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.base
+            }
+        }
+
+        impl<M> Named for $name<M>
+        where
+            M: Named,
+        {
+            #[inline]
+            fn name(&self) -> &Cow<'static, str> {
+                self.base.name()
+            }
+        }
+
+        impl<M> $name<M> {
+            /// Creates a new [`MapObserver`]
+            pub fn new(base: M) -> Self {
+                Self { base }
+            }
+        }
+
+        impl<M> HasLen for $name<M>
+        where
+            M: HasLen,
+        {
+            #[inline]
+            fn len(&self) -> usize {
+                self.base.len()
+            }
+        }
+
+        impl<M> AsRef<Self> for $name<M> {
+            fn as_ref(&self) -> &Self {
+                self
+            }
+        }
+
+        impl<M> AsMut<Self> for $name<M> {
+            fn as_mut(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl<M> MapObserver for $name<M>
+        where
+            M: MapObserver<Entry = u8>,
+        {
+            type Entry = u8;
+
+            #[inline]
+            fn initial(&self) -> u8 {
+                self.base.initial()
+            }
+
+            #[inline]
+            fn usable_count(&self) -> usize {
+                self.base.usable_count()
+            }
+
+            #[inline]
+            fn get(&self, idx: usize) -> u8 {
+                self.base.get(idx)
+            }
+
+            #[inline]
+            fn set(&mut self, idx: usize, val: u8) {
+                self.base.set(idx, val);
+            }
+
+            fn count_bytes(&self) -> u64 {
+                self.base.count_bytes()
+            }
+
+            #[inline]
+            fn reset_map(&mut self) -> Result<(), Error> {
+                self.base.reset_map()
+            }
+
+            fn to_vec(&self) -> Vec<u8> {
+                self.base.to_vec()
+            }
+
+            fn how_many_set(&self, indexes: &[usize]) -> usize {
+                self.base.how_many_set(indexes)
+            }
+
+            #[inline]
+            fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+                self.base.as_slice_if_contiguous()
+            }
+
+            #[inline]
+            fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
+                self.base.copy_into_vec(out);
+            }
+
+            #[inline]
+            fn visit_slices_mut(&mut self, f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+                self.base.visit_slices_mut(f)
+            }
+        }
+
+        impl<M> Truncate for $name<M>
+        where
+            M: Named + Serialize + serde::de::DeserializeOwned + Truncate,
+        {
+            fn truncate(&mut self, new_len: usize) {
+                self.base.truncate(new_len);
+            }
+        }
+
+        impl<M, OTA, OTB, I, S> DifferentialObserver<OTA, OTB, I, S> for $name<M>
+        where
+            M: DifferentialObserver<OTA, OTB, I, S> + MapObserver<Entry = u8> + $($diff_bound)+,
+        {
+            fn pre_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
+                self.base.pre_observe_first(observers)
+            }
+
+            fn post_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
+                self.base.post_observe_first(observers)
+            }
+
+            fn pre_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
+                self.base.pre_observe_second(observers)
+            }
+
+            fn post_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
+                self.base.post_observe_second(observers)
+            }
+        }
+    };
+}
+
 /// Map observer with AFL-like hitcounts postprocessing
 ///
 /// [`MapObserver`]s that are not slice-backed, such as `MultiMapObserver`, can use
@@ -34,19 +180,7 @@ pub struct HitcountsMapObserver<M> {
     base: M,
 }
 
-impl<M> Deref for HitcountsMapObserver<M> {
-    type Target = M;
-
-    fn deref(&self) -> &Self::Target {
-        &self.base
-    }
-}
-
-impl<M> DerefMut for HitcountsMapObserver<M> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.base
-    }
-}
+impl_hitcounts_common!(HitcountsMapObserver, for<'a> ToSliceMut<'a, Entry = u8>);
 
 impl<I, S, M> Observer<I, S> for HitcountsMapObserver<M>
 where
@@ -66,101 +200,6 @@ where
     fn post_exec(&mut self, state: &mut S, input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
         classify_counts(&mut self.to_slice_mut());
         self.base.post_exec(state, input, exit_kind)
-    }
-}
-
-impl<M> Named for HitcountsMapObserver<M>
-where
-    M: Named,
-{
-    #[inline]
-    fn name(&self) -> &Cow<'static, str> {
-        self.base.name()
-    }
-}
-
-impl<M> HitcountsMapObserver<M> {
-    /// Creates a new [`MapObserver`]
-    pub fn new(base: M) -> Self {
-        Self { base }
-    }
-}
-
-impl<M> HasLen for HitcountsMapObserver<M>
-where
-    M: HasLen,
-{
-    #[inline]
-    fn len(&self) -> usize {
-        self.base.len()
-    }
-}
-
-impl<M> AsRef<Self> for HitcountsMapObserver<M> {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl<M> AsMut<Self> for HitcountsMapObserver<M> {
-    fn as_mut(&mut self) -> &mut Self {
-        self
-    }
-}
-
-impl<M> MapObserver for HitcountsMapObserver<M>
-where
-    M: MapObserver<Entry = u8>,
-{
-    type Entry = u8;
-
-    #[inline]
-    fn initial(&self) -> u8 {
-        self.base.initial()
-    }
-
-    #[inline]
-    fn usable_count(&self) -> usize {
-        self.base.usable_count()
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> u8 {
-        self.base.get(idx)
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, val: u8) {
-        self.base.set(idx, val);
-    }
-
-    /// Count the set bytes in the map
-    fn count_bytes(&self) -> u64 {
-        self.base.count_bytes()
-    }
-
-    /// Reset the map
-    #[inline]
-    fn reset_map(&mut self) -> Result<(), Error> {
-        self.base.reset_map()
-    }
-
-    fn to_vec(&self) -> Vec<u8> {
-        self.base.to_vec()
-    }
-
-    fn how_many_set(&self, indexes: &[usize]) -> usize {
-        self.base.how_many_set(indexes)
-    }
-
-    #[inline]
-    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
-        self.base.as_slice_if_contiguous()
-    }
-
-    #[inline]
-    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
-        self.base.copy_into_vec(out);
     }
 }
 
@@ -198,15 +237,6 @@ where
     }
 }
 
-impl<M> Truncate for HitcountsMapObserver<M>
-where
-    M: Named + Serialize + serde::de::DeserializeOwned + Truncate,
-{
-    fn truncate(&mut self, new_len: usize) {
-        self.base.truncate(new_len);
-    }
-}
-
 impl<'a, M> ToSlice<'a> for HitcountsMapObserver<M>
 where
     M: ToSlice<'a>,
@@ -231,50 +261,19 @@ where
     }
 }
 
-impl<M, OTA, OTB, I, S> DifferentialObserver<OTA, OTB, I, S> for HitcountsMapObserver<M>
-where
-    M: DifferentialObserver<OTA, OTB, I, S>
-        + MapObserver<Entry = u8>
-        + for<'a> ToSliceMut<'a, Entry = u8>,
-{
-    fn pre_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
-        self.base.pre_observe_first(observers)
-    }
-
-    fn post_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
-        self.base.post_observe_first(observers)
-    }
-
-    fn pre_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
-        self.base.pre_observe_second(observers)
-    }
-
-    fn post_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
-        self.base.post_observe_second(observers)
-    }
-}
-
-/// Map observer with hitcounts postprocessing
-/// Less optimized version for non-slice iterators.
-/// Slice-backed observers should use a [`HitcountsMapObserver`].
+/// Map observer with hitcounts postprocessing.
+/// Uses SIMD slice classification via [`MapObserver::visit_slices_mut`] when supported by the
+/// underlying observer (e.g., `MultiMapObserver`), falling back to element-wise iteration.
+/// Slice-backed observers can also use [`HitcountsMapObserver`].
 #[derive(Serialize, Deserialize, Debug, Clone, Hash)]
 pub struct HitcountsIterableMapObserver<M> {
     base: M,
 }
 
-impl<M> Deref for HitcountsIterableMapObserver<M> {
-    type Target = M;
-
-    fn deref(&self) -> &Self::Target {
-        &self.base
-    }
-}
-
-impl<M> DerefMut for HitcountsIterableMapObserver<M> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.base
-    }
-}
+impl_hitcounts_common!(
+    HitcountsIterableMapObserver,
+    for<'it> AsIterMut<'it, Item = u8>
+);
 
 impl<I, S, M> Observer<I, S> for HitcountsIterableMapObserver<M>
 where
@@ -292,138 +291,13 @@ where
 
     #[inline]
     fn post_exec(&mut self, state: &mut S, input: &I, exit_kind: &ExitKind) -> Result<(), Error> {
-        for mut item in self.as_iter_mut() {
-            *item = COUNT_CLASS_LOOKUP[*item as usize];
+        if !self.base.visit_slices_mut(&mut classify_counts) {
+            for mut item in self.as_iter_mut() {
+                *item = COUNT_CLASS_LOOKUP[*item as usize];
+            }
         }
 
         self.base.post_exec(state, input, exit_kind)
-    }
-}
-
-impl<M> Named for HitcountsIterableMapObserver<M>
-where
-    M: Named,
-{
-    #[inline]
-    fn name(&self) -> &Cow<'static, str> {
-        self.base.name()
-    }
-}
-
-impl<M> HitcountsIterableMapObserver<M> {
-    /// Creates a new [`MapObserver`]
-    pub fn new(base: M) -> Self {
-        Self { base }
-    }
-}
-
-impl<M> HasLen for HitcountsIterableMapObserver<M>
-where
-    M: HasLen,
-{
-    #[inline]
-    fn len(&self) -> usize {
-        self.base.len()
-    }
-}
-
-impl<M> AsRef<Self> for HitcountsIterableMapObserver<M> {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl<M> AsMut<Self> for HitcountsIterableMapObserver<M> {
-    fn as_mut(&mut self) -> &mut Self {
-        self
-    }
-}
-
-impl<M> MapObserver for HitcountsIterableMapObserver<M>
-where
-    M: MapObserver<Entry = u8>,
-{
-    type Entry = u8;
-
-    #[inline]
-    fn initial(&self) -> u8 {
-        self.base.initial()
-    }
-
-    #[inline]
-    fn usable_count(&self) -> usize {
-        self.base.usable_count()
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> u8 {
-        self.base.get(idx)
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, val: u8) {
-        self.base.set(idx, val);
-    }
-
-    /// Count the set bytes in the map
-    fn count_bytes(&self) -> u64 {
-        self.base.count_bytes()
-    }
-
-    /// Reset the map
-    #[inline]
-    fn reset_map(&mut self) -> Result<(), Error> {
-        self.base.reset_map()
-    }
-
-    fn to_vec(&self) -> Vec<u8> {
-        self.base.to_vec()
-    }
-
-    fn how_many_set(&self, indexes: &[usize]) -> usize {
-        self.base.how_many_set(indexes)
-    }
-
-    #[inline]
-    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
-        self.base.as_slice_if_contiguous()
-    }
-
-    #[inline]
-    fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
-        self.base.copy_into_vec(out);
-    }
-}
-
-impl<M> Truncate for HitcountsIterableMapObserver<M>
-where
-    M: Named + Serialize + serde::de::DeserializeOwned + Truncate,
-{
-    fn truncate(&mut self, new_len: usize) {
-        self.base.truncate(new_len);
-    }
-}
-
-impl<M, OTA, OTB, I, S> DifferentialObserver<OTA, OTB, I, S> for HitcountsIterableMapObserver<M>
-where
-    M: DifferentialObserver<OTA, OTB, I, S>
-        + MapObserver<Entry = u8>
-        + for<'it> AsIterMut<'it, Item = u8>,
-{
-    fn pre_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
-        self.base.pre_observe_first(observers)
-    }
-
-    fn post_observe_first(&mut self, observers: &mut OTA) -> Result<(), Error> {
-        self.base.post_observe_first(observers)
-    }
-
-    fn pre_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
-        self.base.pre_observe_second(observers)
-    }
-
-    fn post_observe_second(&mut self, observers: &mut OTB) -> Result<(), Error> {
-        self.base.post_observe_second(observers)
     }
 }
 

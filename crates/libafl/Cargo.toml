@@ -252,7 +252,6 @@ hashbrown = { workspace = true, features = [
 libcasr = { version = "2.13.1", optional = true }
 libm = "0.2.16"
 log = { workspace = true }
-meminterval = { workspace = true, features = ["serde"] }
 nix = { workspace = true, optional = true, features = [
   "signal",
   "ptrace",

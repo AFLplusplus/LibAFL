@@ -126,7 +126,7 @@ with_hw_simd_pred!(cfg_classify_hw_or_test!(
     #[inline]
     pub(super) fn classify_counts_chunks<V>(map: &mut [u8], classify_vec: impl Fn(V) -> V)
     where
-        V: super::VectorType + super::HasMax + Copy + Eq,
+        V: super::VectorType + super::MinMax + Copy + Eq,
     {
         let two = V::splat(2);
         let mut blocks = map.chunks_exact_mut(V::N * 4);
@@ -190,112 +190,145 @@ with_hw_simd_pred!(cfg_classify_hw_or_test!(
     }
 ));
 
-/// Runtime-dispatched 256-bit AVX2 `vpshufb` classifier so default `x86_64` builds get full AVX2
-/// speed without requiring `-C target-cpu=native`.
-///
-/// # Safety
-/// Caller must guarantee the CPU supports `avx2`.
+#[cfg(all(
+    feature = "wide",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(feature = "std", target_feature = "avx2", target_feature = "ssse3")
+))]
+macro_rules! define_x86_classify_counts {
+    (
+        $(#[$meta:meta])*
+        $fn_name:ident,
+        feature = $feat:literal,
+        vec = $vec:ident,
+        lanes = $lanes:literal,
+        all_eq = $all_eq:expr,
+        load_lut = |$lut_arch:ident, $lut_ptr:ident| $load_lut:expr,
+        load = $load:ident,
+        store = $store:ident,
+        set1 = $set1:ident,
+        max = $max:ident,
+        cmpeq = $cmpeq:ident,
+        movemask = $movemask:ident,
+        srli16 = $srli16:ident,
+        and = $and:ident,
+        adds = $adds:ident,
+        shuffle = $shuffle:ident,
+        or = $or:ident $(,)?
+    ) => {
+        $(#[$meta])*
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn $fn_name(map: &mut [u8]) {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86 as arch;
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64 as arch;
+
+            const LANES: usize = $lanes;
+            const BLOCK: usize = LANES * 4;
+            const ALL_EQ_MASK: i32 = $all_eq;
+
+            #[inline]
+            #[target_feature(enable = $feat)]
+            unsafe fn classify_vec(
+                v: arch::$vec,
+                lo_tbl: arch::$vec,
+                hi_tbl: arch::$vec,
+                lo_bias: arch::$vec,
+                mask_0f: arch::$vec,
+            ) -> arch::$vec {
+                let hi_nib = arch::$and(arch::$srli16(v, 4), mask_0f);
+                let lo = arch::$shuffle(lo_tbl, arch::$adds(v, lo_bias));
+                let hi = arch::$shuffle(hi_tbl, hi_nib);
+                arch::$or(lo, hi)
+            }
+
+            let two = arch::$set1(2);
+            let lo_bias = arch::$set1(PSHUFB_LO_BIAS);
+            let mask_0f = arch::$set1(0x0f);
+            // SAFETY: `CLASSIFY_LO_LUT` and `CLASSIFY_HI_LUT` are 16-byte arrays valid for unaligned loads.
+            let (lo_tbl, hi_tbl) = unsafe {
+                let $lut_ptr = CLASSIFY_LO_LUT.as_ptr();
+                let lo = {
+                    use arch as $lut_arch;
+                    $load_lut
+                };
+                let $lut_ptr = CLASSIFY_HI_LUT.as_ptr();
+                let hi = {
+                    use arch as $lut_arch;
+                    $load_lut
+                };
+                (lo, hi)
+            };
+
+            let (blocks, after_blocks) = map.as_chunks_mut::<BLOCK>();
+            for blk in blocks {
+                let p = blk.as_mut_ptr();
+                // SAFETY: `blk` is `[u8; LANES * 4]`, so offsets `0, LANES, LANES*2, LANES*3` are valid.
+                unsafe {
+                    let v0 = arch::$load(p.cast());
+                    let v1 = arch::$load(p.add(LANES).cast());
+                    let v2 = arch::$load(p.add(LANES * 2).cast());
+                    let v3 = arch::$load(p.add(LANES * 3).cast());
+                    let mx = arch::$max(arch::$max(v0, v1), arch::$max(v2, v3));
+                    if arch::$movemask(arch::$cmpeq(arch::$max(mx, two), two)) != ALL_EQ_MASK {
+                        for (k, v) in [v0, v1, v2, v3].into_iter().enumerate() {
+                            arch::$store(
+                                p.add(k * LANES).cast(),
+                                classify_vec(v, lo_tbl, hi_tbl, lo_bias, mask_0f),
+                            );
+                        }
+                    }
+                }
+            }
+            let (chunks, remainder) = after_blocks.as_chunks_mut::<LANES>();
+            for chunk in chunks {
+                let p = chunk.as_mut_ptr();
+                // SAFETY: `chunk` is `[u8; LANES]`, valid for unaligned load/store.
+                unsafe {
+                    let v = arch::$load(p.cast());
+                    if arch::$movemask(arch::$cmpeq(arch::$max(v, two), two)) != ALL_EQ_MASK {
+                        arch::$store(p.cast(), classify_vec(v, lo_tbl, hi_tbl, lo_bias, mask_0f));
+                    }
+                }
+            }
+            for byte in remainder {
+                *byte = COUNT_CLASS_LOOKUP[*byte as usize];
+            }
+        }
+    };
+}
+
 #[cfg(all(
     feature = "wide",
     any(target_arch = "x86", target_arch = "x86_64"),
     any(feature = "std", target_feature = "avx2")
 ))]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn classify_counts_x86_avx2(map: &mut [u8]) {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{
-        __m256i, _mm_loadu_si128, _mm256_adds_epu8, _mm256_and_si256, _mm256_broadcastsi128_si256,
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
-        _mm256_storeu_si256,
-    };
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{
-        __m256i, _mm_loadu_si128, _mm256_adds_epu8, _mm256_and_si256, _mm256_broadcastsi128_si256,
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
-        _mm256_storeu_si256,
-    };
+define_x86_classify_counts!(
+    /// Runtime-dispatched 256-bit AVX2 `vpshufb` classifier so default `x86_64` builds get full
+    /// AVX2 speed without requiring `-C target-cpu=native`.
+    ///
+    /// # Safety
+    /// Caller must guarantee the CPU supports `avx2`.
+    classify_counts_x86_avx2,
+    feature = "avx2",
+    vec = __m256i,
+    lanes = 32,
+    all_eq = -1,
+    load_lut = |arch, p| arch::_mm256_broadcastsi128_si256(arch::_mm_loadu_si128(p.cast())),
+    load = _mm256_loadu_si256,
+    store = _mm256_storeu_si256,
+    set1 = _mm256_set1_epi8,
+    max = _mm256_max_epu8,
+    cmpeq = _mm256_cmpeq_epi8,
+    movemask = _mm256_movemask_epi8,
+    srli16 = _mm256_srli_epi16,
+    and = _mm256_and_si256,
+    adds = _mm256_adds_epu8,
+    shuffle = _mm256_shuffle_epi8,
+    or = _mm256_or_si256,
+);
 
-    const LANES: usize = 32;
-    const BLOCK: usize = LANES * 4;
-    const ALL_EQ_MASK: i32 = -1;
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn classify_vec(
-        v: __m256i,
-        lo_tbl: __m256i,
-        hi_tbl: __m256i,
-        lo_bias: __m256i,
-        mask_0f: __m256i,
-    ) -> __m256i {
-        let hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-        let lo = _mm256_shuffle_epi8(lo_tbl, _mm256_adds_epu8(v, lo_bias));
-        let hi = _mm256_shuffle_epi8(hi_tbl, hi_nib);
-        _mm256_or_si256(lo, hi)
-    }
-
-    let two = _mm256_set1_epi8(2);
-    let lo_bias = _mm256_set1_epi8(PSHUFB_LO_BIAS);
-    let mask_0f = _mm256_set1_epi8(0x0f);
-    // SAFETY: `CLASSIFY_LO_LUT` and `CLASSIFY_HI_LUT` are 16-byte arrays valid for unaligned loads.
-    let (lo_tbl, hi_tbl) = unsafe {
-        (
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(CLASSIFY_LO_LUT.as_ptr().cast())),
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(CLASSIFY_HI_LUT.as_ptr().cast())),
-        )
-    };
-
-    let (blocks, after_blocks) = map.as_chunks_mut::<BLOCK>();
-    for blk in blocks {
-        let p = blk.as_mut_ptr();
-        // SAFETY: `blk` is `[u8; 128]`, so offsets `0, 32, 64, 96` are valid 32-byte reads/writes.
-        unsafe {
-            let v0 = _mm256_loadu_si256(p.cast());
-            let v1 = _mm256_loadu_si256(p.add(LANES).cast());
-            let v2 = _mm256_loadu_si256(p.add(LANES * 2).cast());
-            let v3 = _mm256_loadu_si256(p.add(LANES * 3).cast());
-            let mx = _mm256_max_epu8(_mm256_max_epu8(v0, v1), _mm256_max_epu8(v2, v3));
-            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(mx, two), two)) != ALL_EQ_MASK
-            {
-                _mm256_storeu_si256(p.cast(), classify_vec(v0, lo_tbl, hi_tbl, lo_bias, mask_0f));
-                _mm256_storeu_si256(
-                    p.add(LANES).cast(),
-                    classify_vec(v1, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-                _mm256_storeu_si256(
-                    p.add(LANES * 2).cast(),
-                    classify_vec(v2, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-                _mm256_storeu_si256(
-                    p.add(LANES * 3).cast(),
-                    classify_vec(v3, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-            }
-        }
-    }
-    let (chunks, remainder) = after_blocks.as_chunks_mut::<LANES>();
-    for chunk in chunks {
-        let p = chunk.as_mut_ptr();
-        // SAFETY: `chunk` is `[u8; 32]`, valid for unaligned 32-byte load/store.
-        unsafe {
-            let v = _mm256_loadu_si256(p.cast());
-            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(v, two), two)) != ALL_EQ_MASK
-            {
-                _mm256_storeu_si256(p.cast(), classify_vec(v, lo_tbl, hi_tbl, lo_bias, mask_0f));
-            }
-        }
-    }
-    for byte in remainder {
-        *byte = COUNT_CLASS_LOOKUP[*byte as usize];
-    }
-}
-
-/// Runtime-dispatched 128-bit SSSE3 `pshufb` classifier for x86 CPUs without AVX2.
-///
-/// # Safety
-/// Caller must guarantee the CPU supports `ssse3`.
 #[cfg(all(
     feature = "wide",
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -307,93 +340,29 @@ pub(super) unsafe fn classify_counts_x86_avx2(map: &mut [u8]) {
         all(feature = "std", test),
     )
 ))]
-#[target_feature(enable = "ssse3")]
-pub(super) unsafe fn classify_counts_x86_ssse3(map: &mut [u8]) {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{
-        __m128i, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
-        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
-        _mm_storeu_si128,
-    };
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{
-        __m128i, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
-        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
-        _mm_storeu_si128,
-    };
-
-    const LANES: usize = 16;
-    const BLOCK: usize = LANES * 4;
-    const ALL_EQ_MASK: i32 = 0xffff;
-
-    #[inline]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn classify_vec(
-        v: __m128i,
-        lo_tbl: __m128i,
-        hi_tbl: __m128i,
-        lo_bias: __m128i,
-        mask_0f: __m128i,
-    ) -> __m128i {
-        let hi_nib = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
-        let lo = _mm_shuffle_epi8(lo_tbl, _mm_adds_epu8(v, lo_bias));
-        let hi = _mm_shuffle_epi8(hi_tbl, hi_nib);
-        _mm_or_si128(lo, hi)
-    }
-
-    let two = _mm_set1_epi8(2);
-    let lo_bias = _mm_set1_epi8(PSHUFB_LO_BIAS);
-    let mask_0f = _mm_set1_epi8(0x0f);
-    // SAFETY: `CLASSIFY_LO_LUT` and `CLASSIFY_HI_LUT` are 16-byte arrays valid for unaligned loads.
-    let (lo_tbl, hi_tbl) = unsafe {
-        (
-            _mm_loadu_si128(CLASSIFY_LO_LUT.as_ptr().cast()),
-            _mm_loadu_si128(CLASSIFY_HI_LUT.as_ptr().cast()),
-        )
-    };
-
-    let (blocks, after_blocks) = map.as_chunks_mut::<BLOCK>();
-    for blk in blocks {
-        let p = blk.as_mut_ptr();
-        // SAFETY: `blk` is `[u8; 64]`, so offsets `0, 16, 32, 48` are valid 16-byte reads/writes.
-        unsafe {
-            let v0 = _mm_loadu_si128(p.cast());
-            let v1 = _mm_loadu_si128(p.add(LANES).cast());
-            let v2 = _mm_loadu_si128(p.add(LANES * 2).cast());
-            let v3 = _mm_loadu_si128(p.add(LANES * 3).cast());
-            let mx = _mm_max_epu8(_mm_max_epu8(v0, v1), _mm_max_epu8(v2, v3));
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(mx, two), two)) != ALL_EQ_MASK {
-                _mm_storeu_si128(p.cast(), classify_vec(v0, lo_tbl, hi_tbl, lo_bias, mask_0f));
-                _mm_storeu_si128(
-                    p.add(LANES).cast(),
-                    classify_vec(v1, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-                _mm_storeu_si128(
-                    p.add(LANES * 2).cast(),
-                    classify_vec(v2, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-                _mm_storeu_si128(
-                    p.add(LANES * 3).cast(),
-                    classify_vec(v3, lo_tbl, hi_tbl, lo_bias, mask_0f),
-                );
-            }
-        }
-    }
-    let (chunks, remainder) = after_blocks.as_chunks_mut::<LANES>();
-    for chunk in chunks {
-        let p = chunk.as_mut_ptr();
-        // SAFETY: `chunk` is `[u8; 16]`, valid for unaligned 16-byte load/store.
-        unsafe {
-            let v = _mm_loadu_si128(p.cast());
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(v, two), two)) != ALL_EQ_MASK {
-                _mm_storeu_si128(p.cast(), classify_vec(v, lo_tbl, hi_tbl, lo_bias, mask_0f));
-            }
-        }
-    }
-    for byte in remainder {
-        *byte = COUNT_CLASS_LOOKUP[*byte as usize];
-    }
-}
+define_x86_classify_counts!(
+    /// Runtime-dispatched 128-bit SSSE3 `pshufb` classifier for x86 CPUs without AVX2.
+    ///
+    /// # Safety
+    /// Caller must guarantee the CPU supports `ssse3`.
+    classify_counts_x86_ssse3,
+    feature = "ssse3",
+    vec = __m128i,
+    lanes = 16,
+    all_eq = 0xffff,
+    load_lut = |arch, p| arch::_mm_loadu_si128(p.cast()),
+    load = _mm_loadu_si128,
+    store = _mm_storeu_si128,
+    set1 = _mm_set1_epi8,
+    max = _mm_max_epu8,
+    cmpeq = _mm_cmpeq_epi8,
+    movemask = _mm_movemask_epi8,
+    srli16 = _mm_srli_epi16,
+    and = _mm_and_si128,
+    adds = _mm_adds_epu8,
+    shuffle = _mm_shuffle_epi8,
+    or = _mm_or_si128,
+);
 
 /// Classify hitcounts in `map` in place into AFL-style power-of-two buckets (matching
 /// [`COUNT_CLASS_LOOKUP`]), skipping `<= 2` blocks on hardware SIMD targets.

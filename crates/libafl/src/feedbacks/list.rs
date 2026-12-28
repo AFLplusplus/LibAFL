@@ -110,7 +110,7 @@ where
     fn dump_coverage(&mut self) {
         if let Some(mut file) = self.file.as_ref() {
             for line in &self.novelty {
-                file.write_all(format!("0x{line:x}\n").as_bytes()).unwrap();
+                writeln!(file, "0x{line:x}").unwrap();
             }
         }
     }

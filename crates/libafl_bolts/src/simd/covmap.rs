@@ -72,68 +72,83 @@ where
     newly_covered
 }
 
-with_hw_simd_pred!(cfg_covmap_hw!(
-    mod hw_simd {
-        use alloc::vec::Vec;
-
-        use super::{
-            super::{full_lane_mask, push_novelties_from_mask},
-            Reducer, SimdReducer, VectorType, covmap_update_history_scalar,
-        };
-
+#[cfg(feature = "wide")]
+macro_rules! define_covmap_kernels {
+    (
+        attrs = [$($tf:meta)*],
+        decl_gen = [$($dgen:tt)*],
+        use_gen = [$($ugen:tt)*],
+        where = [$($wh:tt)*],
+        v = $v:ty,
+        prim = $prim:ty,
+        zero = $zero:expr,
+        full_mask = $full_mask:expr,
+        reduce = |$rh:ident, $rm:ident| $reduce:expr,
+        write = |$wdst:ident, $wval:ident| $write:expr $(,)?
+    ) => {
         #[inline]
-        fn reduce_lane<R, V, const MASK: bool>(h: V, m: V, initial_v: V) -> V
+        $(#[$tf])*
+        fn reduce_lane<$($dgen)* const MASK: bool>($rh: $v, $rm: $v, initial_v: $v) -> $v
         where
-            R: SimdReducer<V>,
-            V: VectorType + Copy,
+            $($wh)*
         {
-            let r = R::reduce(h, m);
+            let r = $reduce;
             if MASK {
-                m.simd_eq(initial_v).select(h, r)
+                $rm.simd_eq(initial_v).select($rh, r)
             } else {
                 r
             }
         }
 
+        #[inline]
+        $(#[$tf])*
+        fn lane_eq<$($dgen)* const MASK: bool>(hc: &[u8], mc: &[u8], off: usize, initial_v: $v) -> $v
+        where
+            $($wh)*
+        {
+            let h = <$v>::from_slice(&hc[off..off + <$v>::N]);
+            let m = <$v>::from_slice(&mc[off..off + <$v>::N]);
+            reduce_lane::<$($ugen)* MASK>(h, m, initial_v).simd_eq(h)
+        }
+
         /// Interleave loads and reductions across 4 consecutive vectors to minimize live vector
         /// registers on 8-register (`i686`) and 16-register (`x86_64` SSE2) targets.
         #[inline]
-        fn block_4x_all_eq<R, V, const MASK: bool>(hc: &[u8], mc: &[u8], initial_v: V) -> bool
+        $(#[$tf])*
+        fn block_4x_all_eq<$($dgen)* const MASK: bool>(hc: &[u8], mc: &[u8], initial_v: $v) -> bool
         where
-            R: SimdReducer<V>,
-            V: VectorType + Copy,
+            $($wh)*
         {
-            let lane_eq = |off| {
-                let h = V::from_slice(&hc[off..off + V::N]);
-                let m = V::from_slice(&mc[off..off + V::N]);
-                reduce_lane::<R, V, MASK>(h, m, initial_v).simd_eq(h)
-            };
-            lane_eq(0)
-                .simd_and(lane_eq(V::N))
-                .simd_and(lane_eq(V::N * 2).simd_and(lane_eq(V::N * 3)))
+            lane_eq::<$($ugen)* MASK>(hc, mc, 0, initial_v)
+                .simd_and(lane_eq::<$($ugen)* MASK>(hc, mc, <$v>::N, initial_v))
+                .simd_and(
+                    lane_eq::<$($ugen)* MASK>(hc, mc, <$v>::N * 2, initial_v)
+                        .simd_and(lane_eq::<$($ugen)* MASK>(hc, mc, <$v>::N * 3, initial_v)),
+                )
                 .all()
         }
 
         #[cold]
         #[inline(never)]
-        fn push_novelties_4x<R, V, const MASK: bool>(
+        $(#[$tf])*
+        fn push_novelties_4x<$($dgen)* const MASK: bool>(
             hc: &[u8],
             mc: &[u8],
             initial: u8,
             base: usize,
             novs: &mut Vec<usize>,
         ) where
-            R: SimdReducer<V>,
-            V: VectorType + Eq + Copy,
+            $($wh)*
         {
-            let initial_v = if MASK { V::splat(initial) } else { V::ZERO };
+            let initial_v = if MASK { <$v>::splat(initial) } else { $zero };
+            let full_mask: u64 = $full_mask;
             for k in 0..4 {
-                let off = k * V::N;
-                let h = V::from_slice(&hc[off..off + V::N]);
-                let m = V::from_slice(&mc[off..off + V::N]);
-                let r = reduce_lane::<R, V, MASK>(h, m, initial_v);
-                if r != h {
-                    V::push_novelties_from_reduced(h, r, base + off, novs);
+                let off = k * <$v>::N;
+                let h = <$v>::from_slice(&hc[off..off + <$v>::N]);
+                let m = <$v>::from_slice(&mc[off..off + <$v>::N]);
+                let eq = reduce_lane::<$($ugen)* MASK>(h, m, initial_v).simd_eq(h);
+                if !eq.all() {
+                    push_novelties_from_mask(!eq.to_bitmask() & full_mask, base + off, novs);
                 }
             }
         }
@@ -141,53 +156,55 @@ with_hw_simd_pred!(cfg_covmap_hw!(
         /// 4x-unrolled SIMD novelty scan; outlines novelty extraction into a cold helper when
         /// `COLLECT` is true so the hot loop stays spill-free on 16-register SSE2 targets.
         #[inline]
-        fn covmap_is_interesting_simd_inner<R, V, const MASK: bool, const COLLECT: bool>(
+        $(#[$tf])*
+        fn covmap_is_interesting_simd_inner<$($dgen)* const MASK: bool, const COLLECT: bool>(
             hist: &[u8],
             map: &[u8],
             initial: u8,
             mut novs: Option<&mut Vec<usize>>,
         ) -> bool
         where
-            R: SimdReducer<V>,
-            V: VectorType + Eq + Copy,
+            $($wh)*
         {
             if COLLECT && let Some(n) = novs.as_deref_mut() {
                 n.clear();
             }
-            let initial_v = if MASK { V::splat(initial) } else { V::ZERO };
-            let mut h4 = hist.chunks_exact(V::N * 4);
-            let mut m4 = map.chunks_exact(V::N * 4);
+            let initial_v = if MASK { <$v>::splat(initial) } else { $zero };
+            let full_mask: u64 = $full_mask;
+            let mut h4 = hist.chunks_exact(<$v>::N * 4);
+            let mut m4 = map.chunks_exact(<$v>::N * 4);
             let mut base = 0usize;
             for (hc, mc) in (&mut h4).zip(&mut m4) {
-                if !block_4x_all_eq::<R, V, MASK>(hc, mc, initial_v) {
+                if !block_4x_all_eq::<$($ugen)* MASK>(hc, mc, initial_v) {
                     if COLLECT {
                         if let Some(n) = novs.as_deref_mut() {
-                            push_novelties_4x::<R, V, MASK>(hc, mc, initial, base, n);
+                            push_novelties_4x::<$($ugen)* MASK>(hc, mc, initial, base, n);
                         }
                     } else {
                         return true;
                     }
                 }
                 if COLLECT {
-                    base += V::N * 4;
+                    base += <$v>::N * 4;
                 }
             }
-            let mut h_chunks = h4.remainder().chunks_exact(V::N);
-            let mut m_chunks = m4.remainder().chunks_exact(V::N);
+            let mut h_chunks = h4.remainder().chunks_exact(<$v>::N);
+            let mut m_chunks = m4.remainder().chunks_exact(<$v>::N);
             for (hc, mc) in (&mut h_chunks).zip(&mut m_chunks) {
-                let history = V::from_slice(hc);
-                let out = reduce_lane::<R, V, MASK>(history, V::from_slice(mc), initial_v);
-                if out != history {
+                let history = <$v>::from_slice(hc);
+                let out = reduce_lane::<$($ugen)* MASK>(history, <$v>::from_slice(mc), initial_v);
+                let eq = out.simd_eq(history);
+                if !eq.all() {
                     if COLLECT {
                         if let Some(n) = novs.as_deref_mut() {
-                            V::push_novelties_from_reduced(history, out, base, n);
+                            push_novelties_from_mask(!eq.to_bitmask() & full_mask, base, n);
                         }
                     } else {
                         return true;
                     }
                 }
                 if COLLECT {
-                    base += V::N;
+                    base += <$v>::N;
                 }
             }
             for (j, (&history, &item)) in h_chunks
@@ -196,9 +213,7 @@ with_hw_simd_pred!(cfg_covmap_hw!(
                 .zip(m_chunks.remainder())
                 .enumerate()
             {
-                if (!MASK || item != initial)
-                    && R::PrimitiveReducer::reduce(history, item) != history
-                {
+                if (!MASK || item != initial) && <$prim>::reduce(history, item) != history {
                     if COLLECT {
                         if let Some(n) = novs.as_deref_mut() {
                             n.push(base + j);
@@ -212,22 +227,103 @@ with_hw_simd_pred!(cfg_covmap_hw!(
         }
 
         #[inline]
-        pub(super) fn covmap_is_interesting_simd_dispatch<R, V, const MASK: bool>(
+        $(#[$tf])*
+        pub(super) fn covmap_is_interesting_simd_dispatch<$($dgen)* const MASK: bool>(
             hist: &[u8],
             map: &[u8],
             initial: u8,
             novelties: Option<&mut Vec<usize>>,
         ) -> bool
         where
-            R: SimdReducer<V>,
-            V: VectorType + Eq + Copy,
+            $($wh)*
         {
             if novelties.is_some() {
-                covmap_is_interesting_simd_inner::<R, V, MASK, true>(hist, map, initial, novelties)
+                covmap_is_interesting_simd_inner::<$($ugen)* MASK, true>(hist, map, initial, novelties)
             } else {
-                covmap_is_interesting_simd_inner::<R, V, MASK, false>(hist, map, initial, None)
+                covmap_is_interesting_simd_inner::<$($ugen)* MASK, false>(hist, map, initial, None)
             }
         }
+
+        #[inline]
+        $(#[$tf])*
+        pub(super) fn covmap_update_history<$($dgen)*>(
+            hist: &mut [u8],
+            map: &[u8],
+            initial: u8,
+            is_identity: bool,
+            mut indices: Option<&mut Vec<usize>>,
+        ) -> usize
+        where
+            $($wh)*
+        {
+            let initial_v = <$v>::splat(initial);
+            let full_mask: u64 = $full_mask;
+            let mut newly_covered = 0usize;
+
+            let mut h_chunks = hist.chunks_exact_mut(<$v>::N);
+            let mut m_chunks = map.chunks_exact(<$v>::N);
+            let mut base = 0usize;
+            for (hc, mc) in (&mut h_chunks).zip(&mut m_chunks) {
+                let $rm = <$v>::from_slice(mc);
+                let m_init = $rm.simd_eq(initial_v);
+                if !m_init.all() {
+                    let $wdst = hc;
+                    let $rh = <$v>::from_slice($wdst);
+                    let reduced = $reduce;
+                    let $wval = if is_identity {
+                        reduced
+                    } else {
+                        m_init.select($rh, reduced)
+                    };
+                    let unchanged = $wval.simd_eq($rh);
+                    if !unchanged.all() {
+                        $write;
+                        let old_init = $rh.simd_eq(initial_v);
+                        let newly_mask = unchanged.select($zero, old_init);
+                        newly_covered +=
+                            (newly_mask.to_bitmask() & full_mask).count_ones() as usize;
+                    }
+                    if let Some(idxs) = indices.as_deref_mut() {
+                        let nz_mask = !m_init.to_bitmask() & full_mask;
+                        push_novelties_from_mask(nz_mask, base, idxs);
+                    }
+                }
+                base += <$v>::N;
+            }
+
+            newly_covered
+                + covmap_update_history_scalar::<$prim>(
+                    h_chunks.into_remainder(),
+                    m_chunks.remainder(),
+                    initial,
+                    base,
+                    indices,
+                )
+        }
+    };
+}
+
+with_hw_simd_pred!(cfg_covmap_hw!(
+    mod hw_simd {
+        use alloc::vec::Vec;
+
+        use super::{
+            super::{full_lane_mask, push_novelties_from_mask},
+            Reducer, SimdReducer, VectorType, covmap_update_history_scalar,
+        };
+
+        define_covmap_kernels!(
+            attrs = [],
+            decl_gen = [R, V,],
+            use_gen = [R, V,],
+            where = [R: SimdReducer<V>, V: VectorType + Eq + Copy],
+            v = V,
+            prim = R::PrimitiveReducer,
+            zero = V::ZERO,
+            full_mask = const { full_lane_mask::<V>() },
+            reduce = |h, m| R::reduce(h, m),
+            write = |hc, new_h| hc.copy_from_slice(&new_h.to_slice()[..V::N]),
+        );
 
         /// Outlined masked variant so callers with a runtime `initial` matching
         /// `R::IDENTITY_INITIAL` keep the unmasked hot loop's register allocation and prologue
@@ -245,69 +341,131 @@ with_hw_simd_pred!(cfg_covmap_hw!(
         {
             covmap_is_interesting_simd_dispatch::<R, V, true>(hist, map, initial, novelties)
         }
-
-        #[inline]
-        pub(super) fn covmap_update_history<R, V>(
-            hist: &mut [u8],
-            map: &[u8],
-            initial: u8,
-            mut indices: Option<&mut Vec<usize>>,
-        ) -> usize
-        where
-            R: SimdReducer<V>,
-            V: VectorType + Eq + Copy,
-        {
-            let initial_v = V::splat(initial);
-            let full_mask = const { full_lane_mask::<V>() };
-            let is_identity = R::IDENTITY_INITIAL == Some(initial);
-            let mut newly_covered = 0usize;
-
-            let mut h_chunks = hist.chunks_exact_mut(V::N);
-            let mut m_chunks = map.chunks_exact(V::N);
-            let mut base = 0usize;
-            for (hc, mc) in (&mut h_chunks).zip(&mut m_chunks) {
-                let m = V::from_slice(mc);
-                let m_init = m.simd_eq(initial_v);
-                if !m_init.all() {
-                    let h = V::from_slice(hc);
-                    let reduced = R::reduce(h, m);
-                    let new_h = if is_identity {
-                        reduced
-                    } else {
-                        m_init.select(h, reduced)
-                    };
-                    let unchanged = new_h.simd_eq(h);
-                    if !unchanged.all() {
-                        hc.copy_from_slice(&new_h.to_slice()[..V::N]);
-
-                        // `old == initial && new_h != initial` is equivalent to
-                        // `old == initial && new_h != old`; reuse `unchanged` to avoid a second
-                        // comparison and run `to_bitmask` once.
-                        let old_init = h.simd_eq(initial_v);
-                        let newly_mask = unchanged.select(V::ZERO, old_init);
-                        newly_covered +=
-                            (newly_mask.to_bitmask() & full_mask).count_ones() as usize;
-                    }
-
-                    if let Some(idxs) = indices.as_deref_mut() {
-                        let nz_mask = !m_init.to_bitmask() & full_mask;
-                        push_novelties_from_mask(nz_mask, base, idxs);
-                    }
-                }
-                base += V::N;
-            }
-
-            newly_covered
-                + covmap_update_history_scalar::<R::PrimitiveReducer>(
-                    h_chunks.into_remainder(),
-                    m_chunks.remainder(),
-                    initial,
-                    base,
-                    indices,
-                )
-        }
     }
 ));
+
+#[cfg(all(
+    feature = "wide",
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+mod x86_avx2 {
+    use alloc::vec::Vec;
+
+    use super::{
+        super::{
+            AndReducer, Avx2Vec, MaxReducer, MinReducer, NopReducer, OrReducer, SimdReducerOp,
+            push_novelties_from_mask,
+        },
+        Reducer, covmap_update_history_scalar,
+    };
+
+    const OP_MAX: u8 = 0;
+    const OP_MIN: u8 = 1;
+    const OP_OR: u8 = 2;
+    const OP_AND: u8 = 3;
+    const OP_NOP: u8 = 4;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn apply_op<const OP: u8>(h: Avx2Vec, m: Avx2Vec) -> Avx2Vec {
+        match OP {
+            OP_MAX => h.max(m),
+            OP_MIN => h.min(m),
+            OP_OR => h.simd_or(m),
+            OP_AND => h.simd_and(m),
+            _ => m,
+        }
+    }
+
+    define_covmap_kernels!(
+        attrs = [target_feature(enable = "avx2")],
+        decl_gen = [R, const OP: u8,],
+        use_gen = [R, OP,],
+        where = [R: Reducer<u8>],
+        v = Avx2Vec,
+        prim = R,
+        zero = Avx2Vec::zero(),
+        full_mask = u64::from(u32::MAX),
+        reduce = |h, m| apply_op::<OP>(h, m),
+        write = |hc, new_h| new_h.write_to(hc),
+    );
+
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    fn is_interesting_op_masked<R: Reducer<u8>, const OP: u8>(
+        hist: &[u8],
+        map: &[u8],
+        initial: u8,
+        novelties: Option<&mut Vec<usize>>,
+    ) -> bool {
+        covmap_is_interesting_simd_dispatch::<R, OP, true>(hist, map, initial, novelties)
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn is_interesting_op<R: Reducer<u8>, const OP: u8>(
+        hist: &[u8],
+        map: &[u8],
+        initial: u8,
+        is_identity: bool,
+        novelties: Option<&mut Vec<usize>>,
+    ) -> bool {
+        if is_identity {
+            covmap_is_interesting_simd_dispatch::<R, OP, false>(hist, map, 0, novelties)
+        } else {
+            is_interesting_op_masked::<R, OP>(hist, map, initial, novelties)
+        }
+    }
+
+    macro_rules! dispatch_op {
+        ($op:expr, $fn:ident($($arg:expr),+)) => {
+            match $op {
+                SimdReducerOp::Max => $fn::<MaxReducer, OP_MAX>($($arg),+),
+                SimdReducerOp::Min => $fn::<MinReducer, OP_MIN>($($arg),+),
+                SimdReducerOp::Or => $fn::<OrReducer, OP_OR>($($arg),+),
+                SimdReducerOp::And => $fn::<AndReducer, OP_AND>($($arg),+),
+                SimdReducerOp::Nop => $fn::<NopReducer, OP_NOP>($($arg),+),
+            }
+        };
+    }
+
+    #[inline]
+    pub(super) unsafe fn is_interesting(
+        op: SimdReducerOp,
+        hist: &[u8],
+        map: &[u8],
+        initial: u8,
+        is_identity: bool,
+        novelties: Option<&mut Vec<usize>>,
+    ) -> bool {
+        // SAFETY: Caller verified runtime `avx2` support.
+        unsafe {
+            dispatch_op!(
+                op,
+                is_interesting_op(hist, map, initial, is_identity, novelties)
+            )
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn update_history(
+        op: SimdReducerOp,
+        hist: &mut [u8],
+        map: &[u8],
+        initial: u8,
+        is_identity: bool,
+        indices: Option<&mut Vec<usize>>,
+    ) -> usize {
+        // SAFETY: Caller verified runtime `avx2` support.
+        unsafe {
+            dispatch_op!(
+                op,
+                covmap_update_history(hist, map, initial, is_identity, indices)
+            )
+        }
+    }
+}
 
 /// SIMD coverage novelty check reusing an optional `novelties` buffer (cleared first when `Some`).
 ///
@@ -332,6 +490,27 @@ where
 {
     const { assert_valid_vector_lanes::<V>() };
     let hist = &hist[..map.len()];
+    #[cfg(all(
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2")
+    ))]
+    if let Some(op) = R::BUILTIN_OP
+        && matches!(V::N, 16 | 32)
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: Runtime check above confirmed `avx2` support.
+        return unsafe {
+            x86_avx2::is_interesting(
+                op,
+                hist,
+                map,
+                initial,
+                R::IDENTITY_INITIAL == Some(initial),
+                novelties,
+            )
+        };
+    }
     if_hw_simd!({
         if R::IDENTITY_INITIAL == Some(initial) {
             hw_simd::covmap_is_interesting_simd_dispatch::<R, V, false>(hist, map, 0, novelties)
@@ -369,8 +548,21 @@ where
     if let Some(idxs) = indices.as_deref_mut() {
         idxs.clear();
     }
+    let is_identity = R::IDENTITY_INITIAL == Some(initial);
+    #[cfg(all(
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2")
+    ))]
+    if let Some(op) = R::BUILTIN_OP
+        && matches!(V::N, 16 | 32)
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: Runtime check above confirmed `avx2` support.
+        return unsafe { x86_avx2::update_history(op, hist, map, initial, is_identity, indices) };
+    }
     if_hw_simd!({
-        hw_simd::covmap_update_history::<R, V>(hist, map, initial, indices)
+        hw_simd::covmap_update_history::<R, V>(hist, map, initial, is_identity, indices)
     } else {
         covmap_update_history_scalar::<R::PrimitiveReducer>(hist, map, initial, 0, indices)
     })
@@ -429,23 +621,16 @@ where
 
     let mut novelties = vec![];
     let mut interesting = false;
-    let initial = 0;
-    if collect_novelties {
-        for (i, item) in map.iter().enumerate().filter(|(_, item)| **item != initial) {
+    for (i, &item) in map.iter().enumerate() {
+        if item != 0 {
             let existing = unsafe { *hist.get_unchecked(i) };
-            let reduced = R::reduce(existing, *item);
-            if existing != reduced {
+            if existing != R::reduce(existing, item) {
                 interesting = true;
-                novelties.push(i);
-            }
-        }
-    } else {
-        for (i, item) in map.iter().enumerate().filter(|(_, item)| **item != initial) {
-            let existing = unsafe { *hist.get_unchecked(i) };
-            let reduced = R::reduce(existing, *item);
-            if existing != reduced {
-                interesting = true;
-                break;
+                if collect_novelties {
+                    novelties.push(i);
+                } else {
+                    break;
+                }
             }
         }
     }

@@ -1,14 +1,14 @@
 //! Map observer with a const size
 
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::borrow::Cow;
 use core::{
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::Hash,
     ops::{Deref, DerefMut},
     ptr::NonNull,
 };
 
-use libafl_bolts::{HasLen, Named, ownedref::OwnedMutSizedSlice};
+use libafl_bolts::{HasLen, ownedref::OwnedMutSizedSlice};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -36,13 +36,6 @@ where
     }
 }
 
-impl<T, const N: usize> Named for ConstMapObserver<'_, T, N> {
-    #[inline]
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
 impl<T, const N: usize> HasLen for ConstMapObserver<'_, T, N> {
     #[inline]
     fn len(&self) -> usize {
@@ -50,96 +43,10 @@ impl<T, const N: usize> HasLen for ConstMapObserver<'_, T, N> {
     }
 }
 
-impl<T, const N: usize> Hash for ConstMapObserver<'_, T, N>
-where
-    T: Hash,
-{
-    #[inline]
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        self.map.as_slice().hash(hasher);
-    }
-}
-impl<T, const N: usize> AsRef<Self> for ConstMapObserver<'_, T, N> {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl<T, const N: usize> AsMut<Self> for ConstMapObserver<'_, T, N> {
-    fn as_mut(&mut self) -> &mut Self {
-        self
-    }
-}
-
-impl<T, const N: usize> MapObserver for ConstMapObserver<'_, T, N>
-where
-    T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug + 'static,
-{
-    type Entry = T;
-
-    #[inline]
-    fn initial(&self) -> T {
-        self.initial
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> T {
-        self[idx]
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, val: T) {
-        (*self)[idx] = val;
-    }
-
-    /// Count the set bytes in the map
-    fn count_bytes(&self) -> u64 {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = self.map.as_slice();
-        libafl_bolts::simd::count_non_initial(&map[0..cnt], initial)
-    }
-
-    fn usable_count(&self) -> usize {
-        self.len()
-    }
-
-    /// Reset the map
-    #[inline]
-    fn reset_map(&mut self) -> Result<(), Error> {
-        // Normal memset, see https://rust.godbolt.org/z/Trs5hv
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &mut (*self);
-        for x in &mut map[0..cnt] {
-            *x = initial;
-        }
-        Ok(())
-    }
-
-    fn to_vec(&self) -> Vec<T> {
-        self.map.to_vec()
-    }
-
-    /// Get the number of set entries with the specified indexes
-    fn how_many_set(&self, indexes: &[usize]) -> usize {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = self.map.as_slice();
-        let mut res = 0;
-        for i in indexes {
-            if *i < cnt && map[*i] != initial {
-                res += 1;
-            }
-        }
-        res
-    }
-
-    #[inline]
-    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
-        Some(self.map.as_slice())
-    }
-}
+impl_slice_map_observer!(
+    impl [T, const N: usize] for ConstMapObserver<'_, T, N>
+    where T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug + 'static
+);
 
 impl<T, const N: usize> ConstLenMapObserver<N> for ConstMapObserver<'_, T, N>
 where

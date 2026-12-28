@@ -9,7 +9,6 @@ use core::{
 };
 
 use libafl_bolts::{AsIter, AsIterMut, HasLen, Named, ownedref::OwnedMutSlice};
-use meminterval::IntervalTree;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -21,11 +20,9 @@ use crate::{
 #[derive(Serialize, Deserialize, Debug)]
 pub struct MultiMapObserver<'a, T, const DIFFERENTIAL: bool> {
     maps: Vec<OwnedMutSlice<'a, T>>,
-    intervals: IntervalTree<usize, usize>,
-    len: usize,
+    ends: Vec<usize>,
     initial: T,
     name: Cow<'static, str>,
-    iter_idx: usize,
 }
 
 impl<I, S, T> Observer<I, S> for MultiMapObserver<'_, T, false>
@@ -52,7 +49,7 @@ impl<T, const DIFFERENTIAL: bool> Named for MultiMapObserver<'_, T, DIFFERENTIAL
 impl<T, const DIFFERENTIAL: bool> HasLen for MultiMapObserver<'_, T, DIFFERENTIAL> {
     #[inline]
     fn len(&self) -> usize {
-        self.len
+        self.ends.last().copied().unwrap_or(0)
     }
 }
 
@@ -89,17 +86,13 @@ where
 
     #[inline]
     fn get(&self, idx: usize) -> T {
-        let elem = self.intervals.query(idx..=idx).next().unwrap();
-        let i = *elem.value;
-        let j = idx - elem.interval.start;
+        let (i, j) = self.locate(idx);
         self.maps[i][j]
     }
 
     #[inline]
     fn set(&mut self, idx: usize, val: Self::Entry) {
-        let elem = self.intervals.query(idx..=idx).next().unwrap();
-        let i = *elem.value;
-        let j = idx - elem.interval.start;
+        let (i, j) = self.locate(idx);
         self.maps[i][j] = val;
     }
 
@@ -119,9 +112,7 @@ where
     fn reset_map(&mut self) -> Result<(), Error> {
         let initial = self.initial();
         for map in &mut self.maps {
-            for x in &mut **map {
-                *x = initial;
-            }
+            map.fill(initial);
         }
         Ok(())
     }
@@ -153,17 +144,31 @@ where
         }
     }
 
+    #[inline]
+    fn visit_slices_mut(&mut self, f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+        for map in &mut self.maps {
+            f(map);
+        }
+        true
+    }
+
     /// Get the number of set entries with the specified indexes
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         let initial = self.initial();
         let cnt = self.usable_count();
-        let mut res = 0;
-        for i in indexes {
-            if *i < cnt && self.get(*i) != initial {
-                res += 1;
-            }
-        }
-        res
+        indexes
+            .iter()
+            .filter(|&&i| i < cnt && self.get(i) != initial)
+            .count()
+    }
+}
+
+impl<T, const DIFFERENTIAL: bool> MultiMapObserver<'_, T, DIFFERENTIAL> {
+    #[inline]
+    fn locate(&self, idx: usize) -> (usize, usize) {
+        let i = self.ends.partition_point(|&end| end <= idx);
+        let start = i.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        (i, idx - start)
     }
 }
 
@@ -174,20 +179,19 @@ where
     /// Creates a new [`MultiMapObserver`], maybe in differential mode
     #[must_use]
     fn maybe_differential(name: &'static str, maps: Vec<OwnedMutSlice<'a, T>>) -> Self {
-        let mut idx = 0;
-        let mut intervals = IntervalTree::new();
-        for (v, x) in maps.iter().enumerate() {
-            let l = x.len();
-            intervals.insert(idx..(idx + l), v);
-            idx += l;
-        }
+        let mut end = 0;
+        let ends = maps
+            .iter()
+            .map(|x| {
+                end += x.len();
+                end
+            })
+            .collect();
         Self {
             maps,
-            intervals,
-            len: idx,
+            ends,
             name: Cow::from(name),
             initial: T::default(),
-            iter_idx: 0,
         }
     }
 }
@@ -216,27 +220,7 @@ where
     /// Creates a new [`MultiMapObserver`] with an owned map
     #[must_use]
     pub fn owned(name: &'static str, maps: Vec<Vec<T>>) -> Self {
-        let mut idx = 0;
-        let mut v = 0;
-        let mut intervals = IntervalTree::new();
-        let maps: Vec<_> = maps
-            .into_iter()
-            .map(|x| {
-                let l = x.len();
-                intervals.insert(idx..(idx + l), v);
-                idx += l;
-                v += 1;
-                OwnedMutSlice::from(x)
-            })
-            .collect();
-        Self {
-            maps,
-            intervals,
-            len: idx,
-            name: Cow::from(name),
-            initial: T::default(),
-            iter_idx: 0,
-        }
+        Self::maybe_differential(name, maps.into_iter().map(OwnedMutSlice::from).collect())
     }
 }
 
@@ -283,12 +267,21 @@ mod tests {
     fn test_multi_map_and_refcell_copy_into_vec() {
         let empty = MultiMapObserver::<u8, false>::owned("e", vec![]);
         let single = MultiMapObserver::owned("s", vec![vec![1u8, 0, 3]]);
-        let multi = MultiMapObserver::owned("m", vec![vec![10u8, 20], vec![], vec![0, 30]]);
+        let mut multi = MultiMapObserver::owned("m", vec![vec![10u8, 20], vec![], vec![0, 30]]);
         assert_eq!(empty.as_slice_if_contiguous(), Some(&[][..]));
         assert_eq!(single.as_slice_if_contiguous(), Some(&[1u8, 0, 3][..]));
         assert_eq!(multi.as_slice_if_contiguous(), None);
         assert_eq!((empty.count_bytes(), single.count_bytes()), (0, 2));
         assert_eq!(multi.count_bytes(), 3);
+        // Empty middle slices must be skipped transparently by `get`/`set`/`how_many_set`.
+        assert_eq!(
+            (multi.get(0), multi.get(1), multi.get(2), multi.get(3)),
+            (10, 20, 0, 30)
+        );
+        multi.set(2, 25);
+        assert_eq!(multi.get(2), 25);
+        assert_eq!(multi.how_many_set(&[0, 2, 3, 99]), 3);
+        multi.set(2, 0);
 
         let mut buf = Vec::with_capacity(32);
         buf.extend_from_slice(&[0xffu8; 16]);

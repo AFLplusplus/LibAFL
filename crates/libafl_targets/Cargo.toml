@@ -190,7 +190,7 @@ clippy = []
 ## Observers.
 ## This feature enables observer implementations in `sancov_8bit` and `cmps`.
 ## It allows using these observers to track coverage and comparison values.
-observers = ["meminterval"]
+observers = []
 
 ## Document all features of this crate (for `cargo doc`)
 document-features = ["dep:document-features"]
@@ -218,7 +218,6 @@ rangemap = { workspace = true }
 serde = { workspace = true, default-features = false, features = [
   "alloc",
 ] } # serialization lib
-meminterval = { workspace = true, features = ["serde"], optional = true }
 backtrace = { workspace = true, optional = true }
 
 [dev-dependencies]

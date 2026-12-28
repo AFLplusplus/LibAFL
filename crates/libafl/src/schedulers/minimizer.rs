@@ -157,12 +157,10 @@ where
         }
         entries.sort_unstable(); // this should already be sorted, but just in case
         let mut map = HashMap::new();
+        let mut matched = Vec::new();
         for current_id in state.corpus().ids() {
             let mut old = state.corpus().get(current_id)?.borrow_mut();
-            if !old.has_metadata::<M>() {
-                continue;
-            }
-            let factor = F::compute(state, &mut *old)?;
+            matched.clear();
             if let Some(old_map) = old.metadata_map().get::<M>() {
                 let mut e_iter = entries.iter();
                 let mut map_iter = old_map.as_iter(); // ASSERTION: guaranteed to be in order?
@@ -170,36 +168,32 @@ where
                 // manual set intersection
                 let mut entry = e_iter.next();
                 let mut map_entry = map_iter.next();
-                while let Some(e) = entry {
-                    match map_entry {
-                        Some(ref me) => {
-                            match e.cmp(me) {
-                                Ordering::Less => {
-                                    entry = e_iter.next();
-                                }
-                                Ordering::Equal => {
-                                    // if we found a better factor, prefer it
-                                    map.entry(*e)
-                                        .and_modify(|(f, id)| {
-                                            if *f > factor {
-                                                *f = factor;
-                                                *id = current_id;
-                                            }
-                                        })
-                                        .or_insert((factor, current_id));
-                                    entry = e_iter.next();
-                                    map_entry = map_iter.next();
-                                }
-                                Ordering::Greater => {
-                                    map_entry = map_iter.next();
-                                }
-                            }
+                while let (Some(&e), Some(me)) = (entry, map_entry.as_ref()) {
+                    match e.cmp(me) {
+                        Ordering::Less => entry = e_iter.next(),
+                        Ordering::Equal => {
+                            matched.push(e);
+                            entry = e_iter.next();
+                            map_entry = map_iter.next();
                         }
-                        _ => {
-                            break;
-                        }
+                        Ordering::Greater => map_entry = map_iter.next(),
                     }
                 }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            // Compute penalty lazily so unrelated corpus entries avoid disk loads.
+            let factor = F::compute(state, &mut *old)?;
+            for &e in &matched {
+                map.entry(e)
+                    .and_modify(|(f, id)| {
+                        if *f > factor {
+                            *f = factor;
+                            *id = current_id;
+                        }
+                    })
+                    .or_insert((factor, current_id));
             }
         }
         if let Some(mut meta) = state.metadata_map_mut().remove::<TopRatedsMetadata>() {
@@ -515,6 +509,16 @@ where
         &mut self.base
     }
 
+    fn build(base: CS, skip_non_favored_prob: f64, remove_metadata: bool) -> Self {
+        require_index_tracking!("MinimizerScheduler", O);
+        Self {
+            base,
+            skip_non_favored_prob,
+            remove_metadata,
+            phantom: PhantomData,
+        }
+    }
+
     /// Creates a new [`MinimizerScheduler`] that wraps a `base` [`Scheduler`]
     /// and has a default probability to skip non-faved [`Testcase`]s of [`DEFAULT_SKIP_NON_FAVORED_PROB`].
     /// This will remove the metadata `M` when it is no longer needed, after consumption. This might
@@ -522,13 +526,7 @@ where
     ///
     /// When calling, pass the edges observer which will provided the indexes to minimize over.
     pub fn new(_observer: &O, base: CS) -> Self {
-        require_index_tracking!("MinimizerScheduler", O);
-        Self {
-            base,
-            skip_non_favored_prob: DEFAULT_SKIP_NON_FAVORED_PROB,
-            remove_metadata: true,
-            phantom: PhantomData,
-        }
+        Self::build(base, DEFAULT_SKIP_NON_FAVORED_PROB, true)
     }
 
     /// Creates a new [`MinimizerScheduler`] that wraps a `base` [`Scheduler`]
@@ -537,13 +535,7 @@ where
     ///
     /// When calling, pass the edges observer which will provided the indexes to minimize over.
     pub fn non_metadata_removing(_observer: &O, base: CS) -> Self {
-        require_index_tracking!("MinimizerScheduler", O);
-        Self {
-            base,
-            skip_non_favored_prob: DEFAULT_SKIP_NON_FAVORED_PROB,
-            remove_metadata: false,
-            phantom: PhantomData,
-        }
+        Self::build(base, DEFAULT_SKIP_NON_FAVORED_PROB, false)
     }
 
     /// Creates a new [`MinimizerScheduler`] that wraps a `base` [`Scheduler`]
@@ -551,13 +543,7 @@ where
     ///
     /// When calling, pass the edges observer which will provided the indexes to minimize over.
     pub fn with_skip_prob(_observer: &O, base: CS, skip_non_favored_prob: f64) -> Self {
-        require_index_tracking!("MinimizerScheduler", O);
-        Self {
-            base,
-            skip_non_favored_prob,
-            remove_metadata: true,
-            phantom: PhantomData,
-        }
+        Self::build(base, skip_non_favored_prob, true)
     }
 }
 

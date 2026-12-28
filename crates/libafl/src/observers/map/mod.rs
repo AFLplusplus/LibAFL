@@ -3,11 +3,11 @@
 use alloc::{borrow::Cow, vec::Vec};
 use core::{
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::Hash,
     ops::{Deref, DerefMut},
 };
 
-use libafl_bolts::{HasLen, Named, ToSlice, Truncate, ownedref::OwnedMutSlice};
+use libafl_bolts::{HasLen, Named, Truncate, ownedref::OwnedMutSlice};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -15,6 +15,104 @@ use crate::{
     executors::ExitKind,
     observers::{DifferentialObserver, Observer},
 };
+
+macro_rules! impl_slice_map_observer {
+    (
+        impl [$($gen:tt)*] for $ty:ty
+        where T: $($t_bound:tt)+
+    ) => {
+        impl<$($gen)*> ::libafl_bolts::Named for $ty {
+            #[inline]
+            fn name(&self) -> &::alloc::borrow::Cow<'static, str> {
+                &self.name
+            }
+        }
+
+        impl<$($gen)*> ::core::hash::Hash for $ty
+        where
+            T: ::core::hash::Hash,
+        {
+            #[inline]
+            fn hash<H: ::core::hash::Hasher>(&self, hasher: &mut H) {
+                (**self).hash(hasher);
+            }
+        }
+
+        impl<$($gen)*> ::core::convert::AsRef<Self> for $ty {
+            fn as_ref(&self) -> &Self {
+                self
+            }
+        }
+
+        impl<$($gen)*> ::core::convert::AsMut<Self> for $ty {
+            fn as_mut(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl<$($gen)*> crate::observers::map::MapObserver for $ty
+        where
+            T: $($t_bound)+,
+        {
+            type Entry = T;
+
+            #[inline]
+            fn get(&self, idx: usize) -> T {
+                self[idx]
+            }
+
+            #[inline]
+            fn set(&mut self, idx: usize, val: T) {
+                self[idx] = val;
+            }
+
+            fn count_bytes(&self) -> u64 {
+                ::libafl_bolts::simd::count_non_initial(self, self.initial)
+            }
+
+            #[inline]
+            fn usable_count(&self) -> usize {
+                self.len()
+            }
+
+            #[inline]
+            fn initial(&self) -> T {
+                self.initial
+            }
+
+            #[inline]
+            fn reset_map(&mut self) -> Result<(), crate::Error> {
+                let initial = self.initial;
+                self.fill(initial);
+                Ok(())
+            }
+
+            fn to_vec(&self) -> ::alloc::vec::Vec<T> {
+                (**self).to_vec()
+            }
+
+            fn how_many_set(&self, indexes: &[usize]) -> usize {
+                let initial = self.initial;
+                let map: &[T] = self;
+                indexes
+                    .iter()
+                    .filter(|&&i| map.get(i).is_some_and(|&v| v != initial))
+                    .count()
+            }
+
+            #[inline]
+            fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+                Some(self)
+            }
+
+            #[inline]
+            fn visit_slices_mut(&mut self, f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+                f(self);
+                true
+            }
+        }
+    };
+}
 
 pub mod const_map;
 pub use const_map::*;
@@ -394,6 +492,15 @@ pub trait MapObserver:
             *out = self.to_vec();
         }
     }
+
+    /// Visit the underlying mutable slices backing this map observer in logical index order.
+    ///
+    /// Returns `true` if all entries were visited via contiguous mutable slices, or `false` if
+    /// this observer does not expose slice-backed mutable storage.
+    #[inline]
+    fn visit_slices_mut(&mut self, _f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+        false
+    }
 }
 
 /// The "real" length of the underlying map could change at any point in time.
@@ -467,13 +574,6 @@ where
 
 impl<I, S, T> Observer<I, S> for StdMapObserver<'_, T, true> {}
 
-impl<T, const DIFFERENTIAL: bool> Named for StdMapObserver<'_, T, DIFFERENTIAL> {
-    #[inline]
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
 impl<T, const DIFFERENTIAL: bool> HasLen for StdMapObserver<'_, T, DIFFERENTIAL> {
     #[inline]
     fn len(&self) -> usize {
@@ -481,96 +581,10 @@ impl<T, const DIFFERENTIAL: bool> HasLen for StdMapObserver<'_, T, DIFFERENTIAL>
     }
 }
 
-impl<T, const DIFFERENTIAL: bool> Hash for StdMapObserver<'_, T, DIFFERENTIAL>
-where
-    T: Hash,
-{
-    #[inline]
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        (**self).hash(hasher);
-    }
-}
-
-impl<T, const DIFFERENTIAL: bool> AsRef<Self> for StdMapObserver<'_, T, DIFFERENTIAL> {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl<T, const DIFFERENTIAL: bool> AsMut<Self> for StdMapObserver<'_, T, DIFFERENTIAL> {
-    fn as_mut(&mut self) -> &mut Self {
-        self
-    }
-}
-
-impl<T, const DIFFERENTIAL: bool> MapObserver for StdMapObserver<'_, T, DIFFERENTIAL>
-where
-    T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug,
-{
-    type Entry = T;
-
-    #[inline]
-    fn get(&self, pos: usize) -> T {
-        self[pos]
-    }
-
-    fn set(&mut self, pos: usize, val: T) {
-        self[pos] = val;
-    }
-
-    /// Count the set bytes in the map
-    fn count_bytes(&self) -> u64 {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &**self;
-        libafl_bolts::simd::count_non_initial(&map[0..cnt], initial)
-    }
-
-    #[inline]
-    fn usable_count(&self) -> usize {
-        self.len()
-    }
-
-    #[inline]
-    fn initial(&self) -> T {
-        self.initial
-    }
-
-    fn to_vec(&self) -> Vec<T> {
-        self.to_slice().to_vec()
-    }
-
-    /// Reset the map
-    #[inline]
-    fn reset_map(&mut self) -> Result<(), Error> {
-        // Normal memset, see https://rust.godbolt.org/z/Trs5hv
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &mut **self;
-        for x in &mut map[0..cnt] {
-            *x = initial;
-        }
-        Ok(())
-    }
-
-    fn how_many_set(&self, indexes: &[usize]) -> usize {
-        let initial = self.initial();
-        let cnt = self.usable_count();
-        let map = &**self;
-        let mut res = 0;
-        for i in indexes {
-            if *i < cnt && map[*i] != initial {
-                res += 1;
-            }
-        }
-        res
-    }
-
-    #[inline]
-    fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
-        Some(self)
-    }
-}
+impl_slice_map_observer!(
+    impl [T, const DIFFERENTIAL: bool] for StdMapObserver<'_, T, DIFFERENTIAL>
+    where T: PartialEq + Copy + Hash + Serialize + DeserializeOwned + Debug
+);
 
 impl<T, const DIFFERENTIAL: bool> Truncate for StdMapObserver<'_, T, DIFFERENTIAL> {
     fn truncate(&mut self, new_len: usize) {

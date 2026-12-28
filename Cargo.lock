@@ -2511,7 +2511,6 @@ dependencies = [
  "libm",
  "ll_mp",
  "log",
- "meminterval",
  "mlua",
  "nix 0.32.0",
  "no_std_time",
@@ -2904,7 +2903,6 @@ dependencies = [
  "libafl_core",
  "libc",
  "log",
- "meminterval",
  "nix 0.32.0",
  "ownedref",
  "postcard",
@@ -3291,7 +3289,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8e0f9a537564310a87dc77d5c88a407e27dd0aa740e070f0549439cfcc68fcfd"
 dependencies = [
  "num-traits",
- "serde",
 ]
 
 [[package]]
