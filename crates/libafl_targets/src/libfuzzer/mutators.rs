@@ -483,7 +483,7 @@ mod tests {
     use libafl::{
         corpus::InMemoryCorpus,
         inputs::BytesInput,
-        mutators::{HavocScheduledMutator, havoc_mutations},
+        mutators::{HavocScheduledMutator, havoc_mutations_no_crossover},
         state::StdState,
     };
 
@@ -508,7 +508,7 @@ mod tests {
             &mut (),
         )
         .unwrap();
-        let mut mutator = HavocScheduledMutator::new(havoc_mutations());
+        let mut mutator = HavocScheduledMutator::new(havoc_mutations_no_crossover());
         let mut intermediary = BytesInput::new(Vec::new());
         let mut buf = [0x41u8; 16];
 
