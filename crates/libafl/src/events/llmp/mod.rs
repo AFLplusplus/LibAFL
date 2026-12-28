@@ -347,8 +347,8 @@ where
         self.converter_back.is_some()
     }
 
-    /// Describe the client event mgr's llmp parts in a restorable fashion
-    pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
+    /// Describe the client event mgr's llmp parts in a restorable fashion, transferring ownership.
+    pub fn describe(&mut self) -> Result<LlmpClientDescription, Error> {
         self.llmp.describe()
     }
 
@@ -357,7 +357,7 @@ where
     /// # Safety
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
-    pub unsafe fn to_env(&self, env_name: &str) {
+    pub unsafe fn to_env(&mut self, env_name: &str) {
         unsafe {
             self.llmp.to_env(env_name).unwrap();
         }
@@ -416,8 +416,8 @@ where
         })
     }
 
-    /// Describe the client event mgr's llmp parts in a restorable fashion
-    pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
+    /// Describe the client event mgr's llmp parts in a restorable fashion, transferring ownership.
+    pub fn describe(&mut self) -> Result<LlmpClientDescription, Error> {
         self.llmp.describe()
     }
 
@@ -427,7 +427,7 @@ where
     /// # Safety
     /// This will write to process env. Should only be called from a single thread at a time.
     #[cfg(feature = "std")]
-    pub unsafe fn to_env(&self, env_name: &str) {
+    pub unsafe fn to_env(&mut self, env_name: &str) {
         unsafe {
             self.llmp.to_env(env_name).unwrap();
         }

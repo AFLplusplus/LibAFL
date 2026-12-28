@@ -109,8 +109,11 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    /// Describe this in a reproducible fashion, if it's a client
-    pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
+    /// Describe this in a reproducible fashion, if it's a client.
+    ///
+    /// Transfers client ownership just like [`LlmpClient::describe`], returning
+    /// [`Error::IllegalState`] if already handed off.
+    pub fn describe(&mut self) -> Result<LlmpClientDescription, Error> {
         match self {
             LlmpConnection::IsClient { client } => client.describe(),
             LlmpConnection::IsBroker { .. } => Err(Error::unsupported(
@@ -438,18 +441,23 @@ where
     }
 
     /// Write the current state to env.
-    /// A new client can attach to exactly the same state by calling [`LlmpClient::on_existing_shmem()`].
+    /// A new client can attach to exactly the same state by calling [`LlmpClient::on_existing_from_env()`].
+    ///
+    /// Transfers both the sender's page ownership and the receiver's join slot on the current page,
+    /// returning [`Error::IllegalState`] if either half has already been handed off.
     ///
     /// # Safety
     /// Writes to env variables and may only be done single-threaded.
     #[cfg(feature = "std")]
-    pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
-        let prev_leave = self.receiver.mode.leave_on_drop();
+    pub unsafe fn to_env(&mut self, env_name: &str) -> Result<(), Error> {
+        self.receiver.ensure_can_handoff()?;
+        self.sender.ensure_can_handoff()?;
+        let prev_handed_off = self.receiver.mode.is_handed_off();
         unsafe {
             self.receiver.to_env(&format!("{env_name}_RECEIVER"))?;
             self.sender
                 .to_env(&format!("{env_name}_SENDER"))
-                .inspect_err(|_| self.receiver.mode.set_leave_on_drop(prev_leave))?;
+                .inspect_err(|_| self.receiver.mode.set_handed_off(prev_handed_off))?;
         }
         Ok(())
     }
@@ -466,15 +474,16 @@ where
     /// Describe this client in a way that it can be recreated, for example after a crash.
     ///
     /// Transfers both the sender's page ownership and the receiver's join slot on the current page
-    /// to the future restored client (even through `&self`). Use [`Self::snapshot_description`] to
-    /// inspect the descriptor without transferring ownership.
-    pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
-        let prev_leave = self.receiver.mode.leave_on_drop();
+    /// to the future restored client, returning [`Error::IllegalState`] if either half has already
+    /// been handed off (and leaving the receiver unchanged if describing the sender fails). Use
+    /// [`Self::snapshot_description`] to inspect the descriptor without transferring ownership.
+    pub fn describe(&mut self) -> Result<LlmpClientDescription, Error> {
+        let prev_handed_off = self.receiver.mode.is_handed_off();
         let receiver = self.receiver.describe()?;
         let sender = self
             .sender
             .describe()
-            .inspect_err(|_| self.receiver.mode.set_leave_on_drop(prev_leave))?;
+            .inspect_err(|_| self.receiver.mode.set_handed_off(prev_handed_off))?;
         Ok(LlmpClientDescription { sender, receiver })
     }
 }

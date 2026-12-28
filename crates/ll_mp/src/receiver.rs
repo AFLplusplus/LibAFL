@@ -5,8 +5,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::num::NonZeroU64;
 use core::{
-    cell::Cell,
-    mem::size_of,
+    mem::{self, size_of},
     ptr, slice,
     sync::atomic::{Ordering, fence},
 };
@@ -66,7 +65,7 @@ enum SkipAccounting {
 pub(crate) enum ReceiverMode<SHM> {
     Refcounted {
         /// Cleared when handing off the join slot via `to_env` or [`LlmpReceiver::describe`].
-        leave_on_drop: Cell<bool>,
+        leave_on_drop: bool,
         /// Bounded FIFO cache of mapped pages for zero-syscall rollovers when a sender recycles
         /// pages under `PruneWhenDrained`. Skipped on non-recyclable (`KeepForever`) pages and
         /// never used for `UnlinkAfter` so OS sole-mapping checks remain exact.
@@ -76,6 +75,8 @@ pub(crate) enum ReceiverMode<SHM> {
     Anchored {
         anchor: LlmpAnchorMap<SHM>,
         skipped_pages: u64,
+        /// Set when handed off on the current page so double handoff is rejected consistently.
+        handed_off: bool,
     },
 }
 
@@ -83,7 +84,7 @@ impl<SHM> ReceiverMode<SHM> {
     #[inline]
     pub(crate) fn refcounted_joined() -> Self {
         Self::Refcounted {
-            leave_on_drop: Cell::new(true),
+            leave_on_drop: true,
             cached_maps: Vec::new(),
         }
     }
@@ -91,7 +92,7 @@ impl<SHM> ReceiverMode<SHM> {
     #[inline]
     fn refcounted_unjoined() -> Self {
         Self::Refcounted {
-            leave_on_drop: Cell::new(false),
+            leave_on_drop: false,
             cached_maps: Vec::new(),
         }
     }
@@ -99,18 +100,29 @@ impl<SHM> ReceiverMode<SHM> {
     #[inline]
     pub(crate) fn leave_on_drop(&self) -> bool {
         match self {
-            Self::Refcounted { leave_on_drop, .. } => leave_on_drop.get(),
+            Self::Refcounted { leave_on_drop, .. } => *leave_on_drop,
             #[cfg(feature = "std")]
             Self::Anchored { .. } => false,
         }
     }
 
     #[inline]
-    pub(crate) fn set_leave_on_drop(&self, leave: bool) {
+    pub(crate) fn is_handed_off(&self) -> bool {
         match self {
-            Self::Refcounted { leave_on_drop, .. } => leave_on_drop.set(leave),
+            Self::Refcounted { leave_on_drop, .. } => !*leave_on_drop,
             #[cfg(feature = "std")]
-            Self::Anchored { .. } => {}
+            Self::Anchored { handed_off, .. } => *handed_off,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_handed_off(&mut self, handed_off: bool) {
+        match self {
+            Self::Refcounted { leave_on_drop, .. } => *leave_on_drop = !handed_off,
+            #[cfg(feature = "std")]
+            Self::Anchored {
+                handed_off: flag, ..
+            } => *flag = handed_off,
         }
     }
 }
@@ -309,6 +321,7 @@ where
             ReceiverMode::Anchored {
                 anchor,
                 skipped_pages,
+                handed_off: false,
             },
         );
         // Only apply the saved message offset when reattaching to the exact saved page.
@@ -407,7 +420,7 @@ where
                 }
             }
         }
-        rx.mode.set_leave_on_drop(true);
+        rx.mode.set_handed_off(false);
         Ok(rx)
     }
 
@@ -457,6 +470,7 @@ where
             ReceiverMode::Anchored {
                 anchor,
                 skipped_pages,
+                handed_off,
             } => {
                 let cur_seq = unsafe { (*page).page_seq.load_relaxed() };
                 if pageinfo.page_seq <= cur_seq {
@@ -467,6 +481,7 @@ where
                 }
                 let attached = attach_anchored_page(&mut self.shmem_provider, anchor, *pageinfo)?;
                 *skipped_pages = skipped_pages.saturating_add(attached.skipped);
+                *handed_off = false;
                 (attached.map, PageReuse::OneShot)
             }
             ReceiverMode::Refcounted {
@@ -526,7 +541,7 @@ where
                 // Hand-over-hand refcount: join the next page before leaving the old page.
                 unsafe {
                     LlmpPage::receiver_joined(next.page_mut());
-                    if leave_on_drop.replace(true) {
+                    if mem::replace(leave_on_drop, true) {
                         LlmpPage::receiver_left(page);
                     }
                 }
@@ -536,7 +551,7 @@ where
 
         self.set_active_page(next_recv_shmem.page, next_recv_shmem.map_size);
 
-        let old = core::mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
+        let old = mem::replace(&mut self.current_recv_shmem, next_recv_shmem);
         self.cache_or_release_old_page(old, old_reuse);
         Ok(())
     }
@@ -895,15 +910,28 @@ where
         })
     }
 
+    /// Verify that this receiver has not already been handed off on the current page.
+    pub(crate) fn ensure_can_handoff(&self) -> Result<(), Error> {
+        if self.mode.is_handed_off() {
+            return Err(Error::illegal_state(
+                "LlmpReceiver has already been handed off on the current page",
+            ));
+        }
+        Ok(())
+    }
+
     /// Store the info for this receiver to env so a new client can reattach via [`Self::on_existing_from_env`].
     ///
     /// Transfers this receiver's join slot on the current page to the future reattaching receiver,
     /// so this receiver will not decrement the current page's receiver count on drop or EOP.
+    /// Returns [`Error::IllegalState`] if this receiver has already been handed off on the current
+    /// page.
     ///
     /// # Safety
     /// Alters the env. Should only be called from a single thread.
     #[cfg(feature = "std")]
-    pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
+    pub unsafe fn to_env(&mut self, env_name: &str) -> Result<(), Error> {
+        self.ensure_can_handoff()?;
         let current_out_shmem = &self.current_recv_shmem;
         unsafe {
             current_out_shmem.write_to_env(env_name);
@@ -913,7 +941,7 @@ where
                 None => AnchorDescription::remove_from_env(env_name),
             }
         }
-        self.mode.set_leave_on_drop(false);
+        self.mode.set_handed_off(true);
         Ok(())
     }
 
@@ -942,9 +970,12 @@ where
     ///
     /// Transfers this receiver's join slot on the current page to the future restored receiver,
     /// so this receiver will not decrement the current page's receiver count on drop or EOP.
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Returns [`Error::IllegalState`] if this receiver has already been handed off on the current
+    /// page. Use [`Self::snapshot_description`] to inspect without transferring ownership.
+    pub fn describe(&mut self) -> Result<LlmpDescription, Error> {
+        self.ensure_can_handoff()?;
         let desc = self.snapshot_description()?;
-        self.mode.set_leave_on_drop(false);
+        self.mode.set_handed_off(true);
         Ok(desc)
     }
 }
