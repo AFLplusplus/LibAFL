@@ -190,7 +190,7 @@ mod tests {
         corpus::{Corpus, HasCurrentCorpusId, InMemoryCorpus, Testcase},
         executors::{Executor, ExitKind, HasObservers},
         inputs::BytesInput,
-        observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata},
+        observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpObserver},
         stages::{Stage, colorization::TaintMetadata},
         state::{HasCorpus, StdState},
     };
@@ -206,13 +206,12 @@ mod tests {
         cmps::{AflppCmpLogMap, AflppCmpLogOperands, observers::AflppCmpLogObserver},
     };
 
-    struct MockTracer<OT> {
-        observers: OT,
-        map_ptr: *mut AflppCmpLogMap,
+    struct MockTracer<'a> {
+        observers: (AflppCmpLogObserver<'a>, ()),
         execs: Cell<usize>,
     }
 
-    impl<EM, OT, S, Z> Executor<EM, BytesInput, S, Z> for MockTracer<OT> {
+    impl<EM, S, Z> Executor<EM, BytesInput, S, Z> for MockTracer<'_> {
         fn run_target(
             &mut self,
             _fuzzer: &mut Z,
@@ -222,16 +221,15 @@ mod tests {
         ) -> Result<ExitKind, Error> {
             let n = self.execs.get() + 1;
             self.execs.set(n);
-            // SAFETY: `map_ptr` stays valid and unaliased during `run_target`.
-            let map = unsafe { &mut *self.map_ptr };
+            let map = self.observers.0.cmp_map_mut();
             map.headers_mut()[0] = AflppCmpLogHeader::new_with_raw_value(1 | (3 << 6));
             map.values_mut().operands_mut()[0][0] = AflppCmpLogOperands::new(n as u64, 0x1337);
             Ok(ExitKind::Ok)
         }
     }
 
-    impl<OT> HasObservers for MockTracer<OT> {
-        type Observers = OT;
+    impl<'a> HasObservers for MockTracer<'a> {
+        type Observers = (AflppCmpLogObserver<'a>, ());
         fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
             RefIndexable::from(&self.observers)
         }
@@ -264,12 +262,10 @@ mod tests {
             });
         }
         let mut map = AflppCmpLogMap::boxed();
-        let map_ptr = core::ptr::from_mut(&mut *map);
         let obs = AflppCmpLogObserver::new("cmplog", OwnedRefMut::Ref(&mut *map), true);
         let handle = obs.handle();
         let tracer = MockTracer {
             observers: tuple_list!(obs),
-            map_ptr,
             execs: Cell::new(0),
         };
         let mut stage = AflppCmplogTracingStage::new(tracer, handle);
@@ -340,8 +336,12 @@ mod tests {
             let cmp = state.metadata::<AflppCmpValuesMetadata>().unwrap();
             if case.expected_execs == 0 {
                 assert!(cmp.headers().is_empty());
+                assert_eq!(cmp.new_row(0), None);
+                assert_eq!(cmp.iter_paired_rows().count(), 0);
             } else {
-                assert_eq!(cmp.orig_row(0) == cmp.new_row(0), case.expect_identical);
+                let paired: Vec<_> = cmp.iter_paired_rows().collect();
+                assert_eq!(paired.len(), 1);
+                assert_eq!(paired[0].2 == paired[0].3, case.expect_identical);
             }
         }
     }

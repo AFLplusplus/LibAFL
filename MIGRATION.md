@@ -94,6 +94,7 @@
 - `libafl_targets::map_cmplog_shared_memory` now enables recording with `cmplog_extended_instrumentation`, and then leaves `CMPLOG_MAP_PTR` alone.
 - `libafl_targets::cmps::CmpLogRoutine` adds `v0_len` and `v1_len`, and `CMPLOG_MAP_RTN_H` drops from 12 to 11 on 64-bit targets. `size_of::<CmpLogMap>()` stays the same, so nothing detects a mismatch: rebuild everything that shares a `CmpLogMap` with an older `libafl_targets`, such as targets that map it from shared memory.
 - `CmpValuesMetadata::add_from` and `libafl_targets::cmps::observers::add_to_aflpp_cmp_metadata` now take the map by shared reference (`cmp_map: &CM` / `&AflppCmpLogMap`) since they never mutate it; callers passing `&mut map` keep compiling.
+- `TaintMetadata` adds a `deterministic: bool` field (`is_deterministic()` / `set_deterministic()`, reset to `false` by `update()`), with `#[serde(default)]` for self-describing formats; non-self-describing formats such as Postcard change wire layout. `ColorizationStage` adds `with_max_execs`, `with_max_duration` (`std`), and `with_max_input_len`, `CmpLogObserver` adds `unsafe fn with_size`, and `StdCmpObserver::usable_count` and `CmpLogObserver::usable_count` now clamp to the map length.
 - `StdTMinMutationalStage` no longer requires `I: Hash`.
 
 ### LibAFL Targets

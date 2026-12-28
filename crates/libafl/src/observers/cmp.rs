@@ -578,9 +578,10 @@ where
 
     /// Get the number of usable cmps (all by default)
     fn usable_count(&self) -> usize {
+        let len = self.cmp_map.as_ref().len();
         match &self.size {
-            None => self.cmp_map.as_ref().len(),
-            Some(o) => *o.as_ref(),
+            None => len,
+            Some(o) => (*o.as_ref()).min(len),
         }
     }
 
@@ -1156,5 +1157,50 @@ mod tests {
         am.push_new_u64(7, [(500, 600)].into_iter());
         am.clear_orig();
         assert!(am.headers().is_empty() && am.new_row(7) == Some(n) && am.orig_row(7).is_none());
+    }
+
+    #[test]
+    fn test_std_cmp_observer_usable_count_clamps() {
+        #[derive(Debug)]
+        struct DummyMap(usize);
+
+        impl HasLen for DummyMap {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+
+        impl CmpMap for DummyMap {
+            fn len(&self) -> usize {
+                self.0
+            }
+            fn executions_for(&self, _idx: usize) -> usize {
+                0
+            }
+            fn usable_executions_for(&self, _idx: usize) -> usize {
+                0
+            }
+            fn values_of(&self, _idx: usize, _execution: usize) -> Option<CmpValues> {
+                None
+            }
+            fn reset(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut map = DummyMap(4);
+        assert_eq!(
+            StdCmpObserver::new("cmp", OwnedRefMut::Ref(&mut map), false).usable_count(),
+            4
+        );
+        for (mut size, expected) in [(0, 0), (2, 2), (4, 4), (10, 4)] {
+            let obs = StdCmpObserver::with_size(
+                "cmp",
+                OwnedRefMut::Ref(&mut map),
+                false,
+                OwnedRefMut::Ref(&mut size),
+            );
+            assert_eq!(obs.usable_count(), expected);
+        }
     }
 }

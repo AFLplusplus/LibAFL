@@ -162,7 +162,7 @@ libafl_bolts::impl_serdeany!(TaintMetadata);
 
 impl<C, E, EM, I, O, S, Z> ColorizationStage<C, E, EM, I, O, S, Z> {
     /// Sets an optional cap on target executions per testcase (default: `None`, bounded only by
-    /// `2 * input_len`).
+    /// `2 * input_len + 1`).
     #[must_use]
     pub fn with_max_execs(mut self, max_execs: Option<usize>) -> Self {
         self.max_execs = max_execs;
