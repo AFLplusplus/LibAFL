@@ -6,6 +6,71 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
+/// Delegates common read-only and traversal [`Corpus`] methods to `self.$field`.
+#[cfg(feature = "std")]
+macro_rules! delegate_corpus_common {
+    ($field:ident,without_store_input_from) => {
+        #[inline]
+        fn count(&self) -> usize {
+            self.$field.count()
+        }
+        #[inline]
+        fn count_disabled(&self) -> usize {
+            self.$field.count_disabled()
+        }
+        #[inline]
+        fn count_all(&self) -> usize {
+            self.$field.count_all()
+        }
+        #[inline]
+        fn current(&self) -> &Option<CorpusId> {
+            self.$field.current()
+        }
+        #[inline]
+        fn current_mut(&mut self) -> &mut Option<CorpusId> {
+            self.$field.current_mut()
+        }
+        #[inline]
+        fn next(&self, id: CorpusId) -> Option<CorpusId> {
+            self.$field.next(id)
+        }
+        #[inline]
+        fn peek_free_id(&self) -> CorpusId {
+            self.$field.peek_free_id()
+        }
+        #[inline]
+        fn prev(&self, id: CorpusId) -> Option<CorpusId> {
+            self.$field.prev(id)
+        }
+        #[inline]
+        fn first(&self) -> Option<CorpusId> {
+            self.$field.first()
+        }
+        #[inline]
+        fn last(&self) -> Option<CorpusId> {
+            self.$field.last()
+        }
+        #[inline]
+        fn nth(&self, nth: usize) -> CorpusId {
+            self.$field.nth(nth)
+        }
+        #[inline]
+        fn nth_from_all(&self, nth: usize) -> CorpusId {
+            self.$field.nth_from_all(nth)
+        }
+    };
+    ($field:ident) => {
+        $crate::corpus::delegate_corpus_common!($field, without_store_input_from);
+        #[inline]
+        fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
+            self.$field.store_input_from(testcase)
+        }
+    };
+}
+
+#[cfg(feature = "std")]
+pub(crate) use delegate_corpus_common;
+
 pub mod testcase;
 pub use testcase::{HasTestcase, SchedulerTestcaseMetadata, Testcase};
 
@@ -242,6 +307,39 @@ where
             Some(cur_back)
         } else {
             None
+        }
+    }
+}
+
+/// Test-only guard that cleans up a temporary directory on drop, ignoring only `NotFound`.
+#[cfg(all(test, feature = "std"))]
+pub(crate) struct TempDirGuard(pub(crate) std::path::PathBuf);
+
+#[cfg(all(test, feature = "std"))]
+impl TempDirGuard {
+    pub(crate) fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("libafl_{name}_{}", std::process::id()));
+        if let Err(err) = std::fs::remove_dir_all(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("failed to clean stale temp dir {}: {err}", path.display());
+        }
+        Self(path)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            assert!(
+                std::thread::panicking(),
+                "failed to remove temp dir {}: {err}",
+                self.0.display()
+            );
+            eprintln!("failed to remove temp dir {}: {err}", self.0.display());
         }
     }
 }

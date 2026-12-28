@@ -361,6 +361,29 @@ impl<CS, F, IC, IF, OF> HasObjective for StdFuzzer<CS, F, IC, IF, OF> {
     }
 }
 
+#[inline]
+fn eval_feedback<EM, F, I, OT, S>(
+    feedback: &mut F,
+    state: &mut S,
+    manager: &mut EM,
+    input: &I,
+    observers: &OT,
+    exit_kind: ExitKind,
+) -> Result<bool, Error>
+where
+    F: Feedback<EM, I, OT, S>,
+    S: MaybeHasClientPerfMonitor,
+{
+    #[cfg(not(feature = "introspection"))]
+    {
+        feedback.is_interesting(state, manager, input, observers, &exit_kind)
+    }
+    #[cfg(feature = "introspection")]
+    {
+        feedback.is_interesting_introspection(state, manager, input, observers, &exit_kind)
+    }
+}
+
 impl<CS, EM, F, I, IC, IF, OF, OT, S> ExecutionProcessor<EM, I, OT, S>
     for StdFuzzer<CS, F, IC, IF, OF>
 where
@@ -386,35 +409,27 @@ where
         observers: &OT,
         exit_kind: &ExitKind,
     ) -> Result<ExecuteInputResult, Error> {
-        let mut res = ExecuteInputResult::None;
-
-        #[cfg(not(feature = "introspection"))]
-        let is_solution = self
-            .objective_mut()
-            .is_interesting(state, manager, input, observers, exit_kind)?;
-
-        #[cfg(feature = "introspection")]
-        let is_solution = self
-            .objective_mut()
-            .is_interesting_introspection(state, manager, input, observers, exit_kind)?;
-
-        if is_solution {
-            res = ExecuteInputResult::Solution;
+        if eval_feedback(
+            self.objective_mut(),
+            state,
+            manager,
+            input,
+            observers,
+            *exit_kind,
+        )? {
+            Ok(ExecuteInputResult::Solution)
+        } else if eval_feedback(
+            self.feedback_mut(),
+            state,
+            manager,
+            input,
+            observers,
+            *exit_kind,
+        )? {
+            Ok(ExecuteInputResult::Corpus)
         } else {
-            #[cfg(not(feature = "introspection"))]
-            let corpus_worthy = self
-                .feedback_mut()
-                .is_interesting(state, manager, input, observers, exit_kind)?;
-            #[cfg(feature = "introspection")]
-            let corpus_worthy = self
-                .feedback_mut()
-                .is_interesting_introspection(state, manager, input, observers, exit_kind)?;
-
-            if corpus_worthy {
-                res = ExecuteInputResult::Corpus;
-            }
+            Ok(ExecuteInputResult::None)
         }
-        Ok(res)
     }
 
     /// Post process a testcase depending the testcase execution results
@@ -559,14 +574,15 @@ where
         send_events: bool,
     ) -> Result<(ExecuteInputResult, Option<CorpusId>), Error> {
         let exec_res = self.check_results(state, manager, input, observers, exit_kind)?;
+        if exec_res == ExecuteInputResult::None {
+            return Ok((exec_res, None));
+        }
         let corpus_id =
             self.process_execution(state, manager, input, &exec_res, exit_kind, observers)?;
         if send_events {
             self.serialize_and_dispatch(state, manager, input, &exec_res, observers, exit_kind)?;
         }
-        if exec_res != ExecuteInputResult::None {
-            *state.last_found_time_mut() = current_time();
-        }
+        *state.last_found_time_mut() = current_time();
         Ok((exec_res, corpus_id))
     }
 }
@@ -804,26 +820,18 @@ where
 
         let exit_kind = self.execute_input(state, executor, manager, &input)?;
         let observers = executor.observers();
-        // Always consider this to be "interesting"
-        let mut testcase = Testcase::from(input.clone());
-        testcase.set_executions(*state.executions());
 
-        // Maybe a solution
-        #[cfg(not(feature = "introspection"))]
-        let is_solution: bool =
-            self.objective_mut()
-                .is_interesting(state, manager, &input, &*observers, &exit_kind)?;
-
-        #[cfg(feature = "introspection")]
-        let is_solution = self.objective_mut().is_interesting_introspection(
+        if eval_feedback(
+            self.objective_mut(),
             state,
             manager,
             &input,
             &*observers,
-            &exit_kind,
-        )?;
-
-        if is_solution {
+            exit_kind,
+        )? {
+            let shared_input = self.share_objectives.then(|| input.clone());
+            let mut testcase = Testcase::from(input);
+            testcase.set_executions(*state.executions());
             #[cfg(feature = "track_hit_feedbacks")]
             self.objective_mut()
                 .append_hit_feedbacks(testcase.hit_objectives_mut())?;
@@ -836,7 +844,7 @@ where
                 state,
                 EventWithStats::with_current_time(
                     Event::Objective {
-                        input: self.share_objectives.then_some(input),
+                        input: shared_input,
                         objective_size: state.solutions().count(),
                     },
                     *state.executions(),
@@ -846,22 +854,18 @@ where
             return Ok(id);
         }
 
-        // several is_interesting implementations collect some data about the run, later used in
-        // append_metadata; we *must* invoke is_interesting here to collect it
-        #[cfg(not(feature = "introspection"))]
-        let _corpus_worthy =
-            self.feedback_mut()
-                .is_interesting(state, manager, &input, &*observers, &exit_kind)?;
-
-        #[cfg(feature = "introspection")]
-        let _corpus_worthy = self.feedback_mut().is_interesting_introspection(
+        // Several `is_interesting` implementations collect data used in `append_metadata`.
+        let _corpus_worthy = eval_feedback(
+            self.feedback_mut(),
             state,
             manager,
             &input,
             &*observers,
-            &exit_kind,
+            exit_kind,
         )?;
 
+        let mut testcase = Testcase::from(input.clone());
+        testcase.set_executions(*state.executions());
         #[cfg(feature = "track_hit_feedbacks")]
         self.feedback_mut()
             .append_hit_feedbacks(testcase.hit_feedbacks_mut())?;
@@ -931,47 +935,32 @@ where
         // todo make this into a trait
         // Execute the manager
         while let Some((event, with_observers)) = manager.try_receive(state)? {
-            // at this point event is either newtestcase or objectives
-            let res = if with_observers {
-                match event.event() {
+            let res = match (with_observers, event.event()) {
+                (
+                    true,
                     Event::NewTestcase {
                         input,
                         observers_buf,
                         exit_kind,
                         ..
-                    } => {
-                        let observers: E::Observers =
-                            postcard::from_bytes(observers_buf.as_ref().unwrap())?;
-                        let res = self.evaluate_execution(
-                            state, manager, input, &observers, exit_kind, false,
-                        )?;
-                        res.1
-                    }
-                    _ => None,
+                    },
+                ) => {
+                    let observers: E::Observers =
+                        postcard::from_bytes(observers_buf.as_ref().unwrap())?;
+                    self.evaluate_execution(state, manager, input, &observers, exit_kind, false)?
+                        .1
                 }
-            } else {
-                match event.event() {
-                    Event::NewTestcase { input, .. } => {
-                        let res = self.evaluate_input_with_observers(
-                            state, executor, manager, input, false,
-                        )?;
-                        res.1
-                    }
-                    Event::Objective {
-                        input: Some(unwrapped_input),
-                        ..
-                    } => {
-                        let res = self.evaluate_input_with_observers(
-                            state,
-                            executor,
-                            manager,
-                            unwrapped_input,
-                            false,
-                        )?;
-                        res.1
-                    }
-                    _ => None,
+                (
+                    false,
+                    Event::NewTestcase { input, .. }
+                    | Event::Objective {
+                        input: Some(input), ..
+                    },
+                ) => {
+                    self.evaluate_input_with_observers(state, executor, manager, input, false)?
+                        .1
                 }
+                _ => None,
             };
             if let Some(item) = res {
                 *state.imported_mut() += 1;
@@ -1178,9 +1167,7 @@ impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
             share_objectives: self.share_objectives,
         }
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Set the input filter.
     /// The input filter will filter out (i.e., not execute) certain inputs.
     #[must_use]
@@ -1194,9 +1181,7 @@ impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
             share_objectives: self.share_objectives,
         }
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Sets the scheduler used to schedule new testcases
     #[must_use]
     pub fn scheduler<CS2>(self, scheduler: CS2) -> StdFuzzerBuilder<CS2, F, IC, IF, OF> {
@@ -1209,9 +1194,7 @@ impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
             share_objectives: self.share_objectives,
         }
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Sets the feedback that will store new testcases on if a run returns `is_interesting`.
     #[must_use]
     pub fn feedback<F2>(self, feedback: F2) -> StdFuzzerBuilder<CS, F2, IC, IF, OF> {
@@ -1224,9 +1207,7 @@ impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
             share_objectives: self.share_objectives,
         }
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Sets the feedback that will store new testcases as solution (for example, a crash) if a run returns `is_interesting`.
     #[must_use]
     pub fn objective<OF2>(self, objective: OF2) -> StdFuzzerBuilder<CS, F, IC, IF, OF2> {
@@ -1239,24 +1220,14 @@ impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
             share_objectives: self.share_objectives,
         }
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Sets whether to share objective testcases among nodes
     #[must_use]
-    pub fn share_objectives(self, share_objectives: bool) -> StdFuzzerBuilder<CS, F, IC, IF, OF> {
-        StdFuzzerBuilder {
-            target_bytes_converter: self.target_bytes_converter,
-            input_filter: self.input_filter,
-            scheduler: self.scheduler,
-            feedback: self.feedback,
-            objective: self.objective,
-            share_objectives,
-        }
+    pub fn share_objectives(mut self, share_objectives: bool) -> Self {
+        self.share_objectives = share_objectives;
+        self
     }
-}
 
-impl<CS, F, IC, IF, OF> StdFuzzerBuilder<CS, F, IC, IF, OF> {
     /// Build a [`StdFuzzer`] from this builder.
     pub fn build(self) -> StdFuzzer<CS, F, IC, IF, OF> {
         StdFuzzer {

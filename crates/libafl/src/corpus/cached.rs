@@ -208,22 +208,7 @@ impl<I> Corpus<I> for CachedOnDiskCorpus<I>
 where
     I: Input,
 {
-    /// Returns the number of all enabled entries
-    #[inline]
-    fn count(&self) -> usize {
-        self.inner.count()
-    }
-
-    /// Returns the number of all disabled entries
-    fn count_disabled(&self) -> usize {
-        self.inner.count_disabled()
-    }
-
-    /// Returns the number of elements including disabled entries
-    #[inline]
-    fn count_all(&self) -> usize {
-        self.inner.count_all()
-    }
+    super::delegate_corpus_common!(inner);
 
     /// Add an enabled testcase to the corpus and return its index
     #[inline]
@@ -310,64 +295,10 @@ where
         Ok(cell)
     }
 
-    /// Current testcase scheduled
-    #[inline]
-    fn current(&self) -> &Option<CorpusId> {
-        self.inner.current()
-    }
-
-    /// Current testcase scheduled (mutable)
-    #[inline]
-    fn current_mut(&mut self) -> &mut Option<CorpusId> {
-        self.inner.current_mut()
-    }
-
-    #[inline]
-    fn next(&self, id: CorpusId) -> Option<CorpusId> {
-        self.inner.next(id)
-    }
-
-    /// Peek the next free corpus id
-    #[inline]
-    fn peek_free_id(&self) -> CorpusId {
-        self.inner.peek_free_id()
-    }
-
-    #[inline]
-    fn prev(&self, id: CorpusId) -> Option<CorpusId> {
-        self.inner.prev(id)
-    }
-
-    #[inline]
-    fn first(&self) -> Option<CorpusId> {
-        self.inner.first()
-    }
-
-    #[inline]
-    fn last(&self) -> Option<CorpusId> {
-        self.inner.last()
-    }
-
-    /// Get the nth corpus id; considers only enabled testcases
-    #[inline]
-    fn nth(&self, nth: usize) -> CorpusId {
-        self.inner.nth(nth)
-    }
-    /// Get the nth corpus id; considers both enabled and disabled testcases
-    #[inline]
-    fn nth_from_all(&self, nth: usize) -> CorpusId {
-        self.inner.nth_from_all(nth)
-    }
-
     #[inline]
     fn load_input_into(&self, testcase: &mut Testcase<I>) -> Result<(), Error> {
         self.cache_testcase_input(testcase)?;
         Ok(())
-    }
-
-    #[inline]
-    fn store_input_from(&self, testcase: &Testcase<I>) -> Result<(), Error> {
-        self.inner.store_input_from(testcase)
     }
 
     #[inline]

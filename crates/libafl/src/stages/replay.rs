@@ -112,13 +112,7 @@ impl<I> ReplayStage<(), I> {
     #[must_use]
     /// Create a new replay stage
     pub fn new() -> Self {
-        let stage_id = REPLAY_STAGE_ID.next();
-
-        Self {
-            name: Cow::Owned(REPLAY_STAGE_NAME.to_owned() + ":" + stage_id.to_string().as_ref()),
-            phantom: PhantomData,
-            hook: (),
-        }
+        Self::with_hook(())
     }
 }
 
@@ -133,6 +127,51 @@ impl<H, I> ReplayStage<H, I> {
             phantom: PhantomData,
             hook,
         }
+    }
+
+    fn replay_entries<C, E, EM, S, Z>(
+        &mut self,
+        fuzzer: &mut Z,
+        executor: &mut E,
+        state: &mut S,
+        manager: &mut EM,
+        get_corpus: fn(&S) -> &C,
+        is_solution: bool,
+    ) -> Result<(), Error>
+    where
+        C: Corpus<I>,
+        S: HasMetadata,
+        Z: Evaluator<E, EM, I, S>,
+        I: Clone,
+        H: ReplayHook<I, S>,
+    {
+        let label = if is_solution { "solution" } else { "corpus" };
+        let ids: Vec<CorpusId> = get_corpus(state).ids().collect();
+        for id in ids {
+            {
+                let helper = state.metadata_mut::<ReplayRestarterMetadata>()?;
+                let seen = if is_solution {
+                    !helper.done_solution.insert(id)
+                } else {
+                    !helper.done_corpus.insert(id)
+                };
+                if seen {
+                    continue;
+                }
+            }
+
+            log::info!("Replaying {label}: {id}");
+            let input = {
+                let corpus = get_corpus(state);
+                let mut tc = corpus.get(id)?.borrow_mut();
+                tc.load_input(corpus)?.clone()
+            };
+
+            self.hook.pre_exec(state, &input, id)?;
+            fuzzer.evaluate_input(state, executor, manager, &input)?;
+            self.hook.post_exec(state, &input, id)?;
+        }
+        Ok(())
     }
 }
 
@@ -151,48 +190,8 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let corpus_ids: Vec<CorpusId> = state.corpus().ids().collect();
-        for id in corpus_ids {
-            {
-                let helper = state.metadata_mut::<ReplayRestarterMetadata>()?;
-                if helper.corpus_probe(&id) {
-                    continue;
-                }
-                helper.corpus_finish(id);
-            }
-
-            log::info!("Replaying corpus: {id}");
-            let input = {
-                let mut tc = state.corpus().get(id)?.borrow_mut();
-                let input = tc.load_input(state.corpus())?;
-                input.clone()
-            };
-
-            self.hook.pre_exec(state, &input, id)?;
-            fuzzer.evaluate_input(state, executor, manager, &input)?;
-            self.hook.post_exec(state, &input, id)?;
-        }
-
-        let solution_ids: Vec<CorpusId> = state.solutions().ids().collect();
-        for id in solution_ids {
-            {
-                let helper = state.metadata_mut::<ReplayRestarterMetadata>()?;
-                if helper.solution_probe(&id) {
-                    continue;
-                }
-                helper.solution_finish(id);
-            }
-            log::info!("Replaying solution: {id}");
-            let input = {
-                let mut tc = state.solutions().get(id)?.borrow_mut();
-                let input = tc.load_input(state.corpus())?;
-                input.clone()
-            };
-
-            self.hook.pre_exec(state, &input, id)?;
-            fuzzer.evaluate_input(state, executor, manager, &input)?;
-            self.hook.post_exec(state, &input, id)?;
-        }
+        self.replay_entries(fuzzer, executor, state, manager, S::corpus, false)?;
+        self.replay_entries(fuzzer, executor, state, manager, S::solutions, true)?;
         log::info!("DONE :)");
         Ok(())
     }
@@ -210,5 +209,81 @@ where
     fn clear_progress(&mut self, state: &mut S) -> Result<(), Error> {
         state.remove_metadata::<ReplayRestarterMetadata>();
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use alloc::vec::Vec;
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::{ReplayHook, ReplayStage};
+    use crate::{
+        Error, StdFuzzer,
+        corpus::{Corpus, CorpusId, InMemoryCorpus, OnDiskCorpus, Testcase},
+        events::NopEventManager,
+        executors::nop::NopExecutor,
+        inputs::{BytesInput, HasMutatorBytes},
+        schedulers::QueueScheduler,
+        stages::{Restartable, Stage},
+        state::{HasSolutions, StdState},
+    };
+
+    struct CollectHook(Vec<Vec<u8>>);
+
+    impl<S> ReplayHook<BytesInput, S> for CollectHook {
+        fn pre_exec(
+            &mut self,
+            _state: &mut S,
+            input: &BytesInput,
+            _id: CorpusId,
+        ) -> Result<(), Error> {
+            self.0.push(input.mutator_bytes().to_vec());
+            Ok(())
+        }
+        fn post_exec(
+            &mut self,
+            _state: &mut S,
+            _input: &BytesInput,
+            _id: CorpusId,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn replay_loads_solutions_from_solutions_corpus() {
+        #[cfg(not(feature = "serdeany_autoreg"))]
+        unsafe {
+            super::ReplayRestarterMetadata::register();
+        }
+
+        let dir = crate::corpus::TempDirGuard::new("replay_sol");
+        let solutions = OnDiskCorpus::<BytesInput>::no_meta(&dir.0).unwrap();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            solutions,
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        state
+            .solutions_mut()
+            .add(Testcase::new(BytesInput::new(b"crash!".to_vec())))
+            .unwrap();
+
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), (), ());
+        let (mut executor, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
+        let mut stage = ReplayStage::with_hook(CollectHook(Vec::new()));
+        assert!(stage.should_restart(&mut state).unwrap());
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
+        stage.clear_progress(&mut state).unwrap();
+
+        assert_eq!(stage.hook.0, vec![b"crash!".to_vec()]);
     }
 }

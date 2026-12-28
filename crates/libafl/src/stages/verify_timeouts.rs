@@ -94,22 +94,31 @@ where
         state: &mut S,
         manager: &mut EM,
     ) -> Result<(), Error> {
-        let mut timeouts = state
-            .metadata_or_insert_with(TimeoutsToVerify::<I>::new)
-            .clone();
-        if timeouts.count() == 0 {
+        let mut timeouts = core::mem::take(
+            &mut state
+                .metadata_or_insert_with(TimeoutsToVerify::<I>::new)
+                .inputs,
+        );
+        if timeouts.is_empty() {
             return Ok(());
         }
         executor.set_timeout(self.doubled_timeout);
         *self.capture_timeouts.borrow_mut() = false;
-        while let Some(input) = timeouts.pop() {
-            fuzzer.evaluate_input(state, executor, manager, &input)?;
+        let mut res = Ok(());
+        while let Some(input) = timeouts.pop_front() {
+            if let Err(err) = fuzzer.evaluate_input(state, executor, manager, &input) {
+                timeouts.push_front(input);
+                if let Ok(meta) = state.metadata_mut::<TimeoutsToVerify<I>>() {
+                    let newly_queued = core::mem::replace(&mut meta.inputs, timeouts);
+                    meta.inputs.extend(newly_queued);
+                }
+                res = Err(err);
+                break;
+            }
         }
         executor.set_timeout(self.original_timeout);
         *self.capture_timeouts.borrow_mut() = true;
-        let res = state.metadata_mut::<TimeoutsToVerify<I>>().unwrap();
-        *res = TimeoutsToVerify::<I>::new();
-        Ok(())
+        res
     }
 }
 

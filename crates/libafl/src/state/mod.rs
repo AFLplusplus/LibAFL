@@ -937,21 +937,7 @@ where
         )
     }
 
-    fn calculate_corpus_size(&mut self) -> Result<usize, Error> {
-        let mut count: usize = 0;
-        loop {
-            match self.next_file() {
-                Ok(_) => {
-                    count = count.saturating_add(1);
-                }
-                Err(Error::IteratorEnd(_, _)) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(count)
-    }
-    /// Loads initial inputs by dividing the from the passed-in `in_dirs`
-    /// in a multicore fashion. Divides the corpus in chunks spread across cores.
+    /// Loads initial inputs by dividing the files from `in_dirs` across `cores` in a single pass.
     pub fn load_initial_inputs_multicore<E, EM, Z>(
         &mut self,
         fuzzer: &mut Z,
@@ -965,74 +951,59 @@ where
         EM: EventFirer<I, Self>,
         Z: Evaluator<E, EM, I, Self>,
     {
-        if self.multicore_inputs_processed.unwrap_or(false) {
-            self.continue_loading_initial_inputs_custom(
-                fuzzer,
-                executor,
-                manager,
-                LoadConfig {
-                    loader: &mut |_, _, path| I::from_file(path),
-                    forced: false,
-                    exit_on_solution: false,
-                },
-            )?;
-        } else {
+        if !self.multicore_inputs_processed.unwrap_or(false) {
             self.canonicalize_input_dirs(in_dirs)?;
-            let corpus_size = self.calculate_corpus_size()?;
-            log::info!(
-                "{} total_corpus_size, {} cores",
-                corpus_size,
-                cores.ids.len()
-            );
+            let mut all_files = Vec::new();
+            loop {
+                match self.next_file() {
+                    Ok(path) => all_files.push(path),
+                    Err(Error::IteratorEnd(_, _)) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            // Sort for deterministic partitioning across cores regardless of filesystem `read_dir` order.
+            all_files.sort_unstable();
+            let corpus_size = all_files.len();
+            let num_cores = cores.ids.len();
+            log::info!("{corpus_size} total_corpus_size, {num_cores} cores");
             self.reset_initial_files_state();
-            self.canonicalize_input_dirs(in_dirs)?;
-            if cores.ids.len() > corpus_size {
-                log::info!("low intial corpus count ({corpus_size}), no parallelism required.");
+
+            let selected = if num_cores == 0 || num_cores > corpus_size {
+                log::info!("low initial corpus count ({corpus_size}), no parallelism required.");
+                all_files
             } else {
                 let core_index = cores
                     .ids
                     .iter()
-                    .enumerate()
-                    .find(|(_, c)| *c == core_id)
-                    .unwrap_or_else(|| panic!("core id {} not in cores list", core_id.0))
-                    .0;
-                let chunk_size = corpus_size.saturating_div(cores.ids.len());
-                let mut skip = core_index.saturating_mul(chunk_size);
-                let mut inputs_todo = chunk_size;
-                let mut collected_inputs = Vec::new();
+                    .position(|c| c == core_id)
+                    .unwrap_or_else(|| panic!("core id {} not in cores list", core_id.0));
+                let base = corpus_size / num_cores;
+                let rem = corpus_size % num_cores;
+                let start = core_index * base + core_index.min(rem);
+                let count = base + usize::from(core_index < rem);
                 log::info!(
                     "core = {}, core_index = {}, chunk_size = {}, skip = {}",
                     core_id.0,
                     core_index,
-                    chunk_size,
-                    skip
+                    count,
+                    start
                 );
-                loop {
-                    match self.next_file() {
-                        Ok(path) => {
-                            if skip != 0 {
-                                skip = skip.saturating_sub(1);
-                                continue;
-                            }
-                            if inputs_todo == 0 {
-                                break;
-                            }
-                            collected_inputs.push(path);
-                            inputs_todo = inputs_todo.saturating_sub(1);
-                        }
-                        Err(Error::IteratorEnd(_, _)) => break,
-                        Err(e) => {
-                            return Err(e);
-                        }
-                    }
-                }
-                self.remaining_initial_files = Some(collected_inputs);
-            }
+                all_files.drain(start..start + count).collect()
+            };
+            self.remaining_initial_files = Some(selected);
             self.multicore_inputs_processed = Some(true);
-            return self
-                .load_initial_inputs_multicore(fuzzer, executor, manager, in_dirs, core_id, cores);
         }
-        Ok(())
+
+        self.continue_loading_initial_inputs_custom(
+            fuzzer,
+            executor,
+            manager,
+            LoadConfig {
+                loader: &mut |_, _, path| I::from_file(path),
+                forced: false,
+                exit_on_solution: false,
+            },
+        )
     }
 }
 
@@ -1408,15 +1379,58 @@ mod test {
 
     #[cfg(feature = "std")]
     #[test]
-    fn test_testcase_drop_handles_path_without_file_name() {
-        use alloc::string::ToString;
+    #[cfg_attr(miri, ignore)]
+    fn test_load_initial_inputs_multicore_distributes_remainder() {
+        use alloc::vec::Vec;
+        use std::fs;
 
-        use crate::{corpus::Testcase, inputs::BytesInput};
+        use libafl_bolts::{
+            core_affinity::{CoreId, Cores},
+            rands::StdRand,
+        };
 
-        for bad_name in ["", "/", ".."] {
-            let mut tc = Testcase::new(BytesInput::new(vec![1, 2, 3]));
-            *tc.filename_mut() = Some(bad_name.to_string());
-            drop(tc);
+        use crate::{
+            StdFuzzer,
+            corpus::{Corpus, InMemoryCorpus},
+            events::NopEventManager,
+            executors::nop::NopExecutor,
+            feedbacks::ConstFeedback,
+            inputs::BytesInput,
+            schedulers::QueueScheduler,
+            state::HasCorpus,
+        };
+
+        let root = crate::corpus::TempDirGuard::new("multicore_rem");
+        fs::create_dir_all(&root.0).unwrap();
+        for idx in 0..5u8 {
+            fs::write(root.0.join(format!("seed_{idx}")), [idx]).unwrap();
         }
+
+        let cores = Cores::from(vec![0, 1, 2]);
+        let mut counts = Vec::new();
+        for cid in [0, 1, 2] {
+            let mut state = StdState::new(
+                StdRand::with_seed(0),
+                InMemoryCorpus::<BytesInput>::new(),
+                InMemoryCorpus::<BytesInput>::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap();
+            let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), ConstFeedback::new(true), ());
+            let (mut executor, mut mgr) = (NopExecutor::ok(), NopEventManager::new());
+            state
+                .load_initial_inputs_multicore(
+                    &mut fuzzer,
+                    &mut executor,
+                    &mut mgr,
+                    core::slice::from_ref(&root.0),
+                    &CoreId(cid),
+                    &cores,
+                )
+                .unwrap();
+            counts.push(state.corpus().count());
+        }
+        assert_eq!(counts, vec![2, 2, 1]);
     }
 }
