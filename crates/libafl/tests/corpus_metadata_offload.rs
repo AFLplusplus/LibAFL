@@ -843,18 +843,27 @@ fn failed_remove_prunes_metadata_cache_and_keeps_flush_and_evict_working() {
     let id1 = corpus.add(make_testcase(1, 10, vec![1])).unwrap();
     let id2 = corpus.add(make_testcase(2, 20, vec![2])).unwrap();
 
-    // Delete id1's backing input file so `remove(id1)` fails after removing id1 from RAM.
-    let id1_input_path = corpus
+    // Corrupt id1's lockfile so `remove(id1)` fails before evicting id1 from RAM, then delete its
+    // backing input and lockfile so removal succeeds and prunes cache tracking cleanly.
+    let id1_filename = corpus
         .inner()
         .get(id1)
         .unwrap()
         .borrow()
-        .file_path()
+        .filename()
         .clone()
         .unwrap();
-    fs::remove_file(&id1_input_path).unwrap();
+    let id1_input_path = root.path().join(&id1_filename);
+    let id1_lock_path = root.path().join(format!(".{id1_filename}"));
+    fs::write(&id1_lock_path, "invalid").unwrap();
 
     assert!(corpus.remove(id1).is_err());
+    assert!(corpus.inner().get(id1).is_ok());
+    corpus.flush_metadata().unwrap();
+
+    fs::remove_file(&id1_input_path).unwrap();
+    fs::remove_file(&id1_lock_path).unwrap();
+    assert!(corpus.remove(id1).is_ok());
     // Cache tracking must have dropped id1 so flush_metadata and evict_all_metadata stay healthy.
     corpus.flush_metadata().unwrap();
     corpus
@@ -879,6 +888,38 @@ fn failed_remove_prunes_metadata_cache_and_keeps_flush_and_evict_working() {
             .depth(),
         99
     );
+}
+
+#[test]
+fn remove_tolerates_missing_files_and_cleans_siblings() {
+    let dir = TempDirGuard::new("remove_missing");
+    let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::with_meta_format(
+        dir.path(),
+        Some(OnDiskMetadataFormat::Json),
+    )
+    .unwrap();
+
+    for (name, unlink_lock) in [("a", false), ("b", true)] {
+        let tc = Testcase::with_filename(BytesInput::from(vec![1, 2]), name.into());
+        let id = corpus.add(tc).unwrap();
+        let meta = corpus
+            .get(id)
+            .unwrap()
+            .borrow()
+            .metadata_path()
+            .clone()
+            .unwrap();
+        let lock = dir.path().join(format!(".{name}"));
+        fs::remove_file(if unlink_lock { &lock } else { &meta }).unwrap();
+        corpus.remove(id).unwrap();
+        assert_eq!(corpus.count(), 0);
+        assert!(!meta.exists());
+        if unlink_lock {
+            assert!(dir.path().join(name).exists());
+        } else {
+            assert!(!dir.path().join(name).exists() && !lock.exists());
+        }
+    }
 }
 
 #[test]

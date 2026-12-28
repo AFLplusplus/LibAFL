@@ -57,11 +57,18 @@ fn try_create_new<P: AsRef<Path>>(path: P) -> Result<Option<File>, io::Error> {
     }
 }
 
+/// Removes `path`, treating `NotFound` as success and returning other I/O errors.
+fn remove_file_ignoring_not_found(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Removes `path`, ignoring `NotFound` and logging a warning on other I/O errors.
 fn remove_file_if_exists(path: &Path, label: &str) {
-    if let Err(err) = fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
+    if let Err(err) = remove_file_ignoring_not_found(path) {
         log::warn!("Failed to remove {label} {}: {err}", path.display());
     }
 }
@@ -111,9 +118,9 @@ where
         {
             let mut existing = self.inner.get_from_all(id)?.borrow_mut();
             self.load_metadata_into(&mut existing)?;
+            self.remove_testcase(&existing)?;
         }
         let entry = self.inner.remove(id)?;
-        self.remove_testcase(&entry)?;
         entry.set_metadata_cache_flag(MetadataCacheFlag::Untracked);
         Ok(entry)
     }
@@ -894,21 +901,26 @@ impl<I> InMemoryOnDiskCorpus<I> {
         if self.meta_format.is_none() {
             return Ok(());
         }
-        if let Some(meta_path) = metadata_path {
-            fs::remove_file(meta_path)?;
-        } else if self.locking {
-            fs::remove_file(self.dir_path.join(format!(".{filename}_{ctr}.metadata")))?;
-        } else {
-            fs::remove_file(self.dir_path.join(format!(".{filename}.metadata")))?;
-        }
-        Ok(())
+        let fallback;
+        let path = match metadata_path {
+            Some(meta_path) => meta_path,
+            None if self.locking => {
+                fallback = self.dir_path.join(format!(".{filename}_{ctr}.metadata"));
+                &fallback
+            }
+            None => {
+                fallback = self.dir_path.join(format!(".{filename}.metadata"));
+                &fallback
+            }
+        };
+        Ok(remove_file_ignoring_not_found(path)?)
     }
 
     fn remove_testcase(&self, testcase: &Testcase<I>) -> Result<(), Error> {
-        testcase.set_input_on_disk(false);
         if let Some(filename) = testcase.filename() {
             self.remove_testcase_files(filename, testcase.metadata_path().as_deref())?;
         }
+        testcase.set_input_on_disk(false);
         Ok(())
     }
 
@@ -920,14 +932,24 @@ impl<I> InMemoryOnDiskCorpus<I> {
         let mut ctr = String::new();
         if self.locking {
             let lockfile_path = self.dir_path.join(format!(".{filename}"));
-            let mut lockfile = Self::open_and_lock_exclusive(&lockfile_path, false)?;
+            let mut lockfile = match Self::open_and_lock_exclusive(&lockfile_path, false) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Leave `filename` alone: without the lockfile we cannot verify refcount or ownership.
+                    if let Some(meta_path) = metadata_path {
+                        remove_file_ignoring_not_found(meta_path)?;
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
 
             lockfile.read_to_string(&mut ctr)?;
             ctr = ctr.trim().to_string();
 
             if ctr == "1" {
                 self.remove_metadata_file(metadata_path, filename, &ctr)?;
-                fs::remove_file(self.dir_path.join(filename))?;
+                remove_file_ignoring_not_found(&self.dir_path.join(filename))?;
                 return Self::unlock_and_remove_lockfile(lockfile, &lockfile_path);
             }
             let next_ctr = ctr
@@ -940,7 +962,7 @@ impl<I> InMemoryOnDiskCorpus<I> {
         }
 
         self.remove_metadata_file(metadata_path, filename, &ctr)?;
-        fs::remove_file(self.dir_path.join(filename))?;
+        remove_file_ignoring_not_found(&self.dir_path.join(filename))?;
         Ok(())
     }
 
