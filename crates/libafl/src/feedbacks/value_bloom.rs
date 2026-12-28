@@ -92,16 +92,11 @@ impl<EM, I, OT: ObserversTuple<I, S>, S: HasNamedMetadata, T: Hash> Feedback<EM,
 
         let metadata = state.named_metadata_mut::<ValueBloomFeedbackMetadata>(&self.name)?;
 
-        let res = if metadata.bloom.contains(val) {
-            false
-        } else {
-            metadata.bloom.insert(val);
-            true
-        };
+        let res = !metadata.bloom.insert(val);
 
         #[cfg(feature = "track_hit_feedbacks")]
         {
-            self.last_result = Some(true);
+            self.last_result = Some(res);
         }
 
         Ok(res)
@@ -159,12 +154,22 @@ mod test {
             .is_interesting(&mut state, &mut mgr, &input, &observers, &exit_ok)
             .unwrap();
         assert!(first_eval);
+        #[cfg(feature = "track_hit_feedbacks")]
+        assert!(
+            Feedback::<(), (), (ValueObserver<'_, u32>, ()), NopState<()>>::last_result(&vbf)
+                .unwrap()
+        );
 
         let second_eval = vbf
             .is_interesting(&mut state, &mut mgr, &input, &observers, &exit_ok)
             .unwrap();
 
         assert!(!second_eval);
+        #[cfg(feature = "track_hit_feedbacks")]
+        assert!(
+            !Feedback::<(), (), (ValueObserver<'_, u32>, ()), NopState<()>>::last_result(&vbf)
+                .unwrap()
+        );
 
         // # Safety
         // The feedback is not keeping a borrow around, only the pointer.

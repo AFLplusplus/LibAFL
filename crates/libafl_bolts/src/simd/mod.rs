@@ -55,6 +55,22 @@ pub use covmap::covmap_is_interesting_simd;
 #[cfg(all(feature = "alloc", feature = "wide"))]
 pub use covmap::{covmap_is_interesting_simd_into, covmap_update_history_simd};
 
+#[cfg(feature = "wide")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinReducerOp {
+    Max,
+    Min,
+    Or,
+    And,
+    Nop,
+}
+
+/// Opaque tag identifying a built-in bytewise reducer for runtime-dispatched SIMD kernels.
+#[cfg(feature = "wide")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimdReducerOp(BuiltinReducerOp);
+
 /// Re-export our vector types
 #[cfg(feature = "wide")]
 pub mod vector {
@@ -70,6 +86,10 @@ pub trait SimdReducer<T>: Reducer<T> {
     /// Optional right-identity byte `id` (`reduce(h, id) == h` for all `h: u8`).
     /// When `initial == Some(id)`, SIMD novelty checks take the unmasked fast path.
     const IDENTITY_INITIAL: Option<u8> = None;
+
+    /// Built-in bytewise operation corresponding to this reducer, if any.
+    #[doc(hidden)]
+    const BUILTIN_OP: Option<SimdReducerOp> = None;
 }
 
 /// A `Reducer` function is used to aggregate values for the novelty search
@@ -79,45 +99,9 @@ pub trait Reducer<T> {
 }
 
 #[cfg(feature = "wide")]
-pub(super) trait HasMax: Sized {
+pub(super) trait MinMax: Sized {
     fn max_(self, rhs: Self) -> Self;
-}
-
-#[cfg(feature = "wide")]
-impl HasMax for wide::u8x16 {
-    #[inline]
-    fn max_(self, rhs: Self) -> Self {
-        self.max(rhs)
-    }
-}
-
-#[cfg(feature = "wide")]
-impl HasMax for wide::u8x32 {
-    #[inline]
-    fn max_(self, rhs: Self) -> Self {
-        self.max(rhs)
-    }
-}
-
-#[cfg(feature = "wide")]
-pub(super) trait HasMin: Sized {
     fn min_(self, rhs: Self) -> Self;
-}
-
-#[cfg(feature = "wide")]
-impl HasMin for wide::u8x16 {
-    #[inline]
-    fn min_(self, rhs: Self) -> Self {
-        self.min(rhs)
-    }
-}
-
-#[cfg(feature = "wide")]
-impl HasMin for wide::u8x32 {
-    #[inline]
-    fn min_(self, rhs: Self) -> Self {
-        self.min(rhs)
-    }
 }
 
 /// A [`MaxReducer`] reduces int values and returns their maximum.
@@ -142,7 +126,7 @@ pub struct SimdMaxReducer;
 #[cfg(feature = "wide")]
 impl<T> Reducer<T> for SimdMaxReducer
 where
-    T: HasMax,
+    T: MinMax,
 {
     #[inline]
     fn reduce(first: T, second: T) -> T {
@@ -153,10 +137,11 @@ where
 #[cfg(feature = "wide")]
 impl<T> SimdReducer<T> for SimdMaxReducer
 where
-    T: HasMax,
+    T: MinMax,
 {
     type PrimitiveReducer = MaxReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(0);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Max));
 }
 
 /// A [`NopReducer`] does nothing, and just "reduces" to the second/`new` value.
@@ -173,6 +158,7 @@ impl<T> Reducer<T> for NopReducer {
 #[cfg(feature = "wide")]
 impl<T> SimdReducer<T> for NopReducer {
     type PrimitiveReducer = NopReducer;
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Nop));
 }
 
 /// A [`MinReducer`] reduces int values and returns their minimum.
@@ -197,7 +183,7 @@ pub struct SimdMinReducer;
 #[cfg(feature = "wide")]
 impl<T> Reducer<T> for SimdMinReducer
 where
-    T: HasMin,
+    T: MinMax,
 {
     #[inline]
     fn reduce(first: T, second: T) -> T {
@@ -208,10 +194,11 @@ where
 #[cfg(feature = "wide")]
 impl<T> SimdReducer<T> for SimdMinReducer
 where
-    T: HasMin,
+    T: MinMax,
 {
     type PrimitiveReducer = MinReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(u8::MAX);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Min));
 }
 
 /// A [`OrReducer`] reduces the values returning the bitwise OR with the old value
@@ -235,6 +222,7 @@ where
 {
     type PrimitiveReducer = OrReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(0);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::Or));
 }
 
 /// SIMD based [`OrReducer`], alias for consistency
@@ -262,6 +250,7 @@ where
 {
     type PrimitiveReducer = AndReducer;
     const IDENTITY_INITIAL: Option<u8> = Some(u8::MAX);
+    const BUILTIN_OP: Option<SimdReducerOp> = Some(SimdReducerOp(BuiltinReducerOp::And));
 }
 
 /// SIMD based [`AndReducer`], alias for consistency
@@ -433,6 +422,18 @@ pub(super) const fn swap_bitmask_u16_bytes(mask: u64) -> u64 {
 #[cfg(feature = "wide")]
 macro_rules! impl_vector_type {
     ($ty:ty) => {
+        impl MinMax for $ty {
+            #[inline]
+            fn max_(self, rhs: Self) -> Self {
+                self.max(rhs)
+            }
+
+            #[inline]
+            fn min_(self, rhs: Self) -> Self {
+                self.min(rhs)
+            }
+        }
+
         impl VectorType for $ty {
             const N: usize = Self::LANES as usize;
             const ZERO: Self = Self::ZERO;
@@ -510,6 +511,112 @@ impl_vector_type!(wide::u8x16);
 #[cfg(feature = "wide")]
 impl_vector_type!(wide::u8x32);
 
+#[cfg(all(
+    feature = "wide",
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+use avx2_vec::Avx2Vec;
+
+#[cfg(all(
+    feature = "wide",
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+mod avx2_vec {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch;
+
+    /// 256-bit AVX2 vector wrapper with `#[target_feature(enable = "avx2")]` inherent methods so
+    /// LLVM inlines every op with plain `#[inline]` on default `x86`/`x86_64` builds.
+    #[derive(Clone, Copy)]
+    pub(super) struct Avx2Vec(arch::__m256i);
+
+    impl Avx2Vec {
+        pub(super) const N: usize = 32;
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn zero() -> Self {
+            Self(arch::_mm256_setzero_si256())
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn splat(val: u8) -> Self {
+            Self(arch::_mm256_set1_epi8(val.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn from_slice(arr: &[u8]) -> Self {
+            let chunk: &[u8; Self::N] = arr[..Self::N].try_into().unwrap();
+            // SAFETY: `chunk` is a 32-byte array valid for an unaligned 256-bit load.
+            Self(unsafe { arch::_mm256_loadu_si256(chunk.as_ptr().cast()) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn write_to(self, dst: &mut [u8]) {
+            let chunk: &mut [u8; Self::N] = (&mut dst[..Self::N]).try_into().unwrap();
+            // SAFETY: `chunk` is a 32-byte mutable array valid for an unaligned 256-bit store.
+            unsafe { arch::_mm256_storeu_si256(chunk.as_mut_ptr().cast(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn select(self, lhs: Self, rhs: Self) -> Self {
+            Self(arch::_mm256_blendv_epi8(rhs.0, lhs.0, self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn simd_eq(self, rhs: Self) -> Self {
+            Self(arch::_mm256_cmpeq_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn simd_and(self, rhs: Self) -> Self {
+            Self(arch::_mm256_and_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn simd_or(self, rhs: Self) -> Self {
+            Self(arch::_mm256_or_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn max(self, rhs: Self) -> Self {
+            Self(arch::_mm256_max_epu8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn min(self, rhs: Self) -> Self {
+            Self(arch::_mm256_min_epu8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn to_bitmask(self) -> u64 {
+            u64::from(arch::_mm256_movemask_epi8(self.0).cast_unsigned())
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn all(self) -> bool {
+            arch::_mm256_movemask_epi8(self.0) == -1
+        }
+    }
+}
+
 /// Count elements in `slice` that differ from `initial`.
 ///
 /// Non-zero-sized elements up to 8 bytes wide are tallied in 128-element chunks to aid
@@ -568,8 +675,40 @@ where
     }
 }
 
+#[cfg(all(
+    feature = "wide",
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn simplify_map_x86_avx2(map: &mut [u8]) {
+    let zero = Avx2Vec::zero();
+    let one = Avx2Vec::splat(0x01);
+    let eighty = Avx2Vec::splat(0x80);
+    let (chunks, rem) = map.as_chunks_mut::<{ Avx2Vec::N }>();
+    for chunk in chunks {
+        Avx2Vec::from_slice(chunk)
+            .simd_eq(zero)
+            .select(one, eighty)
+            .write_to(chunk);
+    }
+    simplify_map_naive(rem);
+}
+
 /// The std implementation of `simplify_map`. Use the fastest implementation by benchmark by default.
 pub fn std_simplify_map(map: &mut [u8]) {
+    #[cfg(all(
+        feature = "wide",
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2"),
+    ))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime check above confirmed `avx2` support.
+        unsafe { simplify_map_x86_avx2(map) };
+        return;
+    }
     if_hw_simd!({
         #[cfg(any(
             target_feature = "avx2",

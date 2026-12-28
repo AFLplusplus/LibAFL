@@ -133,7 +133,7 @@ impl<'a, T> RefCellValueObserver<'a, T> {
         T: Clone,
     {
         match self.value {
-            OwnedRef::Owned(v) => v.borrow().clone(),
+            OwnedRef::Owned(v) => v.into_inner(),
             other => other.as_ref().borrow().clone(),
         }
     }
@@ -348,14 +348,17 @@ where
     /// [`RefCell::borrow`]).
     fn how_many_set(&self, indexes: &[usize]) -> usize {
         let default = Self::Entry::default();
-        let mut count = 0;
         let arr = self.get_ref();
-        for idx in indexes {
-            if arr[*idx] != default {
-                count += 1;
-            }
-        }
-        count
+        indexes
+            .iter()
+            .filter(|&&idx| arr.get(idx).is_some_and(|&v| v != default))
+            .count()
+    }
+
+    #[inline]
+    fn visit_slices_mut(&mut self, f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+        f(&mut self.get_ref_mut());
+        true
     }
 
     fn initial(&self) -> Self::Entry {

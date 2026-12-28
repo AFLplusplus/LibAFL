@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(all(feature = "wide", feature = "alloc"))]
 use super::{
-    HasMax, HasMin, NopReducer, OrReducer, Reducer, SimdAndReducer, SimdMaxReducer, SimdMinReducer,
+    MinMax, NopReducer, OrReducer, Reducer, SimdAndReducer, SimdMaxReducer, SimdMinReducer,
     SimdOrReducer, SimdReducer,
     covmap::{
         covmap_is_interesting_scalar, covmap_is_interesting_simd_into,
@@ -316,9 +316,9 @@ where
 #[cfg(all(feature = "wide", feature = "alloc"))]
 fn check_covmap_ops_for_vec<V>()
 where
-    V: VectorType + Eq + Copy + HasMax + HasMin + BitOr<Output = V> + BitAnd<Output = V>,
+    V: VectorType + Eq + Copy + MinMax + BitOr<Output = V> + BitAnd<Output = V>,
 {
-    for len in [0usize, 1, 15, 16, 31, 32, 33, 65, 129] {
+    for len in [0usize, 1, 15, 16, 31, 32, 33, 64, 65, 127, 128, 129, 259] {
         for initial in [0u8, 1, 0x80, 0xff] {
             // Span 0..=255 and pad `hist` with sentinels so `hist.len() > map.len()`.
             let mut hist: Vec<u8> = (0..len)

@@ -130,14 +130,16 @@ where
     }
 
     fn next(&mut self, state: &mut S) -> Result<CorpusId, Error> {
+        self.inner.cull(state)?;
         if state
             .metadata_map()
             .get::<TopAccountingMetadata>()
             .is_some_and(|x| x.changed)
         {
             self.accounting_cull(state)?;
-        } else {
-            self.inner.cull(state)?;
+            if let Some(meta) = state.metadata_map_mut().get_mut::<TopAccountingMetadata>() {
+                meta.changed = false;
+            }
         }
         let mut id = self.inner.base_mut().next(state)?;
         while {
@@ -177,89 +179,77 @@ where
     where
         S: HasCorpus<I> + HasMetadata,
     {
-        let mut indexes = vec![];
-        let mut new_favoreds = vec![];
-        {
-            for idx in 0..self.accounting_map.len() {
-                if self.accounting_map[idx] == 0 {
+        let mut top_acc = state
+            .metadata_map_mut()
+            .remove::<TopAccountingMetadata>()
+            .unwrap();
+        let res = (|| -> Result<(), Error> {
+            let mut new_favoreds = vec![];
+            for (idx, (&val, max_val)) in self
+                .accounting_map
+                .iter()
+                .zip(top_acc.max_accounting.iter_mut())
+                .enumerate()
+            {
+                if val == 0 || val < *max_val {
                     continue;
                 }
-                indexes.push(idx);
-
-                let mut equal_score = false;
-                {
-                    let top_acc = state.metadata_map().get::<TopAccountingMetadata>().unwrap();
-
-                    if let Some(old_id) = top_acc.map.get(&idx) {
-                        if top_acc.max_accounting[idx] > self.accounting_map[idx] {
-                            continue;
-                        }
-
-                        if top_acc.max_accounting[idx] == self.accounting_map[idx] {
-                            equal_score = true;
-                        }
-
-                        let mut old = state.corpus().get_from_all(*old_id)?.borrow_mut();
-                        let must_remove = {
-                            let old_meta =
-                                old.metadata_mut::<AccountingIndexesMetadata>()
-                                    .map_err(|err| match err {
-                                        Error::KeyNotFound(_, _) => Error::key_not_found(format!(
-                                            "AccountingIndexesMetadata, needed by CoverageAccountingScheduler, not found in testcase #{old_id}"
-                                        )),
-                                        other => other,
-                                    })?;
-                            *old_meta.refcnt_mut() -= 1;
-                            old_meta.refcnt() <= 0
-                        };
-
-                        if must_remove {
-                            drop(old.remove_metadata::<AccountingIndexesMetadata>());
-                        }
+                let equal_score = val == *max_val;
+                if let Some(&old_id) = top_acc.map.get(&idx) {
+                    let mut old = state.corpus().get_from_all(old_id)?.borrow_mut();
+                    let must_remove = {
+                        let old_meta =
+                            old.metadata_mut::<AccountingIndexesMetadata>()
+                                .map_err(|err| match err {
+                                    Error::KeyNotFound(_, _) => Error::key_not_found(format!(
+                                        "AccountingIndexesMetadata, needed by CoverageAccountingScheduler, not found in testcase #{old_id}"
+                                    )),
+                                    other => other,
+                                })?;
+                        *old_meta.refcnt_mut() -= 1;
+                        old_meta.refcnt() <= 0
+                    };
+                    if must_remove {
+                        drop(old.remove_metadata::<AccountingIndexesMetadata>());
                     }
                 }
-
-                let top_acc = state
-                    .metadata_map_mut()
-                    .get_mut::<TopAccountingMetadata>()
-                    .unwrap();
-
                 // if its accounting is equal to others', it's not favored
                 if equal_score {
                     top_acc.map.remove(&idx);
-                } else if top_acc.max_accounting[idx] < self.accounting_map[idx] {
+                } else {
                     new_favoreds.push(idx);
-
-                    top_acc.max_accounting[idx] = self.accounting_map[idx];
+                    *max_val = val;
                 }
             }
-        }
 
-        if new_favoreds.is_empty() {
-            return Ok(());
-        }
+            if new_favoreds.is_empty() {
+                return Ok(());
+            }
 
-        state
-            .corpus()
-            .get(id)?
-            .borrow_mut()
-            .metadata_map_mut()
-            .insert(AccountingIndexesMetadata::with_tcref(
-                indexes,
-                new_favoreds.len() as isize,
-            ));
+            let indexes = self
+                .accounting_map
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &val)| (val != 0).then_some(idx))
+                .collect();
+            state
+                .corpus()
+                .get(id)?
+                .borrow_mut()
+                .metadata_map_mut()
+                .insert(AccountingIndexesMetadata::with_tcref(
+                    indexes,
+                    new_favoreds.len() as isize,
+                ));
 
-        let top_acc = state
-            .metadata_map_mut()
-            .get_mut::<TopAccountingMetadata>()
-            .unwrap();
-        top_acc.changed = true;
-
-        for elem in new_favoreds {
-            top_acc.map.insert(elem, id);
-        }
-
-        Ok(())
+            top_acc.changed = true;
+            for elem in new_favoreds {
+                top_acc.map.insert(elem, id);
+            }
+            Ok(())
+        })();
+        state.metadata_map_mut().insert_boxed(top_acc);
+        res
     }
 
     /// Cull the `Corpus`
@@ -293,21 +283,13 @@ where
     where
         S: HasMetadata,
     {
-        match state.metadata_map().get::<TopAccountingMetadata>() {
-            Some(meta) => {
-                if meta.max_accounting.len() != accounting_map.len() {
-                    state.add_metadata(TopAccountingMetadata::new(accounting_map.len()));
-                }
-            }
-            None => {
-                state.add_metadata(TopAccountingMetadata::new(accounting_map.len()));
-            }
-        }
-        Self {
+        Self::with_skip_prob(
+            observer,
+            state,
+            base,
+            DEFAULT_SKIP_NON_FAVORED_PROB,
             accounting_map,
-            inner: MinimizerScheduler::new(observer, base),
-            skip_non_favored_prob: DEFAULT_SKIP_NON_FAVORED_PROB,
-        }
+        )
     }
 
     /// Creates a new [`CoverageAccountingScheduler`] that wraps a `base` [`Scheduler`]
@@ -324,20 +306,152 @@ where
     where
         S: HasMetadata,
     {
-        match state.metadata_map().get::<TopAccountingMetadata>() {
-            Some(meta) => {
-                if meta.max_accounting.len() != accounting_map.len() {
-                    state.add_metadata(TopAccountingMetadata::new(accounting_map.len()));
-                }
-            }
-            None => {
-                state.add_metadata(TopAccountingMetadata::new(accounting_map.len()));
-            }
+        if state
+            .metadata_map()
+            .get::<TopAccountingMetadata>()
+            .is_none_or(|meta| meta.max_accounting.len() != accounting_map.len())
+        {
+            state.add_metadata(TopAccountingMetadata::new(accounting_map.len()));
         }
         Self {
             accounting_map,
             inner: MinimizerScheduler::with_skip_prob(observer, base, skip_non_favored_prob),
             skip_non_favored_prob,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::{CoverageAccountingScheduler, TopAccountingMetadata};
+    use crate::{
+        HasMetadata,
+        corpus::{Corpus, InMemoryCorpus, Testcase},
+        feedbacks::MapIndexesMetadata,
+        inputs::BytesInput,
+        observers::{CanTrack, StdMapObserver},
+        schedulers::{
+            QueueScheduler, Scheduler,
+            minimizer::{IsFavoredMetadata, TopRatedsMetadata},
+        },
+        state::{HasCorpus, StdState},
+    };
+
+    fn register_test_types() {
+        #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
+        {
+            #[cfg(not(feature = "std"))]
+            extern crate std;
+            use libafl_bolts::serdeany::RegistryBuilder as Reg;
+
+            use super::AccountingIndexesMetadata;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| unsafe {
+                Reg::register::<TopAccountingMetadata>();
+                Reg::register::<AccountingIndexesMetadata>();
+                Reg::register::<TopRatedsMetadata>();
+                Reg::register::<MapIndexesMetadata>();
+                Reg::register::<IsFavoredMetadata>();
+            });
+        }
+    }
+
+    #[test]
+    fn test_accounting_scheduler_resets_changed_flag() {
+        register_test_types();
+
+        let obs = StdMapObserver::owned("map", vec![0u8; 8]).track_indices();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let acc_map = [0u32, 5, 0, 3];
+        let mut sched =
+            CoverageAccountingScheduler::new(&obs, &mut state, QueueScheduler::new(), &acc_map);
+
+        let mut tc = Testcase::new(BytesInput::new(vec![1, 2]));
+        tc.add_metadata(MapIndexesMetadata::new(vec![1, 3]));
+        let id = state.corpus_mut().add(tc).unwrap();
+        sched.on_add(&mut state, id).unwrap();
+        assert!(state.metadata::<TopAccountingMetadata>().unwrap().changed);
+
+        let picked = sched.next(&mut state).unwrap();
+        assert_eq!(picked, id);
+        assert!(!state.metadata::<TopAccountingMetadata>().unwrap().changed);
+        assert!(
+            state
+                .corpus()
+                .get(id)
+                .unwrap()
+                .borrow()
+                .has_metadata::<IsFavoredMetadata>()
+        );
+    }
+
+    #[test]
+    fn test_accounting_scheduler_culls_inner_when_changed() {
+        register_test_types();
+
+        let obs = StdMapObserver::owned("map", vec![0u8; 8]).track_indices();
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+
+        // `id1` wins edge 0 in `MinimizerScheduler` only (zero accounting counts).
+        let zero_acc = [0u32; 4];
+        let mut sched =
+            CoverageAccountingScheduler::new(&obs, &mut state, QueueScheduler::new(), &zero_acc);
+        let mut tc1 = Testcase::new(BytesInput::new(vec![1]));
+        *tc1.exec_time_mut() = Some(Duration::from_millis(1));
+        tc1.add_metadata(MapIndexesMetadata::new(vec![0]));
+        let id1 = state.corpus_mut().add(tc1).unwrap();
+        sched.on_add(&mut state, id1).unwrap();
+
+        // `id2` loses edge 0 in `MinimizerScheduler` (larger and slower) but wins accounting
+        // index 1, leaving `TopAccountingMetadata::changed == true`.
+        let nonzero_acc = [0u32, 5, 0, 0];
+        let mut sched =
+            CoverageAccountingScheduler::new(&obs, &mut state, QueueScheduler::new(), &nonzero_acc);
+        let mut tc2 = Testcase::new(BytesInput::new(vec![1, 2, 3, 4]));
+        *tc2.exec_time_mut() = Some(Duration::from_millis(10));
+        tc2.add_metadata(MapIndexesMetadata::new(vec![0]));
+        let id2 = state.corpus_mut().add(tc2).unwrap();
+        sched.on_add(&mut state, id2).unwrap();
+
+        assert_eq!(
+            state.metadata::<TopRatedsMetadata>().unwrap().map().get(&0),
+            Some(&id1)
+        );
+        let top_acc = state.metadata::<TopAccountingMetadata>().unwrap();
+        assert!(top_acc.changed);
+        assert_eq!(top_acc.map.get(&1), Some(&id2));
+        assert!(!top_acc.map.values().any(|&id| id == id1));
+
+        let _ = sched.next(&mut state).unwrap();
+        assert!(!state.metadata::<TopAccountingMetadata>().unwrap().changed);
+        for id in [id1, id2] {
+            assert!(
+                state
+                    .corpus()
+                    .get(id)
+                    .unwrap()
+                    .borrow()
+                    .has_metadata::<IsFavoredMetadata>(),
+                "expected {id} to be favored"
+            );
         }
     }
 }

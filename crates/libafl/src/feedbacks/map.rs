@@ -277,9 +277,11 @@ where
     /// `initial_elem_value` is used to calculate `Self.num_covered_map_indexes`
     #[must_use]
     pub fn with_history_map(history_map: Vec<T>, initial_elem_value: T) -> Self {
-        let num_covered_map_indexes = history_map
-            .iter()
-            .fold(0, |acc, x| acc + usize::from(*x != initial_elem_value));
+        let num_covered_map_indexes = usize::try_from(libafl_bolts::simd::count_non_initial(
+            &history_map,
+            initial_elem_value,
+        ))
+        .expect("slice element count fits in usize");
         Self {
             history_map,
             num_covered_map_indexes,
@@ -402,10 +404,12 @@ where
             let hist_entry = &mut history_map[i];
             let old = *hist_entry;
             let val = R::reduce(old, value);
-            if old == initial && val != initial {
-                map_state.num_covered_map_indexes += 1;
+            if val != old {
+                if old == initial {
+                    map_state.num_covered_map_indexes += 1;
+                }
+                *hist_entry = val;
             }
-            *hist_entry = val;
             if let Some(indices) = indices.as_mut() {
                 indices.push(i);
             }
@@ -509,15 +513,7 @@ where
     /// Create new `MapFeedback`
     #[must_use]
     pub fn new(map_observer: &C) -> Self {
-        Self {
-            novelties: if C::NOVELTIES { Some(vec![]) } else { None },
-            name: map_observer.name().clone(),
-            map_ref: map_observer.handle(),
-            stats_name: create_stats_name(map_observer.name()),
-            #[cfg(feature = "track_hit_feedbacks")]
-            last_result: None,
-            phantom: PhantomData,
-        }
+        Self::with_name_cow(map_observer.name().clone(), map_observer)
     }
 
     /// Creating a new `MapFeedback` with a specific name. This is usefully whenever the same
@@ -525,9 +521,12 @@ where
     /// same name and therefore also the same history.
     #[must_use]
     pub fn with_name(name: &'static str, map_observer: &C) -> Self {
-        let name = Cow::from(name);
+        Self::with_name_cow(Cow::from(name), map_observer)
+    }
+
+    fn with_name_cow(name: Cow<'static, str>, map_observer: &C) -> Self {
         Self {
-            novelties: if C::NOVELTIES { Some(vec![]) } else { None },
+            novelties: C::NOVELTIES.then(Vec::new),
             map_ref: map_observer.handle(),
             stats_name: create_stats_name(&name),
             name,

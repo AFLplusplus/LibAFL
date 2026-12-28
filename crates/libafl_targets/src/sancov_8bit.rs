@@ -136,7 +136,6 @@ mod observers {
         observers::{DifferentialObserver, MapObserver, Observer},
     };
     use libafl_bolts::{AsIter, AsIterMut, HasLen, Named, ownedref::OwnedMutSlice};
-    use meminterval::IntervalTree;
     use serde::{Deserialize, Serialize, Serializer};
 
     use super::{counters_maps_ptr, counters_maps_ptr_mut};
@@ -227,8 +226,7 @@ mod observers {
     /// of the counters.
     #[derive(Serialize, Deserialize, Debug)]
     pub struct CountersMultiMapObserver<const DIFFERENTIAL: bool> {
-        intervals: IntervalTree<usize, usize>,
-        len: usize,
+        ends: Vec<usize>,
         initial: u8,
         name: Cow<'static, str>,
         maps: ObservedMaps,
@@ -261,7 +259,7 @@ mod observers {
     impl<const DIFFERENTIAL: bool> HasLen for CountersMultiMapObserver<DIFFERENTIAL> {
         #[inline]
         fn len(&self) -> usize {
-            self.len
+            self.ends.last().copied().unwrap_or(0)
         }
     }
 
@@ -290,18 +288,14 @@ mod observers {
 
         #[inline]
         fn get(&self, idx: usize) -> u8 {
-            let elem = self.intervals.query(idx..=idx).next().unwrap();
-            let i = elem.value;
-            let j = idx - elem.interval.start;
-            self.maps.as_slice()[*i][j]
+            let (i, j) = self.locate(idx);
+            self.maps.as_slice()[i][j]
         }
 
         #[inline]
         fn set(&mut self, idx: usize, val: u8) {
-            let elem = self.intervals.query(idx..=idx).next().unwrap();
-            let i = elem.value;
-            let j = idx - elem.interval.start;
-            self.maps.as_mut_slice()[*i][j] = val;
+            let (i, j) = self.locate(idx);
+            self.maps.as_mut_slice()[i][j] = val;
         }
 
         #[inline]
@@ -338,42 +332,63 @@ mod observers {
 
         fn copy_into_vec(&self, out: &mut Vec<Self::Entry>) {
             out.clear();
-            out.reserve(self.len);
+            out.reserve(self.len());
             for map in self.maps.as_slice() {
                 out.extend_from_slice(map);
             }
-            debug_assert_eq!(out.len(), self.len);
+            debug_assert_eq!(out.len(), self.len());
+        }
+
+        #[inline]
+        fn as_slice_if_contiguous(&self) -> Option<&[Self::Entry]> {
+            match self.maps.as_slice() {
+                [] => Some(&[]),
+                [only] => Some(only),
+                _ => None,
+            }
+        }
+
+        #[inline]
+        fn visit_slices_mut(&mut self, f: &mut dyn FnMut(&mut [Self::Entry])) -> bool {
+            for map in self.maps.as_mut_slice() {
+                f(map);
+            }
+            true
         }
 
         /// Get the number of set entries with the specified indexes
         fn how_many_set(&self, indexes: &[usize]) -> usize {
             let initial = self.initial();
             let cnt = self.usable_count();
-            let mut res = 0;
-            for i in indexes {
-                if *i < cnt && self.get(*i) != initial {
-                    res += 1;
-                }
-            }
-            res
+            indexes
+                .iter()
+                .filter(|&&i| i < cnt && self.get(i) != initial)
+                .count()
         }
     }
 
     impl<const DIFFERENTIAL: bool> CountersMultiMapObserver<DIFFERENTIAL> {
+        #[inline]
+        fn locate(&self, idx: usize) -> (usize, usize) {
+            let i = self.ends.partition_point(|&end| end <= idx);
+            let start = i.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+            (i, idx - start)
+        }
+
         /// Creates a new [`CountersMultiMapObserver`], maybe in differential mode
         #[must_use]
         fn maybe_differential(name: &'static str) -> Self {
             let maps = unsafe { &*counters_maps_ptr() };
-            let mut idx = 0;
-            let mut intervals = IntervalTree::new();
-            for (v, x) in maps.iter().enumerate() {
-                let l = x.len();
-                intervals.insert(idx..(idx + l), v);
-                idx += l;
-            }
+            let mut end = 0;
+            let ends = maps
+                .iter()
+                .map(|x| {
+                    end += x.len();
+                    end
+                })
+                .collect();
             Self {
-                intervals,
-                len: idx,
+                ends,
                 name: Cow::from(name),
                 initial: u8::default(),
                 maps: ObservedMaps::Registered { count: maps.len() },

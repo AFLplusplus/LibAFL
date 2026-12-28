@@ -34,8 +34,6 @@ use libcasr::{
         STACK_FRAME_FUNCTION_IGNORE_REGEXES, Stacktrace, StacktraceEntry,
     },
 };
-#[cfg(not(feature = "casr"))]
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::ObserverWithHashField;
@@ -119,7 +117,6 @@ pub struct BacktraceObserver<'a> {
 }
 
 impl<'a> BacktraceObserver<'a> {
-    #[cfg(not(feature = "casr"))]
     /// Creates a new [`BacktraceObserver`] with the given name.
     #[must_use]
     pub fn new<S>(
@@ -130,24 +127,7 @@ impl<'a> BacktraceObserver<'a> {
     where
         S: Into<Cow<'static, str>>,
     {
-        Self {
-            observer_name: observer_name.into(),
-            hash: backtrace_hash,
-            harness_type,
-        }
-    }
-
-    #[cfg(feature = "casr")]
-    /// Creates a new [`BacktraceObserver`] with the given name.
-    #[must_use]
-    pub fn new<S>(
-        observer_name: S,
-        backtrace_hash: OwnedRefMut<'a, Option<u64>>,
-        harness_type: HarnessType,
-    ) -> Self
-    where
-        S: Into<Cow<'static, str>>,
-    {
+        #[cfg(feature = "casr")]
         init_ignored_frames!("rust", "cpp", "go");
         Self {
             observer_name: observer_name.into(),
@@ -272,26 +252,13 @@ pub struct AsanBacktraceObserver {
 }
 
 impl AsanBacktraceObserver {
-    #[cfg(not(feature = "casr"))]
-    /// Creates a new [`BacktraceObserver`] with the given name.
+    /// Creates a new [`AsanBacktraceObserver`] with the given name.
     #[must_use]
     pub fn new<S>(observer_name: S) -> Self
     where
         S: Into<Cow<'static, str>>,
     {
-        Self {
-            observer_name: observer_name.into(),
-            hash: None,
-        }
-    }
-
-    #[cfg(feature = "casr")]
-    /// Creates a new [`BacktraceObserver`] with the given name.
-    #[must_use]
-    pub fn new<S>(observer_name: S) -> Self
-    where
-        S: Into<Cow<'static, str>>,
-    {
+        #[cfg(feature = "casr")]
         init_ignored_frames!("rust", "cpp", "go");
         Self {
             observer_name: observer_name.into(),
@@ -326,12 +293,34 @@ impl AsanBacktraceObserver {
     #[cfg(not(feature = "casr"))]
     /// parse ASAN error output emited by the target command and compute the hash
     pub fn parse_asan_output(&mut self, output: &str) {
-        let mut hash = 0;
-        let matcher = Regex::new("\\s*#[0-9]*\\s0x([0-9a-f]*)\\s.*").unwrap();
-        matcher.captures_iter(output).for_each(|m| {
-            let g = m.get(1).unwrap();
-            hash ^= u64::from_str_radix(g.as_str(), 16).unwrap();
-        });
+        let mut hash = 0u64;
+        for line in output.lines() {
+            for (pos, _) in line.match_indices('#') {
+                let after_hash = &line[pos + 1..];
+                let after_num = after_hash.trim_start_matches(|c: char| c.is_ascii_digit());
+                let mut chars = after_num.chars();
+                if !chars.next().is_some_and(char::is_whitespace) {
+                    continue;
+                }
+                let Some(after_0x) = chars.as_str().strip_prefix("0x") else {
+                    continue;
+                };
+                let hex_len = after_0x
+                    .bytes()
+                    .take_while(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    .count();
+                if hex_len > 0
+                    && after_0x[hex_len..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace)
+                    && let Ok(addr) = u64::from_str_radix(&after_0x[..hex_len], 16)
+                {
+                    hash ^= addr;
+                    break;
+                }
+            }
+        }
         self.update_hash(hash);
     }
 
@@ -374,5 +363,25 @@ impl<I, S> Observer<I, S> for AsanBacktraceObserver {}
 impl Named for AsanBacktraceObserver {
     fn name(&self) -> &Cow<'static, str> {
         &self.observer_name
+    }
+}
+
+#[cfg(all(test, not(feature = "casr")))]
+mod tests {
+    use super::{AsanBacktraceObserver, ObserverWithHashField};
+
+    #[test]
+    fn test_parse_asan_output_and_malformed_hex() {
+        let mut obs = AsanBacktraceObserver::new("asan");
+        obs.parse_asan_output(
+            "    #0 0x1234abcd in foo src.c:10\n\
+             \t#1 0x00ff (/lib/libc.so+0x1)\n\
+             \x1b[1m    #2 0x0f00 in colored\n\
+             ==1234==    #3 0x000f in prefixed\n\
+             #4 0x empty-hex\n\
+             #5 0x1234567890abcdef1 overflow-hex\n\
+             unrelated line\n",
+        );
+        assert_eq!(obs.hash(), Some(0x1234_abcd ^ 0x00ff ^ 0x0f00 ^ 0x000f));
     }
 }
