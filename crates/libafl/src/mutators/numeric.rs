@@ -153,9 +153,8 @@ pub trait Numeric {
     fn bits(&self) -> usize;
 }
 
-// Macro to implement the Numeric trait for multiple integer types a u64 can be cast to
-macro_rules! impl_numeric_cast_randomize {
-    ($($t:ty)*) => ($(
+macro_rules! impl_numeric {
+    (|$rand:ident| $rand_expr:expr; $($t:ty)+) => ($(
         impl Numeric for $t {
             #[inline]
             fn flip_all_bits(&mut self) {
@@ -184,8 +183,8 @@ macro_rules! impl_numeric_cast_randomize {
 
             #[inline]
             #[allow(trivial_numeric_casts, clippy::cast_possible_wrap)] // only for some macro calls
-            fn randomize<R: Rand>(&mut self, rand: &mut R) {
-                *self = rand.next() as $t;
+            fn randomize<R: Rand>(&mut self, $rand: &mut R) {
+                *self = ($rand_expr) as $t;
             }
 
             #[inline]
@@ -193,56 +192,11 @@ macro_rules! impl_numeric_cast_randomize {
                 <$t>::BITS as usize
             }
         }
-    )*)
+    )+)
 }
 
-impl_numeric_cast_randomize!( u8 u16 u32 u64 usize i8 i16 i32 i64 isize );
-
-// Macro to implement the Numeric trait for multiple integer types a u64 cannot be cast to
-macro_rules! impl_numeric_128_bits_randomize {
-    ($($t:ty)*) => ($(
-        impl Numeric for $t {
-            #[inline]
-            fn flip_all_bits(&mut self) {
-                *self = !*self;
-            }
-
-            #[inline]
-            fn flip_bit_at(&mut self, offset: usize) {
-                *self ^= 1 << offset;
-            }
-
-            #[inline]
-            fn wrapping_inc(&mut self) {
-                *self = self.wrapping_add(1);
-            }
-
-            #[inline]
-            fn wrapping_dec(&mut self) {
-                *self = self.wrapping_sub(1);
-            }
-
-            #[inline]
-            fn twos_complement(&mut self) {
-                *self = self.wrapping_neg();
-            }
-
-            #[inline]
-            #[allow(trivial_numeric_casts, clippy::cast_possible_wrap)] // only for some macro calls
-            fn randomize<R: Rand>(&mut self, rand: &mut R) {
-                *self = (u128::from(rand.next()) << 64 | u128::from(rand.next())) as $t;
-            }
-
-            #[inline]
-            fn bits(&self) -> usize {
-                <$t>::BITS as usize
-            }
-        }
-    )*)
-}
-
-// Apply the macro to all desired integer types
-impl_numeric_128_bits_randomize! { u128 i128 }
+impl_numeric!(|rand| rand.next(); u8 u16 u32 u64 usize i8 i16 i32 i64 isize);
+impl_numeric!(|rand| (u128::from(rand.next()) << 64) | u128::from(rand.next()); u128 i128);
 
 impl<I: Numeric> Numeric for &mut I {
     fn flip_all_bits(&mut self) {
@@ -274,177 +228,94 @@ impl<I: Numeric> Numeric for &mut I {
     }
 }
 
-/// Bitflip mutation for integer-like inputs
-#[derive(Debug)]
-pub struct BitFlipMutator;
+macro_rules! impl_numeric_mutator {
+    ($doc:literal, $struct_name:ident, $display_name:literal, [$($s_bound:path)*], |$state:ident, $input:ident| $body:block) => {
+        #[doc = $doc]
+        #[derive(Debug)]
+        pub struct $struct_name;
 
-impl<I, S> Mutator<I, S> for BitFlipMutator
-where
-    S: HasRand,
-    I: Numeric,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+        impl<I, S> Mutator<I, S> for $struct_name
+        where
+            $(S: $s_bound,)*
+            I: Numeric,
+        {
+            fn mutate(&mut self, $state: &mut S, $input: &mut I) -> Result<MutationResult, Error> {
+                $body
+                Ok(MutationResult::Mutated)
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                _state: &mut S,
+                _new_corpus_id: Option<crate::corpus::CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        impl Named for $struct_name {
+            fn name(&self) -> &Cow<'static, str> {
+                &Cow::Borrowed($display_name)
+            }
+        }
+    };
+}
+
+impl_numeric_mutator!(
+    "Bitflip mutation for integer-like inputs",
+    BitFlipMutator,
+    "BitFlipMutator",
+    [HasRand],
+    |state, input| {
         let offset = state.rand_mut().choose(0..input.bits()).unwrap();
         input.flip_bit_at(offset);
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for BitFlipMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("BitFlipMutator")
-    }
-}
-
-/// Negate mutation for integer-like inputs, i.e. flip all bits
-#[derive(Debug)]
-pub struct NegateMutator;
-
-impl<I, S> Mutator<I, S> for NegateMutator
-where
-    I: Numeric,
-{
-    fn mutate(&mut self, _state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+);
+impl_numeric_mutator!(
+    "Negate mutation for integer-like inputs, i.e. flip all bits",
+    NegateMutator,
+    "ByteFlipMutator",
+    [],
+    |_state, input| {
         input.flip_all_bits();
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for NegateMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("ByteFlipMutator")
-    }
-}
-
-/// Increment mutation for integer-like inputs. Wraps on overflows.
-#[derive(Debug)]
-pub struct IncMutator;
-
-impl<I, S> Mutator<I, S> for IncMutator
-where
-    I: Numeric,
-{
-    fn mutate(&mut self, _state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+);
+impl_numeric_mutator!(
+    "Increment mutation for integer-like inputs. Wraps on overflows.",
+    IncMutator,
+    "IncMutator",
+    [],
+    |_state, input| {
         input.wrapping_inc();
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for IncMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("IncMutator")
-    }
-}
-
-/// Decrement mutation for integer-like inputs. Wraps on underflow.
-#[derive(Debug)]
-pub struct DecMutator;
-
-impl<I, S> Mutator<I, S> for DecMutator
-where
-    I: Numeric,
-{
-    fn mutate(&mut self, _state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+);
+impl_numeric_mutator!(
+    "Decrement mutation for integer-like inputs. Wraps on underflow.",
+    DecMutator,
+    "DecMutator",
+    [],
+    |_state, input| {
         input.wrapping_dec();
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for DecMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("DecMutator")
-    }
-}
-
-/// Two's complement mutation for integer-like inputs
-#[derive(Debug)]
-pub struct TwosComplementMutator;
-
-impl<I, S> Mutator<I, S> for TwosComplementMutator
-where
-    I: Numeric,
-{
-    fn mutate(&mut self, _state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+);
+impl_numeric_mutator!(
+    "Two's complement mutation for integer-like inputs",
+    TwosComplementMutator,
+    "NegMutator",
+    [],
+    |_state, input| {
         input.twos_complement();
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for TwosComplementMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("NegMutator")
-    }
-}
-
-/// Randomize mutation for integer-like inputs
-#[derive(Debug)]
-pub struct RandMutator;
-
-impl<I, S> Mutator<I, S> for RandMutator
-where
-    S: HasRand,
-    I: Numeric,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        // set to random data byte-wise since the RNGs don't work for all numeric types
+);
+impl_numeric_mutator!(
+    "Randomize mutation for integer-like inputs",
+    RandMutator,
+    "RandMutator",
+    [HasRand],
+    |state, input| {
         input.randomize(state.rand_mut());
-        Ok(MutationResult::Mutated)
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for RandMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &Cow::Borrowed("RandMutator")
-    }
-}
+);
 
 /// Crossover mutation for integer-like inputs
 #[derive(Debug)]
@@ -462,8 +333,8 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        *input = *other_testcase.input().as_ref().unwrap();
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        *input = *other_testcase.load_input(state.corpus())?;
         Ok(MutationResult::Mutated)
     }
     #[inline]
@@ -511,10 +382,9 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        let other_input = other_testcase.input().as_ref().unwrap();
-        let mapped_input = (self.input_mapper)(other_input).clone();
-        *input = mapped_input;
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other_input = other_testcase.load_input(state.corpus())?;
+        *input = (self.input_mapper)(other_input).clone();
         Ok(MutationResult::Mutated)
     }
     #[inline]

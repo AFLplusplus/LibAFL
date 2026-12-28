@@ -1,6 +1,6 @@
 //! Stages which analysis common to Unicode-style mutations
 
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use alloc::{rc::Rc, vec::Vec};
 use core::marker::PhantomData;
 
 use bitvec::{bitvec, vec::BitVec};
@@ -40,35 +40,27 @@ impl UnicodeIdentificationMetadata {
 
 fn extract_ranges(bytes: &[u8]) -> Vec<(usize, BitVec)> {
     let mut ranges = Vec::new();
+    let mut i = 0;
 
-    if !bytes.is_empty() {
-        let mut queue = VecDeque::new();
-        let mut visited = bitvec![0; bytes.len()];
-        queue.push_back(0);
-
-        while let Some(i) = queue.pop_front() {
-            if i >= bytes.len() || visited[i] {
-                // if we've already visited a particular entry, then we already know its range(s)
-                continue;
+    while i < bytes.len() {
+        let (s, next_i) = match core::str::from_utf8(&bytes[i..]) {
+            Ok(s) => (s, bytes.len()),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                (
+                    core::str::from_utf8(&bytes[i..i + valid]).unwrap(),
+                    i + valid + 1,
+                )
             }
-            visited.set(i, true); // we always visit the current entry
-            let s = core::str::from_utf8(&bytes[i..]).unwrap_or_else(|e| {
-                queue.push_back(i + e.valid_up_to() + 1); // push to the next region
-                core::str::from_utf8(&bytes[i..][..e.valid_up_to()]).unwrap()
-            });
-            if !s.is_empty() {
-                let mut entries = bitvec![0; s.len()];
-                for (c_idx, _) in s.char_indices() {
-                    entries.set(c_idx, true);
-                    visited.set(i + c_idx, true);
-                }
-                for unset in entries.iter_zeros() {
-                    // each unset index potentially represents a new UTF-8 start point
-                    queue.push_back(unset);
-                }
-                ranges.push((i, entries));
+        };
+        if !s.is_empty() {
+            let mut entries = bitvec![0; s.len()];
+            for (c_idx, _) in s.char_indices() {
+                entries.set(c_idx, true);
             }
+            ranges.push((i, entries));
         }
+        i = next_i;
     }
 
     ranges

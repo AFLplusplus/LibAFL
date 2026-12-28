@@ -126,6 +126,13 @@ impl<MT> Named for TuneableScheduledMutator<MT> {
     }
 }
 
+#[inline]
+fn sample_cumulative(cumulative: &[f32], coin: f32) -> usize {
+    cumulative
+        .partition_point(|&p| p == 0.0 || p < coin)
+        .min(cumulative.len() - 1)
+}
+
 impl<I, MT, S> ScheduledMutator<I, S> for TuneableScheduledMutator<MT>
 where
     MT: MutatorsTuple<I, S>,
@@ -133,7 +140,7 @@ where
 {
     /// Compute the number of iterations used to apply stacked mutations
     fn iterations(&self, state: &mut S, _: &I) -> u64 {
-        let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
+        let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
 
         if metadata.iter_probabilities_pow_cumulative.is_empty() {
             if let Some(iters) = metadata.iters {
@@ -143,17 +150,9 @@ where
                 1 << (1 + state.rand_mut().below_or_zero(self.max_stack_pow))
             }
         } else {
-            // We will sample using the mutation probabilities.
-            // Doing this outside of the original if branch to make the borrow checker happy.
             let coin = state.rand_mut().next_float() as f32;
-
-            let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
-            let power = metadata
-                .iter_probabilities_pow_cumulative
-                .iter()
-                .position(|i| *i >= coin)
-                .unwrap();
-
+            let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
+            let power = sample_cumulative(&metadata.iter_probabilities_pow_cumulative, coin);
             1 << (1 + power)
         }
     }
@@ -178,25 +177,14 @@ where
         }
 
         if !metadata.mutation_probabilities_cumulative.is_empty() {
-            // We will sample using the mutation probabilities.
-            // Doing this outside of the original if branch to make the borrow checker happy.
             let coin = state.rand_mut().next_float() as f32;
-
-            let metadata = TuneableScheduledMutatorMetadata::get_mut(state).unwrap();
+            let metadata = TuneableScheduledMutatorMetadata::get(state).unwrap();
             debug_assert_eq!(
                 self.mutations.len(),
                 metadata.mutation_probabilities_cumulative.len(),
                 "TuneableScheduler: mutation probabilities do not match with number of mutations"
             );
-
-            let mutation_id = metadata
-                .mutation_probabilities_cumulative
-                .iter()
-                .position(|i| *i >= coin)
-                .unwrap()
-                .into();
-
-            return mutation_id;
+            return sample_cumulative(&metadata.mutation_probabilities_cumulative, coin).into();
         }
 
         // fall back to random if no entries in either vec, the scheduling is not tuned.
@@ -214,9 +202,7 @@ impl<MT> TuneableScheduledMutator<MT> {
         MT: NamedTuple,
         S: HasRand + HasMetadata,
     {
-        if !state.has_metadata::<TuneableScheduledMutatorMetadata>() {
-            state.add_metadata(TuneableScheduledMutatorMetadata::default());
-        }
+        let _ = state.metadata_or_insert_with(TuneableScheduledMutatorMetadata::default);
         TuneableScheduledMutator {
             name: Cow::from(format!("TuneableMutator[{}]", mutations.names().join(", "))),
             mutations,
@@ -459,5 +445,14 @@ mod test {
                 .is_ok()
         );
         assert_ne!(tuneable.schedule(&mut state, &input), 1.into());
+
+        // Boundary coins (0.0 and 1.0) must never pick a zero-probability bucket or panic.
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 1.0], 0.0), 2);
+        assert_eq!(super::sample_cumulative(&[0.0, 0.0, 1.0], 1.0), 2);
+        assert_eq!(super::sample_cumulative(&[1.0, 1.0, 1.0], 0.0), 0);
+        assert_eq!(super::sample_cumulative(&[1.0, 1.0, 1.0], 1.0), 0);
+        assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5), 0);
+        assert_eq!(super::sample_cumulative(&[0.5, 0.5, 1.0], 0.5001), 2);
+        assert_eq!(super::sample_cumulative(&[0.3, 0.9999], 1.0), 1);
     }
 }

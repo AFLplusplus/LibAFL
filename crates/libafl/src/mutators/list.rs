@@ -155,6 +155,40 @@ impl Named for RemoveRandomEntryMutator {
     }
 }
 
+struct CrossoverPart<K, I> {
+    index: usize,
+    part: (K, I),
+}
+
+fn pick_crossover_part<I, K, S>(
+    state: &mut S,
+    input: &MultipartInput<I, K>,
+) -> Result<Option<CrossoverPart<K, I>>, Error>
+where
+    S: HasCorpus<MultipartInput<I, K>> + HasRand,
+    I: Clone,
+    K: Clone,
+{
+    let Some(len) = NonZero::new(input.len()) else {
+        return Ok(None);
+    };
+    let index = state.rand_mut().below(len);
+    let other_idx_raw = state.rand_mut().next() as usize;
+
+    let id = random_corpus_id!(state.corpus(), state.rand_mut());
+    let mut testcase = state.corpus().get(id)?.borrow_mut();
+    let other = testcase.load_input(state.corpus())?;
+    let other_len = other.len();
+    if other_len == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(CrossoverPart {
+        index,
+        part: other.parts()[other_idx_raw % other_len].clone(),
+    }))
+}
+
 /// Mutator that inserts a random part from another [`MultipartInput`] into the current input.
 #[derive(Debug)]
 pub struct CrossoverInsertMutator;
@@ -170,26 +204,10 @@ where
         state: &mut S,
         input: &mut MultipartInput<I, K>,
     ) -> Result<MutationResult, Error> {
-        let current_idx = match input.len() {
-            0 => return Ok(MutationResult::Skipped),
-            len => state
-                .rand_mut()
-                .below(unsafe { NonZero::new_unchecked(len) }),
+        let Some(picked) = pick_crossover_part(state, input)? else {
+            return Ok(MutationResult::Skipped);
         };
-        let other_idx_raw = state.rand_mut().next() as usize;
-
-        let id = random_corpus_id!(state.corpus(), state.rand_mut());
-        let mut testcase = state.corpus().get(id)?.borrow_mut();
-        let other = testcase.load_input(state.corpus())?;
-
-        let other_len = other.len();
-
-        let (key, part) = match other_len {
-            0 => return Ok(MutationResult::Skipped),
-            len => other.parts()[other_idx_raw % len].clone(),
-        };
-
-        input.insert_part(current_idx, (key, part));
+        input.insert_part(picked.index, picked.part);
         Ok(MutationResult::Mutated)
     }
     #[inline]
@@ -223,27 +241,10 @@ where
         state: &mut S,
         input: &mut MultipartInput<I, K>,
     ) -> Result<MutationResult, Error> {
-        let current_idx = match input.len() {
-            0 => return Ok(MutationResult::Skipped),
-            len => state
-                .rand_mut()
-                .below(unsafe { NonZero::new_unchecked(len) }),
+        let Some(picked) = pick_crossover_part(state, input)? else {
+            return Ok(MutationResult::Skipped);
         };
-        let other_idx_raw = state.rand_mut().next() as usize;
-
-        let id = random_corpus_id!(state.corpus(), state.rand_mut());
-        let mut testcase = state.corpus().get(id)?.borrow_mut();
-        let other = testcase.load_input(state.corpus())?;
-
-        let other_len = other.len();
-
-        let (key, part) = match other_len {
-            0 => return Ok(MutationResult::Skipped),
-            len => other.parts()[other_idx_raw % len].clone(),
-        };
-
-        input.remove_part_at_index(current_idx);
-        input.insert_part(current_idx, (key, part));
+        input.parts_mut()[picked.index] = picked.part;
         Ok(MutationResult::Mutated)
     }
     #[inline]

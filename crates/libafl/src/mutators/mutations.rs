@@ -65,6 +65,88 @@ pub fn buffer_set<T: Clone>(data: &mut [T], from: usize, len: usize, val: T) {
     data[from..(from + len)].fill(val);
 }
 
+/// In-place self-insert-copy into `data[dst..dst + len]` from `orig[src..src + len]`, where
+/// `data` was resized from `orig_size` to `orig_size + len`.
+#[inline]
+pub(crate) fn self_insert_copy<T: Copy>(
+    data: &mut [T],
+    src: usize,
+    dst: usize,
+    len: usize,
+    orig_size: usize,
+) {
+    debug_assert_eq!(data.len(), orig_size + len);
+    debug_assert!(src + len <= orig_size);
+    debug_assert!(dst <= orig_size);
+    if len == 0 {
+        return;
+    }
+    data.copy_within(dst..orig_size, dst + len);
+    if src + len <= dst {
+        data.copy_within(src..src + len, dst);
+    } else if src >= dst {
+        data.copy_within(src + len..src + 2 * len, dst);
+    } else {
+        let prefix = dst - src;
+        let suffix = len - prefix;
+        data.copy_within(src..dst, dst);
+        data.copy_within(dst + len..dst + len + suffix, dst + prefix);
+    }
+}
+
+/// Swap two disjoint non-empty ranges `a` and `b` (`a.end <= b.start`) without heap allocation.
+/// Uses an uninitialized 4 KiB stack scratch buffer for single-pass SIMD copies on typical inputs
+/// and falls back to an in-place rotate for larger ranges.
+fn swap_ranges(data: &mut [u8], a: Range<usize>, b: Range<usize>) {
+    const STACK_SWAP_CAP: usize = 4096;
+    debug_assert!(a.end <= b.start && b.end <= data.len());
+    let la = a.len();
+    let lb = b.len();
+    let lm = b.start - a.end;
+    let window = &mut data[a.start..b.end];
+    if la == lb {
+        let (a_slice, rest) = window.split_at_mut(la);
+        a_slice.swap_with_slice(&mut rest[lm..]);
+        return;
+    }
+    if la.max(lb) <= STACK_SWAP_CAP {
+        let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); STACK_SWAP_CAP];
+        let tmp_ptr = tmp.as_mut_ptr().cast::<u8>();
+        if la < lb {
+            unsafe {
+                core::ptr::copy_nonoverlapping(window.as_ptr().add(la + lm), tmp_ptr, lb);
+            }
+            window.copy_within(0..la, lb + lm);
+            window.copy_within(la..la + lm, lb);
+            unsafe {
+                core::ptr::copy_nonoverlapping(tmp_ptr, window.as_mut_ptr(), lb);
+            }
+        } else {
+            unsafe {
+                core::ptr::copy_nonoverlapping(window.as_ptr(), tmp_ptr, la);
+            }
+            window.copy_within(la + lm..la + lm + lb, 0);
+            window.copy_within(la..la + lm, lb);
+            unsafe {
+                core::ptr::copy_nonoverlapping(tmp_ptr, window.as_mut_ptr().add(lb + lm), la);
+            }
+        }
+        return;
+    }
+    if la < lb {
+        let diff = lb - la;
+        let (a_slice, rest) = window.split_at_mut(la);
+        let (_, b_head_and_tail) = rest.split_at_mut(lm);
+        a_slice.swap_with_slice(&mut b_head_and_tail[..la]);
+        window[la..].rotate_right(diff);
+    } else {
+        let diff = la - lb;
+        let (left, b_slice) = window.split_at_mut(la + lm);
+        left[diff..la].swap_with_slice(b_slice);
+        left.rotate_left(diff);
+    }
+}
+
 /// Generate a range of values where (upon repeated calls) each index is likely to appear in the
 /// provided range as likely as any other value
 ///
@@ -79,7 +161,7 @@ pub fn rand_range<S: HasRand>(state: &mut S, upper: usize, max_len: NonZeroUsize
 }
 
 #[inline]
-fn range_from_raw(raw: [u64; 2], upper: usize, max_len: NonZeroUsize) -> Range<usize> {
+pub(crate) fn range_from_raw(raw: [u64; 2], upper: usize, max_len: NonZeroUsize) -> Range<usize> {
     let len = 1 + fast_bound(raw[0], max_len);
     // sample from [1..upper + len]
     let end = 1 + NonZero::new(upper + len - 1).map_or(0, |n| fast_bound(raw[1], n));
@@ -126,6 +208,54 @@ pub const INTERESTING_32: [i32; 27] = [
     2147483647,
 ];
 
+macro_rules! single_byte_mutator_impl {
+    ($doc:literal, $name:ident, |$rand:ident, $byte:ident| $body:block) => {
+        #[doc = $doc]
+        #[derive(Default, Debug)]
+        pub struct $name;
+
+        impl<I, S> Mutator<I, S> for $name
+        where
+            S: HasRand,
+            I: HasMutatorBytes,
+        {
+            fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
+                if input.mutator_bytes().is_empty() {
+                    Ok(MutationResult::Skipped)
+                } else {
+                    let $rand = state.rand_mut();
+                    let $byte = $rand.choose(input.mutator_bytes_mut()).unwrap();
+                    $body
+                    Ok(MutationResult::Mutated)
+                }
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                _state: &mut S,
+                _new_corpus_id: Option<crate::corpus::CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        impl Named for $name {
+            fn name(&self) -> &Cow<'static, str> {
+                static NAME: Cow<'static, str> = Cow::Borrowed(stringify!($name));
+                &NAME
+            }
+        }
+
+        impl $name {
+            #[doc = concat!("Creates a new [`", stringify!($name), "`].")]
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
+        }
+    };
+}
+
 /// Bitflip mutation for inputs with a bytes vector
 #[derive(Default, Debug)]
 pub struct BitFlipMutator;
@@ -170,219 +300,41 @@ impl BitFlipMutator {
     }
 }
 
-/// Byteflip mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct ByteFlipMutator;
-
-impl<I, S> Mutator<I, S> for ByteFlipMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        if input.mutator_bytes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            *state.rand_mut().choose(input.mutator_bytes_mut()).unwrap() ^= 0xff;
-            Ok(MutationResult::Mutated)
-        }
+single_byte_mutator_impl!(
+    "Byteflip mutation for inputs with a bytes vector",
+    ByteFlipMutator,
+    |_rand, byte| {
+        *byte ^= 0xff;
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
+);
+single_byte_mutator_impl!(
+    "Byte increment mutation for inputs with a bytes vector",
+    ByteIncMutator,
+    |_rand, byte| {
+        *byte = byte.wrapping_add(1);
     }
-}
-
-impl Named for ByteFlipMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("ByteFlipMutator");
-        &NAME
+);
+single_byte_mutator_impl!(
+    "Byte decrement mutation for inputs with a bytes vector",
+    ByteDecMutator,
+    |_rand, byte| {
+        *byte = byte.wrapping_sub(1);
     }
-}
-
-impl ByteFlipMutator {
-    /// Creates a new [`ByteFlipMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
+);
+single_byte_mutator_impl!(
+    "Byte negate mutation for inputs with a bytes vector",
+    ByteNegMutator,
+    |_rand, byte| {
+        *byte = byte.wrapping_neg();
     }
-}
-
-/// Byte increment mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct ByteIncMutator;
-
-impl<I, S> Mutator<I, S> for ByteIncMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        if input.mutator_bytes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let byte = state.rand_mut().choose(input.mutator_bytes_mut()).unwrap();
-            *byte = byte.wrapping_add(1);
-            Ok(MutationResult::Mutated)
-        }
+);
+single_byte_mutator_impl!(
+    "Byte random mutation for inputs with a bytes vector",
+    ByteRandMutator,
+    |rand, byte| {
+        *byte ^= 1 + rand.below(nonzero!(254)) as u8;
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for ByteIncMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("ByteIncMutator");
-        &NAME
-    }
-}
-
-impl ByteIncMutator {
-    /// Creates a new [`ByteIncMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Byte decrement mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct ByteDecMutator;
-
-impl<I, S> Mutator<I, S> for ByteDecMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        if input.mutator_bytes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let byte = state.rand_mut().choose(input.mutator_bytes_mut()).unwrap();
-            *byte = byte.wrapping_sub(1);
-            Ok(MutationResult::Mutated)
-        }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for ByteDecMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("ByteDecMutator");
-        &NAME
-    }
-}
-
-impl ByteDecMutator {
-    /// Creates a a new [`ByteDecMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Byte negate mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct ByteNegMutator;
-
-impl<I, S> Mutator<I, S> for ByteNegMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        if input.mutator_bytes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let byte = state.rand_mut().choose(input.mutator_bytes_mut()).unwrap();
-            *byte = byte.wrapping_neg();
-            Ok(MutationResult::Mutated)
-        }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for ByteNegMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("ByteNegMutator");
-        &NAME
-    }
-}
-
-impl ByteNegMutator {
-    /// Creates a new [`ByteNegMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Byte random mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct ByteRandMutator;
-
-impl<I, S> Mutator<I, S> for ByteRandMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        if input.mutator_bytes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let byte = state.rand_mut().choose(input.mutator_bytes_mut()).unwrap();
-            *byte ^= 1 + state.rand_mut().below(nonzero!(254)) as u8;
-            Ok(MutationResult::Mutated)
-        }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for ByteRandMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("ByteRandMutator");
-        &NAME
-    }
-}
-
-impl ByteRandMutator {
-    /// Creates a new [`ByteRandMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
+);
 
 // Helper macro that defines the arithmetic addition/subtraction mutations where random slices
 // within the input are treated as u8, u16, u32, or u64, then mutated in place.
@@ -414,11 +366,18 @@ macro_rules! add_mutator_impl {
                 let val = <$size>::from_ne_bytes((*window).try_into().unwrap());
 
                 let num = 1 + rand.below(nonzero!(ARITH_MAX)) as $size;
-                let new_val = match rand.below(nonzero!(4)) {
-                    0 => val.wrapping_add(num),
-                    1 => val.wrapping_sub(num),
-                    2 => val.swap_bytes().wrapping_add(num).swap_bytes(),
-                    _ => val.swap_bytes().wrapping_sub(num).swap_bytes(),
+                let new_val = if size_of::<$size>() == 1 {
+                    match rand.below(nonzero!(2)) {
+                        0 => val.wrapping_add(num),
+                        _ => val.wrapping_sub(num),
+                    }
+                } else {
+                    match rand.below(nonzero!(4)) {
+                        0 => val.wrapping_add(num),
+                        1 => val.wrapping_sub(num),
+                        2 => val.swap_bytes().wrapping_add(num).swap_bytes(),
+                        _ => val.swap_bytes().wrapping_sub(num).swap_bytes(),
+                    }
                 };
 
                 window.copy_from_slice(&new_val.to_ne_bytes());
@@ -478,9 +437,10 @@ macro_rules! interesting_mutator_impl {
                         .rand_mut()
                         .below(unsafe { NonZero::new_unchecked(upper_bound) });
                     let val = *state.rand_mut().choose(&$interesting).unwrap() as $size;
-                    let new_bytes = match state.rand_mut().choose(&[0, 1]).unwrap() {
-                        0 => val.to_be_bytes(),
-                        _ => val.to_le_bytes(),
+                    let new_bytes = if size_of::<$size>() == 1 || state.rand_mut().next() & 1 == 0 {
+                        val.to_be_bytes()
+                    } else {
+                        val.to_le_bytes()
                     };
                     bytes[idx..idx + size_of::<$size>()].copy_from_slice(&new_bytes);
                     Ok(MutationResult::Mutated)
@@ -624,254 +584,157 @@ impl BytesExpandMutator {
     }
 }
 
-/// Bytes insert mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct BytesInsertMutator;
+macro_rules! bytes_insert_mutator_impl {
+    (
+        $doc:literal,
+        $name:ident,require_non_empty =
+        $req:expr, |
+        $state:ident,
+        $input:ident,
+        $size:ident |
+        $pick_val:expr
+    ) => {
+        #[doc = $doc]
+        #[derive(Default, Debug)]
+        pub struct $name;
 
-impl<I, S> Mutator<I, S> for BytesInsertMutator
-where
-    S: HasRand + HasMaxSize,
-    I: ResizableMutator<u8> + HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let max_size = state.max_size();
-        let size = input.mutator_bytes().len();
-        if size == 0 || size >= max_size {
-            return Ok(MutationResult::Skipped);
-        }
+        impl<I, S> Mutator<I, S> for $name
+        where
+            S: HasRand + HasMaxSize,
+            I: ResizableMutator<u8> + HasMutatorBytes,
+        {
+            fn mutate(&mut self, $state: &mut S, $input: &mut I) -> Result<MutationResult, Error> {
+                let max_size = $state.max_size();
+                let $size = $input.mutator_bytes().len();
+                if ($req && $size == 0) || $size >= max_size {
+                    return Ok(MutationResult::Skipped);
+                }
 
-        let mut amount = 1 + state.rand_mut().below(nonzero!(16));
-        // # Safety
-        // It's a safe assumption that size + 1 is never 0.
-        // If we wrap around we have _a lot_ of elements - and the code will break later anyway.
-        let offset = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size + 1) });
+                let amount = min(1 + $state.rand_mut().below(nonzero!(16)), max_size - $size);
+                // # Safety
+                // `size + 1` is non-zero for any valid slice length.
+                let offset = $state
+                    .rand_mut()
+                    .below(unsafe { NonZero::new_unchecked($size.wrapping_add(1)) });
+                let val = $pick_val;
 
-        if size + amount > max_size {
-            if max_size > size {
-                amount = max_size - size;
-            } else {
-                return Ok(MutationResult::Skipped);
+                $input.resize($size + amount, 0);
+                let bytes = $input.mutator_bytes_mut();
+                bytes.copy_within(offset..$size, offset + amount);
+                buffer_set(bytes, offset, amount, val);
+
+                Ok(MutationResult::Mutated)
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                _state: &mut S,
+                _new_corpus_id: Option<crate::corpus::CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
             }
         }
 
-        // # Safety
-        // size is larger than 0, checked above.
-        let val = input.mutator_bytes()[state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size) })];
-
-        input.resize(size + amount, 0);
-        unsafe {
-            buffer_self_copy(
-                input.mutator_bytes_mut(),
-                offset,
-                offset + amount,
-                size - offset,
-            );
-        }
-        buffer_set(input.mutator_bytes_mut(), offset, amount, val);
-
-        Ok(MutationResult::Mutated)
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Named for BytesInsertMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("BytesInsertMutator");
-        &NAME
-    }
-}
-
-impl BytesInsertMutator {
-    /// Creates a new [`BytesInsertMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Bytes random insert mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct BytesRandInsertMutator;
-
-impl<I, S> Mutator<I, S> for BytesRandInsertMutator
-where
-    S: HasRand + HasMaxSize,
-    I: ResizableMutator<u8> + HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let max_size = state.max_size();
-        let size = input.mutator_bytes().len();
-        if size >= max_size {
-            return Ok(MutationResult::Skipped);
-        }
-
-        let mut amount = 1 + state.rand_mut().below(nonzero!(16));
-        // # Safety
-        // size + 1 can never be 0
-        let offset = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(size.wrapping_add(1)) });
-
-        if size + amount > max_size {
-            if max_size > size {
-                amount = max_size - size;
-            } else {
-                return Ok(MutationResult::Skipped);
+        impl Named for $name {
+            fn name(&self) -> &Cow<'static, str> {
+                static NAME: Cow<'static, str> = Cow::Borrowed(stringify!($name));
+                &NAME
             }
         }
 
-        let val = state.rand_mut().next() as u8;
-
-        input.resize(size + amount, 0);
-        unsafe {
-            buffer_self_copy(
-                input.mutator_bytes_mut(),
-                offset,
-                offset + amount,
-                size - offset,
-            );
+        impl $name {
+            #[doc = concat!("Creates a new [`", stringify!($name), "`].")]
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
         }
-        buffer_set(input.mutator_bytes_mut(), offset, amount, val);
-
-        Ok(MutationResult::Mutated)
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+    };
 }
 
-impl Named for BytesRandInsertMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("BytesRandInsertMutator");
-        &NAME
-    }
-}
-
-impl BytesRandInsertMutator {
-    /// Create a new [`BytesRandInsertMutator`]
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Bytes set mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct BytesSetMutator;
-
-impl<I, S> Mutator<I, S> for BytesSetMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        if size == 0 {
-            return Ok(MutationResult::Skipped);
-        }
+bytes_insert_mutator_impl!(
+    "Bytes insert mutation for inputs with a bytes vector",
+    BytesInsertMutator,
+    require_non_empty = true,
+    |state, input, size| {
         // # Safety
-        // Size is larger than 0, checked above (and 16 is also lager than 0 FWIW)
-        let range = rand_range(state, size, unsafe {
-            NonZero::new_unchecked(min(size, 16))
-        });
-
-        let val = *state.rand_mut().choose(input.mutator_bytes()).unwrap();
-        let quantity = range.len();
-        buffer_set(input.mutator_bytes_mut(), range.start, quantity, val);
-
-        Ok(MutationResult::Mutated)
+        // `size > 0` checked above.
+        input.mutator_bytes()[state
+            .rand_mut()
+            .below(unsafe { NonZero::new_unchecked(size) })]
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
+);
 
-impl Named for BytesSetMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("BytesSetMutator");
-        &NAME
-    }
-}
+bytes_insert_mutator_impl!(
+    "Bytes random insert mutation for inputs with a bytes vector",
+    BytesRandInsertMutator,
+    require_non_empty = false,
+    |state, _input, _size| state.rand_mut().next() as u8
+);
 
-impl BytesSetMutator {
-    /// Creates a new [`BytesSetMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
+macro_rules! bytes_set_mutator_impl {
+    ($doc:literal, $name:ident, | $state:ident, $input:ident | $pick_val:expr) => {
+        #[doc = $doc]
+        #[derive(Default, Debug)]
+        pub struct $name;
 
-/// Bytes random set mutation for inputs with a bytes vector
-#[derive(Default, Debug)]
-pub struct BytesRandSetMutator;
-
-impl<I, S> Mutator<I, S> for BytesRandSetMutator
-where
-    S: HasRand,
-    I: HasMutatorBytes,
-{
-    fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let size = input.mutator_bytes().len();
-        if size == 0 {
-            return Ok(MutationResult::Skipped);
+        impl<I, S> Mutator<I, S> for $name
+        where
+            S: HasRand,
+            I: HasMutatorBytes,
+        {
+            fn mutate(&mut self, $state: &mut S, $input: &mut I) -> Result<MutationResult, Error> {
+                let size = $input.mutator_bytes().len();
+                if size == 0 {
+                    return Ok(MutationResult::Skipped);
+                }
+                // # Safety
+                // `size > 0` checked above.
+                let range = rand_range($state, size, unsafe {
+                    NonZero::new_unchecked(min(size, 16))
+                });
+                let val = $pick_val;
+                buffer_set($input.mutator_bytes_mut(), range.start, range.len(), val);
+                Ok(MutationResult::Mutated)
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                _state: &mut S,
+                _new_corpus_id: Option<crate::corpus::CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
         }
-        // # Safety
-        // Size is larger than 0, checked above. 16 is larger than 0, according to my math teacher.
-        let range = rand_range(state, size, unsafe {
-            NonZero::new_unchecked(min(size, 16))
-        });
 
-        let val = state.rand_mut().next() as u8;
-        let quantity = range.len();
-        buffer_set(input.mutator_bytes_mut(), range.start, quantity, val);
+        impl Named for $name {
+            fn name(&self) -> &Cow<'static, str> {
+                static NAME: Cow<'static, str> = Cow::Borrowed(stringify!($name));
+                &NAME
+            }
+        }
 
-        Ok(MutationResult::Mutated)
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+        impl $name {
+            #[doc = concat!("Creates a new [`", stringify!($name), "`].")]
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
+        }
+    };
 }
 
-impl Named for BytesRandSetMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("BytesRandSetMutator");
-        &NAME
-    }
-}
+bytes_set_mutator_impl!(
+    "Bytes set mutation for inputs with a bytes vector",
+    BytesSetMutator,
+    |state, input| *state.rand_mut().choose(input.mutator_bytes()).unwrap()
+);
 
-impl BytesRandSetMutator {
-    /// Creates a new [`BytesRandSetMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
+bytes_set_mutator_impl!(
+    "Bytes random set mutation for inputs with a bytes vector",
+    BytesRandSetMutator,
+    |state, _input| state.rand_mut().next() as u8
+);
 
 /// Bytes copy mutation for inputs with a bytes vector
 #[derive(Default, Debug)]
@@ -932,9 +795,7 @@ impl BytesCopyMutator {
 
 /// Bytes insert and self copy mutation for inputs with a bytes vector
 #[derive(Debug, Default)]
-pub struct BytesInsertCopyMutator {
-    tmp_buf: Vec<u8>,
-}
+pub struct BytesInsertCopyMutator;
 
 impl<I, S> Mutator<I, S> for BytesInsertCopyMutator
 where
@@ -953,40 +814,21 @@ where
             .rand_mut()
             .below(unsafe { NonZero::new_unchecked(size) });
         // make sure that the sampled range is both in bounds and of an acceptable size
-        let max_insert_len = min(size - target, state.max_size() - size);
-        let max_insert_len = min(16, max_insert_len);
-
+        let max_insert_len = min(16, min(size - target, state.max_size() - size));
         // # Safety
         // size > target and state.max_size() > size
-        let max_insert_len = unsafe { NonZero::new_unchecked(max_insert_len) };
-
-        let range = rand_range(state, size, max_insert_len);
+        let range = rand_range(state, size, unsafe {
+            NonZero::new_unchecked(max_insert_len)
+        });
 
         input.resize(size + range.len(), 0);
-        self.tmp_buf.resize(range.len(), 0);
-        unsafe {
-            buffer_copy(
-                &mut self.tmp_buf,
-                input.mutator_bytes(),
-                range.start,
-                0,
-                range.len(),
-            );
-
-            buffer_self_copy(
-                input.mutator_bytes_mut(),
-                target,
-                target + range.len(),
-                size - target,
-            );
-            buffer_copy(
-                input.mutator_bytes_mut(),
-                &self.tmp_buf,
-                0,
-                target,
-                range.len(),
-            );
-        }
+        self_insert_copy(
+            input.mutator_bytes_mut(),
+            range.start,
+            target,
+            range.len(),
+            size,
+        );
         Ok(MutationResult::Mutated)
     }
     #[inline]
@@ -1010,17 +852,14 @@ impl BytesInsertCopyMutator {
     /// Creates a new [`BytesInsertCopyMutator`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
 /// Bytes swap mutation for inputs with a bytes vector
 #[derive(Debug, Default)]
-pub struct BytesSwapMutator {
-    tmp_buf: Vec<u8>,
-}
+pub struct BytesSwapMutator;
 
-#[expect(clippy::too_many_lines)]
 impl<I, S> Mutator<I, S> for BytesSwapMutator
 where
     S: HasRand,
@@ -1035,180 +874,25 @@ where
         // # Safety
         // size is larger than 0, checked above.
         let first = rand_range(state, size, unsafe { NonZero::new_unchecked(size) });
-        if state.rand_mut().next() & 1 == 0 && first.start != 0 {
+        let (lo, hi) = if state.rand_mut().next() & 1 == 0 && first.start != 0 {
             // The second range comes before first.
-
-            // # Safety
-            // first.start is larger than 0, checked above.
             let second = rand_range(state, first.start, unsafe {
                 NonZero::new_unchecked(first.start)
             });
-            self.tmp_buf.resize(first.len(), 0);
-            unsafe {
-                // If range first is larger
-                if first.len() >= second.len() {
-                    let diff_in_size = first.len() - second.len();
-
-                    // copy first range to tmp
-                    buffer_copy(
-                        &mut self.tmp_buf,
-                        input.mutator_bytes(),
-                        first.start,
-                        0,
-                        first.len(),
-                    );
-
-                    // adjust second.end..first.start, move them by diff_in_size to the right
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        second.end,
-                        second.end + diff_in_size,
-                        first.start - second.end,
-                    );
-
-                    // copy second to where first was
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        second.start,
-                        first.start + diff_in_size,
-                        second.len(),
-                    );
-
-                    // copy first back
-                    buffer_copy(
-                        input.mutator_bytes_mut(),
-                        &self.tmp_buf,
-                        0,
-                        second.start,
-                        first.len(),
-                    );
-                } else {
-                    let diff_in_size = second.len() - first.len();
-
-                    // copy first range to tmp
-                    buffer_copy(
-                        &mut self.tmp_buf,
-                        input.mutator_bytes(),
-                        first.start,
-                        0,
-                        first.len(),
-                    );
-
-                    // adjust second.end..first.start, move them by diff_in_size to the left
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        second.end,
-                        second.end - diff_in_size,
-                        first.start - second.end,
-                    );
-
-                    // copy second to where first was
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        second.start,
-                        first.start - diff_in_size,
-                        second.len(),
-                    );
-
-                    // copy first back
-                    buffer_copy(
-                        input.mutator_bytes_mut(),
-                        &self.tmp_buf,
-                        0,
-                        second.start,
-                        first.len(),
-                    );
-                }
-            }
-            Ok(MutationResult::Mutated)
+            (second, first)
         } else if first.end != size {
-            // # Safety
-            // first.end is not equal to size, so subtracting them can never be 0.
             let mut second = rand_range(state, size - first.end, unsafe {
                 NonZero::new_unchecked(size - first.end)
             });
             second.start += first.end;
             second.end += first.end;
-
-            self.tmp_buf.resize(second.len(), 0);
-            unsafe {
-                if second.len() >= first.len() {
-                    let diff_in_size = second.len() - first.len();
-                    // copy second range to tmp
-                    buffer_copy(
-                        &mut self.tmp_buf,
-                        input.mutator_bytes(),
-                        second.start,
-                        0,
-                        second.len(),
-                    );
-
-                    // adjust first.end..second.start, move them by diff_in_size to the right
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        first.end,
-                        first.end + diff_in_size,
-                        second.start - first.end,
-                    );
-
-                    // copy first to where second was
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        first.start,
-                        second.start + diff_in_size,
-                        first.len(),
-                    );
-
-                    // copy second back
-                    buffer_copy(
-                        input.mutator_bytes_mut(),
-                        &self.tmp_buf,
-                        0,
-                        first.start,
-                        second.len(),
-                    );
-                } else {
-                    let diff_in_size = first.len() - second.len();
-                    // copy second range to tmp
-                    buffer_copy(
-                        &mut self.tmp_buf,
-                        input.mutator_bytes(),
-                        second.start,
-                        0,
-                        second.len(),
-                    );
-
-                    // adjust first.end..second.start, move them by diff_in_size to the left
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        first.end,
-                        first.end - diff_in_size,
-                        second.start - first.end,
-                    );
-
-                    // copy first to where second was
-                    buffer_self_copy(
-                        input.mutator_bytes_mut(),
-                        first.start,
-                        second.start - diff_in_size,
-                        first.len(),
-                    );
-
-                    // copy second back
-                    buffer_copy(
-                        input.mutator_bytes_mut(),
-                        &self.tmp_buf,
-                        0,
-                        first.start,
-                        second.len(),
-                    );
-                }
-            }
-
-            Ok(MutationResult::Mutated)
+            (first, second)
         } else {
-            Ok(MutationResult::Skipped)
-        }
+            return Ok(MutationResult::Skipped);
+        };
+
+        swap_ranges(input.mutator_bytes_mut(), lo, hi);
+        Ok(MutationResult::Mutated)
     }
     #[inline]
     fn post_exec(
@@ -1231,7 +915,7 @@ impl BytesSwapMutator {
     /// Creates a new [`BytesSwapMutator`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
@@ -1643,14 +1327,12 @@ fn from_hex(hex: u8) -> Result<u8, Error> {
 
 /// Decodes a dictionary token: 'foo\x41\\and\"bar' -> 'fooA\and"bar'
 pub fn str_decode(item: &str) -> Result<Vec<u8>, Error> {
-    let mut token: Vec<u8> = Vec::new();
-    let item: Vec<u8> = item.as_bytes().to_vec();
-    let backslash: u8 = 92; // '\\'
-    let mut take_next: bool = false;
-    let mut take_next_two: u32 = 0;
-    let mut decoded: u8 = 0;
+    let mut token = Vec::with_capacity(item.len());
+    let mut take_next = false;
+    let mut take_next_two = 0u32;
+    let mut decoded = 0u8;
 
-    for c in item {
+    for c in item.bytes() {
         if take_next_two == 1 {
             decoded = from_hex(c)? << 4;
             take_next_two = 2;
@@ -1658,8 +1340,8 @@ pub fn str_decode(item: &str) -> Result<Vec<u8>, Error> {
             decoded += from_hex(c)?;
             token.push(decoded);
             take_next_two = 0;
-        } else if c != backslash || take_next {
-            if take_next && (c == 120 || c == 88) {
+        } else if c != b'\\' || take_next {
+            if take_next && matches!(c, b'x' | b'X') {
                 take_next_two = 1;
             } else {
                 token.push(c);
@@ -2069,6 +1751,78 @@ mod tests {
             }
             let spliced = |split: usize| [&orig[..split], &other[split..]].concat();
             assert!((1..=3).any(|split| *input.as_ref() == spliced(split)));
+        }
+    }
+
+    #[test]
+    fn test_self_insert_copy_all_overlaps() {
+        for orig_len in 1..=8 {
+            let orig: Vec<u8> = (0..orig_len as u8).collect();
+            for src in 0..orig_len {
+                for len in 1..=(orig_len - src) {
+                    for dst in 0..=orig_len {
+                        let mut expected = Vec::with_capacity(orig_len + len);
+                        expected.extend_from_slice(&orig[..dst]);
+                        expected.extend_from_slice(&orig[src..src + len]);
+                        expected.extend_from_slice(&orig[dst..]);
+
+                        let mut actual = orig.clone();
+                        actual.resize(orig_len + len, 0);
+                        self_insert_copy(&mut actual, src, dst, len, orig_len);
+                        assert_eq!(
+                            actual, expected,
+                            "orig={orig_len} src={src} dst={dst} len={len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_swap_ranges_exhaustive() {
+        let orig: Vec<u8> = (0..10).collect();
+        for a_start in 0..orig.len() {
+            for a_end in (a_start + 1)..=orig.len() {
+                for b_start in a_end..orig.len() {
+                    for b_end in (b_start + 1)..=orig.len() {
+                        let mut expected = Vec::with_capacity(orig.len());
+                        expected.extend_from_slice(&orig[..a_start]);
+                        expected.extend_from_slice(&orig[b_start..b_end]);
+                        expected.extend_from_slice(&orig[a_end..b_start]);
+                        expected.extend_from_slice(&orig[a_start..a_end]);
+                        expected.extend_from_slice(&orig[b_end..]);
+
+                        let mut actual = orig.clone();
+                        swap_ranges(&mut actual, a_start..a_end, b_start..b_end);
+                        assert_eq!(
+                            actual, expected,
+                            "a={a_start}..{a_end} b={b_start}..{b_end}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also cover the >4 KiB in-place rotate fallback in both length orders (adjacent & gapped).
+        let big: Vec<u8> = (0..10_000usize)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        for (a, b) in [
+            (10..4210, 4210..8710),
+            (10..4510, 4600..8800),
+            (0..4100, 4500..9000),
+        ] {
+            let mut expected = Vec::with_capacity(big.len());
+            expected.extend_from_slice(&big[..a.start]);
+            expected.extend_from_slice(&big[b.start..b.end]);
+            expected.extend_from_slice(&big[a.end..b.start]);
+            expected.extend_from_slice(&big[a.start..a.end]);
+            expected.extend_from_slice(&big[b.end..]);
+
+            let mut actual = big.clone();
+            swap_ranges(&mut actual, a.clone(), b.clone());
+            assert_eq!(actual, expected, "big a={a:?} b={b:?}");
         }
     }
 }

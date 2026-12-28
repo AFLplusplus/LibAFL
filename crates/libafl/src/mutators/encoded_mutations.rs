@@ -1,12 +1,12 @@
 //! Mutations for [`EncodedInput`]s
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::borrow::Cow;
 use core::{
     cmp::{max, min},
     num::NonZero,
 };
 
 use libafl_bolts::{
-    rands::Rand,
+    rands::{Rand, fast_bound},
     tuples::{tuple_list, tuple_list_type},
 };
 
@@ -16,171 +16,92 @@ use crate::{
     inputs::EncodedInput,
     mutators::{
         MutationResult, Mutator, Named,
-        mutations::{ARITH_MAX, buffer_copy, buffer_self_copy},
+        mutations::{ARITH_MAX, buffer_copy, buffer_self_copy, self_insert_copy},
     },
     nonzero, random_corpus_id_with_disabled,
     state::{HasCorpus, HasMaxSize, HasRand},
 };
 
-/// Set a code in the input as a random value
-#[derive(Debug, Default)]
-pub struct EncodedRandMutator;
+macro_rules! encoded_single_mutator_impl {
+    ($doc:literal, $name:ident, |$rand:ident, $val:ident| $body:block) => {
+        #[doc = $doc]
+        #[derive(Debug, Default)]
+        pub struct $name;
 
-impl<S: HasRand> Mutator<EncodedInput, S> for EncodedRandMutator {
-    fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
-        if input.codes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let val = state.rand_mut().choose(input.codes_mut()).unwrap();
-            *val = state.rand_mut().next() as u32;
-            Ok(MutationResult::Mutated)
+        impl<S: HasRand> Mutator<EncodedInput, S> for $name {
+            fn mutate(
+                &mut self,
+                state: &mut S,
+                input: &mut EncodedInput,
+            ) -> Result<MutationResult, Error> {
+                if input.codes().is_empty() {
+                    Ok(MutationResult::Skipped)
+                } else {
+                    let $rand = state.rand_mut();
+                    let $val = $rand.choose(input.codes_mut()).unwrap();
+                    $body
+                    Ok(MutationResult::Mutated)
+                }
+            }
+            #[inline]
+            fn post_exec(
+                &mut self,
+                _state: &mut S,
+                _new_corpus_id: Option<crate::corpus::CorpusId>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
         }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
 
-impl Named for EncodedRandMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("EncodedRandMutator");
-        &NAME
-    }
-}
-
-impl EncodedRandMutator {
-    /// Creates a new [`EncodedRandMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Increment a random code in the input
-#[derive(Debug, Default)]
-pub struct EncodedIncMutator;
-
-impl<S: HasRand> Mutator<EncodedInput, S> for EncodedIncMutator {
-    fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
-        if input.codes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let val = state.rand_mut().choose(input.codes_mut()).unwrap();
-            *val = val.wrapping_add(1);
-            Ok(MutationResult::Mutated)
+        impl Named for $name {
+            fn name(&self) -> &Cow<'static, str> {
+                static NAME: Cow<'static, str> = Cow::Borrowed(stringify!($name));
+                &NAME
+            }
         }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
 
-impl Named for EncodedIncMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("EncodedIncMutator");
-        &NAME
-    }
-}
-
-impl EncodedIncMutator {
-    /// Creates a new [`EncodedIncMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-/// Decrement a random code in the input
-#[derive(Debug, Default)]
-pub struct EncodedDecMutator;
-
-impl<S: HasRand> Mutator<EncodedInput, S> for EncodedDecMutator {
-    fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
-        if input.codes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let val = state.rand_mut().choose(input.codes_mut()).unwrap();
-            *val = val.wrapping_sub(1);
-            Ok(MutationResult::Mutated)
+        impl $name {
+            #[doc = concat!("Creates a new [`", stringify!($name), "`].")]
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
         }
-    }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+    };
 }
 
-impl Named for EncodedDecMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("EncodedDecMutator");
-        &NAME
+encoded_single_mutator_impl!(
+    "Set a code in the input as a random value",
+    EncodedRandMutator,
+    |rand, val| {
+        *val = rand.next() as u32;
     }
-}
-
-impl EncodedDecMutator {
-    /// Creates a new [`EncodedDecMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
+);
+encoded_single_mutator_impl!(
+    "Increment a random code in the input",
+    EncodedIncMutator,
+    |_rand, val| {
+        *val = val.wrapping_add(1);
     }
-}
-
-/// Adds or subtracts a random value up to `ARITH_MAX` to a random place in the codes [`Vec`].
-#[derive(Debug, Default)]
-pub struct EncodedAddMutator;
-
-impl<S: HasRand> Mutator<EncodedInput, S> for EncodedAddMutator {
-    fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
-        if input.codes().is_empty() {
-            Ok(MutationResult::Skipped)
-        } else {
-            let val = state.rand_mut().choose(input.codes_mut()).unwrap();
-            let num = 1 + state.rand_mut().below(nonzero!(ARITH_MAX)) as u32;
-            *val = match state.rand_mut().below(nonzero!(2)) {
-                0 => val.wrapping_add(num),
-                _ => val.wrapping_sub(num),
-            };
-            Ok(MutationResult::Mutated)
-        }
+);
+encoded_single_mutator_impl!(
+    "Decrement a random code in the input",
+    EncodedDecMutator,
+    |_rand, val| {
+        *val = val.wrapping_sub(1);
     }
-    #[inline]
-    fn post_exec(
-        &mut self,
-        _state: &mut S,
-        _new_corpus_id: Option<crate::corpus::CorpusId>,
-    ) -> Result<(), Error> {
-        Ok(())
+);
+encoded_single_mutator_impl!(
+    "Adds or subtracts a random value up to `ARITH_MAX` to a random place in the codes [`alloc::vec::Vec`].",
+    EncodedAddMutator,
+    |rand, val| {
+        let num = 1 + rand.below(nonzero!(ARITH_MAX)) as u32;
+        *val = match rand.below(nonzero!(2)) {
+            0 => val.wrapping_add(num),
+            _ => val.wrapping_sub(num),
+        };
     }
-}
-
-impl Named for EncodedAddMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("EncodedAddMutator");
-        &NAME
-    }
-}
-
-impl EncodedAddMutator {
-    /// Creates a new [`EncodedAddMutator`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
+);
 
 /// Codes delete mutation for encoded inputs
 #[derive(Debug, Default)]
@@ -236,9 +157,7 @@ impl EncodedDeleteMutator {
 
 /// Insert mutation for encoded inputs
 #[derive(Debug, Default)]
-pub struct EncodedInsertCopyMutator {
-    tmp_buf: Vec<u32>,
-}
+pub struct EncodedInsertCopyMutator;
 
 impl<S> Mutator<EncodedInput, S> for EncodedInsertCopyMutator
 where
@@ -250,37 +169,21 @@ where
         let Some(nz) = NonZero::new(size) else {
             return Ok(MutationResult::Skipped);
         };
+        if size >= max_size {
+            return Ok(MutationResult::Skipped);
+        }
 
         // # Safety
-        // The input.codes() len should never be close to an usize, so adding 1 will always result in a non-zero value.
-        // Worst case, we will get a wrong int value as return, not too bad.
+        // `size + 1` is non-zero for any valid slice length.
         let off = state
             .rand_mut()
             .below(unsafe { NonZero::new_unchecked(size + 1) });
-        let mut len = 1 + state.rand_mut().below(nz);
+        let len = min(1 + state.rand_mut().below(nz), max_size - size);
 
-        if size + len > max_size {
-            if max_size > size {
-                len = max_size - size;
-            } else {
-                return Ok(MutationResult::Skipped);
-            }
-        }
-
-        let from = if let Some(bound) = NonZero::new(size - len) {
-            state.rand_mut().below(bound)
-        } else {
-            0
-        };
+        let from = NonZero::new(size - len).map_or(0, |bound| state.rand_mut().below(bound));
 
         input.codes_mut().resize(size + len, 0);
-        self.tmp_buf.resize(len, 0);
-        unsafe {
-            buffer_copy(&mut self.tmp_buf, input.codes(), from, 0, len);
-
-            buffer_self_copy(input.codes_mut(), off, off + len, size - off);
-            buffer_copy(input.codes_mut(), &self.tmp_buf, 0, off, len);
-        };
+        self_insert_copy(input.codes_mut(), from, off, len, size);
 
         Ok(MutationResult::Mutated)
     }
@@ -305,7 +208,7 @@ impl EncodedInsertCopyMutator {
     /// Creates a new [`EncodedInsertCopyMutator`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
@@ -375,6 +278,10 @@ where
 {
     fn mutate(&mut self, state: &mut S, input: &mut EncodedInput) -> Result<MutationResult, Error> {
         let size = input.codes().len();
+        let max_size = state.max_size();
+        if size >= max_size {
+            return Ok(MutationResult::Skipped);
+        }
 
         let id = random_corpus_id_with_disabled!(state.corpus(), state.rand_mut());
         // We don't want to use the testcase we're already using for splicing
@@ -388,40 +295,27 @@ where
             return Ok(MutationResult::Skipped);
         };
 
-        let other_size = {
-            // new scope to make the borrow checker happy
-            let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-            other_testcase.load_input(state.corpus())?.codes().len()
-        };
+        // Draw before borrowing `other_testcase` so it is borrowed only once.
+        let from_raw = state.rand_mut().next();
+        let to = state.rand_mut().below(nz);
+        let len_raw = state.rand_mut().next();
 
+        let mut other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
+        let other = other_testcase.load_input(state.corpus())?;
+        let other_size = other.codes().len();
         if other_size < 2 {
             return Ok(MutationResult::Skipped);
         }
 
         // # Safety
-        // it's larger than 1
-        let max_size = state.max_size();
-        let from = state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(other_size) });
-        let to = state.rand_mut().below(nz);
-        // # Safety
-        // from is smaller than other_size, other_size is larger than 2, so the subtraction is larger than 0.
-        let mut len = 1 + state
-            .rand_mut()
-            .below(unsafe { NonZero::new_unchecked(other_size - from) });
-
-        if size + len > max_size {
-            if max_size > size {
-                len = max_size - size;
-            } else {
-                return Ok(MutationResult::Skipped);
-            }
-        }
-
-        let other_testcase = state.corpus().get_from_all(id)?.borrow_mut();
-        // no need to `load_input` again -  we did that above already.
-        let other = other_testcase.input().as_ref().unwrap();
+        // `other_size >= 2` and `from < other_size`.
+        let from = fast_bound(from_raw, unsafe { NonZero::new_unchecked(other_size) });
+        let len = min(
+            1 + fast_bound(len_raw, unsafe {
+                NonZero::new_unchecked(other_size - from)
+            }),
+            max_size - size,
+        );
 
         input.codes_mut().resize(size + len, 0);
         unsafe {
