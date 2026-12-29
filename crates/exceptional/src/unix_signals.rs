@@ -564,11 +564,15 @@ pub unsafe fn setup_signal_handler<T: 'static + SignalHandler>(
 /// returned by value, any platform-specific self-referential raw pointers inside it must not be
 /// dereferenced (`uc_mcontext` on Apple and `uc_mcontext.fpregs` on glibc `x86`/`x86_64` are
 /// cleared to null before returning).
-#[cfg(unix)]
-#[cfg_attr(
-    any(not(target_vendor = "apple"), target_arch = "aarch64"),
-    expect(clippy::inline_always)
-)] // we assume that inlining will destroy less state
+#[cfg(all(
+    unix,
+    any(
+        not(target_vendor = "apple"),
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )
+))]
+#[expect(clippy::inline_always)] // we assume that inlining will destroy less state
 #[inline(always)]
 pub unsafe fn ucontext() -> Result<ucontext_t, Error> {
     #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
@@ -593,19 +597,7 @@ pub unsafe fn ucontext() -> Result<ucontext_t, Error> {
         }
     }
 
-    #[cfg(all(
-        target_vendor = "apple",
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
-    {
-        // `libc::ucontext_t` on Apple omits the trailing `_XOPEN_SOURCE` `__mcontext_data` field
-        // that `getcontext` writes into, and `libc` does not expose a 32-bit `__darwin_mcontext32`.
-        Err(Error::unsupported(
-            "ucontext() is not supported on this Apple architecture",
-        ))
-    }
-
-    #[cfg(any(not(target_vendor = "apple"), target_arch = "aarch64"))]
+    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
     {
         // # Safety
         // `ucontext_t` is a plain `#[repr(C)]` struct of integers, arrays, and raw pointers, so
@@ -770,7 +762,14 @@ mod tests {
             }
         }
         assert_eq!(TEST_HANDLER.calls.load(Ordering::SeqCst), 2);
-        #[cfg(not(miri))]
+        #[cfg(all(
+            not(miri),
+            any(
+                not(target_vendor = "apple"),
+                target_arch = "x86_64",
+                target_arch = "aarch64"
+            )
+        ))]
         {
             // # Safety
             // The returned `ucontext_t` is only inspected (never passed to `setcontext` or
