@@ -73,7 +73,7 @@ And after running the above again in a separate terminal:
 < fuzzing stats >
 ```
 
-As this example uses in-process fuzzing, we added a Restarting Event Manager (`setup_restarting_mgr`).
+As this example uses in-process fuzzing, we added a Restarting Event Manager (`LlmpEventManager::builder()...restarting().launch()`).
 This means each client will start itself again to listen for crashes and timeouts.
 By restarting the actual fuzzer, it can recover from these exit conditions.
 

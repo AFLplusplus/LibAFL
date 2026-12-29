@@ -33,7 +33,9 @@ extern "C" fn handle_crash(
 ) {
     let mut writer = BufWriter::new(stdout());
     // The generate_minibsod function will print a detailed crash report to the writer.
-    generate_minibsod(&mut writer, signal, siginfo, Some(ucontext)).unwrap();
+    unsafe {
+        generate_minibsod(&mut writer, signal, siginfo, Some(ucontext)).unwrap();
+    }
 }
 
 fn setup_signal_handler() {
