@@ -168,7 +168,7 @@ impl ClientPerfStats {
             }
             Some(timer_start) => {
                 // Calculate the elapsed time
-                let elapsed = no_std_time::read_time_counter() - timer_start;
+                let elapsed = no_std_time::read_time_counter().saturating_sub(timer_start);
 
                 // Reset the timer
                 self.timer_start = None;
@@ -212,19 +212,13 @@ impl ClientPerfStats {
     /// Add the given `time` to the `scheduler` monitor
     #[inline]
     pub fn update_scheduler(&mut self, time: u64) {
-        self.scheduler = self
-            .scheduler
-            .checked_add(time)
-            .expect("update_scheduler overflow");
+        self.scheduler = self.scheduler.saturating_add(time);
     }
 
     /// Add the given `time` to the `manager` monitor
     #[inline]
     pub fn update_manager(&mut self, time: u64) {
-        self.manager = self
-            .manager
-            .checked_add(time)
-            .expect("update_manager overflow");
+        self.manager = self.manager.saturating_add(time);
     }
 
     /// Update the total stage counter and increment the stage counter for the next stage
@@ -232,7 +226,7 @@ impl ClientPerfStats {
     pub fn finish_stage(&mut self) {
         // Increment the stage to the next index. The check is only done if this were to
         // be used past the length of the `self.stages` buffer
-        self.curr_stage += 1;
+        self.curr_stage = self.curr_stage.saturating_add(1);
     }
 
     /// Reset the stage index counter to zero
@@ -244,7 +238,7 @@ impl ClientPerfStats {
     /// Update the time spent in the feedback
     pub fn update_feedback(&mut self, name: &str, time: u64) {
         if let Some(entry) = self.feedbacks.get_mut(name) {
-            *entry = entry.checked_add(time).expect("update_feedback overflow");
+            *entry = entry.saturating_add(time);
         } else {
             self.feedbacks.insert(name.into(), time);
         }
@@ -265,10 +259,12 @@ impl ClientPerfStats {
             self.stages_used.resize(stages.len(), false);
         }
         for (stage_index, features) in stages.iter().enumerate() {
-            for (feature_index, feature) in features.iter().enumerate() {
-                self.stages[stage_index][feature_index] = self.stages[stage_index][feature_index]
-                    .checked_add(*feature)
-                    .expect("Stage overflow");
+            for (feature_index, &feature) in features.iter().enumerate() {
+                if feature != 0 {
+                    self.stages[stage_index][feature_index] =
+                        self.stages[stage_index][feature_index].saturating_add(feature);
+                    self.stages_used[stage_index] = true;
+                }
             }
         }
     }
@@ -288,9 +284,8 @@ impl ClientPerfStats {
         }
 
         // Update the given feature
-        self.stages[stage_index][feature_index] = self.stages[stage_index][feature_index]
-            .checked_add(time)
-            .expect("Stage overflow");
+        self.stages[stage_index][feature_index] =
+            self.stages[stage_index][feature_index].saturating_add(time);
 
         // Set that the current stage is being used
         self.stages_used[stage_index] = true;
@@ -299,7 +294,7 @@ impl ClientPerfStats {
     /// The elapsed cycles (or time)
     #[must_use]
     pub fn elapsed_cycles(&self) -> u64 {
-        self.current_time - self.start_time
+        self.current_time.saturating_sub(self.start_time)
     }
 
     /// The amount of cycles the `manager` did
@@ -388,9 +383,15 @@ impl fmt::Display for ClientPerfStats {
 
         writeln!(f, "  Feedbacks:")?;
 
-        for (feedback_name, feedback_time) in self.feedbacks() {
+        let mut feedbacks: Vec<(&str, u64)> = self
+            .feedbacks()
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        feedbacks.sort_unstable_by_key(|(k, _)| *k);
+        for (feedback_name, feedback_time) in feedbacks {
             // Calculate this current stage's percentage
-            let feedback_percent = *feedback_time as f64 / elapsed;
+            let feedback_percent = feedback_time as f64 / elapsed;
 
             // Ignore this feedback if it isn't used
             if feedback_percent == 0.0 {

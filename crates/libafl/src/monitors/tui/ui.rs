@@ -89,7 +89,7 @@ struct PreparedFrameData {
     pizza_mode: bool,
     // Overall
     generic_stats: GenericStats,
-    total_timing: Option<(ProcessTiming, Duration)>,
+    total_timing: (ProcessTiming, Duration),
     total_geometry: Option<ItemGeometry>,
 
     // Client
@@ -147,7 +147,7 @@ fn page_last_offset(total: usize, page_size: usize) -> usize {
 
 /// Advance or rewind a paginated scroll offset, returning `true` when it wraps around.
 fn scroll_pane(scroll: &mut usize, page_size: usize, total: usize, forward: bool) -> bool {
-    if total == 0 {
+    if total == 0 || page_size == 0 {
         return false;
     }
     if forward {
@@ -188,7 +188,15 @@ fn count_perf_stats(stats: &ClientPerfStats) -> usize {
 }
 
 fn scale_windows(ctx: &mut TuiContext, double: bool) {
-    let scale = |w: Duration| if double { w * 2 } else { w / 2 };
+    const MIN_WINDOW: Duration = Duration::from_secs(1);
+    const MAX_WINDOW: Duration = Duration::from_hours(24 * 365);
+    let scale = |w: Duration| {
+        if double {
+            w.saturating_mul(2).min(MAX_WINDOW)
+        } else {
+            (w / 2).max(MIN_WINDOW)
+        }
+    };
     let w = scale(ctx.corpus_size_timed.window);
     ctx.corpus_size_timed.update_window(w);
     ctx.objective_size_timed.update_window(w);
@@ -320,7 +328,9 @@ impl TuiUi {
     }
 
     fn update_clients_list(&mut self, ctx: &TuiContext) {
-        if ctx.clients_num != self.clients.len() {
+        if ctx.clients.len() != self.clients.len()
+            || !self.clients.iter().all(|id| ctx.clients.contains_key(id))
+        {
             let mut all: Vec<usize> = ctx.clients.keys().copied().collect();
             all.sort_unstable();
             if !all.is_empty() && !all.contains(&self.client_idx) {
@@ -357,20 +367,6 @@ impl TuiUi {
         GenericStats { labels }
     }
 
-    fn prepare_total_timing(
-        ctx: &TuiContext,
-        run_time: Duration,
-    ) -> Option<(ProcessTiming, Duration)> {
-        if ctx.total_process_timing.exec_speed == "0/sec" {
-            ctx.clients
-                .get(&0)
-                .filter(|c| c.process_timing.exec_speed != "0/sec")
-                .map(|c| (c.process_timing.clone(), run_time))
-        } else {
-            Some((ctx.total_process_timing.clone(), run_time))
-        }
-    }
-
     #[allow(clippy::cast_precision_loss, clippy::type_complexity)]
     fn prepare_client_data(
         &self,
@@ -384,12 +380,10 @@ impl TuiUi {
         let Some(client) = ctx.clients.get(&self.client_idx) else {
             return (GenericStats { labels: vec![] }, None, None, vec![]);
         };
-        let timing = (client.process_timing.exec_speed != "0/sec").then(|| {
-            (
-                client.process_timing.clone(),
-                current_time().saturating_sub(client.process_timing.client_start_time),
-            )
-        });
+        let timing = Some((
+            client.process_timing.clone(),
+            current_time().saturating_sub(client.process_timing.client_start_time),
+        ));
 
         let generic = GenericStats {
             labels: vec![
@@ -528,7 +522,13 @@ impl TuiUi {
             }
 
             let fb_pfx = self.label("feedback", "taste test");
-            for (name, &val) in stats.feedbacks() {
+            let mut feedbacks: Vec<(&str, u64)> = stats
+                .feedbacks()
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect();
+            feedbacks.sort_unstable_by_key(|(k, _)| *k);
+            for (name, val) in feedbacks {
                 let feedback_pct = pct(val);
                 if feedback_pct > 0.0 {
                     vec.push((
@@ -624,7 +624,6 @@ impl TuiUi {
     }
 
     /// Prepare the data for the next frame
-    #[allow(clippy::cast_precision_loss)]
     fn prepare_data(&mut self, ctx: &TuiContext) -> PreparedFrameData {
         self.update_clients_list(ctx);
 
@@ -632,9 +631,7 @@ impl TuiUi {
 
         // 1. Overall Stats
         let generic_stats = self.prepare_overall_stats(ctx);
-
-        let total_timing = Self::prepare_total_timing(ctx, run_time);
-
+        let total_timing = (ctx.total_process_timing.clone(), run_time);
         let total_geometry = ctx.total_item_geometry.clone();
 
         // 2. Client Stats
@@ -688,20 +685,22 @@ impl TuiUi {
                     self.charts_tab_idx = self.tabs.len() - 1;
                 }
             }
-            't' => {
-                self.show_logs = !self.show_logs;
-            }
-            'w' => {
-                self.logs_wrap = !self.logs_wrap;
-            }
+            't' => self.show_logs = !self.show_logs,
+            'w' => self.logs_wrap = !self.logs_wrap,
             '+' | '-' => scale_windows(&mut app.write().unwrap(), c == '+'),
             'u' | 'U' => {
                 let ctx = app.read().unwrap();
                 if let Some(client) = ctx.clients.get(&self.client_idx) {
+                    let visible_count = client
+                        .client_stats
+                        .user_stats()
+                        .values()
+                        .filter(|val| !Self::is_redundant_userstat(val.tag()))
+                        .count();
                     scroll_pane(
                         &mut self.user_stats_scroll,
                         self.user_stats_page_size,
-                        client.client_stats.user_stats().len(),
+                        visible_count,
                         c == 'u',
                     );
                 }
@@ -747,11 +746,10 @@ impl TuiUi {
                 }
             }
             '0'..='9' => {
-                if let Some(i) = c.to_digit(10) {
-                    let i = i as usize;
-                    if i < self.tabs.len() {
-                        self.charts_tab_idx = i;
-                    }
+                if let Some(i) = c.to_digit(10).map(|d| d as usize)
+                    && i < self.tabs.len()
+                {
+                    self.charts_tab_idx = i;
                 }
             }
             _ => {}
@@ -920,16 +918,13 @@ impl TuiUi {
     }
 
     fn draw_stats_column(f: &mut Frame, area: Rect, data: &PreparedFrameData, is_narrow: bool) {
-        let has_timing = data.total_timing.is_some();
-        let mut constraints = vec![Constraint::Length(4)];
-        if has_timing {
-            constraints.push(Constraint::Length(6));
-        }
-        constraints.push(Constraint::Min(0));
-
         let chunks = Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
-            .constraints(constraints)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Length(6),
+                Constraint::Min(0),
+            ])
             .split(area);
 
         let title = if is_narrow {
@@ -952,26 +947,23 @@ impl TuiUi {
             ],
         );
 
-        let mut next_idx = 1;
-        if let Some((timing, run_time)) = &data.total_timing {
-            let title = if data.pizza_mode {
-                "Baking status"
-            } else {
-                "General"
-            };
-            draw_process_timing_text(
-                f,
-                chunks[next_idx],
-                title,
-                timing,
-                *run_time,
-                data.pizza_mode,
-            );
-            next_idx += 1;
-        }
+        let (timing, run_time) = &data.total_timing;
+        let timing_title = if data.pizza_mode {
+            "Baking status"
+        } else {
+            "General"
+        };
+        draw_process_timing_text(
+            f,
+            chunks[1],
+            timing_title,
+            timing,
+            *run_time,
+            data.pizza_mode,
+        );
 
-        if let (Some(geometry), Some(chunk)) = (&data.total_geometry, chunks.get(next_idx)) {
-            draw_item_geometry_text(f, *chunk, geometry, "", 0, false, data.pizza_mode);
+        if let Some(geometry) = &data.total_geometry {
+            draw_item_geometry_text(f, chunks[2], geometry, "", 0, false, data.pizza_mode);
         }
     }
 

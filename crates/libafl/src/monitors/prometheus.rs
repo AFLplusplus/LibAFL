@@ -134,6 +134,10 @@ pub struct PrometheusMonitor {
     runtime: Arc<OnceLock<tokio::runtime::Runtime>>, // background tokio runtime
 }
 
+fn saturating_i64(val: u64) -> i64 {
+    i64::try_from(val).unwrap_or(i64::MAX)
+}
+
 impl Monitor for PrometheusMonitor {
     fn display(
         &mut self,
@@ -145,20 +149,22 @@ impl Monitor for PrometheusMonitor {
 
         let _ = self.runtime.get_or_init(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("libafl-prometheus")
                 .enable_all()
                 .build()
-                .unwrap();
+                .expect("Failed to start Prometheus tokio runtime");
             let listener = self.listener;
             let stats = self.stats.clone();
             runtime.spawn(async move {
-                serve_metrics(listener, stats)
-                    .await
-                    .map_err(|err| log::error!("{err:?}"))
-                    .ok();
+                if let Err(err) = serve_metrics(listener, stats).await {
+                    log::error!("{err:?}");
+                }
             });
             runtime
         });
 
+        client_stats_manager.client_stats_insert(sender_id)?;
         let global_stats = client_stats_manager.global_stats();
         let global = ClientLabels {
             client: Cow::Borrowed("global"),
@@ -168,15 +174,15 @@ impl Monitor for PrometheusMonitor {
         self.stats
             .corpus_count
             .get_or_create(&global)
-            .set(global_stats.corpus_size.try_into().unwrap());
+            .set(saturating_i64(global_stats.corpus_size));
         self.stats
             .objective_count
             .get_or_create(&global)
-            .set(global_stats.objective_size.try_into().unwrap());
+            .set(saturating_i64(global_stats.objective_size));
         self.stats
             .executions
             .get_or_create(&global)
-            .set(global_stats.total_execs.try_into().unwrap());
+            .set(saturating_i64(global_stats.total_execs));
         self.stats
             .exec_rate
             .get_or_create(&global)
@@ -184,9 +190,9 @@ impl Monitor for PrometheusMonitor {
         self.stats
             .runtime
             .get_or_create(&global)
-            .set(global_stats.run_time.as_secs().try_into().unwrap());
+            .set(saturating_i64(global_stats.run_time.as_secs()));
 
-        let total_clients: i64 = global_stats.client_stats_count.try_into().unwrap();
+        let total_clients = i64::try_from(global_stats.client_stats_count).unwrap_or(i64::MAX);
         self.stats
             .clients_count
             .get_or_create(&global)
@@ -195,43 +201,41 @@ impl Monitor for PrometheusMonitor {
         self.stats
             .record_custom_stats(&global, client_stats_manager.aggregated().iter());
 
-        // Client-specific metrics (updated in place without cloning ClientStats)
+        // Client-specific metrics (read in place without cloning ClientStats)
         let client_label = ClientLabels {
             client: Cow::Owned(sender_id.0.to_string()),
         };
         let now = current_time();
-        let stats_ref = &self.stats;
-        client_stats_manager.update_or_insert_client_stats(sender_id, |client| {
-            stats_ref
-                .corpus_count
-                .get_or_create(&client_label)
-                .set(client.corpus_size().try_into().unwrap());
-            stats_ref
-                .objective_count
-                .get_or_create(&client_label)
-                .set(client.objective_size().try_into().unwrap());
-            stats_ref
-                .executions
-                .get_or_create(&client_label)
-                .set(client.executions().try_into().unwrap());
-            stats_ref
-                .exec_rate
-                .get_or_create(&client_label)
-                .set(client.execs_per_sec_cached(now));
-            let client_run_time = now.saturating_sub(client.start_time()).as_secs();
-            stats_ref
-                .runtime
-                .get_or_create(&client_label)
-                .set(client_run_time.try_into().unwrap());
-            stats_ref
-                .clients_count
-                .get_or_create(&client_label)
-                .set(total_clients);
-            stats_ref.record_custom_stats(
-                &client_label,
-                client.user_stats().iter().map(|(k, v)| (k, v.value())),
-            );
-        });
+        let client = client_stats_manager.client_stats_for(sender_id)?;
+        self.stats
+            .corpus_count
+            .get_or_create(&client_label)
+            .set(saturating_i64(client.corpus_size()));
+        self.stats
+            .objective_count
+            .get_or_create(&client_label)
+            .set(saturating_i64(client.objective_size()));
+        self.stats
+            .executions
+            .get_or_create(&client_label)
+            .set(saturating_i64(client.executions()));
+        self.stats
+            .exec_rate
+            .get_or_create(&client_label)
+            .set(client.execs_per_sec_cached(now));
+        let client_run_time = now.saturating_sub(client.start_time()).as_secs();
+        self.stats
+            .runtime
+            .get_or_create(&client_label)
+            .set(saturating_i64(client_run_time));
+        self.stats
+            .clients_count
+            .get_or_create(&client_label)
+            .set(total_clients);
+        self.stats.record_custom_stats(
+            &client_label,
+            client.user_stats().iter().map(|(k, v)| (k, v.value())),
+        );
         Ok(())
     }
 }
@@ -357,7 +361,9 @@ async fn get_root() -> &'static str {
 
 async fn get_metrics(AxumState(state): AxumState<State>) -> impl IntoResponse {
     let mut encoded = String::new();
-    encode(&mut encoded, &state.registry).unwrap();
+    if let Err(err) = encode(&mut encoded, &state.registry) {
+        log::error!("Failed to encode Prometheus metrics: {err}");
+    }
     (
         [(
             header::CONTENT_TYPE,
@@ -387,11 +393,15 @@ mod tests {
         let mut mon = PrometheusMonitor::new("127.0.0.1:18081");
         mon.display(&mut client_stats, "test", ClientId(0)).unwrap();
 
-        // Give the server a moment to start up in the background thread
-        sleep(Duration::from_millis(500));
-
-        let mut stream =
-            TcpStream::connect("127.0.0.1:18081").expect("Failed to connect to prometheus monitor");
+        let mut stream = None;
+        for _ in 0..50 {
+            if let Ok(s) = TcpStream::connect("127.0.0.1:18081") {
+                stream = Some(s);
+                break;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let mut stream = stream.expect("Failed to connect to prometheus monitor");
         stream
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
@@ -404,5 +414,6 @@ mod tests {
 
         assert!(response.contains("executions_total"));
         assert!(response.contains("execution_rate"));
+        assert!(response.contains("clients_count{client=\"global\"} 1"));
     }
 }

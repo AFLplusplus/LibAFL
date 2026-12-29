@@ -1,21 +1,42 @@
 //! Monitors that log aggregated stats to disk.
 
+use alloc::{borrow::Cow, string::ToString};
 use core::{
     fmt::{Debug, Formatter},
     time::Duration,
 };
-use std::{fs::OpenOptions, io::Write, path::PathBuf};
+use std::{
+    fs::OpenOptions,
+    io::{BufWriter, Write},
+    path::PathBuf,
+};
 
+use hashbrown::HashMap;
 use libafl_bolts::{ClientId, Error, current_time};
-use serde_json::json;
+use serde::Serialize;
 
-use crate::monitors::{Monitor, stats::ClientStatsManager};
+use crate::monitors::{
+    Monitor,
+    stats::{ClientStatsManager, UserStatsValue},
+};
+
+#[derive(Serialize)]
+struct JsonAggregateRecord<'a> {
+    run_time: u64,
+    clients: usize,
+    corpus: u64,
+    objectives: u64,
+    executions: u64,
+    exec_sec: f64,
+    #[serde(flatten)]
+    aggregated: &'a HashMap<Cow<'static, str>, UserStatsValue>,
+}
 
 /// A monitor that logs aggregated stats to a JSON file.
 #[derive(Clone)]
 pub struct OnDiskJsonAggregateMonitor {
     json_path: PathBuf,
-    last_update: Duration,
+    last_update: Option<Duration>,
     update_interval: Duration,
 }
 
@@ -38,40 +59,43 @@ impl Monitor for OnDiskJsonAggregateMonitor {
     ) -> Result<(), Error> {
         // Write JSON stats if update interval has elapsed
         let cur_time = current_time();
-        if cur_time
-            .checked_sub(self.last_update)
-            .unwrap_or(self.update_interval)
-            >= self.update_interval
+        if self
+            .last_update
+            .is_none_or(|last| cur_time.saturating_sub(last) >= self.update_interval)
         {
-            self.last_update = cur_time;
-
             let file = OpenOptions::new()
                 .append(true)
                 .create(true)
-                .open(&self.json_path)
-                .expect("Failed to open JSON logging file");
+                .open(&self.json_path)?;
 
-            let global_stats = client_stats_manager.global_stats();
-            let mut json_value = json!({
-                "run_time": global_stats.run_time.as_secs(),
-                "clients": global_stats.client_stats_count,
-                "corpus": global_stats.corpus_size,
-                "objectives": global_stats.objective_size,
-                "executions": global_stats.total_execs,
-                "exec_sec": global_stats.execs_per_sec,
-            });
+            let (run_time, clients, corpus, objectives, executions, exec_sec) = {
+                let global_stats = client_stats_manager.global_stats();
+                (
+                    global_stats.run_time.as_secs(),
+                    global_stats.client_stats_count,
+                    global_stats.corpus_size,
+                    global_stats.objective_size,
+                    global_stats.total_execs,
+                    global_stats.execs_per_sec,
+                )
+            };
 
-            // Add all aggregated values directly to the root
-            if let Some(obj) = json_value.as_object_mut() {
-                obj.extend(
-                    client_stats_manager
-                        .aggregated()
-                        .iter()
-                        .map(|(k, v)| (k.clone().into_owned(), json!(v))),
-                );
-            }
+            let record = JsonAggregateRecord {
+                run_time,
+                clients,
+                corpus,
+                objectives,
+                executions,
+                exec_sec,
+                aggregated: client_stats_manager.aggregated(),
+            };
 
-            writeln!(&file, "{json_value}").expect("Unable to write JSON to file");
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &record)
+                .map_err(|err| Error::serialize(err.to_string()))?;
+            writeln!(writer)?;
+            writer.flush()?;
+            self.last_update = Some(cur_time);
         }
         Ok(())
     }
@@ -93,7 +117,7 @@ impl OnDiskJsonAggregateMonitor {
     {
         Self {
             json_path: json_path.into(),
-            last_update: current_time().saturating_sub(update_interval),
+            last_update: None,
             update_interval,
         }
     }

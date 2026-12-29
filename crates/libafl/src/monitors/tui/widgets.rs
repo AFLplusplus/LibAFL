@@ -195,7 +195,7 @@ pub fn draw_multi_time_chart(f: &mut Frame, area: Rect, options: MultiTimeChartO
     let end = current_time;
     let start = end.saturating_sub(window);
 
-    // Calculate time unit and X conversion
+    // Calculate X conversion using exact milliseconds
     let max_x = u64::from(area.width);
 
     let window_dur = if start == end {
@@ -204,27 +204,14 @@ pub fn draw_multi_time_chart(f: &mut Frame, area: Rect, options: MultiTimeChartO
         end.saturating_sub(start)
     };
 
-    let time_unit = if max_x > window_dur.as_secs() {
-        0 // millis / 10
-    } else if max_x > window_dur.as_secs() * 60 {
-        1 // secs
-    } else {
-        2 // min
+    let start_ms = start.as_millis();
+    let window_ms = window_dur.as_millis().max(1);
+    let to_x = |d: &Duration| -> u64 {
+        let rel_ms = d.as_millis().saturating_sub(start_ms);
+        u64::try_from((rel_ms * u128::from(max_x)) / window_ms)
+            .unwrap_or(max_x)
+            .min(max_x)
     };
-
-    let convert_time = |d: &Duration| -> u64 {
-        if time_unit == 0 {
-            (d.as_millis() / 10) as u64
-        } else if time_unit == 1 {
-            d.as_secs()
-        } else {
-            d.as_secs() * 60
-        }
-    };
-
-    let window_unit = convert_time(&window_dur).max(1);
-    let to_x =
-        |d: &Duration| (convert_time(d).saturating_sub(convert_time(&start))) * max_x / window_unit;
 
     // Process each series
     let mut global_min_y: Option<f64> = None;
@@ -268,15 +255,10 @@ pub fn draw_multi_time_chart(f: &mut Frame, area: Rect, options: MultiTimeChartO
             }
         }
 
-        // Extrapolate
-        let end_x = to_x(&end);
-        if end_x > prev.0 {
-            for v in (prev.0 + 1)..=end_x.min(max_x) {
-                data.push((v as f64, prev.1));
-            }
-        }
-        if max_x > prev.0 + 1 {
-            for v in (prev.0 + 1)..max_x {
+        // Extrapolate last observed value to the right edge of the window
+        if !data.is_empty() {
+            let end_x = to_x(&end);
+            for v in (prev.0 + 1)..=end_x {
                 data.push((v as f64, prev.1));
             }
         }
@@ -512,16 +494,11 @@ pub fn draw_logs(f: &mut Frame, area: Rect, logs: &[String], enable_wrap: bool, 
                 if chars.len() <= width {
                     lines.push(msg.clone());
                 } else {
-                    // ... wrapping logic ...
-                    // (Presumed context from previous view, re-implemented briefly)
+                    let indent = if width > 2 { 2 } else { 0 };
                     let mut i = 0;
                     let mut first = true;
                     while i < chars.len() {
-                        let limit = if first {
-                            width
-                        } else {
-                            width.saturating_sub(2)
-                        };
+                        let limit = if first { width } else { width - indent };
                         let remaining = chars.len() - i;
                         let chunk_len = if remaining <= limit {
                             remaining
@@ -538,7 +515,7 @@ pub fn draw_logs(f: &mut Frame, area: Rect, logs: &[String], enable_wrap: bool, 
                         };
 
                         let chunk: String = chars[i..i + chunk_len].iter().collect();
-                        if first {
+                        if first || indent == 0 {
                             lines.push(chunk);
                             first = false;
                         } else {
@@ -664,4 +641,79 @@ pub fn draw_user_stats(
     scroll: usize,
 ) -> usize {
     draw_scrolled_stats(f, area, "User Stats", stats, scroll, " (u/U)", false)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use core::time::Duration;
+
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Style};
+
+    use super::{MultiTimeChartOptions, draw_logs, draw_multi_time_chart};
+    use crate::monitors::stats::TimedStat;
+
+    #[test]
+    fn test_draw_logs_wrap_tiny_widths_terminates() {
+        let logs = [String::from("abcdef 1234567890")];
+        for width in 0..=6 {
+            let backend = TestBackend::new(width.max(1), 6);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| draw_logs(f, Rect::new(0, 0, width, 6), &logs, true, false))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_draw_multi_time_chart_monotonic_x_and_empty_series() {
+        let pts = [
+            TimedStat {
+                time: Duration::from_secs(10),
+                item: 1.0,
+            },
+            TimedStat {
+                time: Duration::from_secs(300),
+                item: 5.0,
+            },
+            TimedStat {
+                time: Duration::from_secs(3600),
+                item: 10.0,
+            },
+        ];
+        let mut graph_data = vec![vec![], vec![]];
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_multi_time_chart(
+                    f,
+                    Rect::new(0, 0, 40, 12),
+                    MultiTimeChartOptions {
+                        title: "test",
+                        y_name: "y",
+                        series: vec![
+                            ("s", &pts, Duration::from_hours(2), Style::default()),
+                            ("empty", &[], Duration::from_hours(2), Style::default()),
+                        ],
+                        graph_data: &mut graph_data,
+                        enhanced_graphics: false,
+                        current_time: Duration::from_hours(2),
+                        preset_y_range: None,
+                        title_style: None,
+                    },
+                );
+            })
+            .unwrap();
+
+        assert!(graph_data[0].len() >= 3);
+        assert!(
+            graph_data[0].windows(2).all(|w| w[0].0 < w[1].0),
+            "chart X coordinates must be strictly increasing without backwards extrapolation"
+        );
+        assert!(
+            graph_data[1].is_empty(),
+            "empty series must not extrapolate a fake zero line"
+        );
+    }
 }

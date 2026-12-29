@@ -6,13 +6,12 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use libafl_bolts::{ClientId, Error, current_time, format_duration};
 
-use super::{ClientStats, EdgeCoverage, ProcessTiming, user_stats::UserStatsValue};
-#[cfg(feature = "std")]
 use super::{
-    ItemGeometry,
+    ClientStats, EdgeCoverage, ItemGeometry, ProcessTiming,
     user_stats::{
         TAG_AFL_STATS_IMPORTED, TAG_AFL_STATS_OWN_FINDS, TAG_AFL_STATS_PENDING,
-        TAG_AFL_STATS_PENDING_FAV, TAG_CALIBRATE_STABILITY,
+        TAG_AFL_STATS_PENDING_FAV, TAG_AFL_STATS_PENDING_FAVORED, TAG_CALIBRATE_STABILITY,
+        UserStatsValue,
     },
 };
 
@@ -196,10 +195,9 @@ impl ClientStatsManager {
         let cur_time = current_time();
         global_stats.run_time = cur_time.saturating_sub(self.start_time);
         global_stats.run_time_pretty = format_duration(&global_stats.run_time);
-        global_stats.execs_per_sec = self
-            .client_stats
-            .values_mut()
-            .fold(0.0, |acc, client| acc + client.execs_per_sec(cur_time));
+        global_stats.execs_per_sec = self.client_stats.values().fold(0.0, |acc, client| {
+            acc + client.execs_per_sec_cached(cur_time)
+        });
         global_stats.execs_per_sec_pretty = super::prettify_float(global_stats.execs_per_sec);
 
         global_stats
@@ -240,22 +238,18 @@ impl ClientStatsManager {
             .values()
             .filter(|client| client.enabled())
             .filter_map(ClientStats::edges_coverage)
-            .max_by_key(
-                |EdgeCoverage {
-                     edges_hit,
-                     edges_total,
-                 }| {
-                    edges_hit
-                        .saturating_mul(100)
-                        .checked_div(*edges_total)
-                        .unwrap_or(0)
-                },
-            )
+            .max_by(|a, b| match (a.edges_total == 0, b.edges_total == 0) {
+                (true, true) => a.edges_hit.cmp(&b.edges_hit),
+                (true, false) => core::cmp::Ordering::Less,
+                (false, true) => core::cmp::Ordering::Greater,
+                (false, false) => (u128::from(a.edges_hit) * u128::from(b.edges_total))
+                    .cmp(&(u128::from(b.edges_hit) * u128::from(a.edges_total)))
+                    .then_with(|| a.edges_hit.cmp(&b.edges_hit)),
+            })
     }
 
     /// Get item geometry
     #[expect(clippy::cast_precision_loss)]
-    #[cfg(feature = "std")]
     #[must_use]
     pub fn item_geometry(&self) -> Option<ItemGeometry> {
         let mut total_item_geometry = ItemGeometry::new();
@@ -275,7 +269,7 @@ impl ClientStatsManager {
                         total_item_geometry.pending += stat.value().as_u64().unwrap_or_default();
                         has_stats = true;
                     }
-                    Some(TAG_AFL_STATS_PENDING_FAV) => {
+                    Some(TAG_AFL_STATS_PENDING_FAV | TAG_AFL_STATS_PENDING_FAVORED) => {
                         total_item_geometry.pend_fav += stat.value().as_u64().unwrap_or_default();
                         has_stats = true;
                     }
@@ -289,7 +283,9 @@ impl ClientStatsManager {
                     }
                     Some(TAG_CALIBRATE_STABILITY) if !saw_stability => {
                         saw_stability = true;
-                        if let UserStatsValue::Ratio(a, b) = stat.value() {
+                        if let UserStatsValue::Ratio(a, b) = stat.value()
+                            && *b != 0
+                        {
                             ratio_a += a;
                             ratio_b += b;
                             has_stats = true;

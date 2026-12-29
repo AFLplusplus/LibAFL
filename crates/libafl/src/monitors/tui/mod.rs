@@ -84,7 +84,7 @@ impl From<TuiMonitorConfig> for TuiMonitor {
 }
 
 impl Monitor for TuiMonitor {
-    #[expect(clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     fn display(
         &mut self,
         client_stats_manager: &mut ClientStatsManager,
@@ -95,11 +95,13 @@ impl Monitor for TuiMonitor {
 
         let cur_time = current_time();
 
-        // 1. Prepare global stats (no lock needed yet)
+        // 1. Ensure client exists before reading global stats (no lock needed yet)
+        client_stats_manager.client_stats_insert(sender_id)?;
+
         let (execsec, totalexec, run_time, exec_per_sec_pretty, corpus_size, objective_size) = {
             let global_stats = client_stats_manager.global_stats();
             (
-                global_stats.execs_per_sec as u64,
+                global_stats.execs_per_sec,
                 global_stats.total_execs,
                 global_stats.run_time,
                 global_stats.execs_per_sec_pretty.clone(),
@@ -109,12 +111,9 @@ impl Monitor for TuiMonitor {
         };
 
         // 2. Prepare client stats (no lock needed yet)
-        client_stats_manager.client_stats_insert(sender_id)?;
-
-        let (exec_sec, client_process_timing, client_item_geometry, client_snapshot) =
+        let (client_process_timing, client_item_geometry, client_snapshot) =
             client_stats_manager.update_client_stats_for(sender_id, |client| {
                 (
-                    client.execs_per_sec_pretty(cur_time),
                     client.process_timing(),
                     client.item_geometry(),
                     client.clone(),
@@ -122,20 +121,16 @@ impl Monitor for TuiMonitor {
             })?;
 
         // 3. Prepare log message
-        let sender = format!("#{}", sender_id.0);
-        let pad = if event_msg.len() + sender.len() < 13 {
-            " ".repeat(13 - event_msg.len() - sender.len())
-        } else {
-            String::new()
-        };
-        let head = format!("{event_msg}{pad} {sender}");
+        let sender_digits = sender_id.0.checked_ilog10().unwrap_or(0) as usize + 1;
+        let pad = 13usize.saturating_sub(event_msg.len() + 1 + sender_digits);
         let mut fmt = format!(
-            "[{}] corpus: {}, objectives: {}, executions: {}, exec/sec: {}",
-            head,
+            "[{event_msg}{:pad$} #{}] corpus: {}, objectives: {}, executions: {}, exec/sec: {}",
+            "",
+            sender_id.0,
             format_big_number(client_snapshot.corpus_size()),
             format_big_number(client_snapshot.objective_size()),
             format_big_number(client_snapshot.executions()),
-            exec_sec
+            client_process_timing.exec_speed
         );
 
         #[cfg(feature = "introspection")]
@@ -161,11 +156,13 @@ impl Monitor for TuiMonitor {
         let client_run_time = cur_time.saturating_sub(client_stats_manager.start_time());
 
         // Collect stats to update in context (to avoid locking inside loops)
-        // Store Cow to avoid allocation if possible
         let mut chart_updates = Vec::new();
         let mut tag_updates = Vec::new();
+        let aggregated = client_stats_manager.aggregated();
 
-        for (key, val) in client_snapshot.user_stats() {
+        let mut client_entries: Vec<_> = client_snapshot.user_stats().iter().collect();
+        client_entries.sort_unstable_by_key(|(a, _)| *a);
+        for (key, val) in client_entries {
             write!(fmt, ", {key}: {val}").unwrap();
 
             // Collect tags for better coloring
@@ -173,12 +170,19 @@ impl Monitor for TuiMonitor {
                 tag_updates.push((key.clone(), tag));
             }
 
-            if let Some(val_f64) = val.value().as_f64() {
+            // Plot client stat only when not superseded by an aggregated stat.
+            if !aggregated.contains_key(key.as_ref())
+                && let Some(val_f64) = val.value().as_f64()
+            {
                 chart_updates.push((key, val_f64));
             }
         }
-        for (key, val) in client_stats_manager.aggregated() {
-            write!(fmt, ", {key}: {val}").unwrap();
+        let mut agg_entries: Vec<_> = aggregated.iter().collect();
+        agg_entries.sort_unstable_by_key(|(a, _)| *a);
+        for (key, val) in agg_entries {
+            if !client_snapshot.user_stats().contains_key(key.as_ref()) {
+                write!(fmt, ", {key}: {val}").unwrap();
+            }
             if let Some(val) = val.as_f64() {
                 chart_updates.push((key, val));
             }
@@ -199,7 +203,7 @@ impl Monitor for TuiMonitor {
                 client_stats_manager.process_timing(exec_per_sec_pretty, totalexec);
             ctx.total_process_timing = total_process_timing;
 
-            ctx.execs_per_sec_timed.add(run_time, execsec as f64);
+            ctx.execs_per_sec_timed.add(run_time, execsec);
             ctx.start_time = client_stats_manager.start_time();
             ctx.total_execs = totalexec;
             ctx.clients_num = client_stats_manager.client_stats().len();
@@ -208,7 +212,14 @@ impl Monitor for TuiMonitor {
                 |EdgeCoverage {
                      edges_hit,
                      edges_total,
-                 }| format!("{}%", edges_hit * 100 / edges_total),
+                 }| {
+                    if edges_total == 0 {
+                        "0%".to_string()
+                    } else {
+                        let pct = u128::from(edges_hit) * 100 / u128::from(edges_total);
+                        format!("{pct}%")
+                    }
+                },
             );
             ctx.total_item_geometry = client_stats_manager.item_geometry();
 
@@ -291,14 +302,23 @@ impl TuiMonitor {
             use std::fs::File;
             use std::os::fd::{AsRawFd, FromRawFd};
 
-            let stdout = unsafe { libc::dup(io::stdout().as_raw_fd()) };
-            let stdout = unsafe { File::from_raw_fd(stdout) };
-            run_tui_thread(
-                self.context.clone(),
-                Duration::from_millis(250),
-                tui_ui,
-                move || stdout.try_clone().unwrap(),
-            );
+            let stdout_fd = unsafe { libc::dup(io::stdout().as_raw_fd()) };
+            if stdout_fd >= 0 {
+                let stdout = unsafe { File::from_raw_fd(stdout_fd) };
+                run_tui_thread(
+                    self.context.clone(),
+                    Duration::from_millis(250),
+                    tui_ui,
+                    move || stdout.try_clone().unwrap(),
+                );
+            } else {
+                run_tui_thread(
+                    self.context.clone(),
+                    Duration::from_millis(250),
+                    tui_ui,
+                    io::stdout,
+                );
+            }
         }
         #[cfg(not(unix))]
         {
@@ -335,15 +355,18 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
         let old_hook = panic::take_hook();
         panic::set_hook(Box::new(move |panic_info| {
             let mut stdout = stdout_provider();
-            disable_raw_mode().unwrap();
-            execute!(
+            if let Err(err) = disable_raw_mode() {
+                log::warn!("Failed to disable raw mode during panic cleanup: {err}");
+            }
+            if let Err(err) = execute!(
                 stdout,
                 LeaveAlternateScreen,
                 DisableMouseCapture,
                 Show,
                 EnableBlinking,
-            )
-            .unwrap();
+            ) {
+                log::warn!("Failed to restore terminal during panic cleanup: {err}");
+            }
             old_hook(panic_info);
         }));
 
@@ -401,4 +424,63 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::Cow;
+    use core::time::Duration;
+
+    use libafl_bolts::ClientId;
+
+    use super::{Monitor, TuiMonitor, ui::TuiUi};
+    use crate::monitors::stats::{
+        AggregatorOps, ClientStatsManager, TAG_MAP, UserStats, UserStatsValue,
+    };
+
+    #[test]
+    fn test_tui_display_zero_edges_and_window_scaling() {
+        let mut mgr = ClientStatsManager::new();
+        mgr.update_or_insert_client_stats(ClientId(0), |c| {
+            c.update_user_stats(
+                Cow::Borrowed("edges"),
+                UserStats::with_tag(UserStatsValue::Ratio(0, 0), AggregatorOps::Max, TAG_MAP),
+            );
+            c.update_user_stats(
+                Cow::Borrowed("score"),
+                UserStats::new(UserStatsValue::Number(42), AggregatorOps::Sum),
+            );
+        });
+        mgr.aggregate(&Cow::Borrowed("edges"));
+        mgr.aggregate(&Cow::Borrowed("score"));
+
+        let mut mon = TuiMonitor::builder().build();
+        mon.started = true; // avoid touching raw terminal in unit test
+        mon.display(&mut mgr, "Testcase", ClientId(0)).unwrap();
+
+        {
+            let ctx = mon.context.read().unwrap();
+            assert_eq!(ctx.total_map_density, "0%");
+            assert_eq!(ctx.clients.len(), 1);
+            assert_eq!(ctx.client_logs.len(), 1);
+            // Aggregated stat with same key must not be duplicated in the log line or chart
+            assert_eq!(ctx.client_logs[0].matches("score:").count(), 1);
+            assert_eq!(ctx.custom_timed.get("score").unwrap().series.len(), 1);
+        }
+
+        // Repeated '-' scaling must clamp at 1s instead of sticking permanently at 0
+        let mut ui = TuiUi::new("Test".into(), false);
+        for _ in 0..30 {
+            ui.on_key('-', &mon.context);
+        }
+        assert_eq!(
+            mon.context.read().unwrap().corpus_size_timed.window,
+            Duration::from_secs(1)
+        );
+        ui.on_key('+', &mon.context);
+        assert_eq!(
+            mon.context.read().unwrap().corpus_size_timed.window,
+            Duration::from_secs(2)
+        );
+    }
 }
