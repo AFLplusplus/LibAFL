@@ -314,7 +314,7 @@ where
 }
 
 /// The most common AFL-like feedback type
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MapFeedback<C, N, O, R> {
     /// New indexes observed in the last observation
     pub(crate) novelties: Option<Vec<usize>>,
@@ -330,6 +330,20 @@ pub struct MapFeedback<C, N, O, R> {
     /// Phantom Data of Reducer
     #[expect(clippy::type_complexity)]
     phantom: PhantomData<fn() -> (N, O, R)>,
+}
+
+impl<C, N, O, R> Clone for MapFeedback<C, N, O, R> {
+    fn clone(&self) -> Self {
+        Self {
+            novelties: self.novelties.clone(),
+            name: self.name.clone(),
+            map_ref: self.map_ref.clone(),
+            stats_name: self.stats_name.clone(),
+            #[cfg(feature = "track_hit_feedbacks")]
+            last_result: self.last_result,
+            phantom: PhantomData,
+        }
+    }
 }
 
 impl<C, N, O, R, S> StateInitializer<S> for MapFeedback<C, N, O, R>
