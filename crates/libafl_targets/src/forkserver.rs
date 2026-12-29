@@ -22,12 +22,10 @@ use nix::{
 };
 use shmem_providers::{ShMem, ShMemId, ShMemProvider};
 
-#[cfg(feature = "cmplog")]
-use crate::cmps::AflppCmpLogMap;
-#[cfg(all(feature = "cmplog", not(feature = "cmplog_extended_instrumentation")))]
-use crate::cmps::CMPLOG_MAP_PTR;
 #[cfg(feature = "cmplog_extended_instrumentation")]
-use crate::cmps::{CMPLOG_ENABLED, EXTENDED_CMPLOG_MAP_PTR};
+use crate::cmps::{AflppCmpLogMap as ForkserverCmpLogMap, CMPLOG_ENABLED, EXTENDED_CMPLOG_MAP_PTR};
+#[cfg(all(feature = "cmplog", not(feature = "cmplog_extended_instrumentation")))]
+use crate::cmps::{CMPLOG_MAP_PTR, CmpLogMap as ForkserverCmpLogMap};
 use crate::{
     EDGES_MAP_ALLOCATED_SIZE, EDGES_MAP_DEFAULT_SIZE,
     coverage::{__afl_map_size, EDGES_MAP_PTR, INPUT_LENGTH_PTR, INPUT_PTR, SHM_FUZZING},
@@ -281,12 +279,9 @@ fn map_cmplog_shared_memory_internal<SHM: ShMemProvider>(
             "Error: shared memory variable {SHM_CMPLOG_ENV_VAR} is not set"
         )));
     };
-    let map_size = size_of::<AflppCmpLogMap>();
+    let map_size = size_of::<ForkserverCmpLogMap>();
     let shmem = shmem_provider.shmem_from_id_and_size(ShMemId::from_string(&id_str), map_size)?;
-    let valid = shmem.as_ptr_of::<crate::cmps::CmpLogMap>().is_some()
-        && (!cfg!(feature = "cmplog_extended_instrumentation")
-            || shmem.as_ptr_of::<AflppCmpLogMap>().is_some());
-    if !valid {
+    if shmem.as_ptr_of::<ForkserverCmpLogMap>().is_none() {
         write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
         return Err(Error::illegal_state(
             "Shared memory cmplog region is too small or unaligned",
