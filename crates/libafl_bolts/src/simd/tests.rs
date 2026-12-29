@@ -208,33 +208,14 @@ fn test_simplify_map() {
 
 #[test]
 #[cfg(all(feature = "wide", feature = "alloc"))]
-#[expect(deprecated)]
-#[should_panic(expected = "out of range")]
-fn test_novelties_bounds_checked() {
+fn test_push_novelties_from_reduced_u8x32_both_halves() {
+    let hist = wide::u8x32::splat(1);
+    let mut reduced = [1u8; 32];
+    reduced[3] = 2;
+    reduced[27] = 0;
     let mut out = Vec::new();
-    <wide::u8x16 as VectorType>::novelties(&[], &[], 0, &mut out);
-}
-
-#[test]
-#[cfg(all(feature = "wide", feature = "alloc"))]
-#[expect(deprecated)]
-#[should_panic(expected = "out of range")]
-fn test_novelties_u8x32_overflow_checked() {
-    let mut out = Vec::new();
-    <wide::u8x32 as VectorType>::novelties(&[0u8; 32], &[0u8; 32], usize::MAX, &mut out);
-}
-
-#[test]
-#[cfg(all(feature = "wide", feature = "alloc"))]
-#[expect(deprecated)]
-fn test_novelties_u8x32_both_halves() {
-    let hist = [1u8; 32];
-    let mut map = [1u8; 32];
-    map[3] = 2;
-    map[27] = 9;
-    let mut out = Vec::new();
-    <wide::u8x32 as VectorType>::novelties(&hist, &map, 0, &mut out);
-    assert_eq!(out, vec![3, 27]);
+    wide::u8x32::push_novelties_from_reduced(hist, wide::u8x32::from_array(reduced), 10, &mut out);
+    assert_eq!(out, vec![13, 37]);
 }
 
 #[cfg(all(feature = "wide", feature = "alloc"))]
@@ -383,16 +364,6 @@ where
 fn test_covmap_simd_reducers() {
     check_covmap_ops_for_vec::<wide::u8x16>();
     check_covmap_ops_for_vec::<wide::u8x32>();
-
-    // Legacy `covmap_is_interesting_simd` preserves unmasked behavior.
-    #[expect(deprecated)]
-    let (interesting, novs) = unsafe {
-        super::covmap::covmap_is_interesting_simd::<NopReducer, wide::u8x16>(
-            &[5u8; 32], &[0u8; 32], true,
-        )
-    };
-    assert!(interesting);
-    assert_eq!(novs.len(), 32);
 }
 
 /// Minimal custom [`VectorType`] relying on all default trait methods, with optional trailing
@@ -499,16 +470,15 @@ fn test_custom_vector_type_defaults_and_n64() {
     assert_covmap_ops_match_scalar::<OrReducer, V64>(&hist, &map, 0);
     assert_covmap_ops_match_scalar::<NopReducer, V7Padded>(&hist, &map, 0x80);
 
-    // Deprecated default `novelties` preserves `max` semantics over `base..base + N`.
-    let mut legacy_novs = Vec::new();
-    #[expect(deprecated)]
-    V7Padded::novelties(
-        &[0, 5, 2, 3, 4, 5, 6, 7, 0],
-        &[9, 5, 3, 1, 4, 9, 6, 8, 9],
+    // Default `push_novelties_from_reduced` records every lane where `reduced != history`.
+    let mut novs = Vec::new();
+    V7Padded::push_novelties_from_reduced(
+        V7Padded::from_slice(&[5, 2, 3, 4, 5, 6, 7]),
+        V7Padded::from_slice(&[5, 3, 1, 4, 9, 6, 8]),
         1,
-        &mut legacy_novs,
+        &mut novs,
     );
-    assert_eq!(legacy_novs, vec![2, 5, 7]);
+    assert_eq!(novs, vec![2, 3, 5, 7]);
 }
 
 #[test]

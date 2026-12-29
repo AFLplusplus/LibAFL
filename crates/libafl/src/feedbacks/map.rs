@@ -11,16 +11,24 @@ use core::{
     feature = "simd",
     not(any(
         target_feature = "avx2",
-        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+        ),
     ))
 ))]
 use libafl_bolts::simd::vector::u8x16 as SimdVec;
-// `aarch64` + `neon` selects `u8x32` (2x `u8x16`) as it measured faster in `covmap_update_history_simd`.
+// Little-endian `aarch64` + `neon` selects `u8x32` (2x `u8x16`) as it measured faster in `covmap_update_history_simd`.
 #[cfg(all(
     feature = "simd",
     any(
         target_feature = "avx2",
-        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+        ),
     )
 ))]
 use libafl_bolts::simd::vector::u8x32 as SimdVec;

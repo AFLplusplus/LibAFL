@@ -50,9 +50,6 @@ pub use classify::{COUNT_CLASS_LOOKUP, std_classify_counts};
 #[cfg(feature = "alloc")]
 pub use covmap::covmap_is_interesting_naive;
 #[cfg(all(feature = "alloc", feature = "wide"))]
-#[expect(deprecated)]
-pub use covmap::covmap_is_interesting_simd;
-#[cfg(all(feature = "alloc", feature = "wide"))]
 pub use covmap::{covmap_is_interesting_simd_into, covmap_update_history_simd};
 
 #[cfg(feature = "wide")]
@@ -294,26 +291,6 @@ pub trait VectorType: Sized {
     /// Construct vector from slice. Can't use N unless const generics is stablized.
     fn from_slice(arr: &[u8]) -> Self;
 
-    /// Collect novelties, passing `base` to avoid recalculating novelty indices.
-    ///
-    /// Note that the default, [`wide::u8x16`], and [`wide::u8x32`] implementations hardcode `max`
-    /// reduction semantics and are no longer called internally; prefer
-    /// [`Self::push_novelties_from_reduced`] for reducer-aware novelty collection.
-    #[cfg(feature = "alloc")]
-    #[deprecated(note = "Use push_novelties_from_reduced instead")]
-    fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-        const { assert_valid_vector_lanes::<Self>() };
-        for (i, (&h, &m)) in hist[base..base + Self::N]
-            .iter()
-            .zip(&map[base..base + Self::N])
-            .enumerate()
-        {
-            if m > h {
-                novelties.push(base + i);
-            }
-        }
-    }
-
     /// Elementwise selection assuming `self` is a mask (all 0s or all 1s per element).
     #[must_use]
     fn select(self, lhs: Self, rhs: Self) -> Self;
@@ -384,12 +361,6 @@ pub trait VectorType: Sized {
         let eq_mask = reduced.simd_eq(history).to_bitmask();
         push_novelties_from_mask(!eq_mask & full_mask, base, novelties);
     }
-
-    /// Deprecated fallback for [`Self::to_slice`]
-    #[deprecated(since = "0.14.0", note = "Use to_slice instead")]
-    fn as_slice(&self) -> &[u8] {
-        self.to_slice()
-    }
 }
 
 #[cfg(all(feature = "alloc", feature = "wide"))]
@@ -443,18 +414,6 @@ macro_rules! impl_vector_type {
             #[inline]
             fn from_slice(arr: &[u8]) -> Self {
                 Self::from_array(arr[0..Self::N].try_into().unwrap())
-            }
-
-            #[cfg(feature = "alloc")]
-            #[inline]
-            fn novelties(hist: &[u8], map: &[u8], base: usize, novelties: &mut Vec<usize>) {
-                let hist_v = Self::from_slice(&hist[base..]);
-                let map_v = Self::from_slice(&map[base..]);
-                push_novelties_from_mask(
-                    <Self as VectorType>::to_bitmask(!map_v.max(hist_v).simd_eq(hist_v)),
-                    base,
-                    novelties,
-                );
             }
 
             #[inline]
