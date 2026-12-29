@@ -127,6 +127,17 @@ where
     Ok((exit_kind, duration, has_errors))
 }
 
+/// Returns the absorbing saturation sentinel used to mark unstable entries in `history_map`.
+///
+/// When `initial == T::max_value()` (e.g. `MinMapFeedback` / `ShrinkMapFeedback`), `T::max_value()`
+/// represents an uncovered entry, so use `T::min_value()` instead of overwriting covered entries
+/// back to `initial` and ignoring uncovered flaky entries.
+#[inline]
+fn unstable_sentinel<T: Bounded + PartialEq>(initial: &T) -> T {
+    let max = T::max_value();
+    if *initial == max { T::min_value() } else { max }
+}
+
 #[inline]
 fn record_unstable_entries_chunked<T: Bounded + Clone + PartialEq>(
     first: &[T],
@@ -137,14 +148,15 @@ fn record_unstable_entries_chunked<T: Bounded + Clone + PartialEq>(
     unstable_entries: &mut Vec<usize>,
 ) {
     const CHUNK: usize = 32;
+    let sentinel = unstable_sentinel(initial);
     if history_map.len() < first.len() {
         history_map.resize(first.len(), initial.clone());
     }
     let mut record = |f_slice: &[T], c_slice: &[T], h_slice: &mut [T], base: usize| {
         for (j, ((f, c), h)) in f_slice.iter().zip(c_slice).zip(h_slice).enumerate() {
-            if *f != *c && *h != T::max_value() {
+            if *f != *c && *h != sentinel {
                 *num_covered += usize::from(h == initial);
-                *h = T::max_value();
+                *h = sentinel.clone();
                 unstable_entries.push(base + j);
             }
         }
@@ -667,6 +679,139 @@ mod tests {
         assert_eq!(nz_unstable, [0, 2]);
         assert_eq!(nz_hist, [u8::MAX, 0x01, u8::MAX, nz_initial]);
         assert_eq!(nz_covered, 3);
+
+        // When `initial == T::max_value()` (e.g. `MinMapFeedback`), unstable entries pin to
+        // `T::min_value()` so covered entries are not reset to `initial` and uncovered flaky
+        // entries are still recorded.
+        let min_initial = u8::MAX;
+        let min_first = vec![0x80, min_initial, 0x20, 0x00];
+        let min_cur = vec![0x90, 0x40, 0x20, 0x10];
+        let mut min_hist = vec![0x80, min_initial, 0x20, 0x00];
+        let (mut min_covered, mut min_unstable) = (3, Vec::new());
+        record_unstable_entries_chunked(
+            &min_first,
+            &min_cur,
+            &min_initial,
+            &mut min_hist,
+            &mut min_covered,
+            &mut min_unstable,
+        );
+        assert_eq!(min_unstable, [0, 1]);
+        assert_eq!(min_hist, [u8::MIN, u8::MIN, 0x20, u8::MIN]);
+        assert_eq!(min_covered, 4);
+    }
+
+    #[test]
+    fn test_calibration_with_min_map_feedback_initial_max() {
+        use crate::{
+            feedbacks::{Feedback, MinMapFeedback},
+            fuzzer::HasFeedback,
+        };
+
+        struct FlakyMinExec<OT>(OT, usize);
+
+        impl<OT> HasObservers for FlakyMinExec<OT> {
+            type Observers = OT;
+            fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
+                RefIndexable::from(&self.0)
+            }
+            fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
+                RefIndexable::from(&mut self.0)
+            }
+        }
+
+        impl<EM, S, Z> Executor<EM, NopInput, S, Z>
+            for FlakyMinExec<(StdMapObserver<'static, u8, false>, ())>
+        {
+            fn run_target(
+                &mut self,
+                _fuzzer: &mut Z,
+                _state: &mut S,
+                _mgr: &mut EM,
+                _input: &NopInput,
+            ) -> Result<ExitKind, Error> {
+                let map = self.0.0.as_mut();
+                map.fill(u8::MAX);
+                map[3] = if self.1.is_multiple_of(2) { 0x80 } else { 0x90 };
+                map[7] = if self.1.is_multiple_of(2) {
+                    u8::MAX
+                } else {
+                    0x40
+                };
+                self.1 += 1;
+                Ok(ExitKind::Ok)
+            }
+        }
+
+        register_metadata();
+        let mut obs = StdMapObserver::owned("min_ff", vec![u8::MAX; 16]);
+        *obs.initial_mut() = u8::MAX;
+        let mut fb = MinMapFeedback::new(&obs);
+        let mut stage = CalibrationStage::new(&fb);
+        let mut state = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut fb,
+            &mut (),
+        )
+        .unwrap();
+        let mut mgr = NopEventManager::new();
+        let mut exec = FlakyMinExec(tuple_list!(obs), 0);
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), fb, ());
+
+        let input = NopInput {};
+        let exit_kind = exec
+            .run_target(&mut fuzzer, &mut state, &mut mgr, &input)
+            .unwrap();
+        assert!(
+            fuzzer
+                .feedback_mut()
+                .is_interesting(&mut state, &mut mgr, &input, &exec.0, &exit_kind)
+                .unwrap()
+        );
+        let mut tc = Testcase::new(input);
+        fuzzer
+            .feedback_mut()
+            .append_metadata(&mut state, &mut mgr, &exec.0, &mut tc)
+            .unwrap();
+        let id = state.corpus_mut().add(tc).unwrap();
+        state.set_corpus_id(id).unwrap();
+
+        stage
+            .perform(&mut fuzzer, &mut exec, &mut state, &mut mgr)
+            .unwrap();
+
+        let mut unstable: Vec<usize> = state
+            .metadata::<UnstableEntriesMetadata>()
+            .unwrap()
+            .unstable_entries()
+            .iter()
+            .copied()
+            .collect();
+        unstable.sort_unstable();
+        let meta = state
+            .named_metadata_map()
+            .get::<MapFeedbackMetadata<u8>>("min_ff")
+            .unwrap();
+        assert_eq!(unstable, [3, 7]);
+        assert_eq!(meta.history_map[3], u8::MIN);
+        assert_eq!(meta.history_map[7], u8::MIN);
+        assert_eq!(meta.num_covered_map_indexes, 2);
+
+        // Subsequent `append_metadata` must keep `num_covered_map_indexes` in sync with
+        // `history_map` and must not re-discover either pinned flaky entry as novel.
+        assert!(
+            !fuzzer
+                .feedback_mut()
+                .is_interesting(&mut state, &mut mgr, &input, &exec.0, &exit_kind)
+                .unwrap()
+        );
+        let mut tc2 = Testcase::new(input);
+        fuzzer
+            .feedback_mut()
+            .append_metadata(&mut state, &mut mgr, &exec.0, &mut tc2)
+            .unwrap();
     }
 
     #[test]
