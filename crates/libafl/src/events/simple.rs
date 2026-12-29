@@ -227,9 +227,10 @@ pub(crate) fn handle_event_in_broker<I, MT: Monitor>(
                     client_stat.update_corpus_size(*corpus_size as u64);
                 });
             } else {
-                client_stats_manager.update_or_insert_client_stats(client_id, |client_stat| {
-                    client_stat.update_executions(stats.executions, stats.time);
-                });
+                // `stats.executions` belongs to the originating client (`target_id`) at send time
+                // and may arrive out of order relative to `target_id`'s direct heartbeats/stats,
+                // so skip `update_executions` to avoid corrupting `client_id` or tripping the
+                // restart-sum fallback on `target_id`.
                 client_stats_manager.update_or_insert_client_stats(target_id, |client_stat| {
                     client_stat.update_corpus_size(*corpus_size as u64);
                 });
