@@ -21,7 +21,7 @@ use libafl::{
         ondisk::OnDiskMetadataFormat,
     },
     feedbacks::MapIndexesMetadata,
-    inputs::BytesInput,
+    inputs::{BytesInput, Input},
 };
 #[cfg(not(target_os = "haiku"))]
 use libafl_bolts::{
@@ -1101,4 +1101,82 @@ fn snapshots_only_contain_inputs_that_are_not_on_disk() {
         InMemoryOnDiskCorpus::with_meta_format_and_prefix(dir, None, None, false).unwrap();
     let id = corpus.add_disabled(named(4, "blocked")).unwrap();
     assert!(restart(&corpus, id, 4).1);
+}
+
+#[test]
+fn hash_collision_keeps_distinct_input_in_memory() {
+    use core::hash::{Hash, Hasher};
+
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct CollidingInput(Vec<u8>);
+
+    impl Hash for CollidingInput {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            0u64.hash(state);
+        }
+    }
+
+    impl Input for CollidingInput {}
+
+    let dir = TempDirGuard::new("hash_collision");
+    let first = CollidingInput(vec![1, 2, 3]);
+    let second = CollidingInput(vec![4, 5, 6]);
+    assert_eq!(first.generate_name(None), second.generate_name(None));
+
+    let mut corpus = InMemoryOnDiskCorpus::no_meta(dir.path()).unwrap();
+    let first_id = corpus.add(Testcase::new(first.clone())).unwrap();
+    let second_id = corpus.add(Testcase::new(second.clone())).unwrap();
+    assert_eq!(
+        corpus.get(first_id).unwrap().borrow().input().as_ref(),
+        Some(&first)
+    );
+    assert_eq!(
+        corpus.get(second_id).unwrap().borrow().input().as_ref(),
+        Some(&second)
+    );
+
+    // Disabling evicts on-disk inputs, so keeping `second` in memory proves it stayed resident
+    // instead of reusing `first`'s colliding filename on disk.
+    corpus.disable(second_id).unwrap();
+    assert_eq!(
+        corpus
+            .get_from_all(second_id)
+            .unwrap()
+            .borrow()
+            .input()
+            .as_ref(),
+        Some(&second)
+    );
+
+    let snapshot = postcard::to_allocvec(&corpus).unwrap();
+    let restored: InMemoryOnDiskCorpus<CollidingInput> = postcard::from_bytes(&snapshot).unwrap();
+    assert!(restored.get(first_id).unwrap().borrow().input().is_none());
+    assert_eq!(
+        restored
+            .get_from_all(second_id)
+            .unwrap()
+            .borrow()
+            .input()
+            .as_ref(),
+        Some(&second)
+    );
+    assert_eq!(
+        restored
+            .get_from_all(second_id)
+            .unwrap()
+            .borrow_mut()
+            .load_input(&restored)
+            .unwrap(),
+        &second
+    );
+
+    let dup_id = corpus.add(Testcase::new(first.clone())).unwrap();
+    corpus.disable(dup_id).unwrap();
+    {
+        let mut tc = corpus.get_from_all(dup_id).unwrap().borrow_mut();
+        assert!(tc.input().is_none());
+        assert_eq!(tc.load_input(&corpus).unwrap(), &first);
+    }
 }

@@ -311,10 +311,6 @@ impl HasMutatorBytes for Vec<u8> {
     }
 }
 
-/// A wrapper type that allows us to use mutators for Mutators for `&mut `[`Vec`].
-#[deprecated(since = "0.15.0", note = "Use &mut Vec<u8> directly")]
-pub type MutVecInput<'a> = &'a mut Vec<u8>;
-
 impl HasMutatorBytes for &'_ mut Vec<u8> {
     fn mutator_bytes(&self) -> &[u8] {
         self

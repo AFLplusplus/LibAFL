@@ -162,7 +162,6 @@ where
 #[cfg_attr(feature = "std", doc = " ```")]
 #[cfg_attr(not(feature = "std"), doc = " ```ignore")]
 /// use libafl::{
-///     inputs::MutVecInput,
 ///     mutators::{ByteIncMutator, MutationResult, Mutator, OptionalMutator},
 ///     state::NopState,
 /// };
@@ -171,14 +170,13 @@ where
 /// let mut outer = OptionalMutator::new(inner);
 ///
 /// let mut input_raw = vec![1];
-/// let input: MutVecInput = (&mut input_raw).into();
-/// let mut input_wrapped = Some(input);
-/// let mut state: NopState<Option<MutVecInput>> = NopState::new();
+/// let mut input_wrapped = Some(&mut input_raw);
+/// let mut state: NopState<Option<&mut Vec<u8>>> = NopState::new();
 /// let res = outer.mutate(&mut state, &mut input_wrapped).unwrap();
 /// assert_eq!(res, MutationResult::Mutated);
 /// assert_eq!(input_raw, vec![2]);
 ///
-/// let mut empty_input: Option<MutVecInput> = None;
+/// let mut empty_input: Option<&mut Vec<u8>> = None;
 /// let res2 = outer.mutate(&mut state, &mut empty_input).unwrap();
 /// assert_eq!(res2, MutationResult::Skipped);
 /// ```
@@ -232,7 +230,6 @@ where
 #[cfg_attr(feature = "std", doc = " ```")]
 #[cfg_attr(not(feature = "std"), doc = " ```ignore")]
 /// use libafl::{
-///     inputs::MutVecInput,
 ///     mutators::{ByteIncMutator, MutationResult, Mutator, ToOptionalMutator},
 ///     state::NopState,
 /// };
@@ -243,14 +240,13 @@ where
 /// let mut outer = outer_list.0;
 ///
 /// let mut input_raw = vec![1];
-/// let input: MutVecInput = (&mut input_raw).into();
-/// let mut input_wrapped = Some(input);
-/// let mut state: NopState<Option<MutVecInput>> = NopState::new();
+/// let mut input_wrapped = Some(&mut input_raw);
+/// let mut state: NopState<Option<&mut Vec<u8>>> = NopState::new();
 /// let res = outer.mutate(&mut state, &mut input_wrapped).unwrap();
 /// assert_eq!(res, MutationResult::Mutated);
 /// assert_eq!(input_raw, vec![2]);
 ///
-/// let mut empty_input: Option<MutVecInput> = None;
+/// let mut empty_input: Option<&mut Vec<u8>> = None;
 /// let res2 = outer.mutate(&mut state, &mut empty_input).unwrap();
 /// assert_eq!(res2, MutationResult::Skipped);
 /// ```

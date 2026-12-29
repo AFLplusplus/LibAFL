@@ -35,7 +35,7 @@ impl<T> PrimitiveInputConverter<T> {
 
 /// Newtype pattern wrapper around an underlying structure to implement inputs
 ///
-/// This does not blanket implement [`super::Input`], because for certain inputs, writing them to disk does not make sense, because they don't own their data (like [`super::MutVecInput`])
+/// This does not blanket implement [`super::Input`], because for certain inputs, writing them to disk does not make sense, because they don't own their data (like `&mut Vec<u8>`)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct ValueInput<T>(T);
 
