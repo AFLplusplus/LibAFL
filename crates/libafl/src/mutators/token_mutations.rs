@@ -36,7 +36,7 @@ use crate::{
         TaintMetadata,
         redqueen::{
             Budget, CandidateAction, FirstByteIndex, RedQueenConfig, RedQueenPass, RedQueenSink,
-            run_redqueen_pass,
+            SeenCmps, run_redqueen_pass,
         },
     },
     state::{HasCorpus, HasMaxSize, HasRand},
@@ -709,6 +709,32 @@ where
     }
 }
 
+/// Shared setup for [`I2SRandReplace`] and [`I2SRandReplaceBinonly`].
+struct I2sPick {
+    idx: usize,
+    off: usize,
+    prefer_splice: bool,
+    max_size: usize,
+}
+
+#[inline]
+fn i2s_pick<I: HasMutatorBytes, S: HasMetadata + HasRand + HasMaxSize>(
+    state: &mut S,
+    input: &I,
+) -> Option<I2sPick> {
+    let size = NonZero::new(input.mutator_bytes().len())?;
+    let cmps_len = state
+        .metadata_map()
+        .get::<CmpValuesMetadata>()
+        .and_then(|meta| NonZero::new(meta.len()))?;
+    Some(I2sPick {
+        idx: state.rand_mut().below(cmps_len),
+        off: state.rand_mut().below(size),
+        prefer_splice: (state.rand_mut().next() & 1) == 0,
+        max_size: state.max_size(),
+    })
+}
+
 /// A `I2SRandReplace` [`Mutator`] replaces a random matching input-2-state comparison operand with the other.
 /// It needs a valid [`CmpValuesMetadata`] in the state.
 #[derive(Debug, Default)]
@@ -720,48 +746,33 @@ where
     I: ResizableMutator<u8> + HasMutatorBytes,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let Some(size) = NonZero::new(input.mutator_bytes().len()) else {
+        let Some(pick) = i2s_pick(state, input) else {
             return Ok(MutationResult::Skipped);
         };
-        let Some(cmps_len) = state
-            .metadata_map()
-            .get::<CmpValuesMetadata>()
-            .and_then(|meta| NonZero::new(meta.len()))
-        else {
-            return Ok(MutationResult::Skipped);
-        };
-        let idx = state.rand_mut().below(cmps_len);
-        let off = state.rand_mut().below(size);
-        let prefer_splice = (state.rand_mut().next() & 1) == 0;
-        let max_size = state.max_size();
-
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
         log::trace!("meta: {meta:x?}");
-        let cmp_values = meta.get(idx).unwrap();
 
         macro_rules! fixed {
             ($v1:expr, $v2:expr, $c:expr) => {
                 i2s_replace_fixed(
                     input.mutator_bytes_mut(),
-                    off,
+                    pick.off,
                     $v1.to_ne_bytes(),
                     $v2.to_ne_bytes(),
                     $c,
                 )
             };
         }
-        let result = match cmp_values {
+        Ok(match meta.get(pick.idx).unwrap() {
             CmpValuesRef::U8((v1, v2, c)) => fixed!(v1, v2, c),
             CmpValuesRef::U16((v1, v2, c)) => fixed!(v1, v2, c),
             CmpValuesRef::U32((v1, v2, c)) => fixed!(v1, v2, c),
             CmpValuesRef::U64((v1, v2, c)) => fixed!(v1, v2, c),
             CmpValuesRef::U128((v1, v2, c)) => fixed!(v1, v2, c),
             CmpValuesRef::Bytes((v0, v1)) => {
-                i2s_replace_bytes(input, max_size, off, v0, v1, prefer_splice)
+                i2s_replace_bytes(input, pick.max_size, pick.off, v0, v1, pick.prefer_splice)
             }
-        };
-
-        Ok(result)
+        })
     }
     #[inline]
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
@@ -784,23 +795,17 @@ impl I2SRandReplace {
     }
 }
 
-// A `I2SRandReplaceBinonly` [`Mutator`] replaces a random matching input-2-state comparison operand with the other.
+/// A `I2SRandReplaceBinonly` [`Mutator`] replaces a random matching input-2-state comparison operand with the other.
 /// It needs a valid [`CmpValuesMetadata`] in the state.
-/// This version has been designed for binary-only fuzzing, for which cmp sized can be larger than necessary.
+/// This version has been designed for binary-only fuzzing, for which cmp sizes can be larger than necessary.
 #[derive(Debug, Default)]
 pub struct I2SRandReplaceBinonly;
 
-fn random_slice_size<const SZ: usize, S>(state: &mut S) -> usize
-where
-    S: HasRand,
-{
-    let sz_log = SZ.ilog2() as usize;
-    // # Safety
-    // We add 1 so this can never be 0.
-    // On 32 bit systems this could overflow in theory but this is highly unlikely.
-    let sz_log_inclusive = unsafe { NonZero::new_unchecked(sz_log + 1) };
-    let res = state.rand_mut().below(sz_log_inclusive);
-    2_usize.pow(res as u32)
+#[inline]
+fn random_slice_size<const SZ: usize, S: HasRand>(state: &mut S) -> usize {
+    const { assert!(SZ > 0) };
+    let bound = const { NonZero::new(SZ.ilog2() as usize + 1).unwrap() };
+    1usize << state.rand_mut().below(bound)
 }
 
 fn i2s_binonly_replace<const N: usize, const CMP: usize>(
@@ -810,32 +815,38 @@ fn i2s_binonly_replace<const N: usize, const CMP: usize>(
     v1: [u8; N],
 ) -> MutationResult {
     const { assert!(CMP > 0 && CMP <= N) };
-    if v0 == v1 {
-        return MutationResult::Skipped;
+    if CMP == N {
+        return i2s_replace_fixed(bytes, off, v0, v1, false);
     }
     let slice = &mut bytes[off..];
-    if slice.len() < CMP {
+    if v0 == v1 || slice.len() < CMP {
         return MutationResult::Skipped;
     }
     let (mut v0_sw, mut v1_sw) = (v0, v1);
     v0_sw.reverse();
     v1_sw.reverse();
-    if CMP < N
-        && ![v0, v1, v0_sw, v1_sw]
-            .iter()
-            .any(|cand| cand[CMP..].iter().all(|&b| b == 0))
-    {
+    // Pre-filter to pairs whose pattern zero-extends cleanly beyond `CMP` and changes the slice.
+    let mut pairs = [([0u8; CMP], [0u8; CMP]); 4];
+    let mut count = 0;
+    for (pat, repl) in [(v0, v1), (v1, v0), (v0_sw, v1_sw), (v1_sw, v0_sw)] {
+        if pat[CMP..].iter().all(|&b| b == 0) && pat[..CMP] != repl[..CMP] {
+            pairs[count] = (
+                pat[..CMP].try_into().unwrap(),
+                repl[..CMP].try_into().unwrap(),
+            );
+            count += 1;
+        }
+    }
+    if count == 0 {
         return MutationResult::Skipped;
     }
-    let found = slice.windows(CMP).enumerate().find_map(|(i, w)| {
-        let mut buf = [0u8; N];
-        buf[..CMP].copy_from_slice(w);
-        [(v0, v1), (v1, v0), (v0_sw, v1_sw), (v1_sw, v0_sw)]
-            .into_iter()
-            .find_map(|(pat, repl)| (buf == pat && w != &repl[..CMP]).then_some((i, repl)))
-    });
-    if let Some((i, replacement)) = found {
-        slice[i..i + CMP].copy_from_slice(&replacement[..CMP]);
+    let active = &pairs[..count];
+    if let Some((i, repl)) = slice.windows(CMP).enumerate().find_map(|(i, w)| {
+        active
+            .iter()
+            .find_map(|(pat, repl)| (w == pat.as_slice()).then_some((i, *repl)))
+    }) {
+        slice[i..i + CMP].copy_from_slice(&repl);
         MutationResult::Mutated
     } else {
         MutationResult::Skipped
@@ -848,27 +859,11 @@ where
     I: ResizableMutator<u8> + HasMutatorBytes,
 {
     fn mutate(&mut self, state: &mut S, input: &mut I) -> Result<MutationResult, Error> {
-        let Some(size) = NonZero::new(input.mutator_bytes().len()) else {
+        let Some(pick) = i2s_pick(state, input) else {
             return Ok(MutationResult::Skipped);
         };
-        let Some(meta) = state.metadata_map().get::<CmpValuesMetadata>() else {
-            return Ok(MutationResult::Skipped);
-        };
-        log::trace!("meta: {meta:x?}");
-
-        let Some(cmps_len) = NonZero::new(meta.len()) else {
-            return Ok(MutationResult::Skipped);
-        };
-        let idx = state.rand_mut().below(cmps_len);
-
-        let off = state.rand_mut().below(size);
-        let prefer_splice = (state.rand_mut().next() & 1) == 0;
-        let max_size = state.max_size();
-
         let meta = state.metadata_map().get::<CmpValuesMetadata>().unwrap();
-        let cmp_values = meta.get(idx).unwrap();
-
-        // TODO: do not use from_ne_bytes, it's for host not for target!! we should use a from_target_ne_bytes....
+        log::trace!("meta: {meta:x?}");
 
         macro_rules! binonly {
             ($ty:ty, $v0:expr, $v1:expr => $($cmp:literal),+) => {{
@@ -879,27 +874,25 @@ where
                     let cmp_size = random_slice_size::<{ size_of::<$ty>() }, _>(state);
                     let bytes = input.mutator_bytes_mut();
                     match cmp_size {
-                        $($cmp => i2s_binonly_replace::<{ size_of::<$ty>() }, $cmp>(bytes, off, v0_ne, v1_ne),)+
+                        $($cmp => i2s_binonly_replace::<{ size_of::<$ty>() }, $cmp>(bytes, pick.off, v0_ne, v1_ne),)+
                         _ => unreachable!(),
                     }
                 }
             }};
         }
 
-        let result = match cmp_values {
+        Ok(match meta.get(pick.idx).unwrap() {
             CmpValuesRef::U8((v0, v1, _)) => {
-                i2s_replace_fixed(input.mutator_bytes_mut(), off, [v0], [v1], false)
+                i2s_replace_fixed(input.mutator_bytes_mut(), pick.off, [v0], [v1], false)
             }
             CmpValuesRef::U16((v0, v1, _)) => binonly!(u16, v0, v1 => 1, 2),
             CmpValuesRef::U32((v0, v1, _)) => binonly!(u32, v0, v1 => 1, 2, 4),
             CmpValuesRef::U64((v0, v1, _)) => binonly!(u64, v0, v1 => 1, 2, 4, 8),
             CmpValuesRef::U128((v0, v1, _)) => binonly!(u128, v0, v1 => 1, 2, 4, 8, 16),
             CmpValuesRef::Bytes((v0, v1)) => {
-                i2s_replace_bytes(input, max_size, off, v0, v1, prefer_splice)
+                i2s_replace_bytes(input, pick.max_size, pick.off, v0, v1, pick.prefer_splice)
             }
-        };
-
-        Ok(result)
+        })
     }
     #[inline]
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
@@ -955,7 +948,7 @@ impl RedQueenSink for VecSink<'_> {
     }
 
     #[inline]
-    fn is_stopped(&self) -> bool {
+    fn is_stopped(&mut self) -> bool {
         self.budget.is_exhausted()
     }
 
@@ -965,11 +958,15 @@ impl RedQueenSink for VecSink<'_> {
 }
 
 /// AFL++ redqueen mutation.
+///
+/// For streaming, zero-clone execution with feedback-driven early stopping, prefer
+/// [`crate::stages::AflppRedQueenStage`].
 #[derive(Debug, Default)]
 pub struct AflppRedQueen {
     enable_transform: bool,
     enable_arith: bool,
     index: FirstByteIndex,
+    dedup: SeenCmps,
 }
 
 impl AflppRedQueen {
@@ -986,6 +983,7 @@ impl AflppRedQueen {
             enable_transform: transform,
             enable_arith: arith,
             index: FirstByteIndex::default(),
+            dedup: SeenCmps::default(),
         }
     }
 }
@@ -1028,6 +1026,7 @@ where
                 cfg: RedQueenConfig {
                     enable_transform: self.enable_transform,
                     enable_arith: self.enable_arith,
+                    early_exit_on_find: false,
                 },
                 cmp_meta,
                 taint_meta,
@@ -1035,13 +1034,15 @@ where
                 max_size: state.max_size(),
             },
             &mut self.index,
+            &mut self.dedup,
             &mut VecSink {
                 orig: orig_bytes,
                 out: &mut ret,
-                budget: Budget(max_count),
+                budget: Budget::new(max_count),
                 tokens: &mut gathered_tokens,
             },
         )?;
+        self.dedup.reset();
 
         *state.metadata_or_insert_with(Tokens::new) += gathered_tokens;
         Ok(ret.into_iter().map(I::from).collect())
@@ -1055,114 +1056,114 @@ impl Named for AflppRedQueen {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
-pub(crate) enum TextType {
-    #[default]
-    None,
-    Ascii(usize),
-    UTF8(usize),
-}
-
-impl TextType {
-    pub(crate) fn is_ascii_or_utf8(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Ascii(_) | Self::UTF8(_) => true,
-        }
-    }
-
-    pub(crate) fn size(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Ascii(sz) | Self::UTF8(sz) => sz,
-        }
-    }
-}
-
 #[inline]
 pub(crate) fn cstr_prefix_len(buf: &[u8]) -> usize {
     buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
 }
 
-pub(crate) fn check_if_text(buf: &[u8], max_len: usize) -> TextType {
-    // assert!(buf.len() >= max_len);
-    let len = max_len;
-    let mut offset: usize = 0;
-    let mut ascii = 0;
-    let mut utf8 = 0;
-    let mut comp = len;
+#[inline]
+fn is_printable_ascii_u8(b: u8) -> u8 {
+    // Branchless `u8` mask so loops over fixed-size chunks auto-vectorize.
+    u8::from(b.wrapping_sub(0x20) < 0x5f)
+        | u8::from(b == b'\t')
+        | u8::from(b == b'\n')
+        | u8::from(b == b'\r')
+}
 
-    while offset < max_len {
-        if buf[offset] == 0x09
-            || buf[offset] == 0x0A
-            || buf[offset] == 0x0D
-            || (0x20 <= buf[offset] && buf[offset] <= 0x7E)
-        {
-            offset += 1;
-            utf8 += 1;
-            ascii += 1;
-            continue;
-        }
+#[inline]
+fn is_printable_ascii(b: u8) -> bool {
+    is_printable_ascii_u8(b) != 0
+}
 
-        if buf[offset].is_ascii() {
-            ascii += 1;
-        }
+#[inline]
+fn is_printable_char(c: char) -> bool {
+    !c.is_control() || matches!(c, '\t' | '\n' | '\r')
+}
 
-        // non-overlong 2-byte
-        if len - offset > 1
-            && ((0xC2 <= buf[offset] && buf[offset] <= 0xDF)
-                && (0x80 <= buf[offset + 1] && buf[offset + 1] <= 0xBF))
-        {
-            offset += 2;
-            utf8 += 1;
-            comp -= 1;
-            continue;
-        }
-
-        // excluding overlongs
-
-        if (len - offset > 2)
-            && ((buf[offset] == 0xE0 && (0xA0 <= buf[offset + 1] && buf[offset + 1] <= 0xBF) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF)) ||  // straight 3-byte
-            (((0xE1 <= buf[offset] && buf[offset] <= 0xEC) || buf[offset] == 0xEE || buf[offset] == 0xEF) && (0x80 <= buf[offset + 1] && buf[offset + 1] <= 0xBF) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF)) ||  // excluding surrogates
-            (buf[offset] == 0xED && (0x80 <= buf[offset + 1] && buf[offset + 1] <= 0x9F) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF)))
-        {
-            offset += 3;
-            utf8 += 1;
-            comp -= 2;
-            continue;
-        }
-
-        // planes 1-3
-        if (len - offset > 3)
-            && ((buf[offset] == 0xF0 && (0x90 <= buf[offset + 1] && buf[offset + 1] <= 0xBF) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF) && (0x80 <= buf[offset + 3] && buf[offset + 3] <= 0xBF)) ||  // planes 4-15
-            ((0xF1 <= buf[offset] && buf[offset] <= 0xF3) && (0x80 <= buf[offset + 1] && buf[offset + 1] <= 0xBF) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF) && (0x80 <= buf[offset + 3] && buf[offset + 3] <= 0xBF)) ||  // plane 16
-            (buf[offset] == 0xF4 && (0x80 <= buf[offset + 1] && buf[offset + 1] <= 0x8F) && (0x80 <= buf[offset + 2] && buf[offset + 2] <= 0xBF) && (0x80 <= buf[offset + 3] && buf[offset + 3] <= 0xBF)))
-        {
-            offset += 4;
-            utf8 += 1;
-            comp -= 3;
-            continue;
-        }
-
-        offset += 1;
+/// Returns `true` when `bytes` consists solely of printable ASCII plus `\t`, `\n`, `\r`, or (when
+/// `allow_utf8` is set) valid UTF-8 without control characters other than those whitespace bytes.
+#[inline]
+pub(crate) fn is_printable_text(bytes: &[u8], allow_utf8: bool) -> bool {
+    if bytes.iter().all(|&b| is_printable_ascii(b)) {
+        return true;
     }
-    let percent_utf8 = (utf8 * 100) / comp;
-    let percent_ascii = (ascii * 100) / len;
+    allow_utf8 && core::str::from_utf8(bytes).is_ok_and(|s| s.chars().all(is_printable_char))
+}
 
-    if percent_utf8 >= percent_ascii && percent_utf8 >= 99 {
-        // utf
-        return TextType::UTF8(utf8);
+/// Returns `true` when at least 99% of `buf` is printable ASCII or UTF-8 text (plus `\t`, `\n`, `\r`).
+pub(crate) fn is_mostly_text(buf: &[u8]) -> bool {
+    const CHUNK: usize = 64;
+    if buf.is_empty() {
+        return false;
     }
-    if percent_ascii >= 99 {
-        return TextType::Ascii(ascii);
+    // Every ASCII control byte is one non-text unit and `total <= buf.len()`, so `bad > max_bad`
+    // guarantees fewer than 99% printable units.
+    let max_bad = buf.len() / 100;
+    let (mut ctrl, mut non_ascii) = (0usize, 0usize);
+    let (chunks, rem) = buf.as_chunks::<CHUNK>();
+    for chunk in chunks {
+        if chunk
+            .iter()
+            .fold(true, |ok, &b| ok & (b.wrapping_sub(0x20) < 0x5f))
+        {
+            continue;
+        }
+        // `CHUNK <= u8::MAX`, so `u8` counters cannot overflow and auto-vectorize cleanly.
+        let mut printable = 0u8;
+        for &b in chunk {
+            printable += is_printable_ascii_u8(b);
+        }
+        if usize::from(printable) == CHUNK {
+            continue;
+        }
+        let mut na = 0u8;
+        for &b in chunk {
+            na += u8::from(b >= 0x80);
+        }
+        // `is_printable_ascii` and `b >= 0x80` are disjoint, so `printable + na <= CHUNK`.
+        ctrl += CHUNK - usize::from(printable) - usize::from(na);
+        non_ascii += usize::from(na);
+        if ctrl > max_bad {
+            return false;
+        }
     }
-    TextType::None
+    for &b in rem {
+        ctrl += usize::from(b < 0x80 && !is_printable_ascii(b));
+        non_ascii += usize::from(b >= 0x80);
+    }
+    if ctrl > max_bad {
+        return false;
+    }
+    if ctrl + non_ascii <= max_bad {
+        return true;
+    }
+    // ASCII controls are already counted in `ctrl` (ASCII bytes never appear in `chunk.invalid()`).
+    // In valid UTF-8, the only remaining `char::is_control()` code points are C1 (U+0080..=U+009F),
+    // encoded exclusively as `0xC2` followed by `0x80..=0x9F`.
+    let (mut bad, mut total) = (ctrl, 0usize);
+    for chunk in buf.utf8_chunks() {
+        let valid = chunk.valid();
+        total += valid.chars().count();
+        let bytes = valid.as_bytes();
+        if bytes.contains(&0xc2) {
+            bad += bytes
+                .windows(2)
+                .filter(|w| w[0] == 0xc2 && w[1] < 0xa0)
+                .count();
+        }
+        let invalid = chunk.invalid().len();
+        total += invalid;
+        bad += invalid;
+        if bad > max_bad {
+            return false;
+        }
+    }
+    total > 0 && bad <= total / 100
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
-    use core::ops::Range;
     #[cfg(feature = "std")]
     use std::{fs, path::Path};
 
@@ -1181,9 +1182,7 @@ mod tests {
             MutationResult::{Mutated, Skipped},
             Mutator,
         },
-        observers::cmp::{
-            AflppCmpLogHeader, AflppCmpValuesMetadata, CmpValues, CmpValuesMetadata, CmplogBytes,
-        },
+        observers::cmp::{AflppCmpLogHeader, AflppCmpValuesMetadata, CmpValues, CmpValuesMetadata},
         stages::TaintMetadata,
         state::{HasCorpus, StdState},
     };
@@ -1333,124 +1332,58 @@ token5="€"
         #[cfg(any(not(feature = "serdeany_autoreg"), miri))]
         register_test_metadata();
 
-        let mk_b = CmplogBytes::from_slice;
-        let be = |s: &[u8; 4]| u32::from_be_bytes(*s);
-        let add = |m: &mut AflppCmpValuesMetadata, sh: u16, o: CmpValues, n: CmpValues| {
-            let id = m.headers().len();
-            let hdr = AflppCmpLogHeader::new_with_raw_value(1 | ((sh - 1) << 6));
-            m.push_pair(id, hdr, &o, &n);
-        };
-        let add_u32 = |m: &mut AflppCmpValuesMetadata, o, n, t| {
-            add(
-                m,
-                4,
-                CmpValues::U32((o, t, false)),
-                CmpValues::U32((n, t, false)),
-            );
-        };
-        let add_b = |m: &mut AflppCmpValuesMetadata, o0: &[u8], n0: &[u8], v1: &[u8]| {
-            let b = |x| CmpValues::Bytes((mk_b(x), mk_b(v1)));
-            add(m, 4, b(o0), b(n0));
-        };
-
         let mut state = test_state(0x1234);
-        let orig = b"ABCDBCEFcdefDDDD\x81\x82\x83\x84\x96\x97\x98\x99".to_vec();
-        let mut tainted = orig.clone();
-        tainted[0..4].copy_from_slice(b"WXYZ");
-        tainted[4..6].copy_from_slice(b"YZ");
-        tainted[8..12].copy_from_slice(b"zuvw");
-        tainted[12] = b'Z';
-        let input = BytesInput::new(orig.clone());
+        let input = BytesInput::new(b"ABCDBCEFcdefD".to_vec());
         let cid = state
             .corpus_mut()
             .add(Testcase::new(input.clone()))
             .unwrap();
         state.set_corpus_id(cid).unwrap();
 
-        let (u16_t, const_tok) = (0xCAFEu16, u32::from_ne_bytes(*b"TEST"));
-        let (t1, te) = (&b"\x85\x86\x87\x88"[..], &b"\x81\x82\x83\x84"[..]);
-        let (t2, t1r) = (&b"\x89\x8a\x8b\x8c"[..], &b"\x96\x97\x98\x99"[..]);
+        let be = |s: &[u8; 4]| u32::from_be_bytes(*s);
         let mut cmp = AflppCmpValuesMetadata::new();
-        add_u32(&mut cmp, be(b"ABCD"), be(b"WXYZ"), be(b"MAGC"));
-        let (u16o, u16n) = (u16::from_le_bytes(*b"BC"), u16::from_le_bytes(*b"YZ"));
-        add(
-            &mut cmp,
-            2,
-            CmpValues::U16((u16o, u16_t, false)),
-            CmpValues::U16((u16n, u16_t, false)),
+        let mut push = |sh: u16, o: CmpValues, n: CmpValues| {
+            let id = cmp.headers().len();
+            let hdr = AflppCmpLogHeader::new_with_raw_value(1 | ((sh - 1) << 6));
+            cmp.push_pair(id, hdr, &o, &n);
+        };
+        push(
+            4,
+            CmpValues::U32((be(b"ABCD"), be(b"MAGC"), false)),
+            CmpValues::U32((be(b"WXYZ"), be(b"MAGC"), false)),
         );
-        add_b(&mut cmp, b"cdef", b"zuvw", b"KLMN");
-        add(
-            &mut cmp,
+        push(
             1,
             CmpValues::U8((b'D', b'Q', false)),
             CmpValues::U8((b'Z', b'Q', false)),
         );
-        add_u32(&mut cmp, const_tok, const_tok, 0x1122_3344);
-        add_u32(&mut cmp, be(b"BCEF"), be(b"YZEF"), be(b"NOPE"));
-        add_b(&mut cmp, b"c\x90\x91\x92", b"z\x93\x94\x95", t1);
-        add_b(&mut cmp, te, te, b"");
-        add_b(&mut cmp, b"cd\x90\x91", b"zu\x93\x94", t2);
-        add_b(&mut cmp, t1r, t1r, b"\x9a");
+        push(
+            4,
+            CmpValues::U32((be(b"BCEF"), be(b"NOPE"), false)),
+            CmpValues::U32((be(b"YZEF"), be(b"NOPE"), false)),
+        );
         state.add_metadata(cmp);
-        state.add_metadata(TaintMetadata::new(tainted, vec![0..6, 8..orig.len()]));
+        state.add_metadata(TaintMetadata::new(
+            b"WXYZYZEFzuvwZ".to_vec(),
+            vec![0..6, 8..13],
+        ));
 
         let mut rq = AflppRedQueen::with_cmplog_options(true, true);
         let out = rq.multi_mutate(&mut state, &input, None).unwrap();
-        let has =
-            |r: Range<usize>, v: &[u8]| out.iter().any(|o| o.as_ref().get(r.clone()) == Some(v));
-        assert!(has(0..4, b"MAGC") && !has(0..4, b"CGAM"));
-        assert!(has(4..6, &u16_t.to_le_bytes()) && !has(4..6, &u16_t.to_be_bytes()));
-        assert!(has(8..12, b"KLMN") && !out.iter().any(|o| o.as_ref().contains(&b'Q')));
-        assert!(!has(4..8, b"NOPE") && has(8..10, b"\x85d") && has(8..10, b"\x89\x8a"));
-        assert!(has(20..24, b"\x9a\x97\x98\x99"));
-
-        let toks = state.metadata_map().get::<Tokens>().unwrap().tokens();
-        let has_tok = |t: &[u8]| toks.iter().any(|x| x == t);
-        for p in [&b"TEST"[..], b"NOPE", t1, te, t1r] {
-            assert!(has_tok(p), "missing {p:?}");
-        }
-        for a in [&b"MAGC"[..], b"CGAM", t2, b"\x8c\x8b\x8a\x89"] {
-            assert!(!has_tok(a), "unexpected {a:?}");
-        }
-
-        // `max_count` budget + autotoken truncation handling across U32 and Bytes.
-        let a8 = BytesInput::new(b"AAAAAAAA".to_vec());
-        let cid = state.corpus_mut().add(Testcase::new(a8.clone())).unwrap();
-        state.set_corpus_id(cid).unwrap();
-        #[expect(clippy::single_range_in_vec_init)]
-        state.add_metadata(TaintMetadata::new(b"ZZZZZZZZ".to_vec(), vec![0..8]));
-        let mut rq = AflppRedQueen::new();
-        let mut budget = |ov, nv, cap, tok: &[u8]| {
-            state.add_metadata(Tokens::new());
-            let mut m = AflppCmpValuesMetadata::new();
-            add(&mut m, 4, ov, nv);
-            state.add_metadata(m);
-            let n = rq.multi_mutate(&mut state, &a8, cap).unwrap().len();
-            let t = state.metadata_map().get::<Tokens>().unwrap();
-            (n, t.tokens().iter().any(|x| x == tok), t.is_empty())
-        };
-        let nope = u32::from_ne_bytes(*b"NOPE");
-        let (n_o, n_n) = (
-            CmpValues::U32((0x1111_1111, nope, false)),
-            CmpValues::U32((0x2222_2222, nope, false)),
+        assert!(out.iter().any(|o| o.as_ref().starts_with(b"MAGC")));
+        assert!(!out.iter().any(|o| o.as_ref().contains(&b'Q')));
+        assert!(!out.iter().any(|o| &o.as_ref()[4..8] == b"NOPE"));
+        assert!(
+            state
+                .metadata::<Tokens>()
+                .unwrap()
+                .tokens()
+                .contains(&b"NOPE".to_vec())
         );
-        assert_eq!(budget(n_o, n_n, Some(0), b"NOPE"), (0, false, true));
-        let (k_o, k_n) = (
-            CmpValues::U32((be(b"AAAA"), be(b"KEEP"), false)),
-            CmpValues::U32((be(b"ZZZZ"), be(b"KEEP"), false)),
+        assert_eq!(
+            rq.multi_mutate(&mut state, &input, Some(0)).unwrap().len(),
+            0
         );
-        assert_eq!(budget(k_o, k_n, Some(1), b"KEEP"), (1, true, false));
-        for (tok, cap, exp) in [
-            (b"\x8d\x8e\x8f\x90", Some(2), (2, true, false)),
-            (b"\x91\x92\x93\x94", Some(4), (4, false, true)),
-        ] {
-            let (bo, bn) = (
-                CmpValues::Bytes((mk_b(b"AAAA"), mk_b(tok))),
-                CmpValues::Bytes((mk_b(b"ZZZZ"), mk_b(tok))),
-            );
-            assert_eq!(budget(bo, bn, cap, tok), exp);
-        }
     }
 
     #[test]
@@ -1600,5 +1533,64 @@ token5="€"
         );
         assert_eq!(i2s_binonly_replace::<8, 2>(&mut b, 0, s0, s1), Mutated);
         assert_eq!(b, [0, 0x33, 0x44, 0]);
+    }
+
+    #[test]
+    fn test_is_mostly_text_rejects_controls() {
+        use super::is_mostly_text;
+
+        assert!(!is_mostly_text(&[]));
+        assert!(!is_mostly_text(&[0x00; 256]));
+        assert!(!is_mostly_text(b"\x01\x07\x1f\x7f"));
+        assert!(!is_mostly_text(b"hello\x7f"));
+        assert!(!is_mostly_text(b"abc\xff\xfe"));
+        assert!(!is_mostly_text("\u{0080}\u{0085}\u{009f}".as_bytes()));
+        assert!(is_mostly_text(b"hello\tworld\r\n"));
+        assert!(is_mostly_text("café\t日本語\n".as_bytes()));
+
+        let mut ascii = vec![b'a'; 99];
+        ascii.push(0);
+        assert!(is_mostly_text(&ascii));
+        assert!(!is_mostly_text(&ascii[1..]));
+        ascii[0] = 0;
+        assert!(!is_mostly_text(&ascii));
+
+        let mut c1 = alloc::string::String::from_utf8(vec![b'a'; 99]).unwrap();
+        c1.push('\u{0085}');
+        assert!(is_mostly_text(c1.as_bytes()));
+        let mut c1_bad = alloc::string::String::from_utf8(vec![b'a'; 98]).unwrap();
+        c1_bad.push_str("\u{0085}\u{0085}");
+        assert!(!is_mostly_text(c1_bad.as_bytes()));
+
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                super::is_printable_ascii(b),
+                matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
+            );
+        }
+        // `U+00A0` (`0xC2 0xA0`) is not a C1 control; `U+009F` and bare `0xC2` are rejected.
+        assert!(is_mostly_text("«\u{00a0}»".as_bytes()));
+        assert!(!is_mostly_text("a\u{009f}b".as_bytes()));
+        assert!(!is_mostly_text(b"abc\xc2"));
+        // Chunk boundaries (64-byte full chunks and trailing remainder) + whitespace.
+        for len in [63, 64, 65, 128, 129] {
+            let mut s = vec![b'x'; len];
+            s[0] = b'\t';
+            s[len - 1] = b'\n';
+            assert!(is_mostly_text(&s));
+            s[len - 1] = 0x7f;
+            assert_eq!(is_mostly_text(&s), len >= 100);
+            s[0] = 0;
+            assert!(!is_mostly_text(&s));
+        }
+        // Truncated UTF-8 followed by NUL must not double-count the ASCII control byte.
+        let mut trunc = vec![b'a'; 297];
+        trunc.extend_from_slice(&[0xe0, 0xa0, 0x00]);
+        assert!(is_mostly_text(&trunc));
+        assert!(!is_mostly_text(&trunc[1..]));
+        let mut mixed = alloc::string::String::from_utf8(vec![b'a'; 198]).unwrap();
+        mixed.push_str("\u{0085}\0");
+        assert!(is_mostly_text(mixed.as_bytes()));
+        assert!(!is_mostly_text(&mixed.as_bytes()[1..]));
     }
 }

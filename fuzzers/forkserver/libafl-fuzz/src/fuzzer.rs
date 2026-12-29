@@ -26,7 +26,7 @@ use libafl::{
     },
     fuzzer::StdFuzzer,
     inputs::BytesInput,
-    mutators::{havoc_mutations, tokens_mutations, AflppRedQueen, HavocScheduledMutator, Tokens},
+    mutators::{havoc_mutations, tokens_mutations, HavocScheduledMutator, Tokens},
     observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
     schedulers::{
         powersched::{BaseSchedule, PowerSchedule},
@@ -34,10 +34,9 @@ use libafl::{
     },
     stages::{
         afl_stats::{AflStatsStage, CalibrationTime, FuzzTime, SyncTime},
-        mutational::MultiMutationalStage,
         time_tracker::TimeTrackingStageWrapper,
-        CalibrationStage, ColorizationStage, IfStage, StagesTuple, StdMutationalStage,
-        StdPowerMutationalStage, SyncFromDiskStage, VerifyTimeoutsStage,
+        AflppRedQueenStage, CalibrationStage, ColorizationStage, IfStage, StagesTuple,
+        StdMutationalStage, StdPowerMutationalStage, SyncFromDiskStage, VerifyTimeoutsStage,
     },
     state::{
         HasCorpus, HasCurrentTestcase, HasExecutions, HasLastReportTime, HasStartTime, StdState,
@@ -278,6 +277,7 @@ define_run_client!(state, mgr, fuzzer_dir, core_id, opt, is_main_node, {
     let strategy = opt.power_schedule.unwrap_or(BaseSchedule::EXPLORE);
 
     // Create our ColorizationStage
+    let cmplog_opts = opt.cmplog_opts.unwrap_or_default();
     let colorization = ColorizationStage::new(&edges_observer);
 
     // Create our Scheduler
@@ -500,9 +500,10 @@ define_run_client!(state, mgr, fuzzer_dir, core_id, opt, is_main_node, {
         // Create the CmpLog tracing stage.
         let tracing = AflppCmplogTracingStage::new(cmplog_executor, cmplog_ref);
 
-        // Create a randomic Input2State stage
-        let rq = MultiMutationalStage::<_, _, BytesInput, _, _, _>::new(
-            AflppRedQueen::with_cmplog_options(true, true),
+        // Create a streaming RedQueen stage
+        let rq = AflppRedQueenStage::<_, _, BytesInput, _, _>::with_cmplog_options(
+            cmplog_opts.transform_solving,
+            cmplog_opts.arith_solving,
         );
 
         // Create an IfStage and wrap the CmpLog stages in it.
@@ -515,13 +516,18 @@ define_run_client!(state, mgr, fuzzer_dir, core_id, opt, is_main_node, {
                   state: &mut LibaflFuzzState,
                   _event_manager: &mut _|
          -> Result<bool, Error> {
-            let testcase = state.current_testcase()?;
-            if testcase.scheduled_count() == 1
-                && !(opt.cmplog_only_new && testcase.has_metadata::<IsInitialCorpusEntryMetadata>())
+            let mut testcase = state.current_testcase_mut()?;
+            if testcase.scheduled_count() != 1
+                || (opt.cmplog_only_new && testcase.has_metadata::<IsInitialCorpusEntryMetadata>())
             {
-                return Ok(true);
+                return Ok(false);
             }
-            Ok(false)
+            if let Some(max_len) = cmplog_opts.file_size.max_input_len() {
+                if testcase.load_len(state.corpus())? > max_len {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         };
         let cmplog = IfStage::new(cb, tuple_list!(colorization, tracing, rq));
 

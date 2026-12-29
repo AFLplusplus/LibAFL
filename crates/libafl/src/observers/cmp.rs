@@ -272,13 +272,20 @@ pub struct CmpValuesMetadata {
 
 libafl_bolts::impl_serdeany!(CmpValuesMetadata);
 
-macro_rules! impl_cmp_push {
-    ($(($push:ident, $ty:ty, $bits:literal, $($field:ident).+)),+ $(,)?) => {
+macro_rules! impl_cmp_buckets {
+    ($(($push:ident, $get:ident, $ty:ty, $bits:literal, $($field:ident).+)),+ $(,)?) => {
         $(
             #[doc = concat!("Pushes a ", $bits, "-bit comparison.")]
             #[inline]
             pub fn $push(&mut self, v0: $ty, v1: $ty, v0_is_const: bool) {
                 self.$($field).+.push((v0, v1, v0_is_const));
+            }
+
+            #[doc = concat!("Borrowed slice of logged ", $bits, "-bit `(v0, v1, v0_is_const)` comparisons.")]
+            #[must_use]
+            #[inline]
+            pub fn $get(&self) -> &[($ty, $ty, bool)] {
+                &self.$($field).+
             }
         )+
     };
@@ -353,17 +360,26 @@ impl CmpValuesMetadata {
             CmpValues::Bytes((v0, v1)) => self.push_bytes(v0.to_slice(), v1.to_slice()),
         }
     }
-    impl_cmp_push!(
-        (push_u8, u8, "8", u8s),
-        (push_u16, u16, "16", arena.u16s),
-        (push_u32, u32, "32", arena.u32s),
-        (push_u64, u64, "64", arena.u64s),
-        (push_u128, u128, "128", arena.u128s),
+    impl_cmp_buckets!(
+        (push_u8, u8s, u8, "8", u8s),
+        (push_u16, u16s, u16, "16", arena.u16s),
+        (push_u32, u32s, u32, "32", arena.u32s),
+        (push_u64, u64s, u64, "64", arena.u64s),
+        (push_u128, u128s, u128, "128", arena.u128s),
     );
     /// Pushes a byte-slice comparison into the packed byte arena.
     #[inline]
     pub fn push_bytes(&mut self, v0: &[u8], v1: &[u8]) {
         self.arena.bytes.push(v0, v1);
+    }
+    /// Borrowed view of all logged byte-slice routine comparisons.
+    #[must_use]
+    #[inline]
+    pub fn bytes_row(&self) -> CmpBytesRow<'_> {
+        CmpBytesRow {
+            arena: &self.arena.bytes.data,
+            pairs: &self.arena.bytes.pairs,
+        }
     }
     /// Add comparisons to a metadata from a `CmpObserver`.
     pub fn add_from<CM: CmpMap>(&mut self, usable_count: usize, cmp_map: &CM) {
