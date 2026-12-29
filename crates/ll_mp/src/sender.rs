@@ -4,7 +4,6 @@ use alloc::{vec, vec::Vec};
 #[cfg(feature = "std")]
 use core::num::NonZeroU64;
 use core::{
-    cell::Cell,
     cmp::{Reverse, max},
     fmt::Debug,
     mem::size_of,
@@ -215,7 +214,7 @@ pub struct LlmpSender<SHM, SP> {
     /// Standard power-of-two map size for new pages; only pages of this exact size are recycled.
     pub(crate) initial_map_size: usize,
     /// Set when the current active page was exported via `to_env` or [`Self::describe`] for restart.
-    pub(crate) handed_off: Cell<bool>,
+    pub(crate) handed_off: bool,
     /// Type-erased `SP::release_shmem` hook so [`Drop`] needs no trait bounds on `LlmpSender`.
     pub(crate) release_fn: fn(&mut SP, &mut SHM),
     /// Type-erased `SHM::release_ownership` hook so [`Drop`] can disown handed-off mappings.
@@ -255,7 +254,7 @@ impl<SHM, SP> Drop for LlmpSender<SHM, SP> {
             }
             #[cfg(feature = "std")]
             RetentionState::UnlinkAfter(state) => {
-                debug_assert!(!self.handed_off.get());
+                debug_assert!(!self.handed_off);
                 for mut cached in state.reusable_pages.drain(..) {
                     (self.release_fn)(&mut self.shmem_provider, &mut cached.shmem);
                 }
@@ -453,7 +452,7 @@ impl<SHM, SP> LlmpSender<SHM, SP> {
     /// Number of leading `out_shmems` entries this sender should release or unlink on teardown.
     #[inline]
     fn released_out_shmem_count(&self) -> usize {
-        match (self.handed_off.get(), &self.retention) {
+        match (self.handed_off, &self.retention) {
             (false, _) => self.out_shmems.len(),
             // The next process only takes over the active page.
             (true, RetentionState::PruneWhenDrained { .. }) => {
@@ -620,7 +619,7 @@ where
             retention,
             next_page_seq,
             initial_map_size,
-            handed_off: Cell::new(false),
+            handed_off: false,
             release_fn: SP::release_shmem,
             release_ownership_fn: SHM::release_ownership,
             shmem_provider,
@@ -1381,7 +1380,7 @@ where
                 0
             };
             self.has_unflushed_batch = false;
-            self.handed_off.set(false);
+            self.handed_off = false;
 
             #[cfg(feature = "std")]
             if let (RetentionState::UnlinkAfter(state), Some(now)) =
@@ -1517,7 +1516,7 @@ where
     /// We are no longer allowed to send anything afterwards.
     pub fn send_exiting(&mut self) -> Result<(), Error> {
         self.flush();
-        self.handed_off.set(false);
+        self.handed_off = false;
         self.send_buf(LLMP_TAG_EXITING, &[])
     }
 }
@@ -1550,7 +1549,7 @@ where
     #[must_use]
     #[inline]
     pub fn is_handed_off(&self) -> bool {
-        self.handed_off.get()
+        self.handed_off
     }
 
     /// Removes all pages from the OS, except pages kept for a handoff, while keeping them mapped.
@@ -1581,8 +1580,8 @@ where
             }
             #[cfg(feature = "std")]
             RetentionState::UnlinkAfter(state) => {
-                debug_assert!(!self.handed_off.get());
-                if !self.handed_off.get() {
+                debug_assert!(!self.handed_off);
+                if !self.handed_off {
                     for cached in &mut state.reusable_pages {
                         cached.shmem.unlink_backing();
                     }
@@ -1607,17 +1606,18 @@ where
 
     /// Completely reset the current sender map.
     ///
-    /// # Panics
-    /// Panics if called on a `PageRetention::UnlinkAfter` sender.
+    /// # Errors
+    /// Returns [`Error::IllegalState`] if called on a [`PageRetention::UnlinkAfter`] sender.
     ///
     /// # Safety
     /// Only safe if all connected LLMP parties restart from offset 0.
-    pub unsafe fn reset(&mut self) {
+    pub unsafe fn reset(&mut self) -> Result<(), Error> {
         #[cfg(feature = "std")]
-        assert!(
-            !matches!(self.retention, RetentionState::UnlinkAfter(_)),
-            "LlmpSender::reset is not supported for PageRetention::UnlinkAfter"
-        );
+        if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
+            return Err(Error::illegal_state(
+                "LlmpSender::reset is not supported for PageRetention::UnlinkAfter",
+            ));
+        }
         let map_size = self.out_shmems.last().unwrap().map_size;
         let reuse = self.page_reuse_for(map_size);
         unsafe {
@@ -1637,8 +1637,9 @@ where
             self.current_msg_id = 0;
             self.max_alloc_size = 0;
             self.has_unflushed_batch = false;
-            self.handed_off.set(false);
+            self.handed_off = false;
         }
+        Ok(())
     }
 
     #[cfg(feature = "std")]
@@ -1659,29 +1660,45 @@ where
         unsafe { env::set_var(format!("{env_name}_CLIENT_ID"), format!("{}", id.0)) };
     }
 
-    /// Store the info for this sender to env so a new client can reattach via [`Self::on_existing_from_env`].
-    ///
-    /// # Safety
-    /// Writes to env variables and may only be done single-threaded.
-    #[cfg(feature = "std")]
-    pub unsafe fn to_env(&self, env_name: &str) -> Result<(), Error> {
+    /// Verify that this sender's active page can be handed off for restart.
+    pub(crate) fn ensure_can_handoff(&self) -> Result<(), Error> {
+        #[cfg(feature = "std")]
         if matches!(self.retention, RetentionState::UnlinkAfter(_)) {
             return Err(Error::illegal_state(
-                "Cannot export an UnlinkAfter LlmpSender to env for restart",
+                "Cannot hand off an UnlinkAfter LlmpSender for restart",
             ));
         }
         if self.has_unflushed_batch {
             return Err(Error::illegal_state(
-                "Cannot export an LlmpSender with an unflushed batch",
+                "Cannot hand off an LlmpSender with an unflushed batch",
             ));
         }
+        if self.handed_off {
+            return Err(Error::illegal_state(
+                "LlmpSender has already been handed off for restart",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Store the info for this sender to env so a new client can reattach via [`Self::on_existing_from_env`].
+    ///
+    /// Marks this sender as handed off just like [`Self::describe`], returning
+    /// [`Error::IllegalState`] if it has already been handed off, has an unflushed batch, or uses
+    /// [`PageRetention::UnlinkAfter`].
+    ///
+    /// # Safety
+    /// Writes to env variables and may only be done single-threaded.
+    #[cfg(feature = "std")]
+    pub unsafe fn to_env(&mut self, env_name: &str) -> Result<(), Error> {
+        self.ensure_can_handoff()?;
         unsafe {
             let current_out_shmem = self.out_shmems.last().unwrap();
             current_out_shmem.write_to_env(env_name);
             Self::client_id_to_env(env_name, self.id);
             current_out_shmem.msg_to_env(self.last_msg_sent, env_name)?;
         }
-        self.handed_off.set(true);
+        self.handed_off = true;
         Ok(())
     }
 
@@ -1800,13 +1817,16 @@ where
 
     /// Describe this [`LlmpSender`] in a way that it can be restored later, using [`Self::on_existing_from_description`].
     ///
-    /// Marks this sender as handed off (even through `&self`) so dropping it or calling
-    /// [`Self::unlink_out_maps`] transfers ownership of the active page (and all historical pages
-    /// under [`PageRetention::KeepForever`]) to the restored sender instead of releasing it. Use
-    /// [`Self::snapshot_description`] to inspect the descriptor without transferring ownership.
-    pub fn describe(&self) -> Result<LlmpDescription, Error> {
+    /// Marks this sender as handed off so dropping it or calling [`Self::unlink_out_maps`]
+    /// transfers ownership of the active page (and all historical pages under
+    /// [`PageRetention::KeepForever`]) to the restored sender instead of releasing it. Returns
+    /// [`Error::IllegalState`] if this sender has already been handed off, has an unflushed batch,
+    /// or uses [`PageRetention::UnlinkAfter`]. Use [`Self::snapshot_description`] to inspect the
+    /// descriptor without transferring ownership.
+    pub fn describe(&mut self) -> Result<LlmpDescription, Error> {
+        self.ensure_can_handoff()?;
         let desc = self.snapshot_description()?;
-        self.handed_off.set(true);
+        self.handed_off = true;
         Ok(desc)
     }
 }

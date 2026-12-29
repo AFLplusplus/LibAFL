@@ -103,6 +103,12 @@ impl<EMH, MT, SP> LlmpEventManagerBuilder<EMH, MT, SP> {
     }
 
     /// Set whether this builder spawns a broker when launched.
+    ///
+    /// When `true` and launched via [`RestartingMgr::launch`], this tries to bind `broker_port`
+    /// and run the broker; if the port is already in use ([`io::ErrorKind::AddrInUse`]), it falls
+    /// back to launching as a client connected to the existing broker. When `false`, it always
+    /// launches as a client. To fail instead of falling back when the port is busy, construct and
+    /// run [`LlmpBroker`] directly (or call [`LaunchableEventManager::run_broker`]).
     #[must_use]
     pub const fn spawn_broker(mut self, spawn_broker: bool) -> Self {
         self.broker.spawn_broker = spawn_broker;

@@ -1008,9 +1008,16 @@ pub mod unix_shmem {
         /// for the leading `'/'` and trailing NUL byte.
         pub const MAX_MMAP_NAME_BYTES: usize = MAX_MMAP_FILENAME_LEN - b"/\0".len();
 
-        /// Mmap-based The sharedmap impl for unix using [`shm_open`] and [`mmap`].
+        /// Mmap-based sharedmap impl for unix using [`shm_open`] and [`mmap`].
         /// Default on `MacOS` and `iOS`, where we need a central point to unmap
         /// shared mem segments for dubious Mach kernel reasons.
+        ///
+        /// Calling [`ShMem::take_ownership`] on a reopened fd-addressed handle (`use_fd_as_id =
+        /// true`) is a no-op because only the creating handle retains the POSIX shared-memory name
+        /// needed to unlink it. On filename-addressed handles (`use_fd_as_id = false`),
+        /// `take_ownership` does not enable unlinking on [`Drop`]; the segment is unlinked by
+        /// [`MmapShMemProvider::release_shmem`] (including via [`crate::RcShMem`]'s `Drop`) or
+        /// [`ShMem::unlink_backing`].
         #[derive(Debug)]
         pub struct MmapShMem {
             /// The path of this shared memory segment.
@@ -1309,6 +1316,12 @@ pub mod unix_shmem {
                 self.map
             }
 
+            /// Marks this process as the owner of the segment.
+            ///
+            /// This is a no-op on reopened fd-addressed handles (`use_fd_as_id = true`), where
+            /// only the creator holds the name to unlink. For filename-addressed handles,
+            /// unlinking still happens in [`MmapShMemProvider::release_shmem`] or
+            /// [`ShMem::unlink_backing`], not in [`Drop`].
             #[inline]
             fn take_ownership(&mut self) {
                 // With file descriptors as id, only the creator knows the name to unlink.

@@ -32,7 +32,6 @@ libafl = { path = "../../../crates/libafl", features = [
 libafl_bolts = { path = "../../../crates/libafl_bolts", features = [
   "std",
   "derive",
-  "llmp_compression",
 ] }
 libafl_targets = { path = "../../../crates/libafl_targets", features = [
   "sancov_pcguard_hitcounts",

@@ -542,6 +542,9 @@ fn unlink_after_aba_id_reuse_and_no_deref_and_real_error() {
     assert_eq!(anchor_desc.size, LLMP_ANCHOR_MAP_SIZE);
     assert!(sender.safe_to_unmap());
     assert!(sender.describe().is_err());
+    // # Safety
+    // Returns `Err` on `UnlinkAfter` before touching the page.
+    assert!(unsafe { sender.reset() }.is_err());
 
     // Reject offset-on-anchor, direct data-page attach, and sender-on-anchor.
     let bad_anchor = sp.shmem_from_description(anchor_desc).unwrap();
@@ -883,7 +886,7 @@ fn unlink_after_restart_from_env_subprocess() {
     // Exporting a non-anchored receiver under the same prefix must clear stale anchor vars.
     let plain_sender =
         LlmpSender::new(sp.clone(), ClientId(0), PageRetention::KeepForever).unwrap();
-    let plain_rx = attach_desc(&mut sp, plain_sender.initial_shmem_description());
+    let mut plain_rx = attach_desc(&mut sp, plain_sender.initial_shmem_description());
     // # Safety
     // Dedicated single-threaded child process.
     unsafe { plain_rx.to_env(PREFIX).unwrap() };

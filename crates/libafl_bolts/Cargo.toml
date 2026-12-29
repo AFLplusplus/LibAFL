@@ -103,7 +103,7 @@ frida_cli = ["cli"]
 errors_backtrace = ["libafl_core/errors_backtrace"]
 
 ## Enables gzip compression in certain parts of the lib
-gzip = ["miniz_oxide", "alloc", "ll_mp/gzip"]
+gzip = ["miniz_oxide", "alloc"]
 
 ## Replaces `ahash` with the potentially faster [`xxh3`](https://github.com/Cyan4973/xxHash) in some parts of the lib.
 ## This yields a stable and fast hash, but may increase the resulting binary size slightly
@@ -126,9 +126,6 @@ serdeany_autoreg = ["serde_anymap/serdeany_autoreg"]
 
 ## If set, llmp will bind to 0.0.0.0, allowing cross-device communication. Binds to localhost by default.
 llmp_bind_public = ["ll_mp/llmp_bind_public"]
-
-## Enables llmp compression using GZip
-llmp_compression = ["ll_mp/llmp_compression"]
 
 ## Enables debug output for LLMP (also needs a `logger` installed)
 llmp_debug = ["ll_mp/llmp_debug"]

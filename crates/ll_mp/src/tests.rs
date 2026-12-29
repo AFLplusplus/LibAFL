@@ -588,7 +588,7 @@ fn test_llmp_bounds_and_sender_lifecycle() {
     core::mem::forget(grant);
     assert_eq!(sender.next_msg_ptr, after_commit);
 
-    unsafe { sender.reset() };
+    unsafe { sender.reset().unwrap() };
     let reset_ptr = sender.next_msg_ptr;
     {
         let _grant = sender.reserve(32).unwrap();
@@ -1821,7 +1821,7 @@ fn test_prune_when_drained_oversized_page_recycled_not_latched() {
     reset_sender.send_buf(Tag(7), &oversized).unwrap();
     assert_eq!(reset_sender.out_shmems.last().unwrap().map_size, 16 * 1024);
     unsafe {
-        reset_sender.reset();
+        reset_sender.reset().unwrap();
         assert_eq!(
             (*reset_sender.out_shmems.last().unwrap().page()).recyclable,
             PageReuse::Recyclable.as_u8()
@@ -2227,7 +2227,7 @@ fn test_on_existing_shmem_validation_and_limits() {
     // `LlmpConnection::describe` returns `Err` instead of panicking on `IsBroker`.
     let broker =
         LlmpBroker::with_initial_map_size(sp, (), PageRetention::KeepForever, 4096).unwrap();
-    let conn = IsBroker { broker };
+    let mut conn = IsBroker { broker };
     assert!(matches!(
         conn.describe(),
         Err(libafl_core::Error::Unsupported(..))
@@ -4601,4 +4601,93 @@ fn test_brokers_exit_cleanly_after_shuts_down() {
     tx.send_exiting().unwrap();
     brokers.loop_with_timeouts_until(Duration::MAX, None, |_| false);
     assert!(matches!(rx.recv_buf(), Err(Error::ShuttingDown)));
+}
+
+/// `describe` and `to_env` reject double handoff across sender, receiver (refcounted and
+/// anchored), and client, while `LlmpClient` rolls back the receiver when the sender fails.
+#[test]
+fn test_double_handoff_rejected_and_client_rollback() {
+    use core::sync::atomic::Ordering;
+
+    use libafl_core::Error;
+
+    use crate::{LlmpBroker, LlmpReceiver, LlmpSender, MIN_PAGE_SIZE, PageRetention, UnlinkPolicy};
+
+    let (mut sp, mut tx, mut rx) =
+        in_mem_pair(ClientId(1), PageRetention::PruneWhenDrained, MIN_PAGE_SIZE);
+    // Non-transferring snapshots may be taken repeatedly before handoff.
+    let _snap1 = tx.snapshot_description().unwrap();
+    let _snap2 = rx.snapshot_description().unwrap();
+
+    let _tx_desc = tx.describe().unwrap();
+    assert!(matches!(tx.describe(), Err(Error::IllegalState(..))));
+    // # Safety
+    // Returns `Err` before mutating process env vars.
+    assert!(matches!(
+        unsafe { tx.to_env("_LLMP_DOUBLE_HANDOFF_UNUSED") },
+        Err(Error::IllegalState(..))
+    ));
+
+    let rx_desc = rx.describe().unwrap();
+    assert!(matches!(rx.describe(), Err(Error::IllegalState(..))));
+    // # Safety
+    // Returns `Err` before mutating process env vars.
+    assert!(matches!(
+        unsafe { rx.to_env("_LLMP_DOUBLE_HANDOFF_UNUSED") },
+        Err(Error::IllegalState(..))
+    ));
+    let restored_rx = LlmpReceiver::on_existing_from_description(sp.clone(), &rx_desc).unwrap();
+    drop(rx);
+    // # Safety
+    // `restored_rx` holds the live inherited page mapping.
+    unsafe {
+        let page = restored_rx.current_recv_shmem.page();
+        assert_eq!((*page).receivers_joined_count.load(Ordering::Acquire), 1);
+        assert_eq!((*page).receivers_left_count.load(Ordering::Acquire), 0);
+    }
+    drop(restored_rx);
+
+    // Anchored receivers also reject double handoff on the same page.
+    let anchored_tx = LlmpSender::with_initial_map_size(
+        sp.clone(),
+        ClientId(2),
+        PageRetention::UnlinkAfter(UnlinkPolicy::new(Duration::from_mins(1))),
+        MIN_PAGE_SIZE,
+    )
+    .unwrap();
+    let mut anchored_rx = open_in_mem_rx(&mut sp, anchored_tx.initial_shmem_description());
+    let _anchored_desc = anchored_rx.describe().unwrap();
+    assert!(matches!(
+        anchored_rx.describe(),
+        Err(Error::IllegalState(..))
+    ));
+
+    // `LlmpClient::describe` and `to_env` roll back / leave the receiver untouched if the sender
+    // cannot be handed off (e.g. already handed off or unflushed batch).
+    let broker = LlmpBroker::with_initial_map_size(
+        sp.clone(),
+        (),
+        PageRetention::KeepForever,
+        MIN_PAGE_SIZE,
+    )
+    .unwrap();
+    let bcast = LlmpSharedMap::existing(
+        sp.clone_ref(&broker.inner().llmp_out.out_shmems[0].shmem)
+            .unwrap(),
+    );
+    let mut client = LlmpClient::new(sp, bcast, ClientId(3)).unwrap();
+    client.sender_mut().has_unflushed_batch = true;
+    assert!(matches!(client.describe(), Err(Error::IllegalState(..))));
+    assert!(client.receiver().mode.leave_on_drop());
+    // # Safety
+    // Returns `Err` before mutating process env vars.
+    assert!(matches!(
+        unsafe { client.to_env("_LLMP_DOUBLE_HANDOFF_UNUSED") },
+        Err(Error::IllegalState(..))
+    ));
+    assert!(client.receiver().mode.leave_on_drop());
+
+    client.sender_mut().has_unflushed_batch = false;
+    let _client_desc = client.describe().unwrap();
+    assert!(matches!(client.describe(), Err(Error::IllegalState(..))));
 }

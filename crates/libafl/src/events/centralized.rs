@@ -18,15 +18,15 @@ use std::process;
 use libafl_bolts::{
     ClientId,
     llmp::{
-        Broker, Brokers, LlmpBroker, LlmpClient, LlmpClientDescription, LlmpHookTuple, LlmpSender,
-        PageRetention, Tag,
+        Broker, Brokers, LlmpBroker, LlmpClient, LlmpClientDescription, LlmpDescription,
+        LlmpHookTuple, LlmpSender, PageRetention, Tag,
     },
     shmem::{ShMem, ShMemProvider},
     tuples::tuple_list,
 };
 #[cfg(feature = "llmp_compression")]
 use libafl_bolts::{compress::GzipCompressor, llmp::LLMP_FLAG_COMPRESSED};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{AwaitRestartSafe, EventWithStats};
 #[cfg(feature = "llmp_compression")]
@@ -302,20 +302,43 @@ where
     }
 
     /// Reattach to an existing client from `description` using this builder's `shmem_provider`.
+    ///
+    /// Returns [`Error::IllegalArgument`] if `description`'s variant does not match
+    /// [`Self::is_main`].
     pub fn build_existing_client_from_description<EM, I, S>(
         self,
         inner: EM,
-        description: &LlmpClientDescription,
+        description: &CentralizedDescription,
     ) -> Result<CentralizedEventManager<EM, I, S, SP::ShMem, SP>, Error> {
-        let client =
-            LlmpClient::existing_client_from_description(self.shmem_provider, description)?;
-        let link = if self.is_main {
-            CentralizedLink::Main(client)
-        } else {
-            CentralizedLink::Secondary(client.into_sender())
+        let link = match (self.is_main, description) {
+            (true, CentralizedDescription::Main(desc)) => CentralizedLink::Main(
+                LlmpClient::existing_client_from_description(self.shmem_provider, desc)?,
+            ),
+            (false, CentralizedDescription::Secondary(desc)) => CentralizedLink::Secondary(
+                LlmpSender::on_existing_from_description(self.shmem_provider, desc)?,
+            ),
+            (true, CentralizedDescription::Secondary(_)) => {
+                return Err(Error::illegal_argument(
+                    "Cannot restore a main CentralizedEventManager from a secondary description",
+                ));
+            }
+            (false, CentralizedDescription::Main(_)) => {
+                return Err(Error::illegal_argument(
+                    "Cannot restore a secondary CentralizedEventManager from a main description",
+                ));
+            }
         };
         Ok(Self::build_from_link(inner, link))
     }
+}
+
+/// A restorable description of a [`CentralizedEventManager`]'s centralized LLMP link.
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+pub enum CentralizedDescription {
+    /// Full LLMP client description for a main (evaluator) node.
+    Main(LlmpClientDescription),
+    /// Sender-only LLMP description for a secondary (worker) node.
+    Secondary(LlmpDescription),
 }
 
 /// Backend for the main broadcast channel of a launched [`CentralizedEventManager`].
@@ -729,15 +752,17 @@ where
     SHM: ShMem,
     SP: ShMemProvider<ShMem = SHM>,
 {
-    /// Describe a main node's LLMP client in a restorable fashion.
+    /// Describe this node's centralized LLMP link in a restorable fashion.
     ///
-    /// Returns an error on secondary nodes, which hold a sender-only connection.
-    pub fn describe(&self) -> Result<LlmpClientDescription, Error> {
-        match &self.link {
-            CentralizedLink::Main(client) => client.describe(),
-            CentralizedLink::Secondary(_) => Err(Error::illegal_state(
-                "Secondary CentralizedEventManager is sender-only and has no receiver to describe",
-            )),
+    /// Transfers ownership of the sender's active page (and, on main nodes, the receiver's join
+    /// slot on the current page) to the future restored manager, returning
+    /// [`Error::IllegalState`] if already handed off.
+    pub fn describe(&mut self) -> Result<CentralizedDescription, Error> {
+        match &mut self.link {
+            CentralizedLink::Main(client) => client.describe().map(CentralizedDescription::Main),
+            CentralizedLink::Secondary(sender) => {
+                sender.describe().map(CentralizedDescription::Secondary)
+            }
         }
     }
 
@@ -746,9 +771,9 @@ where
     ///
     /// # Safety
     /// Writes to env variables and may only be done single-threaded.
-    pub unsafe fn to_env(&self, env_name: &str) {
+    pub unsafe fn to_env(&mut self, env_name: &str) {
         unsafe {
-            match &self.link {
+            match &mut self.link {
                 CentralizedLink::Main(client) => client.to_env(env_name).unwrap(),
                 CentralizedLink::Secondary(sender) => sender.to_env(env_name).unwrap(),
             }
@@ -884,8 +909,8 @@ mod tests {
 
     use crate::{
         events::{
-            CentralizedEventManager, CentralizedLlmpHook, Event, EventConfig, EventFirer,
-            EventReceiver, EventWithStats, NopEventManager, SendExiting,
+            CentralizedDescription, CentralizedEventManager, CentralizedLlmpHook, Event,
+            EventConfig, EventFirer, EventReceiver, EventWithStats, NopEventManager, SendExiting,
         },
         inputs::BytesInput,
         state::{NopState, Stoppable},
@@ -917,14 +942,13 @@ mod tests {
                 .unwrap();
         let mut sec_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
             CentralizedEventManager::builder()
-                .shmem_provider(sp)
+                .shmem_provider(sp.clone())
                 .centralized_broker_port(port)
                 .build_on_port(NopEventManager::new())
                 .unwrap();
 
         assert!(main_mgr.is_main());
         assert!(!sec_mgr.is_main());
-        assert!(sec_mgr.describe().is_err());
         assert_eq!(sec_mgr.skipped_pages(), 0);
         assert_eq!(main_mgr.skipped_pages(), 0);
 
@@ -972,6 +996,54 @@ mod tests {
             }
             other => panic!("unexpected event: {:?}", other.name()),
         }
+
+        // Both main and secondary nodes round-trip through `CentralizedDescription`, rejecting
+        // double handoff and mismatched `is_main` roles.
+        while !sec_mgr.link.sender().safe_to_unmap() || !main_mgr.link.sender().safe_to_unmap() {
+            broker.broker_once().unwrap();
+            thread::yield_now();
+        }
+        let sec_desc = sec_mgr.describe().unwrap();
+        assert!(matches!(sec_desc, CentralizedDescription::Secondary(_)));
+        assert!(sec_mgr.describe().is_err());
+        drop(sec_mgr);
+        assert!(
+            CentralizedEventManager::builder()
+                .is_main(true)
+                .shmem_provider(sp.clone())
+                .build_existing_client_from_description::<_, BytesInput, NopState<BytesInput>>(
+                    NopEventManager::new(),
+                    &sec_desc,
+                )
+                .is_err()
+        );
+        let mut sec_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
+            CentralizedEventManager::builder()
+                .shmem_provider(sp.clone())
+                .build_existing_client_from_description(NopEventManager::new(), &sec_desc)
+                .unwrap();
+        assert!(!sec_mgr.is_main());
+
+        let main_desc = main_mgr.describe().unwrap();
+        assert!(matches!(main_desc, CentralizedDescription::Main(_)));
+        assert!(main_mgr.describe().is_err());
+        drop(main_mgr);
+        assert!(
+            CentralizedEventManager::builder()
+                .shmem_provider(sp.clone())
+                .build_existing_client_from_description::<_, BytesInput, NopState<BytesInput>>(
+                    NopEventManager::new(),
+                    &main_desc,
+                )
+                .is_err()
+        );
+        let mut main_mgr: CentralizedEventManager<NopEventManager, BytesInput, NopState<_>, _, _> =
+            CentralizedEventManager::builder()
+                .is_main(true)
+                .shmem_provider(sp)
+                .build_existing_client_from_description(NopEventManager::new(), &main_desc)
+                .unwrap();
+        assert!(main_mgr.is_main());
 
         // Secondary never drains centralized broadcast; Stop event reaches main and requests stop.
         sec_mgr
@@ -1086,7 +1158,7 @@ mod tests {
             .centralized_broker_port(port)
             .build_on_port(NopEventManager::new())
             .unwrap();
-        let sec_mgr: CentralizedEventManager<
+        let mut sec_mgr: CentralizedEventManager<
             NopEventManager,
             BytesInput,
             NopState<BytesInput>,
