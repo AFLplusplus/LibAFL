@@ -26,7 +26,7 @@ use crate::{
         ExitKind, HasObservers,
         hooks::{
             ExecutorHooksTuple,
-            inprocess_fork::{FORK_EXECUTOR_GLOBAL_DATA, InChildProcessHooks},
+            inprocess_fork::{FORK_EXECUTOR_GLOBAL_DATA, IN_FORK_CHILD, InChildProcessHooks},
         },
     },
     observers::ObserversTuple,
@@ -106,6 +106,7 @@ where
         // `self`, `state`, and `input` outlive the harness run without aliasing after
         // `enter_target`, and the OS timer calls pass valid stack pointers and null optionals.
         unsafe {
+            IN_FORK_CHILD.store(true, Ordering::Relaxed);
             self.shmem_provider.post_fork(true)?;
 
             self.observers

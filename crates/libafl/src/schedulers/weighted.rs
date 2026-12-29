@@ -27,6 +27,10 @@ use crate::{
     state::{HasCorpus, HasRand},
 };
 
+const fn default_true() -> bool {
+    true
+}
+
 /// The Metadata for `WeightedScheduler`
 #[cfg_attr(
     any(not(feature = "serdeany_autoreg"), miri),
@@ -40,6 +44,13 @@ pub struct WeightedScheduleMetadata {
     alias_table: HashMap<CorpusId, CorpusId>,
     /// Probability for which queue entry is selected
     alias_probability: HashMap<CorpusId, f64>,
+    /// Set by external calibration updates (and on deserialization) so [`WeightedScheduler::next`]
+    /// rebuilds the alias table and refreshes `has_positive_weight`.
+    #[serde(skip, default = "default_true")]
+    table_invalidated: bool,
+    /// True when the active alias table has at least one strictly positive testcase weight.
+    #[serde(skip)]
+    has_positive_weight: bool,
 }
 
 impl Default for WeightedScheduleMetadata {
@@ -56,7 +67,20 @@ impl WeightedScheduleMetadata {
             runs_in_current_cycle: 0,
             alias_table: HashMap::default(),
             alias_probability: HashMap::default(),
+            table_invalidated: false,
+            has_positive_weight: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_table(&mut self) {
+        self.table_invalidated = true;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_table_invalidated(&self) -> bool {
+        self.table_invalidated
     }
 
     /// The getter for `runs_in_current_cycle`
@@ -170,6 +194,8 @@ where
         let mut p_arr: Vec<f64> = Vec::with_capacity(n);
 
         let mut sum: f64 = 0.0;
+        let mut max_weight: f64 = 0.0;
+        let mut fallback_id = None;
 
         for i in state.corpus().ids() {
             let mut testcase = state.corpus().get(i)?.borrow_mut();
@@ -178,6 +204,10 @@ where
                 return Err(Error::illegal_state(format!(
                     "Invalid testcase weight {weight} for {i}"
                 )));
+            }
+            if weight > max_weight {
+                max_weight = weight;
+                fallback_id = Some(i);
             }
             ids.push(i);
             p_arr.push(weight);
@@ -194,16 +224,18 @@ where
         let len = ids.len();
         wsmeta.alias_probability.clear();
         wsmeta.alias_table.clear();
+        wsmeta.table_invalidated = false;
+        wsmeta.has_positive_weight = fallback_id.is_some();
         wsmeta.alias_probability.reserve(len);
         wsmeta.alias_table.reserve(len);
 
-        if sum == 0.0 {
+        let Some(fallback_id) = fallback_id else {
             for &id in &ids {
                 wsmeta.alias_probability.insert(id, 1.0);
                 wsmeta.alias_table.insert(id, id);
             }
             return Ok(());
-        }
+        };
 
         let n_f64 = len as f64;
         let scale = n_f64 / sum;
@@ -256,8 +288,13 @@ where
 
         for &idx in work[large_start..len].iter().chain(&work[..small_end]) {
             let id = ids[idx];
-            wsmeta.alias_probability.insert(id, 1.0);
-            wsmeta.alias_table.insert(id, id);
+            if p_arr[idx] > 0.0 {
+                wsmeta.alias_probability.insert(id, 1.0);
+                wsmeta.alias_table.insert(id, id);
+            } else {
+                wsmeta.alias_probability.insert(id, 0.0);
+                wsmeta.alias_table.insert(id, fallback_id);
+            }
         }
 
         Ok(())
@@ -364,7 +401,8 @@ where
     }
 
     fn next(&mut self, state: &mut S) -> Result<CorpusId, Error> {
-        if self.table_invalidated {
+        let rebuilt = self.table_invalidated;
+        if rebuilt {
             self.create_alias_table(state)?;
             self.table_invalidated = false;
         }
@@ -379,7 +417,29 @@ where
             // Choose a random value between 0.0 and 1.0
             let probability = state.rand_mut().next_float();
 
-            let wsmeta = state.metadata_mut::<WeightedScheduleMetadata>()?;
+            let current = if !rebuilt && self.strat.is_some_and(|st| st.avoid_crash()) {
+                *state.corpus().current()
+            } else {
+                None
+            };
+
+            let mut wsmeta = state.metadata_mut::<WeightedScheduleMetadata>()?;
+            if wsmeta.table_invalidated {
+                self.create_alias_table(state)?;
+                wsmeta = state.metadata_mut::<WeightedScheduleMetadata>()?;
+            } else if wsmeta.has_positive_weight
+                && let Some(id) = current
+            {
+                let avoid_crash_hit = match state.corpus().get(id) {
+                    Ok(tc) => tc.borrow().objectives_found() > 0,
+                    Err(Error::KeyNotFound(_, _)) => false,
+                    Err(err) => return Err(err),
+                };
+                if avoid_crash_hit {
+                    self.create_alias_table(state)?;
+                }
+                wsmeta = state.metadata_mut::<WeightedScheduleMetadata>()?;
+            }
 
             let runs_in_current_cycle = wsmeta.runs_in_current_cycle();
 
@@ -461,6 +521,9 @@ mod tests {
                     libafl_bolts::serdeany::RegistryBuilder::register::<WeightedScheduleMetadata>();
                     libafl_bolts::serdeany::RegistryBuilder::register::<
                         crate::corpus::SchedulerTestcaseMetadata,
+                    >();
+                    libafl_bolts::serdeany::RegistryBuilder::register::<
+                        crate::schedulers::minimizer::TopRatedsMetadata,
                     >();
                 }
             });
@@ -588,6 +651,8 @@ mod tests {
 
         assert_weighted_distribution(&[1e-312, 1e-309]);
         assert_weighted_distribution(&[f64::MAX / 2.0, f64::MAX / 2.0]);
+        assert_weighted_distribution(&[1e20, 1e20, 1e20, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_weighted_distribution(&[f64::MIN_POSITIVE, 1e20, 1e20, 1e20, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -678,5 +743,92 @@ mod tests {
             assert_eq!(wsmeta.alias_probability(), &prev_probs);
             assert_eq!(wsmeta.alias_table(), &prev_table);
         }
+    }
+
+    #[test]
+    fn test_invalidate_and_avoid_crash_rebuild_on_next() {
+        use crate::{
+            corpus::SchedulerTestcaseMetadata,
+            schedulers::{
+                minimizer::TopRatedsMetadata,
+                powersched::{PowerSchedule, SchedulerMetadata},
+            },
+        };
+
+        register_test_types();
+        let observer = StdMapObserver::owned("map", vec![0u8; 4]);
+        let mut strat = PowerSchedule::explore();
+        strat.set_avoid_crash();
+        let mut state = StdState::new(
+            StdRand::with_seed(2),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut (),
+            &mut (),
+        )
+        .unwrap();
+        let mut sched = StdWeightedScheduler::with_schedule(&mut state, &observer, Some(strat));
+        let mut top = TopRatedsMetadata::new();
+        top.map_mut().insert(0, CorpusId(0));
+        state.add_metadata(top);
+
+        let mut ids = Vec::new();
+        for ms in [1_u64, 9] {
+            let mut tc = Testcase::new(NopInput {});
+            tc.set_exec_time(Duration::from_millis(ms));
+            tc.add_metadata(SchedulerTestcaseMetadata::new(0));
+            let id = state.corpus_mut().add(tc).unwrap();
+            sched.on_add(&mut state, id).unwrap();
+            ids.push(id);
+        }
+        let _ = sched.next(&mut state).unwrap();
+
+        // Simulate calibration completing without adding any new corpus entry.
+        for &id in &ids {
+            state
+                .corpus()
+                .get(id)
+                .unwrap()
+                .borrow_mut()
+                .set_scheduled_count(1);
+        }
+        let psmeta = state.metadata_mut::<SchedulerMetadata>().unwrap();
+        psmeta.set_cycles(2);
+        psmeta.set_exec_time(Duration::from_millis(10));
+        psmeta.set_bitmap_entries(2);
+        state
+            .metadata_mut::<WeightedScheduleMetadata>()
+            .unwrap()
+            .invalidate_table();
+        let picked = sched.next(&mut state).unwrap();
+        assert!(
+            state
+                .metadata::<WeightedScheduleMetadata>()
+                .unwrap()
+                .alias_probability()[&ids[1]]
+                < 0.5
+        );
+
+        // Once the scheduled entry finds an objective (even with `scheduled_count == 0`), `next()` excludes it.
+        let mut picked_tc = state.corpus().get(picked).unwrap().borrow_mut();
+        picked_tc.set_scheduled_count(0);
+        picked_tc.found_objective();
+        drop(picked_tc);
+        for _ in 0..16 {
+            assert_ne!(sched.next(&mut state).unwrap(), picked);
+        }
+
+        // Deserializing `WeightedScheduleMetadata` marks the table invalidated so reusing a
+        // `WeightedScheduler` rebuilds the alias table and refreshes `has_positive_weight`.
+        let bytes =
+            postcard::to_allocvec(state.metadata::<WeightedScheduleMetadata>().unwrap()).unwrap();
+        let restored: WeightedScheduleMetadata = postcard::from_bytes(&bytes).unwrap();
+        assert!(restored.is_table_invalidated());
+        assert!(!restored.has_positive_weight);
+        *state.metadata_mut::<WeightedScheduleMetadata>().unwrap() = restored;
+        assert_ne!(sched.next(&mut state).unwrap(), picked);
+        let wsmeta = state.metadata::<WeightedScheduleMetadata>().unwrap();
+        assert!(!wsmeta.is_table_invalidated());
+        assert!(wsmeta.has_positive_weight);
     }
 }

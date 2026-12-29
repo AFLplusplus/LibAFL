@@ -494,10 +494,10 @@ pub fn build(
     } else {
         let mut cmd = vec![];
         for arg in linkinfo["cmd"].members() {
-            cmd.push(
-                arg.as_str()
-                    .expect("linkinfo.json `cmd` values must be strings"),
-            );
+            let arg = arg
+                .as_str()
+                .expect("linkinfo.json `cmd` values must be strings");
+            cmd.push(unquote_link_arg(arg));
         }
 
         let mut link_command = cpp_compiler.to_command();
@@ -590,5 +590,27 @@ pub fn build(
     BuildResult {
         qemu_path: libafl_qemu_dir,
         build_dir: libafl_qemu_build_dir,
+    }
+}
+
+fn unquote_link_arg(arg: &str) -> &str {
+    arg.strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(arg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unquote_link_arg;
+
+    #[test]
+    fn unquotes_matching_outer_quotes_only() {
+        assert_eq!(unquote_link_arg("'--dynamic-list=a'"), "--dynamic-list=a");
+        assert_eq!(unquote_link_arg("\"-L/tmp/x y\""), "-L/tmp/x y");
+        assert_eq!(unquote_link_arg("'mismatched\""), "'mismatched\"");
+        assert_eq!(unquote_link_arg("'"), "'");
+        assert_eq!(unquote_link_arg("''"), "");
+        assert_eq!(unquote_link_arg("-Xlinker"), "-Xlinker");
     }
 }

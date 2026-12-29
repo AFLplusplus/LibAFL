@@ -49,6 +49,11 @@ const POWER_BETA: f64 = 1.0;
 const MAX_FACTOR: f64 = POWER_BETA * 32.0;
 const HAVOC_MAX_MULT: f64 = 64.0;
 
+#[inline]
+fn should_avoid_crash<I>(entry: &Testcase<I>, psmeta: &SchedulerMetadata) -> bool {
+    entry.objectives_found() > 0 && psmeta.strat().is_some_and(|s| s.avoid_crash())
+}
+
 /// The power assigned to each corpus entry
 /// This result is used for power scheduling
 #[derive(Debug, Clone)]
@@ -62,6 +67,9 @@ where
     #[expect(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn compute(state: &S, entry: &mut Testcase<I>) -> Result<f64, Error> {
         let psmeta = state.metadata::<SchedulerMetadata>()?;
+        if should_avoid_crash(entry, psmeta) {
+            return Ok(0.0);
+        }
 
         let fuzz_mu = if let Some(strat) = psmeta.strat() {
             if *strat.base() == BaseSchedule::COE {
@@ -256,10 +264,6 @@ where
             perf_score = HAVOC_MAX_MULT * 100.0;
         }
 
-        if entry.objectives_found() > 0 && psmeta.strat().is_some_and(|s| s.avoid_crash()) {
-            perf_score *= 0.00;
-        }
-
         Ok(perf_score)
     }
 }
@@ -278,6 +282,10 @@ where
     fn compute(state: &S, entry: &mut Testcase<I>) -> Result<f64, Error> {
         let mut weight = 1.0;
         let psmeta = state.metadata::<SchedulerMetadata>()?;
+        if should_avoid_crash(entry, psmeta) {
+            // Zero is not a normal float, so return before calibration/normality checks.
+            return Ok(0.0);
+        }
 
         let tcmeta = entry.metadata::<SchedulerTestcaseMetadata>()?;
         // This means that this testcase has never gone through the calibration stage before1,
@@ -347,11 +355,6 @@ where
             weight *= 2.0;
         }
 
-        if entry.objectives_found() > 0 && psmeta.strat().is_some_and(|s| s.avoid_crash()) {
-            // Zero is not a normal float, so return before the sanity check below.
-            return Ok(0.0);
-        }
-
         assert!(weight.is_normal());
 
         Ok(weight)
@@ -401,6 +404,21 @@ mod tests {
         testcase.found_objective();
         let weight = CorpusWeightTestcaseScore::compute(&state, &mut testcase).unwrap();
         assert!(weight.abs() < f64::EPSILON);
+
+        // Unscheduled entries (e.g. crash-restarted before `scheduled_count` increments) must also get 0.
+        testcase.set_scheduled_count(0);
+        assert!(
+            CorpusWeightTestcaseScore::compute(&state, &mut testcase)
+                .unwrap()
+                .abs()
+                < f64::EPSILON
+        );
+        assert!(
+            super::CorpusPowerTestcaseScore::compute(&state, &mut testcase)
+                .unwrap()
+                .abs()
+                < f64::EPSILON
+        );
     }
 
     #[test]

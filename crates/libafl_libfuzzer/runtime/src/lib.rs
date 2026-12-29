@@ -213,7 +213,7 @@ macro_rules! fuzz_with {
             // Create a stacktrace observer
             let backtrace_observer = BacktraceObserver::owned(
                 "BacktraceObserver",
-                if $options.forks().is_some() || $options.tui() { libafl::observers::HarnessType::Child } else { libafl::observers::HarnessType::InProcess }
+                libafl::observers::HarnessType::InProcess,
             );
 
             // New maximization map feedback linked to the edges observer

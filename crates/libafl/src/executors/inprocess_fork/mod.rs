@@ -464,4 +464,95 @@ mod tests {
             .current_input_ptr
             .store(null_mut(), Ordering::Release);
     }
+
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "regex", not(miri)))]
+    fn test_backtrace_observer_child_collects_distinct_crash_hashes() {
+        use core::time::Duration;
+
+        use libafl_bolts::shmem::{ShMem, ShMemProvider, StdShMemProvider};
+
+        use crate::{
+            events::SimpleEventManager,
+            executors::{HasObservers, inprocess_fork::InProcessForkExecutor},
+            fuzzer::NopFuzzer,
+            inputs::BytesInput,
+            observers::{BacktraceObserver, HarnessType, ObserverWithHashField, ObserversTuple},
+            state::NopState,
+        };
+
+        #[inline(never)]
+        fn crash_site_a() -> ! {
+            std::process::abort()
+        }
+
+        #[inline(never)]
+        fn crash_site_b() -> ! {
+            let x = core::hint::black_box(1u8);
+            core::hint::black_box(x);
+            std::process::abort()
+        }
+
+        let mut provider = StdShMemProvider::new().unwrap();
+        let mut bt_shmem = provider.new_shmem(size_of::<Option<u64>>()).unwrap();
+        // # Safety
+        // `bt_shmem` is freshly allocated and aligned for `Option<u64>`; initialize before reading.
+        let bt_observer = unsafe {
+            let slot: *mut Option<u64> = bt_shmem.as_mut_ptr_of().unwrap();
+            slot.write(None);
+            BacktraceObserver::from_shmem("bt", &mut bt_shmem, HarnessType::Child)
+        };
+
+        let mut harness = |input: &BytesInput| match input.as_ref().first().copied() {
+            Some(1) => crash_site_a(),
+            Some(2) => crash_site_b(),
+            // # Safety
+            // Immediately terminates only the forked child process without invoking handlers.
+            Some(3) => unsafe {
+                libc::raise(libc::SIGKILL);
+                unreachable!()
+            },
+            _ => ExitKind::Ok,
+        };
+
+        let mut fuzzer = NopFuzzer::new();
+        let mut state = NopState::<BytesInput>::new();
+        let mut mgr: SimpleEventManager<BytesInput, _, NopState<BytesInput>> =
+            SimpleEventManager::printing();
+        let mut executor = InProcessForkExecutor::new(
+            &mut harness,
+            tuple_list!(bt_observer),
+            &mut fuzzer,
+            &mut state,
+            &mut mgr,
+            Duration::from_secs(5),
+            provider,
+        )
+        .unwrap();
+
+        let mut run = |byte: u8, expected: ExitKind| {
+            let input = BytesInput::new(vec![byte]);
+            let kind = executor
+                .run_target(&mut fuzzer, &mut state, &mut mgr, &input)
+                .unwrap();
+            assert_eq!(kind, expected);
+            // Simulate the parent's `post_exec_all`, which must not overwrite the child's hash.
+            executor
+                .observers_mut()
+                .post_exec_all(&mut state, &input, &kind)
+                .unwrap();
+            executor.observers().0.hash()
+        };
+
+        assert_eq!(run(0, ExitKind::Ok), None);
+        let hash_a = run(1, ExitKind::Crash);
+        let hash_b = run(2, ExitKind::Crash);
+        assert!(hash_a.is_some());
+        assert!(hash_b.is_some());
+        assert_ne!(hash_a, hash_b);
+        // An unhooked SIGKILL must not inherit `hash_b` from the preceding crash.
+        assert_eq!(run(3, ExitKind::Crash), None);
+        assert_eq!(run(0, ExitKind::Ok), None);
+    }
 }

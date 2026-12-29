@@ -329,10 +329,7 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
         let mut terminal = Terminal::new(backend)?;
 
         let mut ui = tui_ui;
-
         let mut last_tick = Instant::now();
-        let mut last_repaint = Instant::now();
-        let mut cnt = 0;
 
         // Catching panics when the main thread dies
         let old_hook = panic::take_hook();
@@ -351,19 +348,6 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
         }));
 
         loop {
-            // to avoid initial ui glitches
-            if cnt < 8 {
-                terminal.clear()?;
-                cnt += 1;
-            } else {
-                let clients_count = context.read().unwrap().clients.len();
-                // Only redraw the UI every 10 seconds if there are not more clients registered.
-                // If there are more clients registered, they won't print stdout or stderr as they are other processes.
-                if clients_count <= 1 && last_repaint.elapsed() > Duration::from_secs(10) {
-                    terminal.clear()?;
-                    last_repaint = Instant::now();
-                }
-            }
             terminal.draw(|f| ui.draw(f, &context))?;
 
             let timeout = tick_rate.saturating_sub(last_tick.elapsed());
@@ -385,8 +369,6 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
             }
             if ui.should_refresh {
                 ui.should_refresh = false;
-                cnt = 0;
-                last_repaint = Instant::now();
                 terminal.clear()?;
             }
             if ui.should_quit {
@@ -399,19 +381,22 @@ fn run_tui_thread<W: Write + Send + Sync + 'static>(
                 )?;
                 terminal.show_cursor()?;
 
-                println!(
+                writeln!(
+                    terminal.backend_mut(),
                     "\nPress Control-C to stop the fuzzers, otherwise press Enter to resume the visualization\n"
-                );
+                )?;
 
                 let mut line = String::new();
                 io::stdin().lock().read_line(&mut line)?;
 
                 // setup terminal
-                let mut stdout = io::stdout();
                 enable_raw_mode()?;
-                execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-
-                cnt = 0;
+                execute!(
+                    terminal.backend_mut(),
+                    EnterAlternateScreen,
+                    EnableMouseCapture
+                )?;
+                terminal.clear()?;
                 ui.should_quit = false;
             }
         }

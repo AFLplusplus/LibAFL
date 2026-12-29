@@ -24,7 +24,7 @@ use crate::{
         AggregatorOps, UserStats, UserStatsValue, user_stats::TAG_CALIBRATE_STABILITY,
     },
     observers::{MapObserver, ObserversTuple},
-    schedulers::powersched::SchedulerMetadata,
+    schedulers::{powersched::SchedulerMetadata, weighted::WeightedScheduleMetadata},
     stages::{Restartable, RetryCountRestartHelper, Stage},
     state::{HasCorpus, HasCurrentTestcase, HasExecutions},
 };
@@ -365,16 +365,19 @@ where
             data.set_cycle_and_time((total_time, iter));
             data.set_bitmap_size(bitmap_size);
             data.set_handicap(handicap);
+            drop(testcase);
+            if let Some(wsmeta) = state
+                .metadata_map_mut()
+                .get_mut::<WeightedScheduleMetadata>()
+            {
+                wsmeta.invalidate_table();
+            }
         }
 
         // Send the stability event to the broker
-        if unstable_found {
+        if unstable_found && map_first_filled_count > 0 {
             if let Some(meta) = state.metadata_map().get::<UnstableEntriesMetadata>() {
                 let unstable_entries = meta.unstable_entries().len();
-                debug_assert_ne!(
-                    map_first_filled_count, 0,
-                    "The map's filled count must never be 0"
-                );
                 // In theory `map_first_filled_count - unstable_entries` could be negative.
                 // Because `map_first_filled_count` is the filled count of just one single run.
                 // While the `unstable_entries` is the number of all the unstable entries across multiple runs.
@@ -540,6 +543,9 @@ mod tests {
             ONCE.call_once(|| unsafe {
                 Reg::register::<super::DisabledInCalibrationStageMetadata>();
                 Reg::register::<MapFeedbackMetadata<u8>>();
+                Reg::register::<crate::corpus::SchedulerTestcaseMetadata>();
+                Reg::register::<crate::schedulers::powersched::SchedulerMetadata>();
+                Reg::register::<crate::schedulers::weighted::WeightedScheduleMetadata>();
                 Reg::register::<crate::stages::RetryCountRestartHelper>();
                 Reg::register::<UnstableEntriesMetadata>();
             });
@@ -696,6 +702,63 @@ mod tests {
         assert!(state.corpus().get(id).is_err());
         assert!(state.corpus().get_from_all(id).is_ok());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_calibration_zero_filled_unstable_and_invalidates_weighted() -> Result<(), Error> {
+        use crate::schedulers::{
+            Scheduler, StdWeightedScheduler, weighted::WeightedScheduleMetadata,
+        };
+
+        register_metadata();
+
+        let observer = StdMapObserver::owned("map", vec![0u8; 64]);
+        let mut feedback = MaxMapFeedback::new(&observer);
+        let mut state: CalState = StdState::new(
+            StdRand::with_seed(0),
+            InMemoryCorpus::new(),
+            InMemoryCorpus::new(),
+            &mut feedback,
+            &mut (),
+        )?;
+        let mut scheduler = StdWeightedScheduler::new(&mut state, &observer);
+        let id0 = state.corpus_mut().add(Testcase::new(NopInput {}))?;
+        scheduler.on_add(&mut state, id0)?;
+        let _ = scheduler.next(&mut state)?;
+        state.set_corpus_id(id0)?;
+        assert!(
+            !state
+                .metadata::<WeightedScheduleMetadata>()?
+                .is_table_invalidated()
+        );
+
+        let mut stage: CalibrationStage<_, _, _, _, _> = CalibrationStage::new(&feedback);
+        let mut fuzzer = StdFuzzer::new(scheduler, feedback, ());
+        let mut mgr = NopEventManager::new();
+        let mut executor = FlakyExec(tuple_list!(observer), 0);
+
+        // `MapFeedbackMetadata::num_covered_map_indexes` is still 0 while `FlakyExec` triggers
+        // unstable entries; calibration must not panic and must invalidate the alias table.
+        stage.perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)?;
+        assert!(
+            !state
+                .metadata::<UnstableEntriesMetadata>()?
+                .unstable_entries()
+                .is_empty()
+        );
+        assert!(
+            state
+                .metadata::<WeightedScheduleMetadata>()?
+                .is_table_invalidated()
+        );
+        let _ = crate::HasScheduler::<NopInput, CalState>::scheduler_mut(&mut fuzzer)
+            .next(&mut state)?;
+        assert!(
+            !state
+                .metadata::<WeightedScheduleMetadata>()?
+                .is_table_invalidated()
+        );
         Ok(())
     }
 }

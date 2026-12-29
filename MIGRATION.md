@@ -98,6 +98,7 @@
 ### libafl (executors)
 
 - `InProcessExecutorBuilder` and `StatefulInProcessExecutorBuilder` are now `pub type` aliases for `GenericInProcessExecutorBuilder<E, F, H, (), OT, St>` and `StatefulGenericInProcessExecutorBuilder<E, ES, F, H, (), OT, St>`. Existing builder calls remain compatible; downstream code that implements the same local trait for both the non-generic and generic builder (now a coherence conflict) or relies on distinct `TypeId` or `Debug` type names must update accordingly.
+- `ForkserverExecutorBuilder` now defaults `kill_signal` to `Signal::SIGKILL` (was `Signal::SIGTERM`), and `Forkserver::drop` now signals the forkserver's process group instead of only the forkserver PID.
 
 ### libafl (cmplog & redqueen)
 
