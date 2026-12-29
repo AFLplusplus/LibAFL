@@ -157,7 +157,7 @@
 ### exceptional
 
 - `SignalHandler` and `ExceptionHandler` now require `Sync` and take `&self` in `handle` (instead of `&mut self`), and `setup_signal_handler` / `setup_exception_handler` now take `*const T` (existing `*mut T` arguments still coerce). `CtrlHandler` now requires `Send`.
-- `unix_signals::ucontext()` is now `unsafe`, clears `uc_mcontext.fpregs` to null on glibc Linux `x86`/`x86_64` (matching `uc_mcontext` on Apple), and returns `Err(Error::unsupported(...))` on Apple architectures other than `x86_64` and `aarch64`.
+- `unix_signals::ucontext()` is now `unsafe`, clears `uc_mcontext.fpregs` to null on glibc Linux `x86`/`x86_64` (matching `uc_mcontext` on Apple), and is only defined on non-Apple Unix targets plus Apple `x86_64`/`aarch64` (failing at compile time on unsupported Apple architectures).
 - On 32-bit ARM Linux, `unix_signals` now re-exports `libc::ucontext_t` (including the 8-byte-aligned `uc_regspace` field) instead of defining a custom `ucontext_t`, and the custom 32-bit ARM `mcontext_t` struct and `libc::c_ulong` re-export are removed.
 
 ### libafl (nautilus)
