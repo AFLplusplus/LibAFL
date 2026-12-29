@@ -487,6 +487,7 @@ pub fn dump_registers<W: Write>(
     write!(writer, "elr : {:#016x}, ", ucontext.sc_elr)?;
     write!(writer, "sp : {:#016x}, ", ucontext.sc_sp)?;
     write!(writer, "spsr : {:#016x}, ", ucontext.sc_spsr)?;
+    Ok(())
 }
 
 ///

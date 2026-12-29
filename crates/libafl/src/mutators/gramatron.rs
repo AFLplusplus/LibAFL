@@ -402,30 +402,12 @@ mod tests {
     #[cfg(all(feature = "std", not(miri)))]
     #[test]
     fn gramatron_splice_reloads_evicted_input() {
-        use std::{fs, io::ErrorKind, path::PathBuf};
-
         use super::{GramatronIdxMapMetadata, GramatronSpliceMutator};
         use crate::{
             HasMetadata,
-            corpus::{CachedOnDiskCorpus, Corpus, Testcase},
+            corpus::{CachedOnDiskCorpus, Corpus, TempDirGuard, Testcase},
             state::{HasCorpus, HasRand},
         };
-
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                if let Err(err) = fs::remove_dir_all(&self.0)
-                    && err.kind() != ErrorKind::NotFound
-                {
-                    assert!(
-                        std::thread::panicking(),
-                        "failed to remove temp dir {}: {err}",
-                        self.0.display()
-                    );
-                    log::warn!("failed to remove temp dir {}: {err}", self.0.display());
-                }
-            }
-        }
 
         #[cfg(not(feature = "serdeany_autoreg"))]
         // # Safety
@@ -434,18 +416,7 @@ mod tests {
             libafl_bolts::serdeany::RegistryBuilder::register::<GramatronIdxMapMetadata>();
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "libafl_gramatron_splice_evict_{}",
-            std::process::id()
-        ));
-        if let Err(err) = fs::remove_dir_all(&dir) {
-            assert_eq!(
-                err.kind(),
-                ErrorKind::NotFound,
-                "clean stale temp dir: {err}"
-            );
-        }
-        let guard = TempDirGuard(dir);
+        let guard = TempDirGuard::new("gramatron_splice_evict");
 
         let mut corpus = CachedOnDiskCorpus::no_meta(&guard.0, 1).unwrap();
         let id0 = corpus.add(Testcase::new(sample_input())).unwrap();

@@ -29,7 +29,11 @@ pub static COUNT_CLASS_LOOKUP: [u8; 256] = {
         test,
         target_feature = "avx2",
         target_feature = "ssse3",
-        target_feature = "neon",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+        ),
         target_feature = "simd128",
         all(feature = "std", any(target_arch = "x86", target_arch = "x86_64"))
     )
@@ -41,7 +45,11 @@ const CLASSIFY_LO_LUT: [u8; 16] = [0, 1, 2, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 1
         test,
         target_feature = "avx2",
         target_feature = "ssse3",
-        target_feature = "neon",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+        ),
         target_feature = "simd128",
         all(feature = "std", any(target_arch = "x86", target_arch = "x86_64"))
     )

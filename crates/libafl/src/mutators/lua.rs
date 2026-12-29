@@ -371,21 +371,13 @@ mod tests {
     #[test]
     #[cfg(feature = "std")]
     fn test_load_lua_mutations_filters_sorts_and_names() {
-        use std::{fs, path::PathBuf};
+        use std::fs;
 
-        use crate::{inputs::HasMutatorBytes, mutators::lua::load_lua_mutations};
+        use crate::{
+            corpus::TempDirGuard, inputs::HasMutatorBytes, mutators::lua::load_lua_mutations,
+        };
 
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                if let Err(err) = fs::remove_dir_all(&self.0) {
-                    log::debug!("Failed to clean temp dir {}: {err}", self.0.display());
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("libafl_lua_test_{}", std::process::id()));
-        let guard = TempDirGuard(dir);
+        let guard = TempDirGuard::new("lua_test");
         fs::create_dir_all(guard.0.join("nested.lua")).unwrap();
         fs::write(guard.0.join("README.md"), "ignored").unwrap();
         fs::write(guard.0.join("c_bad.lua"), "not valid lua").unwrap();

@@ -130,15 +130,16 @@ impl<MT> Named for TuneableScheduledMutator<MT> {
 fn sample_cumulative(cumulative: &[f32], coin: f32) -> usize {
     const LINEAR_SCAN_MAX_LEN: usize = 64;
     let last = *cumulative.last().expect("empty cumulative distribution");
-    let coin = coin.min(last);
+    // Clamp to at least the smallest positive subnormal so `p > 0.0` folds into one comparison.
+    let coin = coin.min(last).max(f32::from_bits(1));
     if cumulative.len() <= LINEAR_SCAN_MAX_LEN {
         cumulative
             .iter()
-            .position(|&p| p > 0.0 && p >= coin)
+            .position(|&p| p >= coin)
             .unwrap_or(cumulative.len() - 1)
     } else {
         cumulative
-            .partition_point(|&p| p <= 0.0 || p < coin)
+            .partition_point(|&p| p < coin)
             .min(cumulative.len() - 1)
     }
 }
@@ -488,6 +489,14 @@ mod test {
         assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], 1.0) < 3);
         assert!(super::sample_cumulative(&[0.3, 0.9999, f32::NAN], f32::NAN) < 3);
         assert_eq!(super::sample_cumulative(&[0.0, 0.0, 0.0], 0.5), 2);
+        assert_eq!(
+            super::sample_cumulative(&[-0.0, 0.0, f32::from_bits(1), 1.0], -0.0),
+            2
+        );
+        assert_eq!(
+            super::sample_cumulative(&[-0.0, 0.0, f32::from_bits(1), 1.0], 0.0),
+            2
+        );
 
         // Cover both the linear-scan boundary (64) and the `partition_point` fallback (> 64).
         for len in [64usize, 65, 100] {
@@ -499,6 +508,7 @@ mod test {
             large[2..len - 3].fill(0.5);
             large[len - 3..].fill(0.9999);
             assert_eq!(super::sample_cumulative(&large, -0.5), 2);
+            assert_eq!(super::sample_cumulative(&large, -0.0), 2);
             assert_eq!(super::sample_cumulative(&large, 0.0), 2);
             assert_eq!(super::sample_cumulative(&large, 0.5), 2);
             assert_eq!(super::sample_cumulative(&large, 0.5001), len - 3);
