@@ -168,11 +168,7 @@ pub mod windows_exception_handler {
         /// # Safety
         /// Must be called from a Windows exception handler with a valid `exception_pointers`
         /// pointer while `GLOBAL_STATE` is not concurrently borrowed and handler types match.
-        unsafe fn handle(
-            &mut self,
-            _code: ExceptionCode,
-            exception_pointers: *mut EXCEPTION_POINTERS,
-        ) {
+        unsafe fn handle(&self, _code: ExceptionCode, exception_pointers: *mut EXCEPTION_POINTERS) {
             // # Safety
             // The caller upholds the exception-handler context, `exception_pointers`, and
             // `GLOBAL_STATE` invariants required by `handle_inprocess_exception`.
@@ -186,12 +182,9 @@ pub mod windows_exception_handler {
 
     impl ExceptionHandler for InProcessExecutorHandlerData {
         /// # Safety
-        /// Will dereference `EXCEPTION_POINTERS` and access `GLOBAL_STATE`.
-        unsafe fn handle(
-            &mut self,
-            _code: ExceptionCode,
-            exception_pointers: *mut EXCEPTION_POINTERS,
-        ) {
+        /// Will dereference `EXCEPTION_POINTERS` and mutably access `GLOBAL_STATE`, so `self` must
+        /// not alias `GLOBAL_STATE` and `GLOBAL_STATE` must not be concurrently borrowed.
+        unsafe fn handle(&self, _code: ExceptionCode, exception_pointers: *mut EXCEPTION_POINTERS) {
             // # Safety
             // The caller upholds the exception-handler context, `exception_pointers`, and
             // `GLOBAL_STATE` invariants required by `handle_inprocess_exception`.

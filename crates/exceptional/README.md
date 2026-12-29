@@ -32,7 +32,7 @@ use std::ptr;
 struct MySignalHandler;
 
 impl SignalHandler for MySignalHandler {
-    unsafe fn handle(&mut self, signal: Signal, _info: &mut siginfo_t, _context: Option<&mut ucontext_t>) {
+    unsafe fn handle(&self, signal: Signal, _info: &mut siginfo_t, _context: Option<&mut ucontext_t>) {
         println!("Caught signal: {:?}", signal);
         // In a real scenario, you might longjmp or do something else to recover.
         std::process::exit(0);
@@ -43,9 +43,9 @@ impl SignalHandler for MySignalHandler {
     }
 }
 
-let mut handler = MySignalHandler;
+static HANDLER: MySignalHandler = MySignalHandler;
 unsafe {
-    setup_signal_handler(&mut handler).expect("Failed to set up signal handler");
+    setup_signal_handler(&HANDLER).expect("Failed to set up signal handler");
 }
 
 // Trigger a segfault
@@ -65,7 +65,7 @@ use std::ptr;
 struct MyExceptionHandler;
 
 impl ExceptionHandler for MyExceptionHandler {
-    fn handle(&mut self, exception_code: ExceptionCode, _exception_pointers: *mut EXCEPTION_POINTERS) {
+    unsafe fn handle(&self, exception_code: ExceptionCode, _exception_pointers: *mut EXCEPTION_POINTERS) {
         println!("Caught exception: {:?}", exception_code);
         // In a real scenario, you might want to inspect the exception pointers and recover.
         std::process::exit(0);
@@ -76,9 +76,9 @@ impl ExceptionHandler for MyExceptionHandler {
     }
 }
 
-let mut handler = MyExceptionHandler;
+static HANDLER: MyExceptionHandler = MyExceptionHandler;
 unsafe {
-    setup_exception_handler(&mut handler).expect("Failed to set up exception handler");
+    setup_exception_handler(&HANDLER).expect("Failed to set up exception handler");
 }
 
 // Trigger an access violation

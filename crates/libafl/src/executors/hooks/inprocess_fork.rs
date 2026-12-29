@@ -196,7 +196,7 @@ impl SignalHandler for ForkSignalHandler {
     /// Must be called from a Unix signal handler context with valid `info` and `context` pointers
     /// while any non-null `FORK_EXECUTOR_GLOBAL_DATA` handlers match the active executor types.
     unsafe fn handle(
-        &mut self,
+        &self,
         signal: Signal,
         info: &mut siginfo_t,
         context: Option<&mut ucontext_t>,

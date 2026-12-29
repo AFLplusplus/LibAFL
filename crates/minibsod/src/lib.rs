@@ -1444,7 +1444,10 @@ mod tests {
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let ucontext = ucontext().unwrap();
+            // # Safety
+            // The returned `ucontext_t` is only inspected to dump registers, never passed to
+            // `setcontext`/`swapcontext`, and no self-referential pointers are dereferenced.
+            let ucontext = unsafe { ucontext() }.unwrap();
             dump_registers(&mut writer, &ucontext).unwrap();
         }
     }
@@ -1457,7 +1460,10 @@ mod tests {
         // `ucontext_t` is a C struct of integers and raw pointers valid when zero-initialized.
         let uctx: ucontext_t = unsafe { core::mem::zeroed() };
         #[cfg(not(target_vendor = "apple"))]
-        let uctx = ucontext().unwrap();
+        // # Safety
+        // The returned `ucontext_t` is only inspected for crash-report formatting, never passed to
+        // `setcontext`/`swapcontext`, and no self-referential pointers are dereferenced.
+        let uctx = unsafe { ucontext() }.unwrap();
         // # Safety
         // `libc::siginfo_t` is a C POD union/struct valid when zero-initialized.
         let siginfo: libc::siginfo_t = unsafe { core::mem::zeroed() };

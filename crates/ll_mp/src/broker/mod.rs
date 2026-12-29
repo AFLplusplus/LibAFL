@@ -511,7 +511,7 @@ pub struct LlmpShutdownSignalHandler;
 #[cfg(all(unix, feature = "alloc"))]
 impl SignalHandler for LlmpShutdownSignalHandler {
     unsafe fn handle(
-        &mut self,
+        &self,
         _signal: Signal,
         _info: &mut siginfo_t,
         _context: Option<&mut ucontext_t>,

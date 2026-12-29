@@ -81,7 +81,7 @@ pub struct ShutdownSignalData {}
 #[cfg(all(unix, feature = "std"))]
 impl SignalHandler for ShutdownSignalData {
     unsafe fn handle(
-        &mut self,
+        &self,
         _signal: Signal,
         _info: &mut siginfo_t,
         _context: Option<&mut ucontext_t>,

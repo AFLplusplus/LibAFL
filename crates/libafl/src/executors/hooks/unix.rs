@@ -48,7 +48,7 @@ pub mod unix_signal_handler {
         /// Must be called from a Unix signal handler on the fuzzing thread with valid `info` and
         /// `context` while `GLOBAL_STATE` is not concurrently borrowed and handler types match.
         unsafe fn handle(
-            &mut self,
+            &self,
             signal: Signal,
             info: &mut siginfo_t,
             context: Option<&mut ucontext_t>,
@@ -66,9 +66,10 @@ pub mod unix_signal_handler {
 
     impl SignalHandler for InProcessExecutorHandlerData {
         /// # Safety
-        /// This will access global state.
+        /// This will mutably access `GLOBAL_STATE`, so `self` must not alias `GLOBAL_STATE` and
+        /// `GLOBAL_STATE` must not be concurrently borrowed.
         unsafe fn handle(
-            &mut self,
+            &self,
             signal: Signal,
             info: &mut siginfo_t,
             context: Option<&mut ucontext_t>,
@@ -399,7 +400,7 @@ mod tests {
     use libafl_bolts::os::unix_signals::setup_signal_handler;
     use serial_test::serial;
 
-    use crate::executors::hooks::inprocess::GLOBAL_STATE;
+    use crate::executors::hooks::inprocess::InProcessSignalHandler;
 
     #[test]
     #[serial]
@@ -407,12 +408,17 @@ mod tests {
         const TIMEOUT_SECS: libc::c_uint = 5;
 
         let mut status = 0;
-        // SAFETY: The child installs the handler while no target runs, and crashes right away.
+        // SAFETY: The child installs the ZST handler while no target runs (avoiding aliasing
+        // `GLOBAL_STATE`), and crashes right away.
         unsafe {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
-                if setup_signal_handler(&raw mut GLOBAL_STATE).is_ok() {
+                if setup_signal_handler(
+                    core::ptr::NonNull::<InProcessSignalHandler>::dangling().as_ptr(),
+                )
+                .is_ok()
+                {
                     libc::signal(libc::SIGALRM, libc::SIG_DFL);
                     libc::alarm(TIMEOUT_SECS);
                     core::ptr::null_mut::<u8>().write_volatile(0);
