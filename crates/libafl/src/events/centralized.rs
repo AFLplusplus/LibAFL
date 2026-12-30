@@ -708,12 +708,31 @@ where
                 &config,
                 state,
             ),
-            CentralizedLink::Secondary(_) => self.inner.try_receive(state),
+            CentralizedLink::Secondary(_) => {
+                let self_id = ClientId(self.inner.mgr_id().0 as u32);
+                while let Some((event, with_observers)) = self.inner.try_receive(state)? {
+                    if matches!(
+                        event.event(),
+                        Event::NewTestcase {
+                            forward_id: Some(fid),
+                            ..
+                        } if *fid == self_id
+                    ) {
+                        continue;
+                    }
+                    return Ok(Some((event, with_observers)));
+                }
+                Ok(None)
+            }
         }
     }
 
     fn on_interesting(&mut self, state: &mut S, event: EventWithStats<I>) -> Result<(), Error> {
-        self.inner.fire(state, event)
+        if self.link.is_main() {
+            self.inner.fire(state, event)
+        } else {
+            self.inner.on_interesting(state, event)
+        }
     }
 }
 
@@ -1379,5 +1398,178 @@ mod tests {
             decoded.event(),
             Event::NewTestcase { observers_buf: Some(got), .. } if got.as_slice() == obs.as_slice()
         ));
+    }
+
+    #[test]
+    fn centralized_secondary_skips_self_forward_and_does_not_rebroadcast() {
+        use alloc::collections::VecDeque;
+
+        use libafl_bolts::{ClientId, llmp::LlmpSender};
+
+        use super::{CentralizedEventManagerBuilder, CentralizedLink};
+        use crate::{
+            Error,
+            events::{
+                BrokerEventResult, EventManagerId, HasEventManagerId,
+                simple::handle_event_in_broker,
+            },
+            monitors::{NopMonitor, stats::ClientStatsManager},
+        };
+
+        struct RecordingInner {
+            id: EventManagerId,
+            incoming: VecDeque<EventWithStats<BytesInput>>,
+            fired: alloc::vec::Vec<EventWithStats<BytesInput>>,
+            on_interesting_calls: usize,
+        }
+
+        impl HasEventManagerId for RecordingInner {
+            fn mgr_id(&self) -> EventManagerId {
+                self.id
+            }
+        }
+
+        impl EventFirer<BytesInput, NopState<BytesInput>> for RecordingInner {
+            fn should_send(&self) -> bool {
+                true
+            }
+            fn fire(
+                &mut self,
+                _state: &mut NopState<BytesInput>,
+                event: EventWithStats<BytesInput>,
+            ) -> Result<(), Error> {
+                self.fired.push(event);
+                Ok(())
+            }
+            fn configuration(&self) -> EventConfig {
+                EventConfig::AlwaysUnique
+            }
+        }
+
+        impl EventReceiver<BytesInput, NopState<BytesInput>> for RecordingInner {
+            fn try_receive(
+                &mut self,
+                _state: &mut NopState<BytesInput>,
+            ) -> Result<Option<(EventWithStats<BytesInput>, bool)>, Error> {
+                Ok(self.incoming.pop_front().map(|e| (e, false)))
+            }
+            fn on_interesting(
+                &mut self,
+                _state: &mut NopState<BytesInput>,
+                _event: EventWithStats<BytesInput>,
+            ) -> Result<(), Error> {
+                self.on_interesting_calls += 1;
+                Ok(())
+            }
+        }
+
+        let make_tc = |tag: &[u8], forward_id: Option<ClientId>, corpus_size: usize, execs: u64| {
+            EventWithStats::new(
+                Event::NewTestcase {
+                    input: BytesInput::new(tag.to_vec()),
+                    observers_buf: None,
+                    exit_kind: crate::executors::ExitKind::Ok,
+                    corpus_size,
+                    client_config: EventConfig::AlwaysUnique,
+                    forward_id,
+                    #[cfg(all(unix, feature = "std", feature = "multi_machine"))]
+                    node_id: None,
+                },
+                crate::events::ExecStats::new(Duration::from_secs(1), execs),
+            )
+        };
+
+        let mut sp = StdShMemProvider::new().unwrap();
+        let out_shm = sp.new_shmem(64 * 1024).unwrap();
+        let out_desc = out_shm.description();
+        drop(libafl_bolts::llmp::LlmpSharedMap::new(
+            ClientId(2),
+            sp.shmem_from_description(out_desc).unwrap(),
+        ));
+        let sender = LlmpSender::on_existing_shmem(sp, out_shm, None).unwrap();
+
+        let mut inner = RecordingInner {
+            id: EventManagerId(2),
+            incoming: VecDeque::new(),
+            fired: alloc::vec::Vec::new(),
+            on_interesting_calls: 0,
+        };
+        inner
+            .incoming
+            .push_back(make_tc(b"self", Some(ClientId(2)), 5, 100));
+        inner
+            .incoming
+            .push_back(make_tc(b"peer", Some(ClientId(3)), 7, 200));
+
+        let mut sec: CentralizedEventManager<_, BytesInput, NopState<BytesInput>, _, _> =
+            CentralizedEventManagerBuilder::<(), ()>::build_from_link(
+                inner,
+                CentralizedLink::Secondary(sender),
+            );
+        let mut state = NopState::new();
+
+        // Self-originated broadcast bounced back through main is skipped; peer event is delivered.
+        let (peer_event, _) = sec.try_receive(&mut state).unwrap().unwrap();
+        assert!(matches!(
+            peer_event.event(),
+            Event::NewTestcase { input, .. } if input.as_ref() == b"peer"
+        ));
+        assert!(sec.try_receive(&mut state).unwrap().is_none());
+
+        // Secondary must delegate `on_interesting` instead of re-firing onto the inner broker.
+        sec.on_interesting(&mut state, peer_event.clone()).unwrap();
+        assert!(sec.inner.fired.is_empty());
+        assert_eq!(sec.inner.on_interesting_calls, 1);
+
+        // Broker must not credit a forwarded testcase's foreign `executions` onto the forwarder,
+        // nor falsely trigger a restart-sum on an out-of-order stale forwarded count.
+        let mut monitor = NopMonitor::new();
+        let mut stats = ClientStatsManager::default();
+        let hb_main = EventWithStats::new(
+            Event::<BytesInput>::Heartbeat,
+            crate::events::ExecStats::new(Duration::from_secs(1), 4),
+        );
+        let hb_peer = EventWithStats::new(
+            Event::<BytesInput>::Heartbeat,
+            crate::events::ExecStats::new(Duration::from_secs(1), 50_000),
+        );
+        handle_event_in_broker(
+            &mut monitor,
+            &mut stats,
+            ClientId(1),
+            &hb_main,
+            BrokerEventResult::Handled,
+        )
+        .unwrap();
+        handle_event_in_broker(
+            &mut monitor,
+            &mut stats,
+            ClientId(3),
+            &hb_peer,
+            BrokerEventResult::Handled,
+        )
+        .unwrap();
+        for i in 1..=5 {
+            let fwd = make_tc(b"peer", Some(ClientId(3)), 10 + i, 40_000 + i as u64);
+            handle_event_in_broker(
+                &mut monitor,
+                &mut stats,
+                ClientId(1),
+                &fwd,
+                BrokerEventResult::Forward,
+            )
+            .unwrap();
+            handle_event_in_broker(
+                &mut monitor,
+                &mut stats,
+                ClientId(1),
+                &hb_main,
+                BrokerEventResult::Handled,
+            )
+            .unwrap();
+        }
+        assert_eq!(stats.client_stats()[&ClientId(1)].executions(), 4);
+        assert_eq!(stats.client_stats()[&ClientId(3)].executions(), 50_000);
+        assert_eq!(stats.client_stats()[&ClientId(3)].corpus_size(), 15);
     }
 }
