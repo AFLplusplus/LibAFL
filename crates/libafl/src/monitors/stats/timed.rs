@@ -38,13 +38,16 @@ impl TimedStats {
 
     /// Add a stat datapoint
     pub fn add(&mut self, time: Duration, item: f64) {
-        if self.series.is_empty() || (self.series.back().unwrap().item - item).abs() > f64::EPSILON
+        if !item.is_finite() {
+            return;
+        }
+        if self
+            .series
+            .back()
+            .is_none_or(|back| (back.item - item).abs() > f64::EPSILON)
         {
-            while self.series.front().is_some()
-                && time
-                    .checked_sub(self.series.front().unwrap().time)
-                    .unwrap_or(self.retention)
-                    >= self.retention
+            while let Some(front) = self.series.front()
+                && time.saturating_sub(front.time) >= self.retention
             {
                 self.series.pop_front();
             }
@@ -60,24 +63,12 @@ impl TimedStats {
 
     /// Change the window duration
     pub fn update_window(&mut self, window: Duration) {
-        let default_stat = TimedStat {
-            time: Duration::from_secs(0),
-            item: 0.0,
-        };
-
         self.window = window;
         if window > self.retention {
             self.retention = window;
         }
-        while !self.series.is_empty()
-            && self
-                .series
-                .back()
-                .unwrap_or(&default_stat)
-                .time
-                .checked_sub(self.series.front().unwrap_or(&default_stat).time)
-                .unwrap_or(self.retention)
-                >= self.retention
+        while let (Some(front), Some(back)) = (self.series.front(), self.series.back())
+            && back.time.saturating_sub(front.time) >= self.retention
         {
             self.series.pop_front();
         }

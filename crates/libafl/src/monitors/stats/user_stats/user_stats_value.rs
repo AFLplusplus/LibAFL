@@ -80,49 +80,43 @@ impl UserStatsValue {
     /// Divide by the number of elements
     #[expect(clippy::cast_precision_loss)]
     pub fn stats_div(&mut self, divisor: usize) -> Option<Self> {
+        if divisor == 0 {
+            return None;
+        }
         match self {
             Self::Number(x) => Some(Self::Float(*x as f64 / divisor as f64)),
             Self::Float(x) => Some(Self::Float(*x / divisor as f64)),
             Self::Percent(x) => Some(Self::Percent(*x / divisor as f64)),
-            Self::Ratio(x, y) => Some(Self::Percent((*x as f64 / divisor as f64) / *y as f64)),
-            Self::String(_) => None,
+            Self::Ratio(x, y) if *y != 0 => {
+                Some(Self::Percent((*x as f64 / divisor as f64) / *y as f64))
+            }
+            Self::Ratio(_, _) | Self::String(_) => None,
         }
     }
 
-    /// min user stats with the other
+    /// max user stats with the other
     #[expect(clippy::cast_precision_loss)]
     pub fn stats_max(&mut self, other: &Self) -> Option<Self> {
         match (self, other) {
-            (Self::Number(x), Self::Number(y)) => {
-                if y > x {
-                    Some(Self::Number(*y))
+            (Self::Number(x), Self::Number(y)) => Some(Self::Number((*x).max(*y))),
+            (Self::Float(x), Self::Float(y)) => Some(Self::Float(x.max(*y))),
+            (Self::Ratio(x, a), Self::Ratio(y, b)) if *a != 0 && *b != 0 => {
+                let ord = (u128::from(*x) * u128::from(*b))
+                    .cmp(&(u128::from(*y) * u128::from(*a)))
+                    .then_with(|| (*x).cmp(y));
+                if ord.is_ge() {
+                    Some(Self::Ratio(*x, *a))
                 } else {
-                    Some(Self::Number(*x))
+                    Some(Self::Ratio(*y, *b))
                 }
             }
-            (Self::Float(x), Self::Float(y)) => {
-                if y > x {
-                    Some(Self::Float(*y))
-                } else {
-                    Some(Self::Float(*x))
-                }
+            (Self::Percent(x), Self::Ratio(y, b)) if *b != 0 => {
+                Some(Self::Percent(x.max(*y as f64 / *b as f64)))
             }
-            (Self::Ratio(x, a), Self::Ratio(y, b)) => {
-                let first = *x as f64 / *a as f64;
-                let second = *y as f64 / *b as f64;
-                if first > second {
-                    Some(Self::Percent(first))
-                } else {
-                    Some(Self::Percent(second))
-                }
+            (Self::Ratio(x, a), Self::Percent(y)) if *a != 0 => {
+                Some(Self::Percent((*x as f64 / *a as f64).max(*y)))
             }
-            (Self::Percent(x), Self::Percent(y)) => {
-                if y > x {
-                    Some(Self::Percent(*y))
-                } else {
-                    Some(Self::Percent(*x))
-                }
-            }
+            (Self::Percent(x), Self::Percent(y)) => Some(Self::Percent(x.max(*y))),
             _ => None,
         }
     }
@@ -131,36 +125,25 @@ impl UserStatsValue {
     #[expect(clippy::cast_precision_loss)]
     pub fn stats_min(&mut self, other: &Self) -> Option<Self> {
         match (self, other) {
-            (Self::Number(x), Self::Number(y)) => {
-                if y > x {
-                    Some(Self::Number(*x))
+            (Self::Number(x), Self::Number(y)) => Some(Self::Number((*x).min(*y))),
+            (Self::Float(x), Self::Float(y)) => Some(Self::Float(x.min(*y))),
+            (Self::Ratio(x, a), Self::Ratio(y, b)) if *a != 0 && *b != 0 => {
+                let ord = (u128::from(*x) * u128::from(*b))
+                    .cmp(&(u128::from(*y) * u128::from(*a)))
+                    .then_with(|| (*x).cmp(y));
+                if ord.is_le() {
+                    Some(Self::Ratio(*x, *a))
                 } else {
-                    Some(Self::Number(*y))
+                    Some(Self::Ratio(*y, *b))
                 }
             }
-            (Self::Float(x), Self::Float(y)) => {
-                if y > x {
-                    Some(Self::Float(*x))
-                } else {
-                    Some(Self::Float(*y))
-                }
+            (Self::Percent(x), Self::Ratio(y, b)) if *b != 0 => {
+                Some(Self::Percent(x.min(*y as f64 / *b as f64)))
             }
-            (Self::Ratio(x, a), Self::Ratio(y, b)) => {
-                let first = *x as f64 / *a as f64;
-                let second = *y as f64 / *b as f64;
-                if first > second {
-                    Some(Self::Percent(second))
-                } else {
-                    Some(Self::Percent(first))
-                }
+            (Self::Ratio(x, a), Self::Percent(y)) if *a != 0 => {
+                Some(Self::Percent((*x as f64 / *a as f64).min(*y)))
             }
-            (Self::Percent(x), Self::Percent(y)) => {
-                if y > x {
-                    Some(Self::Percent(*x))
-                } else {
-                    Some(Self::Percent(*y))
-                }
-            }
+            (Self::Percent(x), Self::Percent(y)) => Some(Self::Percent(x.min(*y))),
             _ => None,
         }
     }
@@ -169,19 +152,19 @@ impl UserStatsValue {
     #[expect(clippy::cast_precision_loss)]
     pub fn stats_add(&mut self, other: &Self) -> Option<Self> {
         match (self, other) {
-            (Self::Number(x), Self::Number(y)) => Some(Self::Number(*x + *y)),
+            (Self::Number(x), Self::Number(y)) => Some(Self::Number(x.saturating_add(*y))),
             (Self::Float(x), Self::Float(y)) => Some(Self::Float(*x + *y)),
             (Self::Percent(x), Self::Percent(y)) => Some(Self::Percent(*x + *y)),
-            (Self::Ratio(x, a), Self::Ratio(y, b)) => {
+            (Self::Ratio(x, a), Self::Ratio(y, b)) if *a != 0 && *b != 0 => {
                 let first = *x as f64 / *a as f64;
                 let second = *y as f64 / *b as f64;
                 Some(Self::Percent(first + second))
             }
-            (Self::Percent(x), Self::Ratio(y, b)) => {
+            (Self::Percent(x), Self::Ratio(y, b)) if *b != 0 => {
                 let ratio = *y as f64 / *b as f64;
                 Some(Self::Percent(*x + ratio))
             }
-            (Self::Ratio(x, a), Self::Percent(y)) => {
+            (Self::Ratio(x, a), Self::Percent(y)) if *a != 0 => {
                 let ratio = *x as f64 / *a as f64;
                 Some(Self::Percent(ratio + *y))
             }
@@ -201,7 +184,8 @@ impl fmt::Display for UserStatsValue {
                 if *b == 0 {
                     write!(f, "{a}/{b}")
                 } else {
-                    write!(f, "{a}/{b} ({}%)", a * 100 / b)
+                    let pct = u128::from(*a) * 100 / u128::from(*b);
+                    write!(f, "{a}/{b} ({pct}%)")
                 }
             }
         }

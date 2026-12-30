@@ -28,6 +28,48 @@ use super::{
 
 const METRIC_PREFIX: &str = "fuzzing";
 
+struct MetricNames {
+    execs_done: &'static str,
+    execs_per_sec: &'static str,
+    corpus_count: &'static str,
+    corpus_found: &'static str,
+    corpus_imported: &'static str,
+    stability: &'static str,
+    pending_favs: &'static str,
+    pending_total: &'static str,
+    saved_solutions: &'static str,
+    edges_found: &'static str,
+    map_density: &'static str,
+}
+
+const GLOBAL_METRICS: MetricNames = MetricNames {
+    execs_done: "execs_done",
+    execs_per_sec: "execs_per_sec",
+    corpus_count: "corpus_count",
+    corpus_found: "corpus_found",
+    corpus_imported: "corpus_imported",
+    stability: "stability",
+    pending_favs: "pending_favs",
+    pending_total: "pending_total",
+    saved_solutions: "saved_solutions",
+    edges_found: "edges_found",
+    map_density: "map_density",
+};
+
+const CLIENT_METRICS: MetricNames = MetricNames {
+    execs_done: "client.execs_done",
+    execs_per_sec: "client.execs_per_sec",
+    corpus_count: "client.corpus_count",
+    corpus_found: "client.corpus_found",
+    corpus_imported: "client.corpus_imported",
+    stability: "client.stability",
+    pending_favs: "client.pending_favs",
+    pending_total: "client.pending_total",
+    saved_solutions: "client.saved_solutions",
+    edges_found: "client.edges_found",
+    map_density: "client.map_density",
+};
+
 /// Flavor of StatsD tag
 #[derive(Debug, Clone)]
 pub enum StatsdMonitorTagFlavor {
@@ -95,10 +137,17 @@ impl StatsdMonitor {
         //
         // For anyone maintaining this module, please carefully read that section.
 
-        // This bind would never fail, or something extermely unexpected happened
-        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        // This set config would never fail, or something extermely unexpected happened
-        socket.set_nonblocking(true).unwrap();
+        let socket = match UdpSocket::bind("0.0.0.0:0") {
+            Ok(socket) => socket,
+            Err(err) => {
+                log::warn!("Statsd monitor failed to bind UDP socket: {err:?}");
+                return;
+            }
+        };
+        if let Err(err) = socket.set_nonblocking(true) {
+            log::warn!("Statsd monitor failed to set nonblocking mode: {err:?}");
+            return;
+        }
 
         let Ok(udp_sink) =
             BufferedUdpMetricSink::from((self.target_host.as_str(), self.target_port), socket)
@@ -136,7 +185,7 @@ impl StatsdMonitor {
     #[expect(clippy::too_many_arguments)]
     fn send_metrics(
         client: &StatsdClient,
-        prefix: &str,
+        names: &MetricNames,
         total_execs: u64,
         execs_per_sec: f64,
         corpus_size: u64,
@@ -149,35 +198,37 @@ impl StatsdMonitor {
         edges_coverage: Option<&EdgeCoverage>,
         extra_tags: &[(&str, &str)],
     ) -> Option<()> {
-        let send_gauge = |name: &str, val: f64| -> Option<()> {
-            let metric = format!("{prefix}{name}");
-            let mut gauge = client.gauge_with_tags(&metric, val);
+        let send_gauge = |metric: &str, val: f64| -> Option<()> {
+            let mut gauge = client.gauge_with_tags(metric, val);
             for (k, v) in extra_tags {
                 gauge = gauge.with_tag(k, v);
             }
-            gauge.send();
+            if let Err(err) = gauge.try_send() {
+                log::warn!("Statsd monitor failed to enqueue metric {metric}: {err:?}");
+                return None;
+            }
             Some(())
         };
 
-        send_gauge("execs_done", total_execs as f64)?;
-        send_gauge("execs_per_sec", execs_per_sec)?;
-        send_gauge("corpus_count", corpus_size as f64)?;
-        send_gauge("corpus_found", own_finds as f64)?;
-        send_gauge("corpus_imported", imported as f64)?;
+        send_gauge(names.execs_done, total_execs as f64)?;
+        send_gauge(names.execs_per_sec, execs_per_sec)?;
+        send_gauge(names.corpus_count, corpus_size as f64)?;
+        send_gauge(names.corpus_found, own_finds as f64)?;
+        send_gauge(names.corpus_imported, imported as f64)?;
         if let Some(stability) = stability {
-            send_gauge("stability", stability)?;
+            send_gauge(names.stability, stability)?;
         }
-        send_gauge("pending_favs", pend_fav as f64)?;
-        send_gauge("pending_total", pending as f64)?;
-        send_gauge("saved_solutions", objective_size as f64)?;
+        send_gauge(names.pending_favs, pend_fav as f64)?;
+        send_gauge(names.pending_total, pending as f64)?;
+        send_gauge(names.saved_solutions, objective_size as f64)?;
         if let Some(coverage) = edges_coverage {
-            send_gauge("edges_found", coverage.edges_hit as f64)?;
+            send_gauge(names.edges_found, coverage.edges_hit as f64)?;
             let density = if coverage.edges_total == 0 {
                 0.0
             } else {
                 (coverage.edges_hit as f64) / (coverage.edges_total as f64)
             };
-            send_gauge("map_density", density)?;
+            send_gauge(names.map_density, density)?;
         }
         Some(())
     }
@@ -220,7 +271,7 @@ impl StatsdMonitor {
 
         Self::send_metrics(
             statsd_client,
-            "",
+            &GLOBAL_METRICS,
             total_execs,
             execs_per_sec,
             corpus_size,
@@ -237,7 +288,11 @@ impl StatsdMonitor {
         // Report Per-Client Stats if enabled
         if self.enable_per_client_stats {
             let now = current_time();
-            for (client_id, client) in client_stats_manager.client_stats() {
+            for (client_id, client) in client_stats_manager
+                .client_stats()
+                .iter()
+                .filter(|(_, c)| c.enabled())
+            {
                 let core_id_str = client
                     .user_stats_by_tag(TAG_CORE_ID)
                     .next()
@@ -252,6 +307,7 @@ impl StatsdMonitor {
 
                 let execs = client.executions();
                 let client_execs_per_sec = client.execs_per_sec_cached(now);
+                let client_edges_coverage = client.edges_coverage();
 
                 let corpus_size = client.corpus_size();
                 let objective_size = client.objective_size();
@@ -270,7 +326,7 @@ impl StatsdMonitor {
 
                 Self::send_metrics(
                     statsd_client,
-                    "client.",
+                    &CLIENT_METRICS,
                     execs,
                     client_execs_per_sec,
                     corpus_size,
@@ -280,7 +336,7 @@ impl StatsdMonitor {
                     pend_fav,
                     pending,
                     objective_size,
-                    edges_coverage.as_ref(),
+                    client_edges_coverage.as_ref(),
                     &tags,
                 )?;
             }
@@ -305,5 +361,72 @@ impl Monitor for StatsdMonitor {
             self.statsd_client = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{borrow::Cow, string::String};
+    use core::time::Duration;
+    use std::net::UdpSocket;
+
+    use libafl_bolts::ClientId;
+
+    use super::{StatsdMonitor, StatsdMonitorTagFlavor};
+    use crate::monitors::{
+        Monitor,
+        stats::{AggregatorOps, ClientStatsManager, TAG_MAP, UserStats, UserStatsValue},
+    };
+
+    #[test]
+    fn test_statsd_per_client_edges_not_global() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let mut mgr = ClientStatsManager::new();
+        mgr.update_or_insert_client_stats(ClientId(0), |c| {
+            c.update_user_stats(
+                Cow::Borrowed("edges"),
+                UserStats::with_tag(UserStatsValue::Ratio(10, 100), AggregatorOps::None, TAG_MAP),
+            );
+        });
+        mgr.update_or_insert_client_stats(ClientId(1), |c| {
+            c.update_user_stats(
+                Cow::Borrowed("edges"),
+                UserStats::with_tag(UserStatsValue::Ratio(80, 100), AggregatorOps::None, TAG_MAP),
+            );
+        });
+
+        let mut mon = StatsdMonitor::new(
+            String::from("127.0.0.1"),
+            port,
+            StatsdMonitorTagFlavor::None,
+        )
+        .with_per_client_stats(true);
+        mon.display(&mut mgr, "Test", ClientId(0)).unwrap();
+        // Drop flushes the cadence QueuingMetricSink + BufferedUdpMetricSink
+        drop(mon);
+
+        let mut received = String::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = server.recv(&mut buf) {
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+
+        assert!(
+            received.contains("fuzzing.edges_found:80|g"),
+            "missing global edges_found=80 in:\n{received}"
+        );
+        assert!(
+            received.contains("fuzzing.client.edges_found:10|g"),
+            "client 0 must report its own edges_found=10, not global 80:\n{received}"
+        );
+        assert!(
+            received.contains("fuzzing.client.edges_found:80|g"),
+            "client 1 must report its own edges_found=80:\n{received}"
+        );
     }
 }

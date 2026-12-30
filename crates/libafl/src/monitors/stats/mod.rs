@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 pub use timed::*;
 pub use user_stats::{
     AggregatorOps, TAG_AFL_STATS_IMPORTED, TAG_AFL_STATS_OWN_FINDS, TAG_AFL_STATS_PENDING,
-    TAG_AFL_STATS_PENDING_FAV, TAG_CALIBRATE_STABILITY, TAG_MAP, UserStats, UserStatsTag,
-    UserStatsValue,
+    TAG_AFL_STATS_PENDING_FAV, TAG_AFL_STATS_PENDING_FAVORED, TAG_CALIBRATE_STABILITY, TAG_MAP,
+    UserStats, UserStatsTag, UserStatsValue,
 };
 
 #[cfg(feature = "afl_exec_sec")]
@@ -203,33 +203,50 @@ impl ClientStats {
         self.stats_status.basic_stats_updated = false;
     }
 
+    #[cfg(feature = "afl_exec_sec")]
+    fn blend_execs_per_sec(&self, cur_avg: f64) -> f64 {
+        // Initialize on the first window, or snap immediately on dramatic (5x+) speed shifts.
+        if self.last_window_executions == 0
+            || cur_avg * 5.0 < self.last_execs_per_sec
+            || cur_avg / 5.0 > self.last_execs_per_sec
+        {
+            cur_avg
+        } else {
+            self.last_execs_per_sec * (1.0 - 1.0 / 16.0) + cur_avg * (1.0 / 16.0)
+        }
+    }
+
     /// We got new information about executions for this client, insert them.
     #[cfg(feature = "afl_exec_sec")]
     pub fn update_executions(&mut self, executions: u64, cur_time: Duration) {
-        let diff = cur_time
-            .checked_sub(self.last_window_time)
-            .map_or(CLIENT_STATS_TIME_WINDOW_SECS, |d| d.as_secs());
-        if diff >= CLIENT_STATS_TIME_WINDOW_SECS {
-            let _: f64 = self.execs_per_sec(cur_time);
-            self.last_window_time = cur_time;
-            self.last_window_executions = self.executions;
-        }
-        if self.executions > self.prev_state_executions + executions {
+        let total = self.prev_state_executions.saturating_add(executions);
+        if self.executions > total {
             // Something is strange here, sum the executions
             self.prev_state_executions = self.executions;
         }
-        self.executions = self.prev_state_executions + executions;
+        self.executions = self.prev_state_executions.saturating_add(executions);
+
+        let elapsed = cur_time.saturating_sub(self.last_window_time);
+        if elapsed.as_secs() >= CLIENT_STATS_TIME_WINDOW_SECS {
+            #[expect(clippy::cast_precision_loss)]
+            let cur_avg = self.executions.saturating_sub(self.last_window_executions) as f64
+                / elapsed.as_secs_f64();
+            self.last_execs_per_sec = self.blend_execs_per_sec(cur_avg);
+            self.last_window_time = cur_time;
+            self.last_window_executions = self.executions;
+        }
         self.stats_status.basic_stats_updated = true;
     }
 
     /// We got a new information about executions for this client, insert them.
     #[cfg(not(feature = "afl_exec_sec"))]
     pub fn update_executions(&mut self, executions: u64, _cur_time: Duration) {
-        if self.executions > self.prev_state_executions + executions {
+        let total = self.prev_state_executions.saturating_add(executions);
+        if self.executions > total {
             // Something is strange here, sum the executions
             self.prev_state_executions = self.executions;
         }
-        self.executions = self.prev_state_executions + executions;
+        self.executions = self.prev_state_executions.saturating_add(executions);
         self.stats_status.basic_stats_updated = true;
     }
 
@@ -247,73 +264,38 @@ impl ClientStats {
         self.stats_status.basic_stats_updated = true;
     }
 
-    // This will not update stats status, since the value this function changed
-    // does not affect global stats.
+    // This will not update stats status, since there is no value changed.
     /// Get the calculated executions per second for this client
-    #[expect(clippy::cast_precision_loss, clippy::cast_sign_loss)]
-    #[cfg(feature = "afl_exec_sec")]
     pub fn execs_per_sec(&mut self, cur_time: Duration) -> f64 {
-        if self.executions == 0 {
-            return 0.0;
-        }
-
-        let elapsed = cur_time.saturating_sub(self.last_window_time).as_secs_f64();
-        if elapsed as u64 == 0 {
-            return self.last_execs_per_sec;
-        }
-
-        let cur_avg = ((self.executions - self.last_window_executions) as f64) / elapsed;
-        if self.last_window_executions == 0 {
-            self.last_execs_per_sec = cur_avg;
-            return self.last_execs_per_sec;
-        }
-
-        // If there is a dramatic (5x+) jump in speed, reset the indicator more quickly
-        if cur_avg * 5.0 < self.last_execs_per_sec || cur_avg / 5.0 > self.last_execs_per_sec {
-            self.last_execs_per_sec = cur_avg;
-        }
-
-        self.last_execs_per_sec =
-            self.last_execs_per_sec * (1.0 - 1.0 / 16.0) + cur_avg * (1.0 / 16.0);
-        self.last_execs_per_sec
+        self.execs_per_sec_cached(cur_time)
     }
 
-    // This will not update stats status, since there is no value changed
-    /// Get the calculated executions per second for this client
-    #[expect(clippy::cast_precision_loss, clippy::cast_sign_loss)]
-    #[cfg(not(feature = "afl_exec_sec"))]
-    pub fn execs_per_sec(&mut self, cur_time: Duration) -> f64 {
-        if self.executions == 0 {
-            return 0.0;
-        }
-
-        let elapsed = cur_time.saturating_sub(self.last_window_time).as_secs_f64();
-        if elapsed as u64 == 0 {
-            return 0.0;
-        }
-
-        (self.executions as f64) / elapsed
-    }
-
-    /// Returns the last computed executions per second without mutating the EWMA state.
-    #[cfg_attr(not(feature = "afl_exec_sec"), expect(clippy::cast_precision_loss))]
+    /// Returns the executions per second without mutating the EWMA state.
+    #[expect(clippy::cast_precision_loss)]
     #[must_use]
     pub fn execs_per_sec_cached(&self, cur_time: Duration) -> f64 {
         if self.executions == 0 {
             return 0.0;
         }
+        let elapsed = cur_time.saturating_sub(self.last_window_time);
         #[cfg(feature = "afl_exec_sec")]
         {
-            let _ = cur_time;
-            self.last_execs_per_sec
+            if elapsed.as_secs() == 0 {
+                return self.last_execs_per_sec;
+            }
+            let delta = self.executions.saturating_sub(self.last_window_executions);
+            if delta == 0 {
+                return self.last_execs_per_sec;
+            }
+            let cur_avg = delta as f64 / elapsed.as_secs_f64();
+            self.blend_execs_per_sec(cur_avg)
         }
         #[cfg(not(feature = "afl_exec_sec"))]
         {
-            let elapsed = cur_time.saturating_sub(self.last_window_time);
             if elapsed.as_secs() == 0 {
                 return 0.0;
             }
-            (self.executions as f64) / elapsed.as_secs_f64()
+            self.executions as f64 / elapsed.as_secs_f64()
         }
     }
 
@@ -350,9 +332,7 @@ impl ClientStats {
     /// Update the current [`ClientPerfStats`] with the given [`ClientPerfStats`]
     #[cfg(feature = "introspection")]
     pub fn update_introspection_stats(&mut self, introspection_stats: &ClientPerfStats) {
-        #[allow(clippy::cast_precision_loss)]
-        let elapsed = introspection_stats.elapsed_cycles() as f64;
-        if elapsed == 0.0 {
+        if introspection_stats.elapsed_cycles() == 0 {
             return;
         }
 
@@ -361,20 +341,21 @@ impl ClientStats {
 
     /// Get process timing of current client.
     pub fn process_timing(&mut self) -> ProcessTiming {
+        let cur_time = current_time();
         let client_start_time = self.start_time();
-        let last_new_entry = if self.last_corpus_time() > self.start_time() {
-            current_time().saturating_sub(self.last_corpus_time())
+        let last_new_entry = if self.last_corpus_time() > client_start_time {
+            cur_time.saturating_sub(self.last_corpus_time())
         } else {
             Duration::default()
         };
 
-        let last_saved_solution = if self.last_objective_time() > self.start_time() {
-            current_time().saturating_sub(self.last_objective_time())
+        let last_saved_solution = if self.last_objective_time() > client_start_time {
+            cur_time.saturating_sub(self.last_objective_time())
         } else {
             Duration::default()
         };
 
-        let exec_speed = self.execs_per_sec_pretty(current_time());
+        let exec_speed = prettify_float(self.execs_per_sec_cached(cur_time));
         let total_execs = self.executions;
 
         ProcessTiming {
@@ -420,41 +401,47 @@ impl ClientStats {
     pub fn item_geometry(&self) -> Option<ItemGeometry> {
         let (mut pending, mut pend_fav, mut imported, mut own_finds) = (0, 0, 0, 0);
         let (mut stability_sum, mut stability_count) = (0.0, 0_u32);
-        let mut has_pending = false;
+        let mut has_stats = false;
 
         for stat in self.user_stats.values() {
             match stat.tag() {
                 Some(TAG_AFL_STATS_PENDING) => {
                     pending += stat.value().as_u64().unwrap_or(0);
-                    has_pending = true;
+                    has_stats = true;
                 }
-                Some(TAG_AFL_STATS_PENDING_FAV) => {
+                Some(TAG_AFL_STATS_PENDING_FAV | TAG_AFL_STATS_PENDING_FAVORED) => {
                     pend_fav += stat.value().as_u64().unwrap_or(0);
+                    has_stats = true;
                 }
                 Some(TAG_AFL_STATS_IMPORTED) => {
                     imported += stat.value().as_u64().unwrap_or(0);
+                    has_stats = true;
                 }
                 Some(TAG_AFL_STATS_OWN_FINDS) => {
                     own_finds += stat.value().as_u64().unwrap_or(0);
+                    has_stats = true;
                 }
                 Some(TAG_CALIBRATE_STABILITY) => {
-                    stability_sum += stat.value().as_ratio().map_or(0.0, |(a, b)| {
+                    if let Some((a, b)) = stat.value().as_ratio()
+                        && b != 0
+                    {
                         #[expect(clippy::cast_precision_loss)]
-                        let ret = if b == 0 { 0.0 } else { a as f64 / b as f64 };
-                        ret
-                    });
-                    stability_count += 1;
+                        {
+                            stability_sum += a as f64 / b as f64;
+                        }
+                        stability_count += 1;
+                        has_stats = true;
+                    }
                 }
                 _ => {}
             }
         }
 
-        let stability = (stability_count > 0).then(|| stability_sum / f64::from(stability_count));
-
-        // Return None if we have no relevant stats to avoid showing empty charts/info.
-        if !has_pending && stability.is_none() {
+        if !has_stats {
             return None;
         }
+
+        let stability = (stability_count > 0).then(|| stability_sum / f64::from(stability_count));
 
         Some(ItemGeometry {
             pending,
@@ -467,7 +454,7 @@ impl ClientStats {
 }
 
 /// Prettifies float values for human-readable output
-fn prettify_float(value: f64) -> String {
+pub(crate) fn prettify_float(value: f64) -> String {
     let (value, suffix) = match value {
         value if value >= 1_000_000.0 => (value / 1_000_000.0, "M"),
         value if value >= 1_000.0 => (value / 1_000.0, "k"),
