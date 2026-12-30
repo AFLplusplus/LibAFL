@@ -117,7 +117,7 @@ where
 
 /// Unfortunately we have to keep this type due to [`wide`] not implementing `PartialOrd`
 #[cfg(feature = "wide")]
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone)]
 pub struct SimdMaxReducer;
 
 #[cfg(feature = "wide")]
@@ -174,7 +174,7 @@ where
 
 /// Unfortunately we have to keep this type due to [`wide`] not implementing `PartialOrd`
 #[cfg(feature = "wide")]
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone)]
 pub struct SimdMinReducer;
 
 #[cfg(feature = "wide")]

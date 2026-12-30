@@ -33,13 +33,27 @@ use crate::{
 
 /// Stable Rust wrapper for SIMD accelerated map feedback. Unfortunately, we have to
 /// keep this until specialization is stablized (not yet since 2016).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SimdMapFeedback<C, O, R, V>
 where
     R: SimdReducer<V>,
 {
     map: MapFeedback<C, DifferentIsNovel, O, R::PrimitiveReducer>,
     _ph: PhantomData<V>,
+}
+
+// Implement `Clone` without requiring `C`, `O`, `R`, or `V` to implement `Clone`;
+// otherwise `.clone()` auto-derefs through `Deref` to scalar `MapFeedback`.
+impl<C, O, R, V> Clone for SimdMapFeedback<C, O, R, V>
+where
+    R: SimdReducer<V>,
+{
+    fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+            _ph: PhantomData,
+        }
+    }
 }
 
 impl<C, O, R, V> SimdMapFeedback<C, O, R, V>
@@ -408,5 +422,30 @@ mod tests {
             fb_nop.map.novelties.as_ref().unwrap().as_slice(),
             &[] as &[usize]
         );
+    }
+
+    #[test]
+    fn test_simd_map_feedback_clone_preserves_simd_type() {
+        use libafl_bolts::{Named, simd::SimdReducer};
+
+        use crate::feedbacks::{AflMapFeedback, MaxMapFeedback};
+
+        // Calling `.clone()` on `&SimdMapFeedback` must return `SimdMapFeedback`, not auto-deref
+        // to scalar `MapFeedback`, even without `Clone` bounds on `C`, `O`, `R`, or `V`.
+        fn assert_clone_preserves<C, O, R: SimdReducer<V>, V>(fb: &SimdMapFeedback<C, O, R, V>) {
+            let cloned: SimdMapFeedback<C, O, R, V> = fb.clone();
+            assert_eq!(cloned.name(), fb.name());
+        }
+
+        struct NonCloneObs;
+        fn assert_impls_clone<T: Clone>() {}
+        assert_impls_clone::<MaxMapFeedback<NonCloneObs, NonCloneObs>>();
+        assert_impls_clone::<MinMapFeedback<NonCloneObs, NonCloneObs>>();
+        assert_impls_clone::<AflMapFeedback<NonCloneObs, NonCloneObs>>();
+
+        let tracked = StdMapObserver::owned("m", vec![0u8; 32]).track_indices();
+        assert_clone_preserves(&MaxMapFeedback::new(&tracked));
+        assert_clone_preserves(&MinMapFeedback::new(&tracked));
+        assert_clone_preserves(&AflMapFeedback::new(&tracked));
     }
 }
