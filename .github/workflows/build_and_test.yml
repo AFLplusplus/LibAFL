@@ -99,6 +99,45 @@ jobs:
         if: runner.os != 'Windows'
         run: just test-serial
 
+  # libafl_frida is not a default member of the workspace, so the tests in `common` don't run it
+  libafl_frida:
+    name: libafl_frida tests (${{ matrix.os }})
+    strategy:
+      matrix:
+        # Not Linux or macOS yet. On Linux the tests passed in one run and hung in the next.
+        # On macOS run_test_asan fails, as the out-of-bounds read of heap_oob_memcpy_read is
+        # reported as "heap out-of-bounds read" instead of "function arg resulting in bad read"
+        os: [windows-latest]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    # The tests take a few minutes, and some of them wait for ever when the runtime deadlocks
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/ubuntu-prepare
+      - if: runner.os != 'Linux'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.CI_RUST_VERSION }}
+      - name: Fix PATH for Cargo (non-Linux)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: libafl_frida-tests
+      # The tests hook the allocator of the test process, so they can't run in parallel
+      - name: Run libafl_frida tests
+        if: runner.os != 'Windows'
+        run: cargo test --release --package libafl_frida -- --test-threads 1
+      - name: Run libafl_frida tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          # The Frida devkit links the static C runtime, and so must everything linked with it
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo test --release --package libafl_frida -- --test-threads 1
+
   ubuntu-doc-build:
     runs-on: ubuntu-24.04
     steps:

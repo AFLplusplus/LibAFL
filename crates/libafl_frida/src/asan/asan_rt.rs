@@ -70,19 +70,30 @@ thread_local! {
 
 /// RAII guard to set and reset the `ASAN_IN_HOOK` properly
 #[derive(Debug)]
-pub struct AsanInHookGuard;
+pub struct AsanInHookGuard {
+    /// `None` if the thread had no TLS, and so no `ASAN_IN_HOOK` to restore
+    previous: Option<bool>,
+}
 
 impl AsanInHookGuard {
-    /// Constructor to save the current last error
+    /// Sets `ASAN_IN_HOOK` until the guard is dropped, which restores the previous value so
+    /// that guards can nest.
+    ///
+    /// `ASAN_IN_HOOK` is per thread, so this only affects the hooks called on the current
+    /// thread. It does nothing on a thread whose TLS is not set up, where `ASAN_IN_HOOK`
+    /// can't be accessed and the hooks use `TLS_LESS_LOCK` instead.
     #[must_use]
     pub fn new() -> Self {
-        ASAN_IN_HOOK.set(true);
-        AsanInHookGuard
+        Self {
+            previous: has_tls().then(|| ASAN_IN_HOOK.replace(true)),
+        }
     }
 }
 impl Drop for AsanInHookGuard {
     fn drop(&mut self) {
-        ASAN_IN_HOOK.set(false);
+        if let Some(previous) = self.previous {
+            ASAN_IN_HOOK.set(previous);
+        }
     }
 }
 impl Default for AsanInHookGuard {
@@ -360,7 +371,16 @@ impl FridaRuntime for AsanRuntime {
             self.register_hooks(gum);
         }
         self.generate_instrumentation_blobs();
-        self.unpoison_all_existing_memory();
+        // Eagerly unpoison existing memory so the shadow is mapped for the
+        // process's stack/globals before the fuzz loop starts. This allocates
+        // and frees a `Vec<MmapMut>` internally while the allocator lock is
+        // held; run it under the re-entrancy guard so the `free`/`munmap` hooks
+        // (which are `always_enabled`) don't re-enter `allocator_mut()` and
+        // self-deadlock.
+        {
+            let _in_hook = AsanInHookGuard::new();
+            self.unpoison_all_existing_memory();
+        }
         self.register_thread();
     }
 
@@ -376,6 +396,9 @@ impl FridaRuntime for AsanRuntime {
 
     fn post_exec(&mut self, input_bytes: &[u8]) -> Result<(), libafl::Error> {
         self.disable_hooks();
+        // The clean-up below frees memory while holding the allocator lock, and the free
+        // hooks are always enabled and take that lock too: let them call the real function.
+        let _in_hook = AsanInHookGuard::new();
         if self.check_for_leaks_enabled {
             self.check_for_leaks();
         }
@@ -469,6 +492,8 @@ impl AsanRuntime {
 
     /// Make sure the specified memory is unpoisoned
     pub fn unpoison(&mut self, address: usize, size: usize) {
+        // Mapping new shadow frees memory while holding the allocator lock, see `post_exec`.
+        let _in_hook = AsanInHookGuard::new();
         self.allocator_mut()
             .map_shadow_for_region(address, address + size, true);
     }
@@ -528,12 +553,21 @@ impl AsanRuntime {
             "registering thread {:?} with stack {stack_start:x}:{stack_end:x} and tls {tls_start:x}:{tls_end:x}",
             get_thread_id()
         );
-        self.allocator_mut()
-            .map_shadow_for_region(stack_start, stack_end, true);
+        // `map_shadow_for_region` allocates/frees a `Vec<MmapMut>` while the
+        // allocator lock is held; guard against the `free`/`munmap` hooks
+        // re-entering `allocator_mut()` and self-deadlocking.
+        {
+            let _in_hook = AsanInHookGuard::new();
+            self.allocator_mut()
+                .map_shadow_for_region(stack_start, stack_end, true);
+        }
 
         #[cfg(unix)]
-        self.allocator_mut()
-            .map_shadow_for_region(tls_start, tls_end, true);
+        {
+            let _in_hook = AsanInHookGuard::new();
+            self.allocator_mut()
+                .map_shadow_for_region(tls_start, tls_end, true);
+        }
     }
 
     /// Register the current thread with the runtime, implementing shadow memory for its stack mapping.
@@ -1583,6 +1617,10 @@ impl AsanRuntime {
     extern "system" fn handle_trap(&mut self) {
         // log::error!("Attach the debugger to process {:#?}", std::process::id());
         // std::thread::sleep(std::time::Duration::from_secs(30));
+        // The lookup and the error report below allocate and free while the allocator lock is
+        // held. The free hooks are always enabled and take that lock, so let them call the
+        // real function instead of deadlocking.
+        let _in_hook = AsanInHookGuard::new();
         self.disable_hooks();
 
         self.dump_registers();
@@ -1770,6 +1808,8 @@ impl AsanRuntime {
     #[expect(clippy::cast_sign_loss)] // for displacement
     #[expect(clippy::too_many_lines)]
     extern "system" fn handle_trap(&mut self) {
+        // As on x86: keep the always-enabled free hooks from re-entering the allocator lock.
+        let _in_hook = AsanInHookGuard::new();
         self.disable_hooks();
         let mut actual_pc = self.regs[31];
         actual_pc = match self.stalked_addresses.get(&actual_pc) {
@@ -3500,8 +3540,34 @@ mod tests {
     use libafl_bolts::cli::FuzzerOptions;
     use serial_test::serial;
 
-    use super::AsanRuntime;
+    use super::{ASAN_IN_HOOK, AsanInHookGuard, AsanRuntime};
     use crate::{allocator::Allocator, asan::errors::AsanErrors};
+
+    /// The runtime holds a guard while hooks that hold one call back into it, and other
+    /// threads have to keep going through the hooks meanwhile.
+    #[test]
+    #[serial]
+    fn in_hook_guard_nests_and_only_marks_its_own_thread() {
+        assert!(!ASAN_IN_HOOK.get());
+        {
+            let _outer = AsanInHookGuard::new();
+            {
+                let _inner = AsanInHookGuard::new();
+                assert!(ASAN_IN_HOOK.get());
+            }
+            assert!(
+                ASAN_IN_HOOK.get(),
+                "dropping a nested guard cleared the outer one"
+            );
+
+            let marked_on_other_thread = std::thread::spawn(|| ASAN_IN_HOOK.get()).join().unwrap();
+            assert!(
+                !marked_on_other_thread,
+                "the guard marked a thread that does not hold it"
+            );
+        }
+        assert!(!ASAN_IN_HOOK.get());
+    }
 
     /// Saving the crash after an address sanitizer panic needs other threads to get through the
     /// allocator hooks, so the panic for a double free must not happen while the allocator lock

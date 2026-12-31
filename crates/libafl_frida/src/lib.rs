@@ -606,34 +606,19 @@ mod tests {
 
         SimpleStdoutLogger::set_logger().unwrap();
 
-        if std::env::var("CI").is_ok() {
-            println!("Skipping Frida ASAN test in CI");
-            return;
-        }
-
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            println!("OUT_DIR is set to: {out_dir}");
-        } else {
-            println!("OUT_DIR is not set!");
-            return;
-        }
-
-        let out_dir = std::env::var("OUT_DIR").unwrap();
-        // Check if the harness dynamic library is present, if not - skip the test
+        // The build script builds the harness dynamic library
         #[cfg(unix)]
         let test_harness_name = "test_harness.so";
         #[cfg(windows)]
         let test_harness_name = "test_harness.dll";
 
-        let test_harness = std::path::Path::new(&out_dir).join(test_harness_name);
+        let test_harness = std::path::Path::new(env!("OUT_DIR")).join(test_harness_name);
 
-        if !test_harness.exists() {
-            println!(
-                "Skipping test, {} not found",
-                test_harness.to_str().unwrap()
-            );
-            return;
-        }
+        assert!(
+            test_harness.exists(),
+            "{} not found",
+            test_harness.display()
+        );
 
         GUM.get_or_init(Gum::obtain);
         let simulated_args = vec![
