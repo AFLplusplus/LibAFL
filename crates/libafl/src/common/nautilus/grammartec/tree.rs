@@ -2,8 +2,13 @@
 #![allow(clippy::std_instead_of_core)]
 
 use alloc::vec::Vec;
-use core::{cmp, marker::Sized, ops::Range};
-use std::io::{Cursor, Write, stdout};
+use core::{cell::Cell, cmp, marker::Sized, mem, ops::Range};
+#[cfg(feature = "nautilus_py")]
+use std::io::Cursor;
+use std::{
+    io::{Write, stdout},
+    thread::LocalKey,
+};
 
 use libafl_bolts::rands::Rand;
 #[cfg(feature = "nautilus_py")]
@@ -24,12 +29,41 @@ use super::{
     rule::{PlainRule, RegExpRule, Rule, RuleChild, RuleIdOrCustom},
 };
 
-/// Initial capacity of the unparsing stack, enough for most trees
-const UNPARSE_STACK_CAPACITY: usize = 32;
+/// RAII guard borrowing a thread-local scratch [`Vec`] and returning it cleared on drop.
+struct ReusableVec<T: 'static> {
+    slot: &'static LocalKey<Cell<Vec<T>>>,
+    vec: Vec<T>,
+}
+
+impl<T: 'static> ReusableVec<T> {
+    #[inline]
+    fn take(slot: &'static LocalKey<Cell<Vec<T>>>) -> Self {
+        let mut vec = slot.take();
+        vec.clear();
+        Self { slot, vec }
+    }
+}
+
+impl<T: 'static> Drop for ReusableVec<T> {
+    fn drop(&mut self) {
+        self.vec.clear();
+        self.slot.set(mem::take(&mut self.vec));
+    }
+}
+
+/// Pending child frame while computing parent links over a preorder rule slice.
+#[derive(Copy, Clone)]
+struct ParentFrame {
+    nonterm: NTermId,
+    parent: NodeId,
+}
 
 /// A step in the unparsing process
-enum UnparseStep<'dat> {
-    Term(&'dat [u8]),
+enum UnparseStep {
+    Term {
+        rule_id: RuleId,
+        child_idx: usize,
+    },
     Nonterm(NTermId),
     #[cfg(feature = "nautilus_py")]
     Script(usize, Py<PyAny>),
@@ -37,35 +71,50 @@ enum UnparseStep<'dat> {
     PushBuffer(),
 }
 
-struct Unparser<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> {
+std::thread_local! {
+    static UNPARSE_STACK: Cell<Vec<UnparseStep>> = const { Cell::new(Vec::new()) };
+    static PARENT_STACK: Cell<Vec<ParentFrame>> = const { Cell::new(Vec::new()) };
+}
+
+struct Unparser<'tree, 'ctx, W: Write, T: TreeLike> {
     tree: &'tree T,
-    stack: Vec<UnparseStep<'data>>,
+    stack: ReusableVec<UnparseStep>,
+    #[cfg(feature = "nautilus_py")]
     buffers: Vec<Cursor<Vec<u8>>>,
     w: W,
     i: usize,
     ctx: &'ctx Context,
 }
 
-impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 'tree, 'ctx, W, T> {
+impl<'tree, 'ctx, W: Write, T: TreeLike> Unparser<'tree, 'ctx, W, T> {
     fn new(nid: NodeId, w: W, tree: &'tree T, ctx: &'ctx Context) -> Self {
         let i = nid.to_i();
         let nt = tree.get_rule(NodeId::from(i), ctx).nonterm();
-        let op = UnparseStep::<'data>::Nonterm(nt);
-        let mut stack = Vec::with_capacity(UNPARSE_STACK_CAPACITY);
-        stack.push(op);
+        let mut stack = ReusableVec::take(&UNPARSE_STACK);
+        stack.vec.push(UnparseStep::Nonterm(nt));
         Self {
+            tree,
             stack,
+            #[cfg(feature = "nautilus_py")]
             buffers: vec![],
             w,
-            tree,
             i,
             ctx,
         }
     }
 
+    #[inline]
     fn unparse_step(&mut self) -> bool {
-        match self.stack.pop() {
-            Some(UnparseStep::Term(data)) => self.write(data),
+        match self.stack.vec.pop() {
+            Some(UnparseStep::Term { rule_id, child_idx }) => {
+                let Rule::Plain(r) = self.ctx.get_rule(rule_id) else {
+                    unreachable!();
+                };
+                let RuleChild::Term(data) = &r.children[child_idx] else {
+                    unreachable!();
+                };
+                self.write(data);
+            }
             Some(UnparseStep::Nonterm(nt)) => self.nonterm(nt),
             #[cfg(feature = "nautilus_py")]
             Some(UnparseStep::Script(num, expr)) => self.unwrap_script(num, &expr),
@@ -76,12 +125,14 @@ impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 't
         true
     }
 
+    #[inline]
     fn write(&mut self, data: &[u8]) {
+        #[cfg(feature = "nautilus_py")]
         if let Some(buff) = self.buffers.last_mut() {
             buff.write_all(data).unwrap();
-        } else {
-            self.w.write_all(data).unwrap();
+            return;
         }
+        self.w.write_all(data).unwrap();
     }
 
     fn nonterm(&mut self, nt: NTermId) {
@@ -125,43 +176,54 @@ impl<'data, 'tree: 'data, 'ctx: 'data, W: Write, T: TreeLike> Unparser<'data, 't
 
     fn next_rule(&mut self, nt: NTermId) {
         let nid = NodeId::from(self.i);
-        let rule: &'ctx Rule = self.tree.get_rule(nid, self.ctx);
+        let rule_id = self.tree.get_rule_id(nid);
+        let rule = self.ctx.get_rule(rule_id);
         assert_eq!(nt, rule.nonterm());
         self.i += 1;
         match rule {
-            Rule::Plain(r) => self.next_plain(r),
+            Rule::Plain(r) => self.next_plain(rule_id, r),
             #[cfg(feature = "nautilus_py")]
             Rule::Script(r) => self.next_script(r),
             Rule::RegExp(_) => self.next_regexp(self.tree.get_custom_rule_data(nid)),
         }
     }
 
-    fn next_plain(&mut self, r: &'ctx PlainRule) {
-        for rule_child in r.children.iter().rev() {
+    #[inline]
+    fn next_plain(&mut self, rule_id: RuleId, r: &'ctx PlainRule) {
+        let mut first_nonterm = 0;
+        while let Some(RuleChild::Term(data)) = r.children.get(first_nonterm) {
+            self.write(data);
+            first_nonterm += 1;
+        }
+        for (offset, rule_child) in r.children[first_nonterm..].iter().enumerate().rev() {
             let op = match rule_child {
-                RuleChild::Term(data) => UnparseStep::<'data>::Term(data),
-                RuleChild::NTerm(id) => UnparseStep::<'data>::Nonterm(*id),
+                RuleChild::Term(_) => UnparseStep::Term {
+                    rule_id,
+                    child_idx: first_nonterm + offset,
+                },
+                RuleChild::NTerm(id) => UnparseStep::Nonterm(*id),
             };
-            self.stack.push(op);
+            self.stack.vec.push(op);
         }
     }
 
     #[cfg(feature = "nautilus_py")]
     fn next_script(&mut self, r: &ScriptRule) {
         Python::attach(|py| {
-            self.stack.push(UnparseStep::Script(
+            self.stack.vec.push(UnparseStep::Script(
                 r.nonterms.len(),
                 r.script.clone_ref(py),
             ));
         });
         for nterm in r.nonterms.iter().rev() {
-            self.stack.push(UnparseStep::Nonterm(*nterm));
-            self.stack.push(UnparseStep::PushBuffer());
+            self.stack.vec.push(UnparseStep::Nonterm(*nterm));
+            self.stack.vec.push(UnparseStep::PushBuffer());
         }
     }
 
+    #[inline]
     fn next_regexp(&mut self, data: &'tree [u8]) {
-        self.stack.push(UnparseStep::<'data>::Term(data));
+        self.write(data);
     }
 
     fn unparse(&mut self) -> NodeId {
@@ -264,15 +326,17 @@ impl Tree {
     /// Create a new tree from a vector of rules
     #[must_use]
     pub fn from_rule_vec(rules: Vec<RuleIdOrCustom>, ctx: &Context) -> Self {
-        let sizes = vec![0; rules.len()];
-        let paren = vec![NodeId::from(0); rules.len()];
+        let len = rules.len();
+        let sizes = vec![1; len];
+        let paren = vec![NodeId::from(0); len];
         let mut res = Tree {
             rules,
             sizes,
             paren,
         };
-        if !res.rules.is_empty() {
-            res.calc_subtree_sizes_and_parents(ctx);
+        if len > 0 {
+            res.calc_parents_range(0..len, NodeId::from(0), ctx);
+            res.calc_sizes_range_filled(0..len);
         }
         res
     }
@@ -318,10 +382,54 @@ impl Tree {
         repl: impl IntoIterator<Item = RuleIdOrCustom>,
         ctx: &Context,
     ) {
+        let old_total = self.rules.len();
+        let start = range.start;
+        let end = range.end;
+        let is_single_subtree = start < self.sizes.len() && end == start + self.sizes[start];
+
         self.rules.splice(range, repl);
-        self.sizes.resize(self.rules.len(), 0);
-        self.paren.resize(self.rules.len(), 0.into());
-        self.calc_subtree_sizes_and_parents(ctx);
+        let new_total = self.rules.len();
+        let old_len = end - start;
+        let repl_len = new_total - (old_total - old_len);
+        let new_end = start + repl_len;
+
+        if !is_single_subtree || repl_len == 0 || (start == 0 && end == old_total) {
+            self.sizes.resize(new_total, 0);
+            self.paren.resize(new_total, 0.into());
+            self.calc_subtree_sizes_and_parents(ctx);
+            return;
+        }
+
+        let root_parent = self.paren[start];
+        if new_total > old_total {
+            self.sizes.resize(new_total, 1);
+            self.paren.resize(new_total, 0.into());
+            self.sizes.copy_within(end..old_total, new_end);
+            self.paren.copy_within(end..old_total, new_end);
+        } else if new_total < old_total {
+            self.sizes.copy_within(end..old_total, new_end);
+            self.paren.copy_within(end..old_total, new_end);
+            self.sizes.truncate(new_total);
+            self.paren.truncate(new_total);
+        }
+
+        self.calc_parents_range(start..new_end, root_parent, ctx);
+        self.sizes[start..new_end].fill(1);
+        self.calc_sizes_range_filled(start..new_end);
+
+        if repl_len != old_len {
+            let delta = repl_len.wrapping_sub(old_len);
+            let mut cur = start;
+            while cur > 0 {
+                cur = self.paren[cur].to_i();
+                self.sizes[cur] = self.sizes[cur].wrapping_add(delta);
+            }
+            for p in &mut self.paren[new_end..] {
+                if p.to_i() >= end {
+                    *p = NodeId::from(p.to_i().wrapping_add(delta));
+                }
+            }
+        }
     }
 
     fn calc_subtree_sizes_and_parents(&mut self, ctx: &Context) {
@@ -330,28 +438,51 @@ impl Tree {
     }
 
     fn calc_parents(&mut self, ctx: &Context) {
-        if self.size() == 0 {
+        let len = self.size();
+        if len == 0 {
             return;
         }
-        let mut stack: Vec<(NTermId, NodeId)> = Vec::new();
-        stack.push((
-            self.get_rule(NodeId::from(0), ctx).nonterm(),
-            NodeId::from(0),
-        ));
-        for (i, rule) in self.rules.iter().enumerate() {
-            let rule = ctx.get_rule(rule.id());
-            // This should never panic!
-            let (nterm_id, node) = stack.pop().expect("Not a valid tree for unparsing!");
-            assert_eq!(nterm_id, rule.nonterm(), "Not a valid tree for unparsing!");
-            self.paren[i] = node;
-            stack.extend(rule.nonterms().iter().rev().map(|nt| (*nt, i.into())));
+        self.calc_parents_range(0..len, NodeId::from(0), ctx);
+    }
+
+    fn calc_parents_range(&mut self, range: Range<usize>, root_parent: NodeId, ctx: &Context) {
+        if range.is_empty() {
+            return;
         }
+        let start = range.start;
+        let mut stack = ReusableVec::take(&PARENT_STACK);
+        stack.vec.push(ParentFrame {
+            nonterm: ctx.get_rule(self.rules[start].id()).nonterm(),
+            parent: root_parent,
+        });
+        for i in range {
+            let rule = ctx.get_rule(self.rules[i].id());
+            // This should never panic!
+            let frame = stack.vec.pop().expect("Not a valid tree for unparsing!");
+            assert_eq!(
+                frame.nonterm,
+                rule.nonterm(),
+                "Not a valid tree for unparsing!"
+            );
+            self.paren[i] = frame.parent;
+            let parent = NodeId::from(i);
+            for &nt in rule.nonterms().iter().rev() {
+                stack.vec.push(ParentFrame {
+                    nonterm: nt,
+                    parent,
+                });
+            }
+        }
+        assert!(stack.vec.is_empty(), "Not a valid tree for unparsing!");
     }
 
     fn calc_sizes(&mut self) {
-        //Initiate with 1
         self.sizes.fill(1);
-        for i in (1..self.size()).rev() {
+        self.calc_sizes_range_filled(0..self.size());
+    }
+
+    fn calc_sizes_range_filled(&mut self, range: Range<usize>) {
+        for i in (range.start + 1..range.end).rev() {
             self.sizes[self.paren[i].to_i()] += self.sizes[i];
         }
     }
@@ -497,7 +628,7 @@ impl TreeLike for TreeMutation<'_> {
     }
 
     fn to_tree(&self, ctx: &Context) -> Tree {
-        let mut vec = vec![];
+        let mut vec = Vec::with_capacity(self.size());
         vec.extend_from_slice(self.prefix);
         vec.extend_from_slice(self.repl);
         vec.extend_from_slice(self.postfix);
@@ -639,5 +770,33 @@ mod tests {
             }
         }
         assert!(some_recursions);
+    }
+
+    #[test]
+    fn check_splice_matches_rebuild() {
+        let mut rand = StdRand::with_seed(1);
+        let mut ctx = Context::new();
+        let _ = ctx.add_rule("S", b"({S}{A})");
+        let _ = ctx.add_rule("S", b"s");
+        let _ = ctx.add_rule("A", b"[{A}]");
+        let _ = ctx.add_rule("A", b"a");
+        ctx.initialize(30);
+
+        let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        tree.generate_from_nt(&mut rand, ctx.nt_id("S"), 30, &ctx);
+        let mut repl = Tree::from_rule_vec(vec![], &ctx);
+        for _ in 0..50 {
+            let start = rand.below(core::num::NonZero::new(tree.size()).unwrap());
+            let end = start + tree.subtree_size(NodeId::from(start));
+            let nt = tree.get_rule(NodeId::from(start), &ctx).nonterm();
+            let len = ctx.get_random_len_for_nt(&nt);
+            repl.generate_from_nt(&mut rand, nt, len, &ctx);
+            tree.splice(start..end, repl.rules.drain(..), &ctx);
+
+            let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
+            assert_eq!(tree.sizes, rebuilt.sizes);
+            assert_eq!(tree.paren, rebuilt.paren);
+            assert_eq!(tree.unparse_to_vec(&ctx), rebuilt.unparse_to_vec(&ctx));
+        }
     }
 }

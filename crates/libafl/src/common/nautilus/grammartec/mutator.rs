@@ -13,6 +13,18 @@ use crate::common::nautilus::grammartec::{
     tree::{Tree, TreeLike, TreeMutation},
 };
 
+struct SpliceChoice<'a> {
+    node: NodeId,
+    repl_tree: &'a Tree,
+    repl_node: NodeId,
+}
+
+struct SubtreeReplacement {
+    start: NodeId,
+    end: NodeId,
+    rules: Vec<RuleIdOrCustom>,
+}
+
 /// A mutator for grammar-based fuzzing
 #[derive(Debug)]
 pub struct Mutator {
@@ -150,39 +162,58 @@ impl Mutator {
     where
         F: FnMut(&TreeMutation, &Context) -> Result<(), Error>,
     {
-        let Some(tree_size) = NonZero::new(tree.size()) else {
-            return Err(Error::illegal_argument("Empty tree in mut_splice"));
-        };
-        let n = NodeId::from(rand.below(tree_size));
-        let old_rule_id = tree.get_rule_id(n);
-        if let Some((repl_tree, repl_node)) = cks.get_alternative_to(rand, old_rule_id, ctx) {
-            let repl = tree.mutate_replace_from_tree(n, repl_tree, repl_node);
+        if let Some(choice) = Self::pick_splice(rand, tree, ctx, cks)? {
+            let repl =
+                tree.mutate_replace_from_tree(choice.node, choice.repl_tree, choice.repl_node);
             tester(&repl, ctx)?;
         }
         Ok(())
     }
 
-    //pub fn rec_splice<F>(
-    //    &mut self,
-    //    tree: &Tree,
-    //    ctx: &Context,
-    //    cks: &ChunkStore,
-    //    tester: &mut F
-    //    )-> Result<(), Error>
-    //where
-    //    F: FnMut(&TreeMutation, &Context) -> Result<(), Error>,
-    //{
-    //    let n = NodeId::from(rand::thread_rng().gen_range(0, tree.size()));
-    //    if let Some(old_rule_id) = tree.get_rule_id(n){
-    //        let nterm_id = ctx.get_rule(old_rule).nonterm();
-    //        if let Some((repl_tree, repl_node)) = cks.get_alternative_to(old_rule_id, ctx) {
-    //            let repl = tree.mutate_replace_from_tree(n, repl_tree, repl_node);
-    //            tester(&repl, ctx)?;
-    //        }
-    //    }
-    //
-    //    return Ok(());
-    //}
+    /// Mutate a tree by splicing in place without allocating an intermediate replacement buffer
+    pub(crate) fn mut_splice_in_place<R: Rand>(
+        rand: &mut R,
+        tree: &mut Tree,
+        ctx: &Context,
+        cks: &ChunkStore,
+    ) -> Result<bool, Error> {
+        let Some(choice) = Self::pick_splice(rand, tree, ctx, cks)? else {
+            return Ok(false);
+        };
+        let start = choice.node.to_i();
+        let end = start + tree.subtree_size(choice.node);
+        let repl_end = choice.repl_node + choice.repl_tree.subtree_size(choice.repl_node);
+        tree.splice(
+            start..end,
+            choice
+                .repl_tree
+                .slice(choice.repl_node, repl_end)
+                .iter()
+                .cloned(),
+            ctx,
+        );
+        Ok(true)
+    }
+
+    fn pick_splice<'a, R: Rand>(
+        rand: &mut R,
+        tree: &Tree,
+        ctx: &Context,
+        cks: &'a ChunkStore,
+    ) -> Result<Option<SpliceChoice<'a>>, Error> {
+        let Some(tree_size) = NonZero::new(tree.size()) else {
+            return Err(Error::illegal_argument("Empty tree in mut_splice"));
+        };
+        let node = NodeId::from(rand.below(tree_size));
+        let old_rule_id = tree.get_rule_id(node);
+        Ok(cks
+            .get_alternative_to(rand, old_rule_id, ctx)
+            .map(|(repl_tree, repl_node)| SpliceChoice {
+                node,
+                repl_tree,
+                repl_node,
+            }))
+    }
 
     /// Mutate a tree randomly
     pub fn mut_random<F, R: Rand>(
@@ -195,18 +226,46 @@ impl Mutator {
     where
         F: FnMut(&TreeMutation, &Context) -> Result<(), Error>,
     {
-        let Some(tree_size) = NonZero::new(tree.size()) else {
-            return Err(Error::illegal_argument("Empty tree in mut_random"));
-        };
-        let n = NodeId::from(rand.below(tree_size));
-        let nterm = tree.get_rule(n, ctx).nonterm();
-        if ctx.check_if_nterm_has_multiple_possiblities(&nterm) {
-            let len = ctx.get_random_len_for_nt(&nterm);
-            self.scratchpad.generate_from_nt(rand, nterm, len, ctx);
-            let repl = tree.mutate_replace_from_tree(n, &self.scratchpad, NodeId::from(0));
+        if let Some(node) = self.gen_random_subtree(rand, tree, ctx)? {
+            let repl = tree.mutate_replace_from_tree(node, &self.scratchpad, NodeId::from(0));
             tester(&repl, ctx)?;
         }
         Ok(())
+    }
+
+    /// Mutate a tree randomly in place, moving generated rules out of the scratchpad without cloning
+    pub(crate) fn mut_random_in_place<R: Rand>(
+        &mut self,
+        rand: &mut R,
+        tree: &mut Tree,
+        ctx: &Context,
+    ) -> Result<bool, Error> {
+        let Some(node) = self.gen_random_subtree(rand, tree, ctx)? else {
+            return Ok(false);
+        };
+        let start = node.to_i();
+        let end = start + tree.subtree_size(node);
+        tree.splice(start..end, self.scratchpad.rules.drain(..), ctx);
+        Ok(true)
+    }
+
+    fn gen_random_subtree<R: Rand>(
+        &mut self,
+        rand: &mut R,
+        tree: &Tree,
+        ctx: &Context,
+    ) -> Result<Option<NodeId>, Error> {
+        let Some(tree_size) = NonZero::new(tree.size()) else {
+            return Err(Error::illegal_argument("Empty tree in mut_random"));
+        };
+        let node = NodeId::from(rand.below(tree_size));
+        let nterm = tree.get_rule(node, ctx).nonterm();
+        if !ctx.check_if_nterm_has_multiple_possiblities(&nterm) {
+            return Ok(None);
+        }
+        let len = ctx.get_random_len_for_nt(&nterm);
+        self.scratchpad.generate_from_nt(rand, nterm, len, ctx);
+        Ok(Some(node))
     }
 
     /// Mutate a tree by random recursion
@@ -214,42 +273,69 @@ impl Mutator {
         &mut self,
         rand: &mut R,
         tree: &Tree,
-        recursions: &mut Vec<RecursionInfo>,
+        recursions: &mut [RecursionInfo],
         ctx: &Context,
         tester: &mut F,
     ) -> Result<(), Error>
     where
         F: FnMut(&TreeMutation, &Context) -> Result<(), Error>,
     {
-        let max_len_of_recursions = 2 << rand.between(1, 10);
-        if let Some(recursion_info) = rand.choose(recursions) {
-            let (outer, inner) = recursion_info.get_random_recursion_pair(rand);
-            let inner_end = inner + tree.subtree_size(inner);
-            let outer_end = outer + tree.subtree_size(outer);
-            let pre = tree.slice(outer, inner);
-            let post = tree.slice(inner_end, outer_end);
-            let recursion_len = pre.len() + post.len();
-            let num_of_recursions = max_len_of_recursions / recursion_len;
-            if num_of_recursions == 0 {
-                return Ok(());
-            }
-            let mut rules =
-                Vec::with_capacity(recursion_len * num_of_recursions + tree.subtree_size(inner));
-            for _ in 0..num_of_recursions {
-                rules.extend_from_slice(pre);
-            }
-            rules.extend_from_slice(tree.slice(inner, inner_end));
-            for _ in 0..num_of_recursions {
-                rules.extend_from_slice(post);
-            }
+        if let Some(sub) = Self::build_random_recursion(rand, tree, recursions) {
             let repl = TreeMutation {
-                prefix: tree.slice(0.into(), inner),
-                repl: &rules,
-                postfix: tree.slice(inner_end, tree.size().into()),
+                prefix: tree.slice(0.into(), sub.start),
+                repl: &sub.rules,
+                postfix: tree.slice(sub.end, tree.size().into()),
             };
             tester(&repl, ctx)?;
         }
         Ok(())
+    }
+
+    /// Mutate a tree by random recursion in place without cloning the assembled rule vector
+    pub(crate) fn mut_random_recursion_in_place<R: Rand>(
+        rand: &mut R,
+        tree: &mut Tree,
+        recursions: &mut [RecursionInfo],
+        ctx: &Context,
+    ) -> bool {
+        if let Some(sub) = Self::build_random_recursion(rand, tree, recursions) {
+            tree.splice(sub.start.to_i()..sub.end.to_i(), sub.rules, ctx);
+            return true;
+        }
+        false
+    }
+
+    fn build_random_recursion<R: Rand>(
+        rand: &mut R,
+        tree: &Tree,
+        recursions: &mut [RecursionInfo],
+    ) -> Option<SubtreeReplacement> {
+        let max_len_of_recursions = 2 << rand.between(1, 10);
+        let recursion_info = rand.choose(recursions)?;
+        let (outer, inner) = recursion_info.get_random_recursion_pair(rand);
+        let inner_end = inner + tree.subtree_size(inner);
+        let outer_end = outer + tree.subtree_size(outer);
+        let pre = tree.slice(outer, inner);
+        let post = tree.slice(inner_end, outer_end);
+        let recursion_len = pre.len() + post.len();
+        let num_of_recursions = max_len_of_recursions / recursion_len;
+        if num_of_recursions == 0 {
+            return None;
+        }
+        let mut rules =
+            Vec::with_capacity(recursion_len * num_of_recursions + tree.subtree_size(inner));
+        for _ in 0..num_of_recursions {
+            rules.extend_from_slice(pre);
+        }
+        rules.extend_from_slice(tree.slice(inner, inner_end));
+        for _ in 0..num_of_recursions {
+            rules.extend_from_slice(post);
+        }
+        Some(SubtreeReplacement {
+            start: inner,
+            end: inner_end,
+            rules,
+        })
     }
 
     fn find_parent_with_nt(tree: &Tree, mut node: NodeId, ctx: &Context) -> Option<NodeId> {
