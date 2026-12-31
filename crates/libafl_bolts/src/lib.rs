@@ -169,7 +169,7 @@ use xxhash_rust::xxh3::xxh3_64;
 #[must_use]
 pub fn hasher_std() -> impl Hasher + Clone {
     #[cfg(feature = "xxh3")]
-    return xxhash_rust::xxh3::Xxh3::new();
+    return xxhash_rust::xxh3::Xxh3Default::new();
     #[cfg(not(feature = "xxh3"))]
     RandomState::with_seeds(0, 0, 0, 0).build_hasher()
 }
