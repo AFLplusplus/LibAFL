@@ -15,7 +15,10 @@ use crate::{
     events::{EventFirer, EventRestarter},
     executors::{
         Executor, ExitKind, HasObservers,
-        hooks::{ExecutorHooksTuple, inprocess::InProcessHooks},
+        hooks::{
+            ExecutorHooksTuple,
+            inprocess::{InProcessHooks, TimeoutMode},
+        },
         inprocess::{GenericInProcessExecutorInner, HasInProcessHooks},
     },
     feedbacks::Feedback,
@@ -132,6 +135,7 @@ pub type StatefulInProcessExecutorBuilder<E, ES, F, H, OT, St> =
 #[derive(Debug, Clone)]
 pub struct StatefulGenericInProcessExecutorBuilder<E, ES, F, HB, HT, OT, S> {
     timeout: Duration,
+    timeout_mode: TimeoutMode,
     crashdump: bool,
     user_hooks: HT,
     harness_fn: HB,
@@ -154,6 +158,7 @@ impl StatefulGenericInProcessExecutorBuilder<(), (), (), (), (), (), ()> {
     pub fn new() -> Self {
         Self {
             timeout: Duration::from_secs(5),
+            timeout_mode: TimeoutMode::PerExec,
             crashdump: true,
             user_hooks: tuple_list!(),
             harness_fn: (),
@@ -174,6 +179,13 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
         self
     }
 
+    /// Set the timeout scheduling mode for the executor.
+    #[must_use]
+    pub fn timeout_mode(mut self, timeout_mode: TimeoutMode) -> Self {
+        self.timeout_mode = timeout_mode;
+        self
+    }
+
     /// Enable or disable minibsod crashdumps on crash.
     #[must_use]
     pub fn crashdump(mut self, crashdump: bool) -> Self {
@@ -189,6 +201,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES, F, HB, HT2, OT, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks,
             harness_fn: self.harness_fn,
@@ -208,6 +221,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES, F, HB2, HT, OT, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn,
@@ -227,6 +241,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES, F, HB, HT, OT2, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn: self.harness_fn,
@@ -246,6 +261,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES2, F, HB, HT, OT, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn: self.harness_fn,
@@ -265,6 +281,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES, &mut Z, HB, HT, OT, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn: self.harness_fn,
@@ -284,6 +301,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<E, ES, F, HB, HT, OT, &mut S2> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn: self.harness_fn,
@@ -303,6 +321,7 @@ impl<E, ES, F, HB, HT, OT, S> StatefulGenericInProcessExecutorBuilder<E, ES, F, 
     ) -> StatefulGenericInProcessExecutorBuilder<&mut EM, ES, F, HB, HT, OT, S> {
         StatefulGenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             user_hooks: self.user_hooks,
             harness_fn: self.harness_fn,
@@ -352,16 +371,15 @@ impl<'a, EM, ES, HB, HT, OT, S, Z>
         OF: Feedback<EM, I, OT, S>,
         Z: HasObjective<Objective = OF>,
     {
-        let inner = GenericInProcessExecutorInner::with_timeout_generic::<
+        let inner = GenericInProcessExecutorInner::with_timeout_mode_generic::<
             StatefulGenericInProcessExecutor<EM, ES, H, HB, HT, I, OT, S, Z>,
             OF,
         >(
             self.user_hooks,
             self.observers,
-            self.fuzzer,
             self.state,
-            self.event_mgr,
             self.timeout,
+            self.timeout_mode,
             self.crashdump,
         )?;
 
