@@ -164,7 +164,8 @@ fn guard_page_probe_preserves_errno_and_handles_zero_size() {
 
         let mut dynamic_size = Box::new(16_usize);
         let size_ptr: *mut usize = &raw mut *dynamic_size;
-        let obs = CmpLogObserver::with_size("cmplog_sized", CMPLOG_MAP_PTR, true, size_ptr);
+        let obs =
+            CmpLogObserver::with_map_ptr_and_size("cmplog_sized", CMPLOG_MAP_PTR, true, size_ptr);
         assert_eq!(obs.usable_count(), 16);
         ptr::write(size_ptr, 64);
         assert_eq!(obs.usable_count(), 64);

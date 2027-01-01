@@ -311,8 +311,8 @@ mod tests {
         add_to_aflpp_cmp_metadata(&mut meta, 10, &map, true);
         add_to_aflpp_cmp_metadata(&mut meta, 10, &map, false);
         let rows: Vec<_> = meta.iter_paired_rows().collect();
-        assert!(rows.iter().all(|(_, _, orig, new)| orig == new));
-        let rows: Vec<_> = rows.into_iter().map(|(idx, _, r, _)| (idx, r)).collect();
+        assert!(rows.iter().all(|r| r.orig == r.new));
+        let rows: Vec<_> = rows.into_iter().map(|r| (r.idx, r.orig)).collect();
         let u72_mask = u128::MAX >> 56;
         assert_eq!(
             rows[..5],

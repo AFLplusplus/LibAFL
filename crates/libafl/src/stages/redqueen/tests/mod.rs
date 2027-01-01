@@ -4,7 +4,7 @@ use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
 use libafl_bolts::{
-    HasLen,
+    HasLen, ToSlice,
     rands::{Rand, StdRand},
 };
 
@@ -33,6 +33,47 @@ use crate::{
 type TS<I = BytesInput> = StdState<InMemoryCorpus<I>, I, StdRand, InMemoryCorpus<I>>;
 type Res<T> = Result<T, Error>;
 type EvRes = Res<(ExecuteInputResult, Option<CorpusId>)>;
+
+impl AflppCmpValuesMetadata {
+    pub(crate) fn push_pair(
+        &mut self,
+        idx: usize,
+        hdr: AflppCmpLogHeader,
+        orig: &CmpValues,
+        new: &CmpValues,
+    ) {
+        macro_rules! p {
+            ($po:ident, $pn:ident, $o:expr, $n:expr) => {{
+                self.$po(idx, hdr, core::iter::once($o));
+                self.$pn(idx, core::iter::once($n));
+            }};
+        }
+        match (orig, new) {
+            (CmpValues::U8(_), CmpValues::U8(_)) => {}
+            (&CmpValues::U16((a, b, _)), &CmpValues::U16((c, d, _))) => {
+                p!(push_orig_u16, push_new_u16, (a, b), (c, d));
+            }
+            (&CmpValues::U32((a, b, _)), &CmpValues::U32((c, d, _))) => {
+                p!(push_orig_u32, push_new_u32, (a, b), (c, d));
+            }
+            (&CmpValues::U64((a, b, _)), &CmpValues::U64((c, d, _))) => {
+                p!(push_orig_u64, push_new_u64, (a, b), (c, d));
+            }
+            (&CmpValues::U128((a, b, _)), &CmpValues::U128((c, d, _))) => {
+                p!(push_orig_u128, push_new_u128, (a, b), (c, d));
+            }
+            (CmpValues::Bytes((a, b)), CmpValues::Bytes((c, d))) => {
+                p!(
+                    push_orig_bytes,
+                    push_new_bytes,
+                    (a.to_slice(), b.to_slice()),
+                    (c.to_slice(), d.to_slice())
+                );
+            }
+            _ => panic!("mismatched variants: {orig:?} and {new:?}"),
+        }
+    }
+}
 
 struct Eval<F>(F);
 impl<E, EM, F: FnMut(&mut S, &I) -> Res<ExecuteInputResult>, I, S> Evaluator<E, EM, I, S>
