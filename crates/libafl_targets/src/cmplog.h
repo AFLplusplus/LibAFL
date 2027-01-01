@@ -94,7 +94,8 @@ typedef PACKED(struct CmpLogInstructionExtended {
   uint64_t v1_128;
   uint64_t v1_256_0;
   uint64_t v1_256_1;
-  uint8_t  unused[8];
+  uint32_t occurrence;
+  uint32_t unused;
 }) CmpLogInstructionExtended;
 
 typedef struct CmpLogRoutine {
@@ -105,11 +106,13 @@ typedef struct CmpLogRoutine {
 } CmpLogRoutine;
 
 typedef PACKED(struct CmpLogRoutineExtended {
-  uint8_t v0[CMPLOG_RTN_LEN];
-  uint8_t v1[CMPLOG_RTN_LEN];
-  uint8_t v0_len;
-  uint8_t v1_len;
-  uint8_t unused[6];
+  uint8_t  v0[CMPLOG_RTN_LEN];
+  uint8_t  v1[CMPLOG_RTN_LEN];
+  uint8_t  v0_len;
+  uint8_t  v1_len;
+  uint8_t  addr_attr;
+  uint32_t occurrence;
+  uint8_t  unused;
 }) CmpLogRoutineExtended;
 
 // Verify C/Rust ABI layout invariants at compile time.
@@ -138,7 +141,33 @@ typedef struct CmpLogMapExtended {
     CmpLogInstructionExtended operands[CMPLOG_MAP_W][CMPLOG_MAP_H];
     CmpLogRoutineExtended     routines[CMPLOG_MAP_W][CMPLOG_MAP_RTN_EXTENDED_H];
   } vals;
+  uint32_t site_ids[CMPLOG_MAP_W];
+  uint16_t attributes[CMPLOG_MAP_W];
 } CmpLogMapExtended;
+
+typedef char libafl_cmplog_map_ext_vals_offset_assert
+    [(offsetof(CmpLogMapExtended, vals) ==
+      CMPLOG_MAP_W * sizeof(CmpLogHeaderExtended))
+         ? 1
+         : -1];
+#if (CMPLOG_MAP_W % 2) == 0
+typedef char libafl_cmplog_map_ext_site_ids_offset_assert
+    [(offsetof(CmpLogMapExtended, site_ids) ==
+      CMPLOG_MAP_W * sizeof(CmpLogHeaderExtended) +
+          CMPLOG_MAP_W * CMPLOG_MAP_H * sizeof(CmpLogInstructionExtended))
+         ? 1
+         : -1];
+typedef char libafl_cmplog_map_ext_attributes_offset_assert
+    [(offsetof(CmpLogMapExtended, attributes) ==
+      offsetof(CmpLogMapExtended, site_ids) + CMPLOG_MAP_W * sizeof(uint32_t))
+         ? 1
+         : -1];
+typedef char libafl_cmplog_map_ext_size_assert
+    [(sizeof(CmpLogMapExtended) ==
+      offsetof(CmpLogMapExtended, attributes) + CMPLOG_MAP_W * sizeof(uint16_t))
+         ? 1
+         : -1];
+#endif
 
 extern CmpLogMap  libafl_cmplog_map;
 extern CmpLogMap *libafl_cmplog_map_ptr;
