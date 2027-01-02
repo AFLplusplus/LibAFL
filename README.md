@@ -103,6 +103,10 @@ You can run each example fuzzer with this following command, as long as the fuzz
 
 Please check out **[CONTRIBUTING.md](CONTRIBUTING.md)** for the contributing guideline.
 
+## Use of AI
+
+LibAFL is co-developed with the help of AI models for performance testing, benchmarking, and feature development, starting with 0.16.1 and up.
+
 ## Debugging
 
 Your fuzzer doesn't work as expected? Try reading [DEBUGGING.md](./docs/src/DEBUGGING.md) to understand how to debug your problems.
