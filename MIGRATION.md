@@ -170,6 +170,10 @@
 
 - `BytesInsertCopyMutator` and `EncodedInsertCopyMutator` are now zero-sized unit structs (their internal scratch buffers were removed).
 
+### LibAFL QEMU
+
+- `libafl_qemu::modules::cmplog` replaces `trace_cmp1_cmplog`, `trace_cmp2_cmplog`, `trace_cmp4_cmplog`, and `trace_cmp8_cmplog` with the generic `trace_cmp_cmplog::<T>` (`T: CmpLogOperand`, implemented for `u8`, `u16`, `u32`, and `u64`).
+
 ## 0.15.0 -> 0.16.0
 
 ### LibAFL
