@@ -5,6 +5,7 @@ src = "src"
 title = "The LibAFL Fuzzing Library"
 
 [output.html]
+git-repository-url = "https://github.com/AFLplusplus/LibAFL"
 
 [output.linkcheck]
 optional = true
