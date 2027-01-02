@@ -18,49 +18,47 @@ use crate::cmps::{
     AflppCmpLogFnOperands, AflppCmpLogMap, AflppCmpLogOperands, CMPLOG_KIND_INS, dispatch_int_shape,
 };
 
-/* From AFL++ cmplog.h
+/* From AFL++ 5.x include/cmplog.h (backwards-compatible with 4.x headers + log prefix):
 
 #define CMP_MAP_W 65536
 #define CMP_MAP_H 32
-#define CMP_MAP_RTN_H (CMP_MAP_H / 4)
+#define CMP_MAP_RTN_H (CMP_MAP_H / 1)
 
 struct cmp_header {
-
-  unsigned hits : 24;
-  unsigned id : 24;
+  unsigned hits : 6;
   unsigned shape : 5;
-  unsigned type : 2;
+  unsigned type : 1;
   unsigned attribute : 4;
-  unsigned overflow : 1;
-  unsigned reserved : 4;
-
 } __attribute__((packed));
 
 struct cmp_operands {
-
   u64 v0;
-  u64 v1;
   u64 v0_128;
+  u64 v0_256_0;
+  u64 v0_256_1;
+  u64 v1;
   u64 v1_128;
-
+  u64 v1_256_0;
+  u64 v1_256_1;
+  u32 occurrence;
+  u32 unused;
 } __attribute__((packed));
 
 struct cmpfn_operands {
-
-  u8 v0[31];
-  u8 v0_len;
-  u8 v1[31];
-  u8 v1_len;
-
+  u8  v0[32];
+  u8  v1[32];
+  u8  v0_len;
+  u8  v1_len;
+  u8  addr_attr;
+  u32 occurrence;
+  u8  unused;
 } __attribute__((packed));
 
-typedef struct cmp_operands cmp_map_list[CMP_MAP_H];
-
 struct cmp_map {
-
   struct cmp_header   headers[CMP_MAP_W];
   struct cmp_operands log[CMP_MAP_W][CMP_MAP_H];
-
+  u32                 site_ids[CMP_MAP_W];
+  u16                 attributes[CMP_MAP_W];
 };
 */
 
@@ -84,6 +82,8 @@ pub struct AflppCmpLogObserver<'a> {
     name: Cow<'static, str>,
     add_meta: bool,
     original: bool,
+    #[serde(skip)]
+    preserve_site_ids: bool,
 }
 
 impl CmpObserver for AflppCmpLogObserver<'_> {
@@ -112,7 +112,12 @@ where
     S: HasMetadata,
 {
     fn pre_exec(&mut self, _state: &mut S, _input: &I) -> Result<(), Error> {
-        self.cmp_map.as_mut().reset()?;
+        if !self.original && self.preserve_site_ids {
+            self.cmp_map.as_mut().reset_headers();
+        } else {
+            self.cmp_map.as_mut().reset()?;
+        }
+        self.preserve_site_ids = false;
         #[cfg(feature = "cmplog_extended_instrumentation")]
         unsafe {
             // if the target is compiled with aflpp and you are running forkserver then this is not needed
@@ -131,6 +136,7 @@ where
         unsafe {
             CMPLOG_ENABLED = 0;
         }
+        self.preserve_site_ids = self.original;
         if self.add_meta {
             self.add_cmpvalues_meta(state);
         }
@@ -158,6 +164,7 @@ impl<'a> AflppCmpLogObserver<'a> {
             cmp_map,
             add_meta,
             original: false,
+            preserve_site_ids: false,
         }
     }
     /// Setter for the flag if the executed input is a mutated one or the original one
@@ -180,6 +187,7 @@ impl<'a> AflppCmpLogObserver<'a> {
             cmp_map,
             add_meta,
             original,
+            preserve_site_ids: false,
         }
     }
 
@@ -360,5 +368,60 @@ mod tests {
             OwnedRefMut::Ref(&mut over),
         );
         assert_eq!(obs.usable_count(), CMPLOG_MAP_W);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_aflpp_observer_preserves_site_ids_only_for_paired_mutated_run() {
+        use libafl::{
+            executors::ExitKind,
+            observers::{CmpMap, Observer},
+            state::NopState,
+        };
+
+        if CMPLOG_MAP_W == 0 {
+            return;
+        }
+        let mut map = AflppCmpLogMap::boxed();
+        let mut obs = AflppCmpLogObserver::new("cmplog", OwnedRefMut::Ref(&mut *map), false);
+        let mut state: NopState<()> = NopState::new();
+
+        // Standalone mutated run clears headers, site_ids, and attributes.
+        obs.cmp_map_mut().headers_mut()[0] = AflppCmpLogHeader::new_with_raw_value(1);
+        obs.cmp_map_mut().site_ids_mut()[0] = 0xdead_beef;
+        obs.cmp_map_mut().attributes_mut()[0] = 7;
+        obs.pre_exec(&mut state, &()).unwrap();
+        assert_eq!(obs.cmp_map().headers()[0].raw_value(), 0);
+        assert_eq!(obs.cmp_map().site_ids()[0], 0);
+        assert_eq!(obs.cmp_map().attributes()[0], 0);
+
+        // Original run clears everything, populates metadata, and arms preservation for the
+        // paired colorized run.
+        obs.set_original(true);
+        obs.pre_exec(&mut state, &()).unwrap();
+        obs.cmp_map_mut().headers_mut()[0] = AflppCmpLogHeader::new_with_raw_value(2);
+        obs.cmp_map_mut().site_ids_mut()[0] = 0x1234_5678;
+        obs.cmp_map_mut().attributes_mut()[0] = 9;
+        obs.post_exec(&mut state, &(), &ExitKind::Ok).unwrap();
+
+        // Paired colorized run clears only headers, keeping site_ids and attributes intact.
+        obs.set_original(false);
+        obs.pre_exec(&mut state, &()).unwrap();
+        assert_eq!(obs.cmp_map().headers()[0].raw_value(), 0);
+        assert_eq!(obs.cmp_map().site_ids()[0], 0x1234_5678);
+        assert_eq!(obs.cmp_map().attributes()[0], 9);
+        obs.post_exec(&mut state, &(), &ExitKind::Ok).unwrap();
+
+        // A second non-original run without an intervening original run performs a full reset.
+        obs.pre_exec(&mut state, &()).unwrap();
+        assert_eq!(obs.cmp_map().site_ids()[0], 0);
+        assert_eq!(obs.cmp_map().attributes()[0], 0);
+
+        // Direct `CmpMap::reset` always clears all three tables.
+        obs.cmp_map_mut().site_ids_mut()[0] = 42;
+        obs.cmp_map_mut().attributes_mut()[0] = 5;
+        obs.cmp_map_mut().reset().unwrap();
+        assert_eq!(obs.cmp_map().site_ids()[0], 0);
+        assert_eq!(obs.cmp_map().attributes()[0], 0);
     }
 }
