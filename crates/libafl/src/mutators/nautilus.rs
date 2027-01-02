@@ -1,7 +1,7 @@
 //! Mutators for the `Nautilus` grammmar fuzzer
 //! See <https://www.ndss-symposium.org/ndss-paper/nautilus-fishing-for-deep-bugs-with-grammars/>
-use alloc::{borrow::Cow, vec::Vec};
-use core::{fmt::Debug, ops::Range};
+use alloc::borrow::Cow;
+use core::fmt::Debug;
 
 use libafl_bolts::{
     Named,
@@ -11,9 +11,7 @@ use libafl_bolts::{
 use crate::{
     Error, HasMetadata,
     common::nautilus::grammartec::{
-        context::Context,
-        mutator::Mutator as BackingMutator,
-        tree::{Tree, TreeLike, TreeMutation},
+        context::Context, mutator::Mutator as BackingMutator, tree::TreeLike,
     },
     feedbacks::NautilusChunksMetadata,
     generators::nautilus::NautilusContext,
@@ -22,29 +20,13 @@ use crate::{
     state::HasRand,
 };
 
-/// Run `mutate` on the tree and apply the [`TreeMutation`] it passes to its callback, if any.
-fn mutate_tree(
-    tree: &mut Tree,
-    ctx: &Context,
-    mutate: impl FnOnce(
-        &Tree,
-        &mut dyn FnMut(&TreeMutation, &Context) -> Result<(), Error>,
-    ) -> Result<(), Error>,
-) -> Result<MutationResult, Error> {
-    if tree.size() == 0 {
-        return Ok(MutationResult::Skipped);
+#[inline]
+fn mutation_result(mutated: bool) -> MutationResult {
+    if mutated {
+        MutationResult::Mutated
+    } else {
+        MutationResult::Skipped
     }
-    let mut mutation: Option<(Range<usize>, Vec<_>)> = None;
-    mutate(tree, &mut |t, _| {
-        let replaced = t.prefix.len()..tree.size() - t.postfix.len();
-        mutation = Some((replaced, t.repl.to_vec()));
-        Ok(())
-    })?;
-    let Some((replaced, repl)) = mutation else {
-        return Ok(MutationResult::Skipped);
-    };
-    tree.splice(replaced, repl, ctx);
-    Ok(MutationResult::Mutated)
 }
 
 /// The randomic mutator for `Nautilus` grammar.
@@ -65,10 +47,13 @@ impl<S: HasRand> Mutator<NautilusInput, S> for NautilusRandomMutator<'_> {
         state: &mut S,
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
-        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
+        if input.tree.size() == 0 {
+            return Ok(MutationResult::Skipped);
+        }
+        let mutated =
             self.mutator
-                .mut_random(state.rand_mut(), tree, self.ctx, &mut tester)
-        })
+                .mut_random_in_place(state.rand_mut(), &mut input.tree, self.ctx)?;
+        Ok(mutation_result(mutated))
     }
     #[inline]
     fn post_exec(
@@ -103,7 +88,6 @@ impl<'a> NautilusRandomMutator<'a> {
 // TODO calculate reucursions only for new items in corpus
 pub struct NautilusRecursionMutator<'a> {
     ctx: &'a Context,
-    mutator: BackingMutator,
 }
 
 impl Debug for NautilusRecursionMutator<'_> {
@@ -118,19 +102,20 @@ impl<S: HasRand> Mutator<NautilusInput, S> for NautilusRecursionMutator<'_> {
         state: &mut S,
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
+        if input.tree.size() == 0 {
+            return Ok(MutationResult::Skipped);
+        }
         // TODO don't calc recursions here
         let Some(mut recursions) = input.tree.calc_recursions(self.ctx) else {
             return Ok(MutationResult::Skipped);
         };
-        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
-            self.mutator.mut_random_recursion(
-                state.rand_mut(),
-                tree,
-                &mut recursions,
-                self.ctx,
-                &mut tester,
-            )
-        })
+        let mutated = BackingMutator::mut_random_recursion_in_place(
+            state.rand_mut(),
+            &mut input.tree,
+            &mut recursions,
+            self.ctx,
+        );
+        Ok(mutation_result(mutated))
     }
     #[inline]
     fn post_exec(
@@ -153,18 +138,13 @@ impl<'a> NautilusRecursionMutator<'a> {
     /// Creates a new [`NautilusRecursionMutator`].
     #[must_use]
     pub fn new(context: &'a NautilusContext) -> Self {
-        let mutator = BackingMutator::new(&context.ctx);
-        Self {
-            ctx: &context.ctx,
-            mutator,
-        }
+        Self { ctx: &context.ctx }
     }
 }
 
 /// The splicing mutator for `Nautilus` that can splice inputs together
 pub struct NautilusSpliceMutator<'a> {
     ctx: &'a Context,
-    mutator: BackingMutator,
 }
 
 impl Debug for NautilusSpliceMutator<'_> {
@@ -182,16 +162,22 @@ where
         state: &mut S,
         input: &mut NautilusInput,
     ) -> Result<MutationResult, Error> {
+        if input.tree.size() == 0 {
+            return Ok(MutationResult::Skipped);
+        }
         // Create a fast temp mutator to get around borrowing..
         let mut rand_cpy = { RomuDuoJrRand::with_seed(state.rand_mut().next()) };
         let meta = state
             .metadata_map()
             .get::<NautilusChunksMetadata>()
             .expect("NautilusChunksMetadata not in the state");
-        mutate_tree(&mut input.tree, self.ctx, |tree, mut tester| {
-            self.mutator
-                .mut_splice(&mut rand_cpy, tree, self.ctx, &meta.cks, &mut tester)
-        })
+        let mutated = BackingMutator::mut_splice_in_place(
+            &mut rand_cpy,
+            &mut input.tree,
+            self.ctx,
+            &meta.cks,
+        )?;
+        Ok(mutation_result(mutated))
     }
     #[inline]
     fn post_exec(
@@ -214,11 +200,7 @@ impl<'a> NautilusSpliceMutator<'a> {
     /// Creates a new [`NautilusSpliceMutator`].
     #[must_use]
     pub fn new(context: &'a NautilusContext) -> Self {
-        let mutator = BackingMutator::new(&context.ctx);
-        Self {
-            ctx: &context.ctx,
-            mutator,
-        }
+        Self { ctx: &context.ctx }
     }
 }
 
