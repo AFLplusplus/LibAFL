@@ -26,24 +26,27 @@ use crate::{
     qemu::Hook,
 };
 
-const fn operand_width_bytes<T>() -> u8 {
-    assert!(size_of::<T>() <= u8::MAX as usize);
-    size_of::<T>().to_le_bytes()[0]
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
 }
 
-trait CmpLogOperand: Copy + Into<u64> {
-    const SIZE: u8;
-}
-
-macro_rules! impl_cmplog_operand {
-    ($($ty:ty),+ $(,)?) => {
-        $(impl CmpLogOperand for $ty {
-            const SIZE: u8 = operand_width_bytes::<Self>();
-        })+
+/// Unsigned integer operand widths supported by QEMU `CmpLog` hooks (`u8`, `u16`, `u32`, `u64`).
+pub trait CmpLogOperand: private::Sealed + Copy + Into<u64> {
+    /// Width of the comparison operand in bytes (`1`, `2`, `4`, or `8`).
+    const SIZE: u8 = {
+        assert!(size_of::<Self>() <= u8::MAX as usize);
+        size_of::<Self>().to_le_bytes()[0]
     };
 }
 
-impl_cmplog_operand!(u8, u16, u32, u64);
+impl CmpLogOperand for u8 {}
+impl CmpLogOperand for u16 {}
+impl CmpLogOperand for u32 {}
+impl CmpLogOperand for u64 {}
 
 fn register_cmplog_hooks<ET, I, S>(
     emulator_modules: &mut EmulatorModules<ET, I, S>,
@@ -56,10 +59,10 @@ where
 {
     emulator_modules.cmps(
         gen_hook,
-        Hook::Raw(trace_cmp1_cmplog),
-        Hook::Raw(trace_cmp2_cmplog),
-        Hook::Raw(trace_cmp4_cmplog),
-        Hook::Raw(trace_cmp8_cmplog),
+        Hook::Raw(trace_cmp_cmplog::<u8>),
+        Hook::Raw(trace_cmp_cmplog::<u16>),
+        Hook::Raw(trace_cmp_cmplog::<u32>),
+        Hook::Raw(trace_cmp_cmplog::<u64>),
     )
 }
 
@@ -279,30 +282,14 @@ where
     Some(hash_64_fast(pc as u64) & (CMPLOG_MAP_W as u64 - 1))
 }
 
-#[inline]
-fn trace_cmp_cmplog<T: CmpLogOperand>(id: u64, v0: T, v1: T) {
+/// Record a QEMU comparison into the `CmpLog` map when `CMPLOG_ENABLED` is non-zero.
+pub extern "C" fn trace_cmp_cmplog<T: CmpLogOperand>(_: *const (), id: u64, v0: T, v1: T) {
     unsafe {
         if CMPLOG_ENABLED == 0 {
             return;
         }
         __libafl_targets_cmplog_instructions(id as usize, T::SIZE, v0.into(), v1.into());
     }
-}
-
-pub extern "C" fn trace_cmp1_cmplog(_: *const (), id: u64, v0: u8, v1: u8) {
-    trace_cmp_cmplog(id, v0, v1);
-}
-
-pub extern "C" fn trace_cmp2_cmplog(_: *const (), id: u64, v0: u16, v1: u16) {
-    trace_cmp_cmplog(id, v0, v1);
-}
-
-pub extern "C" fn trace_cmp4_cmplog(_: *const (), id: u64, v0: u32, v1: u32) {
-    trace_cmp_cmplog(id, v0, v1);
-}
-
-pub extern "C" fn trace_cmp8_cmplog(_: *const (), id: u64, v0: u64, v1: u64) {
-    trace_cmp_cmplog(id, v0, v1);
 }
 
 #[cfg(feature = "usermode")]
