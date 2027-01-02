@@ -11,7 +11,7 @@ pub use command::CommandExecutor;
 pub use differential::DiffExecutor;
 #[cfg(all(feature = "std", unix))]
 pub use forkserver::{Forkserver, ForkserverExecutor};
-pub use inprocess::InProcessExecutor;
+pub use inprocess::{InProcessExecutor, TimeoutMode};
 #[cfg(all(feature = "std", unix))]
 pub use inprocess_fork::InProcessForkExecutor;
 #[cfg(unix)]

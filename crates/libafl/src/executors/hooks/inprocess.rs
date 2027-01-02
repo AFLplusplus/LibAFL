@@ -1,8 +1,6 @@
 //! The hook for `InProcessExecutor`
 #[cfg(all(feature = "std", any(unix, windows)))]
 use core::cell::Cell;
-#[cfg(all(target_os = "linux", feature = "std"))]
-use core::mem::zeroed;
 #[cfg(any(unix, all(windows, feature = "std")))]
 use core::sync::atomic::{Ordering, compiler_fence};
 use core::{
@@ -12,8 +10,6 @@ use core::{
     time::Duration,
 };
 
-#[cfg(all(target_os = "linux", feature = "std"))]
-use libafl_bolts::current_time;
 #[cfg(all(unix, feature = "std"))]
 use libafl_bolts::minibsod::{BsodInfo, generate_minibsod_to_vec};
 #[cfg(all(unix, feature = "std", not(miri)))]
@@ -54,6 +50,24 @@ std::thread_local! {
     /// [`InProcessHooks::post_exec`] so unrelated threads panicking cannot race on `GLOBAL_STATE`.
     pub(crate) static CURRENT_PANIC_HANDLER: Cell<Option<PanicHandlerFuncPtr>> =
         const { Cell::new(None) };
+}
+
+/// Timeout scheduling strategy for in-process execution timers.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum TimeoutMode {
+    /// Arm and disarm the OS timer around every execution (default).
+    ///
+    /// Never delivers `SIGALRM` unless a single execution exceeds the timeout.
+    #[default]
+    PerExec,
+    /// Amortize timer syscalls across fast executions using a monotonic absolute deadline.
+    ///
+    /// On Linux, keeps a single `CLOCK_MONOTONIC` timer armed with `TIMER_ABSTIME` and updates an
+    /// atomic deadline per execution (zero syscalls on fast runs) while still firing genuine
+    /// timeouts at the exact configured duration. Because the one-shot `SIGALRM` fires at most
+    /// once per timeout interval to advance the deadline, targets must tolerate `EINTR` or be
+    /// CPU-bound. On other platforms, falls back to [`Self::PerExec`].
+    Amortized,
 }
 
 /// The inmem executor's handlers.
@@ -148,66 +162,8 @@ impl<I, S> HasTimeout for InProcessHooks<I, S> {
     }
 
     #[cfg(all(unix, feature = "std"))]
-    #[allow(unused_variables)] // depends on the features
-    fn handle_timeout(&mut self, data: &mut InProcessExecutorHandlerData) -> bool {
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if !self.timer().batch_mode {
-                return false;
-            }
-            //eprintln!("handle_timeout {:?} {}", self.avg_exec_time, self.avg_mul_k);
-            let cur_time = current_time();
-            if !data.is_valid() {
-                // outside the target
-                unsafe {
-                    let disarmed: libc::itimerspec = zeroed();
-                    libc::timer_settime(
-                        self.timer_mut().timerid,
-                        0,
-                        &raw const disarmed,
-                        null_mut(),
-                    );
-                }
-                let elapsed = cur_time.saturating_sub(self.timer().tmout_start_time);
-                // set timer the next exec
-                if self.timer().executions > 0 {
-                    self.timer_mut().avg_exec_time = elapsed / self.timer().executions;
-                    self.timer_mut().executions = 0;
-                }
-                self.timer_mut().avg_mul_k += 1;
-                self.timer_mut().last_signal_time = cur_time;
-                return true;
-            }
-
-            let elapsed_run = cur_time.saturating_sub(self.timer_mut().start_time);
-            if elapsed_run < self.timer_mut().exec_tmout {
-                // fp, reset timeout
-                unsafe {
-                    libc::timer_settime(
-                        self.timer_mut().timerid,
-                        0,
-                        &raw const self.timer_mut().itimerspec,
-                        null_mut(),
-                    );
-                }
-                if self.timer().executions > 0 {
-                    let elapsed = cur_time.saturating_sub(self.timer_mut().tmout_start_time);
-                    self.timer_mut().avg_exec_time = elapsed / self.timer().executions;
-                    self.timer_mut().executions = 0; // It will be 1 when the exec finish
-                }
-                self.timer_mut().tmout_start_time = current_time();
-                self.timer_mut().avg_mul_k += 1;
-                self.timer_mut().last_signal_time = cur_time;
-                true
-            } else {
-                false
-            }
-        }
+    fn handle_timeout(&mut self, _data: &mut InProcessExecutorHandlerData) -> bool {
+        false
     }
 }
 
@@ -260,8 +216,7 @@ pub(crate) struct InProcessSignalHandler;
 
 impl<I, S> InProcessHooks<I, S> {
     /// Create new [`InProcessHooks`].
-    #[cfg(unix)]
-    #[allow(unused_variables)] // for `exec_tmout` without `std`
+    #[cfg(any(unix, windows))]
     pub fn new<E, EM, OF, Z>(exec_tmout: Duration) -> Result<Self, Error>
     where
         E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
@@ -272,6 +227,26 @@ impl<I, S> InProcessHooks<I, S> {
         Z: HasObjective<Objective = OF>,
         I: Input + Clone,
     {
+        Self::with_timeout_mode::<E, EM, OF, Z>(exec_tmout, TimeoutMode::PerExec)
+    }
+
+    /// Create new [`InProcessHooks`] with an explicit [`TimeoutMode`].
+    #[cfg(unix)]
+    pub fn with_timeout_mode<E, EM, OF, Z>(
+        exec_tmout: Duration,
+        timeout_mode: TimeoutMode,
+    ) -> Result<Self, Error>
+    where
+        E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
+        E::Observers: ObserversTuple<I, S>,
+        EM: EventFirer<I, S> + EventRestarter<S>,
+        OF: Feedback<EM, I, E::Observers, S>,
+        S: HasExecutions + HasSolutions<I> + HasCurrentTestcase<I>,
+        Z: HasObjective<Objective = OF>,
+        I: Input + Clone,
+    {
+        #[cfg(not(feature = "std"))]
+        let (_exec_tmout, _timeout_mode) = (exec_tmout, timeout_mode);
         #[cfg(feature = "std")]
         unix_signal_handler::ensure_panic_hook_installed();
         // # Safety
@@ -295,15 +270,17 @@ impl<I, S> InProcessHooks<I, S> {
             #[cfg(feature = "std")]
             panic_handler: Some(unix_signal_handler::inproc_panic_handler::<E, EM, I, OF, S, Z>),
             #[cfg(feature = "std")]
-            timer: TimerStruct::new(exec_tmout),
+            timer: TimerStruct::with_mode(exec_tmout, timeout_mode),
             phantom: PhantomData,
         })
     }
 
-    /// Create new [`InProcessHooks`].
+    /// Create new [`InProcessHooks`] with an explicit [`TimeoutMode`].
     #[cfg(windows)]
-    #[allow(unused_variables)] // for `exec_tmout` without `std`
-    pub fn new<E, EM, OF, Z>(exec_tmout: Duration) -> Result<Self, Error>
+    pub fn with_timeout_mode<E, EM, OF, Z>(
+        exec_tmout: Duration,
+        _timeout_mode: TimeoutMode,
+    ) -> Result<Self, Error>
     where
         E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
         E::Observers: ObserversTuple<I, S>,
@@ -363,6 +340,7 @@ impl<I, S> InProcessHooks<I, S> {
         }
         #[cfg(not(feature = "std"))]
         {
+            let _exec_tmout = exec_tmout;
             ret = Ok(Self {
                 phantom: PhantomData,
             });
@@ -373,7 +351,6 @@ impl<I, S> InProcessHooks<I, S> {
 
     /// Create a new [`InProcessHooks`]
     #[cfg(all(not(unix), not(windows)))]
-    #[expect(unused_variables)]
     pub fn new<E, EM, OF, Z>(exec_tmout: Duration) -> Result<Self, Error>
     where
         E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
@@ -382,11 +359,25 @@ impl<I, S> InProcessHooks<I, S> {
         S: HasExecutions + HasSolutions<I>,
         Z: HasObjective<Objective = OF>,
     {
-        #[cfg_attr(miri, allow(unused_variables))]
-        let ret = Self {
+        Self::with_timeout_mode::<E, EM, OF, Z>(exec_tmout, TimeoutMode::PerExec)
+    }
+
+    /// Create a new [`InProcessHooks`] with an explicit [`TimeoutMode`].
+    #[cfg(all(not(unix), not(windows)))]
+    pub fn with_timeout_mode<E, EM, OF, Z>(
+        _exec_tmout: Duration,
+        _timeout_mode: TimeoutMode,
+    ) -> Result<Self, Error>
+    where
+        E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
+        EM: EventFirer<I, S> + EventRestarter<S>,
+        OF: Feedback<EM, I, E::Observers, S>,
+        S: HasExecutions + HasSolutions<I>,
+        Z: HasObjective<Objective = OF>,
+    {
+        Ok(Self {
             phantom: PhantomData,
-        };
-        Ok(ret)
+        })
     }
 
     /// Replace the handlers with `nop` handlers, deactivating the handlers
@@ -401,7 +392,7 @@ impl<I, S> InProcessHooks<I, S> {
             #[cfg(all(feature = "std", unix))]
             panic_handler: None,
             #[cfg(feature = "std")]
-            timer: TimerStruct::new(Duration::from_secs(5)),
+            timer: TimerStruct::new(Duration::ZERO),
             phantom: PhantomData,
         }
     }

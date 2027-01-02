@@ -14,6 +14,7 @@ use core::{
 
 use libafl_bolts::tuples::{RefIndexable, tuple_list};
 
+pub use crate::executors::hooks::inprocess::TimeoutMode;
 use crate::{
     Error, HasMetadata,
     corpus::{Corpus, Testcase},
@@ -133,6 +134,7 @@ pub type InProcessExecutorBuilder<E, F, H, OT, St> =
 #[derive(Debug, Clone)]
 pub struct GenericInProcessExecutorBuilder<E, F, HB, HT, OT, St> {
     timeout: Duration,
+    timeout_mode: TimeoutMode,
     crashdump: bool,
     harness_fn: HB,
     user_hooks: HT,
@@ -154,6 +156,7 @@ impl GenericInProcessExecutorBuilder<(), (), (), (), (), ()> {
     pub fn new() -> Self {
         Self {
             timeout: Duration::from_secs(5),
+            timeout_mode: TimeoutMode::PerExec,
             crashdump: true,
             harness_fn: (),
             user_hooks: tuple_list!(),
@@ -173,6 +176,13 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
         self
     }
 
+    /// Set the timeout scheduling mode for the executor.
+    #[must_use]
+    pub fn timeout_mode(mut self, timeout_mode: TimeoutMode) -> Self {
+        self.timeout_mode = timeout_mode;
+        self
+    }
+
     /// Enable or disable minibsod crashdumps on crash.
     #[must_use]
     pub fn crashdump(mut self, crashdump: bool) -> Self {
@@ -188,6 +198,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<E, F, HB2, HT, OT, S> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn,
             user_hooks: self.user_hooks,
@@ -206,6 +217,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<E, F, HB, HT2, OT, S> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn: self.harness_fn,
             user_hooks,
@@ -224,6 +236,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<E, F, HB, HT, OT2, S> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn: self.harness_fn,
             user_hooks: self.user_hooks,
@@ -242,6 +255,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<E, &mut Z, HB, HT, OT, S> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn: self.harness_fn,
             user_hooks: self.user_hooks,
@@ -260,6 +274,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, &mut S2> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn: self.harness_fn,
             user_hooks: self.user_hooks,
@@ -278,6 +293,7 @@ impl<E, F, HB, HT, OT, S> GenericInProcessExecutorBuilder<E, F, HB, HT, OT, S> {
     ) -> GenericInProcessExecutorBuilder<&mut EM, F, HB, HT, OT, S> {
         GenericInProcessExecutorBuilder {
             timeout: self.timeout,
+            timeout_mode: self.timeout_mode,
             crashdump: self.crashdump,
             harness_fn: self.harness_fn,
             user_hooks: self.user_hooks,
@@ -326,16 +342,15 @@ impl<'a, EM, HB, HT, OT, S, Z>
         OF: Feedback<EM, I, OT, S>,
         Z: HasObjective<Objective = OF>,
     {
-        let inner = GenericInProcessExecutorInner::with_timeout_generic::<
+        let inner = GenericInProcessExecutorInner::with_timeout_mode_generic::<
             GenericInProcessExecutor<EM, H, HB, HT, I, OT, S, Z>,
             OF,
         >(
             self.user_hooks,
             self.observers,
-            self.fuzzer,
             self.state,
-            self.event_mgr,
             self.timeout,
+            self.timeout_mode,
             self.crashdump,
         )?;
 

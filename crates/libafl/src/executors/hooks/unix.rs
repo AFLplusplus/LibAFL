@@ -15,9 +15,7 @@ pub mod unix_signal_handler {
         events::{EventFirer, EventRestarter},
         executors::{
             Executor, ExitKind, HasObservers, common_signals,
-            hooks::inprocess::{
-                CURRENT_PANIC_HANDLER, GLOBAL_STATE, HasTimeout, InProcessExecutorHandlerData,
-            },
+            hooks::inprocess::{CURRENT_PANIC_HANDLER, GLOBAL_STATE, InProcessExecutorHandlerData},
             inprocess::{HasInProcessHooks, run_observers_and_save_state},
         },
         feedbacks::Feedback,
@@ -96,6 +94,13 @@ pub mod unix_signal_handler {
         // # Safety
         // This runs in a signal handler, no other threads access these variables/borrows anymore.
         unsafe {
+            #[cfg(target_os = "linux")]
+            if signal == Signal::SigAlarm
+                && crate::executors::hooks::timer::handle_amortized_alarm(info)
+            {
+                return;
+            }
+
             let data = &raw mut GLOBAL_STATE;
             let (max_depth_reached, signal_depth) = (*data).signal_handler_enter();
 
@@ -244,17 +249,6 @@ pub mod unix_signal_handler {
         I: Input + Clone,
     {
         unsafe {
-            // this stuff is for batch timeout; avoid forming `&mut E` on nested signal entry
-            if data.signal_handler_depth == 1
-                && !data.executor_ptr.is_null()
-                && data
-                    .executor_mut::<E>()
-                    .inprocess_hooks_mut()
-                    .handle_timeout(data)
-            {
-                return;
-            }
-
             if !data.is_valid() {
                 log::warn!("TIMEOUT or SIGUSR2 happened, but currently not fuzzing.");
                 return;

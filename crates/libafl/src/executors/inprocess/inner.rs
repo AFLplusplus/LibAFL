@@ -11,8 +11,6 @@ use libafl_bolts::tuples::{Merge, RefIndexable, tuple_list};
 #[cfg(windows)]
 use windows::Win32::System::Threading::SetThreadStackGuarantee;
 
-#[cfg(all(windows, feature = "std"))]
-use crate::executors::hooks::inprocess::HasTimeout;
 use crate::{
     Error,
     events::{EventFirer, EventRestarter},
@@ -20,7 +18,7 @@ use crate::{
         Executor, HasObservers,
         hooks::{
             ExecutorHooksTuple,
-            inprocess::{GLOBAL_STATE, InProcessHooks},
+            inprocess::{GLOBAL_STATE, InProcessHooks, TimeoutMode},
         },
         inprocess::HasInProcessHooks,
     },
@@ -187,7 +185,34 @@ where
         Z: HasObjective<Objective = OF>,
         I: Input + Clone,
     {
-        let default = InProcessHooks::new::<E, EM, OF, Z>(timeout)?;
+        Self::with_timeout_mode_generic::<E, OF>(
+            user_hooks,
+            observers,
+            state,
+            timeout,
+            TimeoutMode::PerExec,
+            crashdump,
+        )
+    }
+
+    pub(crate) fn with_timeout_mode_generic<E, OF>(
+        user_hooks: HT,
+        observers: OT,
+        state: &mut S,
+        timeout: Duration,
+        timeout_mode: TimeoutMode,
+        crashdump: bool,
+    ) -> Result<Self, Error>
+    where
+        E: Executor<EM, I, S, Z> + HasObservers + HasInProcessHooks<I, S>,
+        E::Observers: ObserversTuple<I, S>,
+        EM: EventFirer<I, S> + EventRestarter<S>,
+        OF: Feedback<EM, I, E::Observers, S>,
+        S: HasCurrentTestcase<I> + HasSolutions<I>,
+        Z: HasObjective<Objective = OF>,
+        I: Input + Clone,
+    {
+        let default = InProcessHooks::with_timeout_mode::<E, EM, OF, Z>(timeout, timeout_mode)?;
         let mut hooks = tuple_list!(default).merge(user_hooks);
         hooks.init_all(state);
 
@@ -210,14 +235,9 @@ where
                 As far as I have observed, the compression uses around 0x10000 bytes, but for safety let's just reserve 0x20000 bytes for our exception handlers.
                 This number 0x20000 could vary depending on the compilers optimization for future compression library changes.
             */
-            let mut stack_reserved = 0x20000;
+            const WINDOWS_EXCEPTION_STACK_RESERVE_BYTES: u32 = 0x20000;
+            let mut stack_reserved = WINDOWS_EXCEPTION_STACK_RESERVE_BYTES;
             SetThreadStackGuarantee(&raw mut stack_reserved)?;
-        }
-
-        #[cfg(all(feature = "std", windows))]
-        {
-            // set timeout for the handler
-            *hooks.0.millis_sec_mut() = timeout.as_millis() as i64;
         }
 
         Ok(Self {
