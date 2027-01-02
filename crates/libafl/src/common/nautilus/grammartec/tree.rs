@@ -29,6 +29,9 @@ use super::{
     rule::{PlainRule, RegExpRule, Rule, RuleChild, RuleIdOrCustom},
 };
 
+/// Maximum retained capacity of thread-local scratch stacks to bound peak memory use.
+const MAX_REUSABLE_VEC_CAP: usize = 65_536;
+
 /// RAII guard borrowing a thread-local scratch [`Vec`] and returning it cleared on drop.
 struct ReusableVec<T: 'static> {
     slot: &'static LocalKey<Cell<Vec<T>>>,
@@ -38,7 +41,7 @@ struct ReusableVec<T: 'static> {
 impl<T: 'static> ReusableVec<T> {
     #[inline]
     fn take(slot: &'static LocalKey<Cell<Vec<T>>>) -> Self {
-        let mut vec = slot.take();
+        let mut vec = slot.try_with(Cell::take).unwrap_or_default();
         vec.clear();
         Self { slot, vec }
     }
@@ -47,7 +50,16 @@ impl<T: 'static> ReusableVec<T> {
 impl<T: 'static> Drop for ReusableVec<T> {
     fn drop(&mut self) {
         self.vec.clear();
-        self.slot.set(mem::take(&mut self.vec));
+        if self.vec.capacity() <= MAX_REUSABLE_VEC_CAP
+            && self
+                .slot
+                .try_with(|cell| cell.set(mem::take(&mut self.vec)))
+                .is_err()
+        {
+            // Thread-local storage is already destroyed during thread teardown;
+            // release the scratch allocation cleanly instead of panicking.
+            self.vec = Vec::new();
+        }
     }
 }
 
@@ -58,18 +70,76 @@ struct ParentFrame {
     parent: NodeId,
 }
 
+#[derive(Copy, Clone)]
+struct CompactRuleId(u32);
+
+impl CompactRuleId {
+    #[inline]
+    fn from_rule_id(rule_id: RuleId) -> Self {
+        Self(u32::try_from(rule_id.to_i()).expect("rule_id exceeds u32::MAX"))
+    }
+
+    #[inline]
+    fn into_rule_id(self) -> RuleId {
+        RuleId::from(self.0 as usize)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct RuleChildIdx(u32);
+
+impl RuleChildIdx {
+    #[inline]
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("rule child index exceeds u32::MAX"))
+    }
+
+    #[inline]
+    fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Compact, strongly-typed reference to a terminal child inside a [`PlainRule`].
+#[derive(Copy, Clone)]
+struct PlainTermRef {
+    rule_id: CompactRuleId,
+    child_idx: RuleChildIdx,
+}
+
+impl PlainTermRef {
+    #[inline]
+    fn new(rule_id: RuleId, child_idx: usize) -> Self {
+        Self {
+            rule_id: CompactRuleId::from_rule_id(rule_id),
+            child_idx: RuleChildIdx::from_index(child_idx),
+        }
+    }
+
+    #[inline]
+    fn bytes(self, ctx: &Context) -> &[u8] {
+        let Rule::Plain(r) = ctx.get_rule(self.rule_id.into_rule_id()) else {
+            unreachable!();
+        };
+        let RuleChild::Term(data) = &r.children[self.child_idx.as_usize()] else {
+            unreachable!();
+        };
+        data
+    }
+}
+
 /// A step in the unparsing process
 enum UnparseStep {
-    Term {
-        rule_id: RuleId,
-        child_idx: usize,
-    },
+    Term(PlainTermRef),
     Nonterm(NTermId),
     #[cfg(feature = "nautilus_py")]
     Script(usize, Py<PyAny>),
     #[cfg(feature = "nautilus_py")]
     PushBuffer(),
 }
+
+#[cfg(all(target_pointer_width = "64", not(feature = "nautilus_py")))]
+const _: () = assert!(size_of::<UnparseStep>() == 16);
 
 std::thread_local! {
     static UNPARSE_STACK: Cell<Vec<UnparseStep>> = const { Cell::new(Vec::new()) };
@@ -106,15 +176,7 @@ impl<'tree, 'ctx, W: Write, T: TreeLike> Unparser<'tree, 'ctx, W, T> {
     #[inline]
     fn unparse_step(&mut self) -> bool {
         match self.stack.vec.pop() {
-            Some(UnparseStep::Term { rule_id, child_idx }) => {
-                let Rule::Plain(r) = self.ctx.get_rule(rule_id) else {
-                    unreachable!();
-                };
-                let RuleChild::Term(data) = &r.children[child_idx] else {
-                    unreachable!();
-                };
-                self.write(data);
-            }
+            Some(UnparseStep::Term(term)) => self.write(term.bytes(self.ctx)),
             Some(UnparseStep::Nonterm(nt)) => self.nonterm(nt),
             #[cfg(feature = "nautilus_py")]
             Some(UnparseStep::Script(num, expr)) => self.unwrap_script(num, &expr),
@@ -197,10 +259,9 @@ impl<'tree, 'ctx, W: Write, T: TreeLike> Unparser<'tree, 'ctx, W, T> {
         }
         for (offset, rule_child) in r.children[first_nonterm..].iter().enumerate().rev() {
             let op = match rule_child {
-                RuleChild::Term(_) => UnparseStep::Term {
-                    rule_id,
-                    child_idx: first_nonterm + offset,
-                },
+                RuleChild::Term(_) => {
+                    UnparseStep::Term(PlainTermRef::new(rule_id, first_nonterm + offset))
+                }
                 RuleChild::NTerm(id) => UnparseStep::Nonterm(*id),
             };
             self.stack.vec.push(op);
@@ -335,7 +396,8 @@ impl Tree {
             paren,
         };
         if len > 0 {
-            res.calc_parents_range(0..len, NodeId::from(0), ctx);
+            let root_nonterm = ctx.get_rule(res.rules[0].id()).nonterm();
+            res.calc_parents_range(0..len, NodeId::from(0), root_nonterm, ctx);
             res.calc_sizes_range_filled(0..len);
         }
         res
@@ -385,7 +447,15 @@ impl Tree {
         let old_total = self.rules.len();
         let start = range.start;
         let end = range.end;
-        let is_single_subtree = start < self.sizes.len() && end == start + self.sizes[start];
+        let is_single_subtree = self.sizes.len() == old_total
+            && self.paren.len() == old_total
+            && start > 0
+            && start < old_total
+            && end > start
+            && end <= old_total
+            && end - start == self.sizes[start];
+        let expected_nonterm =
+            is_single_subtree.then(|| ctx.get_rule(self.rules[start].id()).nonterm());
 
         self.rules.splice(range, repl);
         let new_total = self.rules.len();
@@ -393,12 +463,12 @@ impl Tree {
         let repl_len = new_total - (old_total - old_len);
         let new_end = start + repl_len;
 
-        if !is_single_subtree || repl_len == 0 || (start == 0 && end == old_total) {
+        let Some(expected_nonterm) = expected_nonterm.filter(|_| repl_len > 0) else {
             self.sizes.resize(new_total, 0);
             self.paren.resize(new_total, 0.into());
             self.calc_subtree_sizes_and_parents(ctx);
             return;
-        }
+        };
 
         let root_parent = self.paren[start];
         if new_total > old_total {
@@ -413,7 +483,7 @@ impl Tree {
             self.paren.truncate(new_total);
         }
 
-        self.calc_parents_range(start..new_end, root_parent, ctx);
+        self.calc_parents_range(start..new_end, root_parent, expected_nonterm, ctx);
         self.sizes[start..new_end].fill(1);
         self.calc_sizes_range_filled(start..new_end);
 
@@ -442,17 +512,23 @@ impl Tree {
         if len == 0 {
             return;
         }
-        self.calc_parents_range(0..len, NodeId::from(0), ctx);
+        let root_nonterm = ctx.get_rule(self.rules[0].id()).nonterm();
+        self.calc_parents_range(0..len, NodeId::from(0), root_nonterm, ctx);
     }
 
-    fn calc_parents_range(&mut self, range: Range<usize>, root_parent: NodeId, ctx: &Context) {
+    fn calc_parents_range(
+        &mut self,
+        range: Range<usize>,
+        root_parent: NodeId,
+        expected_nonterm: NTermId,
+        ctx: &Context,
+    ) {
         if range.is_empty() {
             return;
         }
-        let start = range.start;
         let mut stack = ReusableVec::take(&PARENT_STACK);
         stack.vec.push(ParentFrame {
-            nonterm: ctx.get_rule(self.rules[start].id()).nonterm(),
+            nonterm: expected_nonterm,
             parent: root_parent,
         });
         for i in range {
@@ -506,6 +582,13 @@ impl Tree {
         self.rules.clear();
         self.sizes.clear();
         self.paren.clear();
+    }
+
+    /// Clear cached sizes and parents and drain all rules from the tree.
+    pub(crate) fn drain_rules(&mut self) -> alloc::vec::Drain<'_, RuleIdOrCustom> {
+        self.sizes.clear();
+        self.paren.clear();
+        self.rules.drain(..)
     }
 
     /// Generate a tree from a nonterminal
@@ -791,12 +874,83 @@ mod tests {
             let nt = tree.get_rule(NodeId::from(start), &ctx).nonterm();
             let len = ctx.get_random_len_for_nt(&nt);
             repl.generate_from_nt(&mut rand, nt, len, &ctx);
-            tree.splice(start..end, repl.rules.drain(..), &ctx);
+            tree.splice(start..end, repl.drain_rules(), &ctx);
 
             let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
             assert_eq!(tree.sizes, rebuilt.sizes);
             assert_eq!(tree.paren, rebuilt.paren);
             assert_eq!(tree.unparse_to_vec(&ctx), rebuilt.unparse_to_vec(&ctx));
         }
+    }
+
+    #[test]
+    fn check_splice_recovers_from_stale_metadata() {
+        let mut ctx = Context::new();
+        let r_s_rec = ctx.add_rule("S", b"({S}{A})");
+        let r_s_leaf = ctx.add_rule("S", b"s");
+        let r_a_leaf = ctx.add_rule("A", b"a");
+        ctx.initialize(10);
+
+        let initial = || {
+            Tree::from_rule_vec(
+                vec![
+                    RuleIdOrCustom::Rule(r_s_rec),
+                    RuleIdOrCustom::Rule(r_s_leaf),
+                    RuleIdOrCustom::Rule(r_a_leaf),
+                ],
+                &ctx,
+            )
+        };
+        let replacement = [
+            RuleIdOrCustom::Rule(r_s_rec),
+            RuleIdOrCustom::Rule(r_s_leaf),
+            RuleIdOrCustom::Rule(r_a_leaf),
+        ];
+
+        // Case 1: cleared sizes/paren
+        let mut tree = initial();
+        tree.sizes.clear();
+        tree.paren.clear();
+        tree.splice(1..2, replacement.clone(), &ctx);
+        let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
+        assert_eq!(tree.sizes, rebuilt.sizes);
+        assert_eq!(tree.paren, rebuilt.paren);
+
+        // Case 2: overflowing stale sizes entry
+        let mut tree = initial();
+        tree.sizes[1] = usize::MAX;
+        tree.splice(1..2, replacement.clone(), &ctx);
+        let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
+        assert_eq!(tree.sizes, rebuilt.sizes);
+        assert_eq!(tree.paren, rebuilt.paren);
+
+        // Case 3: truncated paren with matching sizes
+        let mut tree = initial();
+        tree.paren.pop();
+        tree.splice(1..2, replacement, &ctx);
+        let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
+        assert_eq!(tree.sizes, rebuilt.sizes);
+        assert_eq!(tree.paren, rebuilt.paren);
+    }
+
+    #[test]
+    #[should_panic(expected = "Not a valid tree for unparsing!")]
+    fn check_splice_mismatched_nonterm_panics() {
+        let mut ctx = Context::new();
+        let r_s_rec = ctx.add_rule("S", b"({S}{A})");
+        let r_s_leaf = ctx.add_rule("S", b"s");
+        let r_a_leaf = ctx.add_rule("A", b"a");
+        ctx.initialize(10);
+
+        let mut tree = Tree::from_rule_vec(
+            vec![
+                RuleIdOrCustom::Rule(r_s_rec),
+                RuleIdOrCustom::Rule(r_s_leaf),
+                RuleIdOrCustom::Rule(r_a_leaf),
+            ],
+            &ctx,
+        );
+        // Node 1 expects nonterminal S, not A; incremental splice must still validate it.
+        tree.splice(1..2, [RuleIdOrCustom::Rule(r_a_leaf)], &ctx);
     }
 }

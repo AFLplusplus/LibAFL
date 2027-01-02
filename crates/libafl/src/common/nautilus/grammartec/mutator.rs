@@ -245,7 +245,7 @@ impl Mutator {
         };
         let start = node.to_i();
         let end = start + tree.subtree_size(node);
-        tree.splice(start..end, self.scratchpad.rules.drain(..), ctx);
+        tree.splice(start..end, self.scratchpad.drain_rules(), ctx);
         Ok(true)
     }
 
@@ -663,5 +663,43 @@ mod tests {
                     || unparses.contains("s2 a2 b1".as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn check_mut_random_in_place_preserves_scratchpad_invariant() {
+        let mut rand = StdRand::with_seed(7);
+        let mut ctx = Context::new();
+        let _ = ctx.add_rule("S", b"({S}{A})");
+        let _ = ctx.add_rule("S", b"s");
+        let _ = ctx.add_rule("A", b"[{A}]");
+        let _ = ctx.add_rule("A", b"a");
+        ctx.initialize(20);
+
+        let mut tree = Tree::from_rule_vec(vec![], &ctx);
+        tree.generate_from_nt(&mut rand, ctx.nt_id("S"), 20, &ctx);
+        let mut mutator = Mutator::new(&ctx);
+        let mut mutated_count = 0;
+        for _ in 0..32 {
+            let mutated = mutator
+                .mut_random_in_place(&mut rand, &mut tree, &ctx)
+                .unwrap();
+            assert_eq!(
+                mutator.scratchpad.rules.len(),
+                mutator.scratchpad.sizes.len()
+            );
+            assert_eq!(
+                mutator.scratchpad.rules.len(),
+                mutator.scratchpad.paren.len()
+            );
+            if mutated {
+                mutated_count += 1;
+                assert_eq!(mutator.scratchpad.size(), 0);
+            }
+            let rebuilt = Tree::from_rule_vec(tree.rules.clone(), &ctx);
+            assert_eq!(tree.sizes, rebuilt.sizes);
+            assert_eq!(tree.paren, rebuilt.paren);
+            assert_eq!(tree.unparse_to_vec(&ctx), rebuilt.unparse_to_vec(&ctx));
+        }
+        assert!(mutated_count > 0);
     }
 }
