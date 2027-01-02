@@ -22,7 +22,7 @@ use crate::cmps::{
 
 #define CMP_MAP_W 65536
 #define CMP_MAP_H 32
-#define CMP_MAP_RTN_H (CMP_MAP_H / 1)
+#define CMP_MAP_RTN_H (CMP_MAP_H / 2)
 
 struct cmp_header {
   unsigned hits : 6;

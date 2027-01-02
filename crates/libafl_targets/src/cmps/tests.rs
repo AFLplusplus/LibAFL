@@ -193,3 +193,72 @@ fn test_cmplog_extract_row_parity_and_wraparound() {
         assert_eq!(fast.len(), cap);
     }
 }
+
+fn assert_aflpp_map_5x_fields(map: &AflppCmpLogMap, last: usize) {
+    assert_eq!(map.headers()[0].raw_value(), 1 | (3 << 6));
+    assert_eq!(map.headers()[last].raw_value(), 2 | (1 << 11));
+    assert_eq!(map.values().operands()[0][0].v0(), 0x1122_3344_5566_7788);
+    assert_eq!(map.values().operands()[0][0].occurrence(), 42);
+    assert_eq!(map.values().fn_operands()[last][0].addr_attr(), 0x5a);
+    assert_eq!(map.values().fn_operands()[last][0].occurrence(), 99);
+    assert_eq!(map.site_ids()[0], 0xdead_beef);
+    assert_eq!(map.site_ids()[last], 0x1234_5678);
+    assert_eq!(map.attributes()[0], 0x00ab);
+    assert_eq!(map.attributes()[last], 0xcdef);
+}
+
+#[inline(never)]
+fn assert_deserialize_aflpp_map_by_value(encoded: &[u8], last: usize) {
+    let roundtripped: AflppCmpLogMap = postcard::from_bytes(encoded).unwrap();
+    assert_aflpp_map_5x_fields(&roundtripped, last);
+}
+
+#[test]
+fn test_aflpp_cmplog_map_5x_fields_and_serde_roundtrip() {
+    use super::AflppCmpLogFnOperands;
+
+    const MAX_STACK_DESERIALIZE_BYTES: usize = 65_536;
+
+    // Default dimensions allocate ~144 MiB, which is too large to serialize under Miri;
+    // Miri runs this test with small `LIBAFL_CMPLOG_MAP_W`/`LIBAFL_CMPLOG_MAP_H`.
+    if cfg!(miri) && size_of::<AflppCmpLogMap>() > MAX_STACK_DESERIALIZE_BYTES {
+        return;
+    }
+
+    let last = CMPLOG_MAP_W - 1;
+    let mut map = AflppCmpLogMap::boxed();
+    map.headers_mut()[0] = AflppCmpLogHeader::new_with_raw_value(1 | (3 << 6));
+    map.headers_mut()[last] = AflppCmpLogHeader::new_with_raw_value(2 | (1 << 11));
+
+    let mut op = AflppCmpLogOperands::new(0x1122_3344_5566_7788, 0x8877_6655_4433_2211);
+    op.occurrence = 42;
+    assert_eq!(op.occurrence(), 42);
+    map.values_mut().operands_mut()[0][0] = op;
+
+    let mut fn_op = AflppCmpLogFnOperands::new(b"hello", b"world");
+    fn_op.addr_attr = 0x5a;
+    fn_op.occurrence = 99;
+    assert_eq!(fn_op.addr_attr(), 0x5a);
+    assert_eq!(fn_op.occurrence(), 99);
+    map.values_mut().fn_operands_mut()[last][0] = fn_op;
+
+    map.site_ids_mut()[0] = 0xdead_beef;
+    map.site_ids_mut()[last] = 0x1234_5678;
+    map.attributes_mut()[0] = 0x00ab;
+    map.attributes_mut()[last] = 0xcdef;
+
+    let encoded = postcard::to_allocvec(&*map).unwrap();
+
+    // `deserialize_in_place` works across all map dimensions without moving the map onto the stack.
+    let mut in_place = AflppCmpLogMap::boxed();
+    let mut de = postcard::Deserializer::from_bytes(&encoded);
+    AflppCmpLogMap::deserialize_in_place(&mut de, &mut in_place).unwrap();
+    assert_aflpp_map_5x_fields(&in_place, last);
+
+    // By-value `deserialize` returns `AflppCmpLogMap` on the stack; keep it in an out-of-line
+    // helper so debug builds do not reserve 144 MiB on the caller's stack frame, and call it
+    // whenever the configured dimensions fit safely on a test thread stack (e.g. under Miri).
+    if size_of::<AflppCmpLogMap>() <= MAX_STACK_DESERIALIZE_BYTES {
+        assert_deserialize_aflpp_map_by_value(&encoded, last);
+    }
+}

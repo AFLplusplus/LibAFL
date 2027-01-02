@@ -145,12 +145,13 @@ typedef struct CmpLogMapExtended {
   uint16_t attributes[CMPLOG_MAP_W];
 } CmpLogMapExtended;
 
+typedef char libafl_cmplog_map_w_even_assert
+    [(CMPLOG_MAP_W > 0 && (CMPLOG_MAP_W % 2) == 0) ? 1 : -1];
 typedef char libafl_cmplog_map_ext_vals_offset_assert
     [(offsetof(CmpLogMapExtended, vals) ==
       CMPLOG_MAP_W * sizeof(CmpLogHeaderExtended))
          ? 1
          : -1];
-#if (CMPLOG_MAP_W % 2) == 0
 typedef char libafl_cmplog_map_ext_site_ids_offset_assert
     [(offsetof(CmpLogMapExtended, site_ids) ==
       CMPLOG_MAP_W * sizeof(CmpLogHeaderExtended) +
@@ -167,7 +168,6 @@ typedef char libafl_cmplog_map_ext_size_assert
       offsetof(CmpLogMapExtended, attributes) + CMPLOG_MAP_W * sizeof(uint16_t))
          ? 1
          : -1];
-#endif
 
 extern CmpLogMap  libafl_cmplog_map;
 extern CmpLogMap *libafl_cmplog_map_ptr;

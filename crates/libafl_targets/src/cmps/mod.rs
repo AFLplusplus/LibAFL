@@ -290,7 +290,7 @@ impl AflppCmpLogFnOperands {
     }
 
     #[must_use]
-    /// ELF address attribute flags recorded by AFL++ 5.x `CmpLog` instrumentation.
+    /// ELF address attribute flags recorded by AFL++ `CmpLog` instrumentation (present since AFL++ 4.x).
     pub fn addr_attr(&self) -> u8 {
         self.addr_attr
     }
@@ -755,24 +755,23 @@ pub struct AflppCmpLogMap {
 }
 
 const _: () = {
+    assert!(CMPLOG_MAP_W > 0 && CMPLOG_MAP_W.is_multiple_of(2));
     assert!(size_of::<AflppCmpLogOperands>() == 72);
     assert!(size_of::<AflppCmpLogFnOperands>() == 72);
     assert!(offset_of!(AflppCmpLogMap, headers) == 0);
     assert!(offset_of!(AflppCmpLogMap, vals) == CMPLOG_MAP_W * size_of::<AflppCmpLogHeader>());
-    if CMPLOG_MAP_W.is_multiple_of(2) {
-        assert!(
-            offset_of!(AflppCmpLogMap, site_ids)
-                == offset_of!(AflppCmpLogMap, vals) + size_of::<AflppCmpLogVals>()
-        );
-        assert!(
-            offset_of!(AflppCmpLogMap, attributes)
-                == offset_of!(AflppCmpLogMap, site_ids) + CMPLOG_MAP_W * size_of::<u32>()
-        );
-        assert!(
-            size_of::<AflppCmpLogMap>()
-                == offset_of!(AflppCmpLogMap, attributes) + CMPLOG_MAP_W * size_of::<u16>()
-        );
-    }
+    assert!(
+        offset_of!(AflppCmpLogMap, site_ids)
+            == offset_of!(AflppCmpLogMap, vals) + size_of::<AflppCmpLogVals>()
+    );
+    assert!(
+        offset_of!(AflppCmpLogMap, attributes)
+            == offset_of!(AflppCmpLogMap, site_ids) + CMPLOG_MAP_W * size_of::<u32>()
+    );
+    assert!(
+        size_of::<AflppCmpLogMap>()
+            == offset_of!(AflppCmpLogMap, attributes) + CMPLOG_MAP_W * size_of::<u16>()
+    );
 };
 
 impl HasLen for AflppCmpLogMap {

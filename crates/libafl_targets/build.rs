@@ -64,6 +64,10 @@ fn main() {
 
     assert!(edges_map_default_size <= edges_map_allocated_size);
     assert!(edges_map_default_size.is_power_of_two());
+    assert!(
+        cmplog_map_w > 0 && cmplog_map_w.is_multiple_of(2),
+        "LIBAFL_CMPLOG_MAP_W ({cmplog_map_w}) must be a positive even integer so AflppCmpLogMap and CmpLogMapExtended have no padding"
+    );
 
     write!(
         constants_file,
