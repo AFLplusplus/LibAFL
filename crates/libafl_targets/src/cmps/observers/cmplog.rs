@@ -123,7 +123,7 @@ impl CmpLogObserver {
     /// `usize` with no concurrent writes during observer method calls (such as `usable_count` or
     /// `post_exec`).
     #[must_use]
-    pub unsafe fn with_size(
+    pub unsafe fn with_map_ptr_and_size(
         name: &'static str,
         map: *mut CmpLogMap,
         add_meta: bool,

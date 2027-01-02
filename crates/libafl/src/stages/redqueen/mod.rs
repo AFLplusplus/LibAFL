@@ -394,13 +394,13 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
         index,
     };
 
-    for (w_idx, header, orig_row, new_row) in pass.cmp_meta.iter_paired_rows() {
+    for paired in pass.cmp_meta.iter_paired_rows() {
         if sink.is_stopped() {
             break;
         }
-        let hshape = (header.shape().value() + 1) as usize;
-        let attr = CmpAttr::from_raw(header.attribute().value());
-        match (orig_row, new_row) {
+        let hshape = (paired.header.shape().value() + 1) as usize;
+        let attr = CmpAttr::from_raw(paired.header.attribute().value());
+        match (paired.orig, paired.new) {
             (CmpRowRef::U16(o), CmpRowRef::U16(n)) => {
                 process_int_row(&mut ctx, o, n, hshape, attr, dedup, sink)?;
             }
@@ -416,7 +416,7 @@ pub(crate) fn run_redqueen_pass<S: RedQueenSink>(
             (CmpRowRef::Bytes(o), CmpRowRef::Bytes(n)) => {
                 let row = RtnRow {
                     cmp_meta: pass.cmp_meta,
-                    map_idx: w_idx,
+                    map_idx: paired.idx,
                     orig: o,
                     new: n,
                     hshape,

@@ -737,6 +737,19 @@ pub enum CmpRowRef<'a> {
     Bytes(CmpBytesRow<'a>),
 }
 
+/// Paired original and mutated comparison rows for one site in [`AflppCmpValuesMetadata`].
+#[derive(Debug, Copy, Clone)]
+pub struct PairedCmpRow<'a> {
+    /// Map index of the comparison site.
+    pub idx: usize,
+    /// Header recorded during the un-mutated run.
+    pub header: AflppCmpLogHeader,
+    /// Comparison row from the un-mutated run.
+    pub orig: CmpRowRef<'a>,
+    /// Comparison row from the mutated run.
+    pub new: CmpRowRef<'a>,
+}
+
 /// Location of a comparison row in an [`AflppCmpLogArena`].
 #[derive(Debug, Clone)]
 enum CmpRowSpan {
@@ -872,14 +885,17 @@ impl AflppCmpValuesMetadata {
         Some(self.new.get_span(&self.new_rows[slot].1))
     }
     /// Iterates over every logged comparison site present in both the original and mutated runs.
-    pub fn iter_paired_rows(
-        &self,
-    ) -> impl Iterator<Item = (usize, AflppCmpLogHeader, CmpRowRef<'_>, CmpRowRef<'_>)> + '_ {
+    pub fn iter_paired_rows(&self) -> impl Iterator<Item = PairedCmpRow<'_>> + '_ {
         self.headers
             .iter()
             .zip(&self.orig_spans)
             .filter_map(|(&(idx, header), span)| {
-                Some((idx, header, self.orig.get_span(span), self.new_row(idx)?))
+                Some(PairedCmpRow {
+                    idx,
+                    header,
+                    orig: self.orig.get_span(span),
+                    new: self.new_row(idx)?,
+                })
             })
     }
     impl_aflpp_push_int!(
@@ -945,47 +961,6 @@ mod tests {
 
     const MAX_LEN: usize = CmplogBytes::MAX_LEN;
     const MAX_LEN_U8: u8 = MAX_LEN as u8;
-
-    impl AflppCmpValuesMetadata {
-        pub(crate) fn push_pair(
-            &mut self,
-            idx: usize,
-            hdr: AflppCmpLogHeader,
-            orig: &CmpValues,
-            new: &CmpValues,
-        ) {
-            macro_rules! p {
-                ($po:ident, $pn:ident, $o:expr, $n:expr) => {{
-                    self.$po(idx, hdr, core::iter::once($o));
-                    self.$pn(idx, core::iter::once($n));
-                }};
-            }
-            match (orig, new) {
-                (CmpValues::U8(_), CmpValues::U8(_)) => {}
-                (&CmpValues::U16((a, b, _)), &CmpValues::U16((c, d, _))) => {
-                    p!(push_orig_u16, push_new_u16, (a, b), (c, d));
-                }
-                (&CmpValues::U32((a, b, _)), &CmpValues::U32((c, d, _))) => {
-                    p!(push_orig_u32, push_new_u32, (a, b), (c, d));
-                }
-                (&CmpValues::U64((a, b, _)), &CmpValues::U64((c, d, _))) => {
-                    p!(push_orig_u64, push_new_u64, (a, b), (c, d));
-                }
-                (&CmpValues::U128((a, b, _)), &CmpValues::U128((c, d, _))) => {
-                    p!(push_orig_u128, push_new_u128, (a, b), (c, d));
-                }
-                (CmpValues::Bytes((a, b)), CmpValues::Bytes((c, d))) => {
-                    p!(
-                        push_orig_bytes,
-                        push_new_bytes,
-                        (a.to_slice(), b.to_slice()),
-                        (c.to_slice(), d.to_slice())
-                    );
-                }
-                _ => panic!("mismatched variants: {orig:?} and {new:?}"),
-            }
-        }
-    }
 
     #[test]
     fn test_cmplog_bytes_eq_serde_and_bounds() {
@@ -1155,7 +1130,7 @@ mod tests {
         );
         assert!(
             am.iter_paired_rows()
-                .map(|(i, h, o, n)| (i, h.raw_value(), o, n))
+                .map(|r| (r.idx, r.header.raw_value(), r.orig, r.new))
                 .eq([(7, hdr(2, 7).raw_value(), o, n)])
         );
         assert_eq!((am.orig_row(7), am.orig_row(8)), (Some(o), None));

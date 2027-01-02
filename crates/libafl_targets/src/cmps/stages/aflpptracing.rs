@@ -341,7 +341,7 @@ mod tests {
             } else {
                 let paired: Vec<_> = cmp.iter_paired_rows().collect();
                 assert_eq!(paired.len(), 1);
-                assert_eq!(paired[0].2 == paired[0].3, case.expect_identical);
+                assert_eq!(paired[0].orig == paired[0].new, case.expect_identical);
             }
         }
     }
